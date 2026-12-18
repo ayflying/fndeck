@@ -20,7 +20,7 @@
 ## 核心定位
 
 - 让 AI 开发的迷你项目与小工具能够通过 MCP / API 快速获得后端联网能力。
-- 采用 **Hub（GoFrame v2 + PostgreSQL 主库迁移）+ Agent 加密复用隧道** 架构，统一纳管 **K3s（基于 Knative Serving 实现 `0 → N` 动态扩缩容）** 与 **纯 Docker 设备（如飞牛 NAS，实现 `0 ↔ 1` 按需唤醒与休眠，无需公网端口）**。
+- 采用 **Hub（GoFrame v2 + PostgreSQL 主库迁移）+ Agent 加密复用隧道** 架构，统一纳管 **K3s（基于 Knative Serving 实现 `0 → N` 动态扩缩容）** 与 **纯 Docker 设备（如 NAS、边缘或存量 Linux 主机，实现 `0 ↔ 1` 按需唤醒与休眠，无需公网端口）**。
 - 支持 **代码热加载（Node/Python）+ 自定义镜像** 双轨运行，内置 **轻量 KV/表 API + 可选独立 PostgreSQL Schema** 数据层，提供 **多用户 + RBAC + PAT** 隔离体系与 **Vue 3** 状态页。
 
 ## 设计文档索引

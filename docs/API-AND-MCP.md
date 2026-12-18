@@ -29,7 +29,7 @@
 
 | 方法 | 路径 | 说明 | 权限要求 |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/admin/node-pools` | 创建/更新节点池与空间可见白名单（如把飞牛 NAS 池设为仅超管可见） | `super_admin` |
+| `POST` | `/api/v1/admin/node-pools` | 创建/更新节点池与空间可见白名单（如把私有 Docker/NAS 池设为仅超管可见） | `super_admin` |
 | `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发一次性 Agent 接入令牌（指定归属节点池与驱动类型） | `super_admin` |
 | `GET` | `/api/v1/nodes` | 查看当前空间有权调度的在线节点池及健康概览 | `viewer+` |
 
