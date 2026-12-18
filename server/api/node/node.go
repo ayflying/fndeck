@@ -1,0 +1,17 @@
+// =================================================================================
+// Code generated and maintained by GoFrame CLI tool. DO NOT EDIT.
+// =================================================================================
+
+package node
+
+import (
+	"context"
+
+	"github.com/ayflying/fndeck/server/api/node/v1"
+)
+
+type INodeV1 interface {
+	UpsertPool(ctx context.Context, req *v1.UpsertPoolReq) (res *v1.UpsertPoolRes, err error)
+	IssueBootstrapToken(ctx context.Context, req *v1.IssueBootstrapTokenReq) (res *v1.IssueBootstrapTokenRes, err error)
+	List(ctx context.Context, req *v1.ListReq) (res *v1.ListRes, err error)
+}

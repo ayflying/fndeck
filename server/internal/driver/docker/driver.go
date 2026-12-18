@@ -1,0 +1,594 @@
+// Package docker 实现面向纯 Docker / NAS / 边缘单机的轻量云函数驱动。
+// 核心特性：
+// 1. 直接对接 Docker Engine HTTP API（Unix Socket 或 TCP），二进制零重型 SDK 膨胀；
+// 2. 基于 singleflight 的 0↔1 并发防雪崩冷启动唤醒与空闲自动停止；
+// 3. 强制容器资源硬上限、只读根文件系统、降权与独立隔离网段；
+// 4. 按 runtime + deps_hash 缓存第三方依赖，命中时秒级启动。
+package docker
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gerror"
+	"golang.org/x/sync/singleflight"
+
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/driver"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+const (
+	defaultNetworkName = "fndeck-apps"
+	defaultNodeImage   = "fndeck/runtime-node:latest"
+	defaultPythonImage = "fndeck/runtime-python:latest"
+)
+
+type managedApp struct {
+	spec          tunnel.ReleaseSpec
+	containerName string
+	hostPort      int
+	running       bool
+	lastActiveAt  time.Time
+}
+
+// Driver 为纯 Docker 节点驱动实现。
+type Driver struct {
+	socketPath string
+	workDir    string
+	httpClient *http.Client
+	apiBase    string
+
+	mu        sync.RWMutex
+	apps      map[int64]*managedApp
+	wakeGroup singleflight.Group
+	stopCh    chan struct{}
+}
+
+// Config 定义 Docker 驱动初始化参数。
+type Config struct {
+	SocketPath string // Unix socket 路径（如 /var/run/docker.sock）或 http://127.0.0.1:2375
+	WorkDir    string // 代码包与依赖缓存宿主机目录（如 /var/lib/fndeck）
+}
+
+// New 创建纯 Docker 驱动实例。
+func New(cfg Config) *Driver {
+	sock := strings.TrimSpace(cfg.SocketPath)
+	if sock == "" {
+		sock = "/var/run/docker.sock"
+	}
+	workDir := strings.TrimSpace(cfg.WorkDir)
+	if workDir == "" {
+		workDir = filepath.Join(os.TempDir(), "fndeck-agent")
+	}
+
+	var (
+		transport *http.Transport
+		apiBase   string
+	)
+	if strings.HasPrefix(sock, "http://") || strings.HasPrefix(sock, "https://") {
+		apiBase = strings.TrimRight(sock, "/")
+		transport = &http.Transport{MaxIdleConns: 16}
+	} else {
+		apiBase = "http://docker"
+		transport = &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sock)
+			},
+		}
+	}
+
+	return &Driver{
+		socketPath: sock,
+		workDir:    workDir,
+		httpClient: &http.Client{Transport: transport, Timeout: 60 * time.Second},
+		apiBase:    apiBase,
+		apps:       make(map[int64]*managedApp),
+		stopCh:     make(chan struct{}),
+	}
+}
+
+// Start 确保隔离网络与缓存目录就绪，并启动后台空闲休眠回收协程。
+func (d *Driver) Start(ctx context.Context) error {
+	_ = os.MkdirAll(filepath.Join(d.workDir, "apps"), 0o755)
+	_ = os.MkdirAll(filepath.Join(d.workDir, "deps-cache"), 0o755)
+	_ = d.ensureNetwork(ctx)
+	go d.idleReaperLoop()
+	return nil
+}
+
+// Stop 停止后台空闲休眠回收协程。
+func (d *Driver) Stop(_ context.Context) error {
+	select {
+	case <-d.stopCh:
+	default:
+		close(d.stopCh)
+	}
+	return nil
+}
+
+// HandleApplyRelease 下载代码包、处理依赖哈希缓存、按安全参数重建容器并根据 min_scale 决定是否立即常驻启动。
+func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec) (*tunnel.ApplyReleaseResult, error) {
+	var (
+		codeDir      string
+		depsDir      string
+		depsCacheHit bool
+		buildLogs    strings.Builder
+		imageRef     = spec.ImageRef
+	)
+
+	if spec.Mode == consts.AppModeCode {
+		if spec.Runtime == consts.RuntimeNode {
+			imageRef = envOrDefault("FNDECK_RUNTIME_NODE_IMAGE", defaultNodeImage)
+		} else {
+			imageRef = envOrDefault("FNDECK_RUNTIME_PYTHON_IMAGE", defaultPythonImage)
+		}
+		codeDir = filepath.Join(d.workDir, "apps", fmt.Sprintf("app-%d-v%d", spec.AppID, spec.VersionNo))
+		if err := driver.DownloadAndExtractBundle(ctx, spec.ArtifactURL, spec.ArtifactSHA256, codeDir); err != nil {
+			return nil, err
+		}
+		buildLogs.WriteString("代码包下载并校验解压完成\n")
+
+		if spec.DepsHash != "" {
+			depsDir = filepath.Join(d.workDir, "deps-cache", fmt.Sprintf("%s-%s", spec.Runtime, spec.DepsHash[:16]))
+			marker := filepath.Join(depsDir, ".ready")
+			if _, statErr := os.Stat(marker); statErr == nil {
+				depsCacheHit = true
+				buildLogs.WriteString("命中本地依赖缓存：" + filepath.Base(depsDir) + "\n")
+			} else {
+				installLog, installErr := d.buildDepsLayer(ctx, imageRef, spec.Runtime, codeDir, depsDir)
+				buildLogs.WriteString(installLog)
+				if installErr != nil {
+					return nil, gerror.Wrap(installErr, "依赖安装失败（如含 C/C++ 编译或系统库需求，请改用自定义镜像轨道）")
+				}
+				_ = os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)), 0o644)
+			}
+		}
+	}
+
+	containerName := fmt.Sprintf("fndeck-app-%d", spec.AppID)
+	_ = d.removeContainer(ctx, containerName)
+
+	hostPort, err := pickFreeLocalPort()
+	if err != nil {
+		return nil, err
+	}
+	if err = d.createContainer(ctx, containerName, imageRef, spec, codeDir, depsDir, hostPort); err != nil {
+		return nil, err
+	}
+
+	state := &managedApp{
+		spec:          spec,
+		containerName: containerName,
+		hostPort:      hostPort,
+		running:       false,
+		lastActiveAt:  time.Now(),
+	}
+	d.mu.Lock()
+	d.apps[spec.AppID] = state
+	d.mu.Unlock()
+
+	status := consts.AppStatusSleeping
+	replicas := 0
+	if spec.MinScale >= 1 {
+		if _, wakeErr := d.ensureRunning(ctx, spec.AppID); wakeErr != nil {
+			return nil, wakeErr
+		}
+		status = consts.AppStatusRunning
+		replicas = 1
+	}
+
+	return &tunnel.ApplyReleaseResult{
+		Status:       status,
+		Replicas:     replicas,
+		DepsCacheHit: depsCacheHit,
+		BuildLogs:    buildLogs.String(),
+	}, nil
+}
+
+// HandleDeleteApp 停止并删除容器及本地代码目录。
+func (d *Driver) HandleDeleteApp(ctx context.Context, req tunnel.DeleteAppRequest) error {
+	d.mu.Lock()
+	delete(d.apps, req.AppID)
+	d.mu.Unlock()
+	return d.removeContainer(ctx, fmt.Sprintf("fndeck-app-%d", req.AppID))
+}
+
+// HandleGetLogs 从 Docker Engine 拉取最近 N 行容器标准输出与错误日志。
+func (d *Driver) HandleGetLogs(ctx context.Context, req tunnel.GetLogsRequest) (*tunnel.GetLogsResult, error) {
+	lines := req.Lines
+	if lines <= 0 {
+		lines = 100
+	}
+	name := fmt.Sprintf("fndeck-app-%d", req.AppID)
+	endpoint := fmt.Sprintf("%s/containers/%s/logs?stdout=1&stderr=1&tail=%d", d.apiBase, name, lines)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := d.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, gerror.Wrap(err, "拉取 Docker 容器日志失败")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return &tunnel.GetLogsResult{Lines: []string{}}, nil
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	decoded := stripDockerLogFrames(raw)
+	if strings.TrimSpace(decoded) == "" {
+		return &tunnel.GetLogsResult{Lines: []string{}}, nil
+	}
+	return &tunnel.GetLogsResult{
+		Lines: strings.Split(strings.TrimRight(decoded, "\n"), "\n"),
+	}, nil
+}
+
+// HandleProxyStream 承接 Hub 隧道转发的业务请求：若容器休眠则经 singleflight 唤醒后透传流量。
+func (d *Driver) HandleProxyStream(ctx context.Context, hdr tunnel.ProxyHeader, stream net.Conn, buffered io.Reader) error {
+	port, err := d.ensureRunning(ctx, hdr.AppID)
+	if err != nil {
+		return err
+	}
+	upstream, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second)
+	if err != nil {
+		return gerror.Wrap(err, "连接本地应用容器端口失败")
+	}
+	return driver.RelayBidirectional(stream, buffered, upstream)
+}
+
+// CollectHeartbeat 汇总当前 Docker 节点架构与各托管应用活跃副本数。
+func (d *Driver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPayload {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	replicas := make(map[int64]int, len(d.apps))
+	active := 0
+	for id, st := range d.apps {
+		if st.running {
+			replicas[id] = 1
+			active++
+		} else {
+			replicas[id] = 0
+		}
+	}
+	return tunnel.HeartbeatPayload{
+		Arch:        runtime.GOARCH,
+		ActiveApps:  active,
+		AppReplicas: replicas,
+	}
+}
+
+// ensureRunning 使用 singleflight 合并并发冷启动唤醒请求，保证 0→1 仅启动一次且不丢首包。
+func (d *Driver) ensureRunning(ctx context.Context, appID int64) (int, error) {
+	d.mu.Lock()
+	st, ok := d.apps[appID]
+	if ok && st.running {
+		st.lastActiveAt = time.Now()
+		port := st.hostPort
+		d.mu.Unlock()
+		return port, nil
+	}
+	d.mu.Unlock()
+	if !ok {
+		return 0, gerror.Newf("本地节点未托管应用 ID=%d", appID)
+	}
+
+	key := fmt.Sprintf("wake-%d", appID)
+	v, err, _ := d.wakeGroup.Do(key, func() (any, error) {
+		d.mu.RLock()
+		cur := d.apps[appID]
+		d.mu.RUnlock()
+		if cur == nil {
+			return 0, gerror.New("应用已被移除")
+		}
+		if cur.running {
+			return cur.hostPort, nil
+		}
+		if startErr := d.startContainer(ctx, cur.containerName); startErr != nil {
+			return 0, startErr
+		}
+		if waitErr := waitContainerReady(ctx, cur.hostPort, 15*time.Second); waitErr != nil {
+			return 0, waitErr
+		}
+		d.mu.Lock()
+		cur.running = true
+		cur.lastActiveAt = time.Now()
+		d.mu.Unlock()
+		return cur.hostPort, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return v.(int), nil
+}
+
+func (d *Driver) idleReaperLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		case <-ticker.C:
+			d.reapIdleContainers()
+		}
+	}
+}
+
+func (d *Driver) reapIdleContainers() {
+	now := time.Now()
+	var toStop []*managedApp
+
+	d.mu.RLock()
+	for _, st := range d.apps {
+		if !st.running || st.spec.MinScale >= 1 {
+			continue
+		}
+		idleSec := st.spec.IdleTimeoutSec
+		if idleSec <= 0 {
+			idleSec = 600
+		}
+		if now.Sub(st.lastActiveAt) > time.Duration(idleSec)*time.Second {
+			toStop = append(toStop, st)
+		}
+	}
+	d.mu.RUnlock()
+
+	for _, st := range toStop {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = d.stopContainer(stopCtx, st.containerName)
+		cancel()
+		d.mu.Lock()
+		st.running = false
+		d.mu.Unlock()
+	}
+}
+
+func (d *Driver) ensureNetwork(ctx context.Context) error {
+	body := map[string]any{"Name": defaultNetworkName, "Driver": "bridge", "CheckDuplicate": true}
+	_, _, err := d.dockerJSON(ctx, http.MethodPost, "/networks/create", body)
+	return err
+}
+
+func (d *Driver) createContainer(ctx context.Context, name, image string, spec tunnel.ReleaseSpec, codeDir, depsDir string, hostPort int) error {
+	envs := make([]string, 0, len(spec.EnvVars)+3)
+	for k, v := range spec.EnvVars {
+		envs = append(envs, k+"="+v)
+	}
+	if spec.EntryPoint != "" {
+		envs = append(envs, "FNDECK_ENTRY_POINT="+spec.EntryPoint)
+	}
+
+	binds := make([]string, 0, 2)
+	if codeDir != "" {
+		binds = append(binds, codeDir+":/app/code:ro")
+	}
+	if depsDir != "" {
+		if spec.Runtime == consts.RuntimeNode {
+			binds = append(binds, depsDir+":/app/deps/node_modules:ro")
+		} else {
+			binds = append(binds, depsDir+":/app/deps/site-packages:ro")
+		}
+	}
+
+	containerPort := spec.ContainerPort
+	if containerPort <= 0 {
+		containerPort = 8080
+	}
+	portKey := fmt.Sprintf("%d/tcp", containerPort)
+	memBytes := int64(spec.MemoryMB) * 1024 * 1024
+	if memBytes <= 0 {
+		memBytes = 256 * 1024 * 1024
+	}
+	nanoCPUs := int64(spec.CPUCores * 1e9)
+	if nanoCPUs <= 0 {
+		nanoCPUs = 500_000_000
+	}
+	pidsLimit := int64(128)
+
+	payload := map[string]any{
+		"Image": image,
+		"Env":   envs,
+		"ExposedPorts": map[string]any{
+			portKey: map[string]any{},
+		},
+		"Labels": map[string]string{
+			"fndeck.managed":   "true",
+			"fndeck.app_id":    fmt.Sprintf("%d", spec.AppID),
+			"fndeck.workspace": spec.WorkspaceSlug,
+			"fndeck.app":       spec.AppSlug,
+		},
+		"HostConfig": map[string]any{
+			"Binds":          binds,
+			"NetworkMode":    defaultNetworkName,
+			"ReadonlyRootfs": true,
+			"CapDrop":        []string{"ALL"},
+			"SecurityOpt":    []string{"no-new-privileges:true"},
+			"Tmpfs":          map[string]string{"/tmp": "rw,noexec,nosuid,size=64m"},
+			"NanoCpus":       nanoCPUs,
+			"Memory":         memBytes,
+			"MemorySwap":     memBytes,
+			"PidsLimit":      pidsLimit,
+			"PortBindings": map[string]any{
+				portKey: []map[string]string{
+					{"HostIp": "127.0.0.1", "HostPort": fmt.Sprintf("%d", hostPort)},
+				},
+			},
+		},
+	}
+	if len(spec.Command) > 0 {
+		payload["Cmd"] = spec.Command
+	}
+
+	code, raw, err := d.dockerJSON(ctx, http.MethodPost, "/containers/create?name="+name, payload)
+	if err != nil {
+		return err
+	}
+	if code != http.StatusCreated && code != http.StatusOK {
+		return gerror.Newf("创建 Docker 容器失败 (status=%d): %s", code, string(raw))
+	}
+	return nil
+}
+
+func (d *Driver) startContainer(ctx context.Context, name string) error {
+	code, raw, err := d.dockerJSON(ctx, http.MethodPost, "/containers/"+name+"/start", nil)
+	if err != nil {
+		return err
+	}
+	if code != http.StatusNoContent && code != http.StatusNotModified && code != http.StatusOK {
+		return gerror.Newf("启动 Docker 容器失败 (status=%d): %s", code, string(raw))
+	}
+	return nil
+}
+
+func (d *Driver) stopContainer(ctx context.Context, name string) error {
+	_, _, err := d.dockerJSON(ctx, http.MethodPost, "/containers/"+name+"/stop?t=5", nil)
+	return err
+}
+
+func (d *Driver) removeContainer(ctx context.Context, name string) error {
+	_, _, err := d.dockerJSON(ctx, http.MethodDelete, "/containers/"+name+"?force=1", nil)
+	return err
+}
+
+// buildDepsLayer 启动受限临时装包容器将依赖安装到节点本地共享缓存目录。
+func (d *Driver) buildDepsLayer(ctx context.Context, image, rt, codeDir, depsDir string) (string, error) {
+	if err := os.MkdirAll(depsDir, 0o755); err != nil {
+		return "", err
+	}
+	var cmd []string
+	if rt == consts.RuntimeNode {
+		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && npm install --omit=dev --no-audit --no-fund && cp -r /tmp/node_modules/* /deps/"}
+	} else {
+		cmd = []string{"sh", "-c", "pip install --no-cache-dir --target /deps -r /src/requirements.txt"}
+	}
+	builderName := fmt.Sprintf("fndeck-deps-%d", time.Now().UnixNano())
+	payload := map[string]any{
+		"Image": image,
+		"Cmd":   cmd,
+		"HostConfig": map[string]any{
+			"Binds":      []string{codeDir + ":/src:ro", depsDir + ":/deps:rw"},
+			"Memory":     int64(512 * 1024 * 1024),
+			"MemorySwap": int64(512 * 1024 * 1024),
+			"NanoCpus":   int64(1e9),
+			"CapDrop":    []string{"ALL"},
+		},
+	}
+	code, raw, err := d.dockerJSON(ctx, http.MethodPost, "/containers/create?name="+builderName, payload)
+	if err != nil || (code != http.StatusCreated && code != http.StatusOK) {
+		return string(raw), gerror.Newf("创建依赖安装容器失败: %v %s", err, string(raw))
+	}
+	defer func() { _ = d.removeContainer(context.Background(), builderName) }()
+
+	if err = d.startContainer(ctx, builderName); err != nil {
+		return "", err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	_, waitRaw, waitErr := d.dockerJSON(waitCtx, http.MethodPost, "/containers/"+builderName+"/wait", nil)
+	if waitErr != nil {
+		return "", gerror.Wrap(waitErr, "依赖安装超时或失败")
+	}
+	var waitResp struct {
+		StatusCode int `json:"StatusCode"`
+	}
+	_ = json.Unmarshal(waitRaw, &waitResp)
+	if waitResp.StatusCode != 0 {
+		return fmt.Sprintf("依赖安装容器退出码=%d\n", waitResp.StatusCode), gerror.Newf("依赖安装退出码非零：%d", waitResp.StatusCode)
+	}
+	return "依赖安装完成并已写入节点缓存\n", nil
+}
+
+func (d *Driver) dockerJSON(ctx context.Context, method, path string, body any) (int, []byte, error) {
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		reader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, d.apiBase+path, reader)
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, gerror.Wrap(err, "调用 Docker Engine API 失败")
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw, nil
+}
+
+func waitContainerReady(ctx context.Context, port int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	client := &http.Client{Timeout: 800 * time.Millisecond}
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/__health", port)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if resp, err := client.Get(healthURL); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode < 500 {
+				return nil
+			}
+		} else if conn, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 300*time.Millisecond); dialErr == nil {
+			_ = conn.Close()
+			return nil
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return gerror.New("等待应用容器健康就绪超时")
+}
+
+func pickFreeLocalPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, gerror.Wrap(err, "分配本地空闲端口失败")
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+// stripDockerLogFrames 解析 Docker 多路复用日志流的 8 字节头部（兼容 TTY 非帧模式）。
+func stripDockerLogFrames(raw []byte) string {
+	if len(raw) < 8 || (raw[0] != 1 && raw[0] != 2) || raw[1] != 0 || raw[2] != 0 || raw[3] != 0 {
+		return string(raw)
+	}
+	var out bytes.Buffer
+	for len(raw) >= 8 {
+		frameLen := int(binary.BigEndian.Uint32(raw[4:8]))
+		raw = raw[8:]
+		if frameLen > len(raw) {
+			frameLen = len(raw)
+		}
+		out.Write(raw[:frameLen])
+		raw = raw[frameLen:]
+	}
+	return out.String()
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}

@@ -1,0 +1,212 @@
+// Package gateway 实现泛域名应用流量路由、按应用 QPS 限流、访问控制校验与隧道反向代理转发。
+package gateway
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/net/ghttp"
+	"golang.org/x/time/rate"
+
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+// Gateway 负责识别泛域名请求并将流量安全转发至对应节点（直连 Ingress 或加密隧道）。
+type Gateway struct {
+	hub      *tunnel.Hub
+	mu       sync.Mutex
+	limiters map[int64]*appLimiter
+}
+
+type appLimiter struct {
+	qps     int
+	limiter *rate.Limiter
+}
+
+// New 创建泛域名入口网关实例。
+func New(hub *tunnel.Hub) *Gateway {
+	if hub == nil {
+		hub = tunnel.DefaultHub()
+	}
+	return &Gateway{
+		hub:      hub,
+		limiters: make(map[int64]*appLimiter),
+	}
+}
+
+// BaseDomain 读取当前泛域名后缀（如 fn.example.com）。
+func BaseDomain() string {
+	d := strings.ToLower(strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN")))
+	if d == "" {
+		return "fn.local.test"
+	}
+	return d
+}
+
+// Middleware 拦截匹配 <app>.<ws>.<base_domain> 的泛域名业务请求；非泛域名请求放行给 Hub 控制面路由。
+func (g *Gateway) Middleware(r *ghttp.Request) {
+	appSlug, wsSlug, matched := ParseSubdomainHost(r.Host, BaseDomain())
+	if !matched {
+		r.Middleware.Next()
+		return
+	}
+	g.serveAppRequest(r, wsSlug, appSlug)
+	r.Exit()
+}
+
+// ParseSubdomainHost 从请求 Host 中解析 <app>.<ws>.<base_domain> 三段结构。
+func ParseSubdomainHost(rawHost, baseDomain string) (appSlug, wsSlug string, ok bool) {
+	host := strings.ToLower(strings.TrimSpace(rawHost))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	suffix := "." + strings.ToLower(strings.TrimSpace(baseDomain))
+	if !strings.HasSuffix(host, suffix) {
+		return "", "", false
+	}
+	prefix := strings.TrimSuffix(host, suffix)
+	parts := strings.Split(prefix, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
+	ctx := r.Context()
+
+	var ws *entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Slug: wsSlug}).Scan(&ws); err != nil || ws == nil {
+		writeGatewayErr(r, http.StatusNotFound, "工作空间不存在")
+		return
+	}
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: ws.Id, Slug: appSlug}).Scan(&appRec); err != nil || appRec == nil {
+		writeGatewayErr(r, http.StatusNotFound, "目标应用不存在")
+		return
+	}
+
+	// 1. 网关入口 QPS 限流保护
+	if !g.allowQPS(appRec.Id, appRec.RateLimitQps) {
+		writeGatewayErr(r, http.StatusTooManyRequests, "请求频率超过该应用限流阈值")
+		return
+	}
+
+	// 2. 应用级访问控制校验（auth_mode=token 时支持 Authorization Bearer 或 X-Fndeck-Token）
+	if appRec.AuthMode == consts.AppAuthToken {
+		provided := strings.TrimSpace(r.Header.Get("X-Fndeck-Token"))
+		if provided == "" {
+			authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+			if strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+				provided = strings.TrimSpace(authHdr[len("Bearer "):])
+			}
+		}
+		if provided == "" || crypto.SHA256Hex(provided) != appRec.AccessTokenHash {
+			writeGatewayErr(r, http.StatusUnauthorized, "该应用已开启访问保护，请提供有效访问令牌")
+			return
+		}
+	}
+
+	if appRec.AssignedNodeId <= 0 {
+		writeGatewayErr(r, http.StatusServiceUnavailable, "应用尚未分配可用执行节点")
+		return
+	}
+	var targetNode *entity.Nodes
+	if err := dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: appRec.AssignedNodeId}).Scan(&targetNode); err != nil || targetNode == nil {
+		writeGatewayErr(r, http.StatusServiceUnavailable, "目标执行节点不存在")
+		return
+	}
+
+	// 3. 优先直连 K3s Ingress（减少一跳），否则通过加密 yamux 隧道透传至 Agent（支持无公网 IP 节点）
+	if targetNode.DirectIngressUrl != "" {
+		g.proxyDirectIngress(r, targetNode.DirectIngressUrl, ws.Slug, appRec.Slug)
+		return
+	}
+	if !g.hub.IsOnline(targetNode.NodeUid) {
+		writeGatewayErr(r, http.StatusServiceUnavailable, "目标执行节点当前离线")
+		return
+	}
+
+	hdr := tunnel.ProxyHeader{
+		AppID:         appRec.Id,
+		WorkspaceSlug: ws.Slug,
+		AppSlug:       appRec.Slug,
+	}
+	transport := &http.Transport{
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			return g.hub.DialProxy(dialCtx, targetNode.NodeUid, hdr)
+		},
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableKeepAlives:     true, // 单代理流对应单次请求/WebSocket 会话，避免复用流错配目标应用
+	}
+	proxy := &httputil.ReverseProxy{
+		Director: func(req *http.Request) {
+			req.URL.Scheme = "http"
+			req.URL.Host = appRec.Slug + "." + ws.Slug + ".internal"
+			req.Header.Set("X-Fndeck-Workspace", ws.Slug)
+			req.Header.Set("X-Fndeck-App", appRec.Slug)
+		},
+		Transport:     transport,
+		FlushInterval: -1, // 立即刷新，原生支持大模型 SSE 流式输出
+		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+			rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+			rw.WriteHeader(http.StatusBadGateway)
+			_, _ = rw.Write([]byte(`{"code":502,"message":"上游应用实例唤醒或响应失败"}`))
+		},
+	}
+	proxy.ServeHTTP(r.Response.Writer, r.Request)
+}
+
+func (g *Gateway) proxyDirectIngress(r *ghttp.Request, ingressURL, wsSlug, appSlug string) {
+	parsed, err := url.Parse(ingressURL)
+	if err != nil {
+		writeGatewayErr(r, http.StatusBadGateway, "节点直连入口配置不合法")
+		return
+	}
+	proxy := httputil.NewSingleHostReverseProxy(parsed)
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		origDirector(req)
+		req.Host = appSlug + "." + wsSlug + "." + BaseDomain()
+	}
+	proxy.FlushInterval = -1
+	proxy.ServeHTTP(r.Response.Writer, r.Request)
+}
+
+func (g *Gateway) allowQPS(appID int64, qps int) bool {
+	if qps <= 0 {
+		qps = 20
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	al, ok := g.limiters[appID]
+	if !ok || al.qps != qps {
+		al = &appLimiter{
+			qps:     qps,
+			limiter: rate.NewLimiter(rate.Limit(qps), qps*2),
+		}
+		g.limiters[appID] = al
+	}
+	return al.limiter.Allow()
+}
+
+func writeGatewayErr(r *ghttp.Request, status int, msg string) {
+	r.Response.WriteHeader(status)
+	r.Response.WriteJson(ghttp.DefaultHandlerResponse{
+		Code:    gcode.CodeOperationFailed.Code(),
+		Message: msg,
+	})
+}

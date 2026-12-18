@@ -1,0 +1,293 @@
+package tunnel
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/frame/g"
+	"github.com/gogf/gf/v2/net/ghttp"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/hashicorp/yamux"
+)
+
+// AgentAuthFunc 用于校验接入 Agent 的节点标识与持久令牌。
+type AgentAuthFunc func(ctx context.Context, nodeUID, agentToken string) error
+
+// HeartbeatCallback 在收到 Agent 心跳上报时触发，同步更新数据库节点在线状态与指标。
+type HeartbeatCallback func(ctx context.Context, nodeUID string, hb HeartbeatPayload)
+
+// DisconnectCallback 在 Agent 断线时触发，将节点状态标记为离线。
+type DisconnectCallback func(ctx context.Context, nodeUID string)
+
+type agentSession struct {
+	nodeUID string
+	session *yamux.Session
+	mu      sync.Mutex
+	closed  chan struct{}
+}
+
+// Hub 维护全部在线 Agent 的复用会话注册表，提供控制指令下发与流量穿透拨号能力。
+type Hub struct {
+	mu           sync.RWMutex
+	sessions     map[string]*agentSession
+	replicas     map[int64]int // 最近一次心跳上报的应用副本数缓存
+	authFn       AgentAuthFunc
+	heartbeatCb  HeartbeatCallback
+	disconnectCb DisconnectCallback
+	upgrader     websocket.Upgrader
+}
+
+var (
+	defaultHubOnce sync.Once
+	defaultHubInst *Hub
+)
+
+// DefaultHub 返回进程级全局隧道 Hub 实例，确保控制面与网关共享同一在线会话表。
+func DefaultHub() *Hub {
+	defaultHubOnce.Do(func() {
+		defaultHubInst = NewHub()
+	})
+	return defaultHubInst
+}
+
+// NewHub 创建独立的隧道 Hub 实例（便于单元测试隔离）。
+func NewHub() *Hub {
+	return &Hub{
+		sessions: make(map[string]*agentSession),
+		replicas: make(map[int64]int),
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(r *http.Request) bool { return true },
+		},
+	}
+}
+
+// SetCallbacks 注册节点鉴权、心跳与断线回调。
+func (h *Hub) SetCallbacks(authFn AgentAuthFunc, hbCb HeartbeatCallback, discCb DisconnectCallback) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.authFn = authFn
+	h.heartbeatCb = hbCb
+	h.disconnectCb = discCb
+}
+
+// HandleAgentConnect 处理 Agent 主动发起的 WebSocket 长连接握手。
+func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
+	var (
+		nodeUID    = strings.TrimSpace(r.Header.Get("X-Agent-ID"))
+		agentToken = strings.TrimSpace(r.Header.Get("X-Agent-Token"))
+	)
+	if nodeUID == "" || agentToken == "" {
+		r.Response.WriteHeader(http.StatusUnauthorized)
+		r.Response.WriteJson(ghttp.DefaultHandlerResponse{
+			Code:    gcode.CodeNotAuthorized.Code(),
+			Message: "缺少 X-Agent-ID 或 X-Agent-Token 节点认证头",
+		})
+		return
+	}
+
+	h.mu.RLock()
+	authFn := h.authFn
+	h.mu.RUnlock()
+	if authFn != nil {
+		if err := authFn(r.Context(), nodeUID, agentToken); err != nil {
+			r.Response.WriteHeader(http.StatusUnauthorized)
+			r.Response.WriteJson(ghttp.DefaultHandlerResponse{
+				Code:    gcode.CodeNotAuthorized.Code(),
+				Message: err.Error(),
+			})
+			return
+		}
+	}
+
+	ws, err := h.upgrader.Upgrade(r.Response.Writer, r.Request, nil)
+	if err != nil {
+		g.Log().Errorf(r.Context(), "升级 Agent(%s) WebSocket 失败: %v", nodeUID, err)
+		return
+	}
+
+	cfg := yamux.DefaultConfig()
+	cfg.KeepAliveInterval = 15 * time.Second
+	cfg.ConnectionWriteTimeout = 15 * time.Second
+	session, err := yamux.Client(WrapWebSocketConn(ws), cfg)
+	if err != nil {
+		_ = ws.Close()
+		g.Log().Errorf(r.Context(), "建立 Agent(%s) yamux 会话失败: %v", nodeUID, err)
+		return
+	}
+
+	as := &agentSession{
+		nodeUID: nodeUID,
+		session: session,
+		closed:  make(chan struct{}),
+	}
+
+	// 若同节点已有旧连接，关闭旧连接再替换，避免僵尸会话堆积
+	h.mu.Lock()
+	if old, ok := h.sessions[nodeUID]; ok {
+		_ = old.session.Close()
+	}
+	h.sessions[nodeUID] = as
+	hbCb := h.heartbeatCb
+	discCb := h.disconnectCb
+	h.mu.Unlock()
+
+	// 上线后立即触发一次空心跳回调更新为 online 状态
+	if hbCb != nil {
+		hbCb(context.Background(), nodeUID, HeartbeatPayload{})
+	}
+
+	// 阻塞监听 Agent 主动打开的心跳上报流，直到会话断开
+	go h.acceptAgentStreams(as, hbCb)
+
+	<-session.CloseChan()
+	close(as.closed)
+
+	h.mu.Lock()
+	if cur, ok := h.sessions[nodeUID]; ok && cur == as {
+		delete(h.sessions, nodeUID)
+	}
+	h.mu.Unlock()
+
+	if discCb != nil {
+		discCb(context.Background(), nodeUID)
+	}
+}
+
+// acceptAgentStreams 接收 Agent 侧主动发来的心跳/状态上报控制流。
+func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
+	for {
+		stream, err := as.session.AcceptStream()
+		if err != nil {
+			return
+		}
+		go func(st *yamux.Stream) {
+			defer st.Close()
+			br := bufio.NewReader(st)
+			streamType, err := br.ReadByte()
+			if err != nil || streamType != StreamTypeControl {
+				return
+			}
+			dec := json.NewDecoder(br)
+			var env ControlEnvelope
+			if err = dec.Decode(&env); err != nil {
+				return
+			}
+			if env.Command == CmdHeartbeat {
+				var hb HeartbeatPayload
+				_ = json.Unmarshal(env.Payload, &hb)
+				if len(hb.AppReplicas) > 0 {
+					h.mu.Lock()
+					for appID, count := range hb.AppReplicas {
+						h.replicas[appID] = count
+					}
+					h.mu.Unlock()
+				}
+				if hbCb != nil {
+					hbCb(context.Background(), as.nodeUID, hb)
+				}
+				_ = json.NewEncoder(st).Encode(ControlEnvelope{
+					ReqID:   env.ReqID,
+					Command: CmdHeartbeat,
+				})
+			}
+		}(stream)
+	}
+}
+
+// IsOnline 判断指定节点当前是否在线。
+func (h *Hub) IsOnline(nodeUID string) bool {
+	h.mu.RLock()
+	as, ok := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	return ok && !as.session.IsClosed()
+}
+
+// GetAppReplicas 返回最近心跳上报的应用副本数。
+func (h *Hub) GetAppReplicas(appID int64) int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.replicas[appID]
+}
+
+// CallControl 向目标在线 Agent 发送一次控制指令并同步等待 JSON 回执。
+func (h *Hub) CallControl(ctx context.Context, nodeUID, command string, payload any, out any) error {
+	h.mu.RLock()
+	as, ok := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if !ok || as.session.IsClosed() {
+		return gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
+	}
+
+	stream, err := as.session.OpenStream()
+	if err != nil {
+		return gerror.Wrap(err, "打开 Agent 控制流失败")
+	}
+	defer stream.Close()
+
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+		_ = stream.SetDeadline(deadline)
+	} else {
+		_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
+	}
+
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return gerror.Wrap(err, "序列化控制指令载荷失败")
+	}
+
+	if _, err = stream.Write([]byte{StreamTypeControl}); err != nil {
+		return gerror.Wrap(err, "写入控制流类型头失败")
+	}
+
+	reqEnv := ControlEnvelope{
+		ReqID:   uuid.NewString(),
+		Command: command,
+		Payload: rawPayload,
+	}
+	if err = json.NewEncoder(stream).Encode(reqEnv); err != nil {
+		return gerror.Wrap(err, "发送控制指令失败")
+	}
+
+	var respEnv ControlEnvelope
+	if err = json.NewDecoder(stream).Decode(&respEnv); err != nil {
+		return gerror.Wrap(err, "读取 Agent 控制回执失败")
+	}
+	if respEnv.Error != "" {
+		return gerror.New("Agent 执行失败：" + respEnv.Error)
+	}
+	if out != nil && len(respEnv.Payload) > 0 {
+		if err = json.Unmarshal(respEnv.Payload, out); err != nil {
+			return gerror.Wrap(err, "解析 Agent 返回数据失败")
+		}
+	}
+	return nil
+}
+
+// DialProxy 在目标节点隧道上打开一条流量代理流，并返回标准 net.Conn 供反向代理直接使用。
+func (h *Hub) DialProxy(ctx context.Context, nodeUID string, hdr ProxyHeader) (net.Conn, error) {
+	h.mu.RLock()
+	as, ok := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if !ok || as.session.IsClosed() {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
+	}
+
+	stream, err := as.session.OpenStream()
+	if err != nil {
+		return nil, gerror.Wrap(err, "打开 Agent 流量隧道失败")
+	}
+	if err = writeProxyHeader(stream, hdr); err != nil {
+		_ = stream.Close()
+		return nil, gerror.Wrap(err, "写入流量路由头失败")
+	}
+	return stream, nil
+}

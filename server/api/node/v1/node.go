@@ -1,0 +1,72 @@
+package v1
+
+import "github.com/gogf/gf/v2/frame/g"
+
+// NodePoolItem 节点池摘要信息。
+type NodePoolItem struct {
+	Id                int64   `json:"id"                  dc:"节点池主键 ID"`
+	Slug              string  `json:"slug"                dc:"节点池唯一标识"`
+	Name              string  `json:"name"                dc:"节点池显示名称"`
+	DriverType        string  `json:"driver_type"         dc:"底层驱动类型（k3s-knative / docker）"`
+	Visibility        string  `json:"visibility"          dc:"可见策略（public / whitelist / admin_only）"`
+	AllowedWorkspaces []int64 `json:"allowed_workspaces"  dc:"白名单空间 ID 列表"`
+	OnlineNodes       int     `json:"online_nodes"        dc:"当前在线节点数"`
+	TotalNodes        int     `json:"total_nodes"         dc:"节点总数"`
+}
+
+// NodeItem 节点运行概览信息。
+type NodeItem struct {
+	Id              int64  `json:"id"                dc:"节点主键 ID"`
+	NodeUid         string `json:"node_uid"          dc:"节点全局唯一标识"`
+	PoolId          int64  `json:"pool_id"           dc:"归属节点池 ID"`
+	PoolSlug        string `json:"pool_slug"         dc:"归属节点池标识"`
+	Name            string `json:"name"              dc:"节点名称"`
+	DriverType      string `json:"driver_type"       dc:"驱动类型"`
+	Status          string `json:"status"            dc:"在线状态（online / offline / draining）"`
+	Arch            string `json:"arch"              dc:"CPU 架构"`
+	LastHeartbeatAt string `json:"last_heartbeat_at" dc:"最近心跳时间"`
+}
+
+// UpsertPoolReq 创建或更新节点池请求（仅 super_admin）。
+type UpsertPoolReq struct {
+	g.Meta            `path:"/admin/node-pools" method:"post" tags:"节点管理" summary:"创建或更新节点池"`
+	Slug              string  `json:"slug"               v:"required|length:2,32|regex:^[a-z0-9][a-z0-9-]*[a-z0-9]$" dc:"节点池短名"`
+	Name              string  `json:"name"               v:"required|length:1,64"                                    dc:"节点池名称"`
+	DriverType        string  `json:"driver_type"        v:"required|in:k3s-knative,docker"                          dc:"驱动类型"`
+	Visibility        string  `json:"visibility"         v:"required|in:public,whitelist,admin_only"                 dc:"可见范围"`
+	AllowedWorkspaces []int64 `json:"allowed_workspaces"                                                             dc:"白名单空间 ID 列表"`
+	DefaultLimitsJson string  `json:"default_limits_json"                                                            dc:"默认资源上限 JSON"`
+}
+
+// UpsertPoolRes 创建或更新节点池响应。
+type UpsertPoolRes struct {
+	Pool NodePoolItem `json:"pool" dc:"节点池信息"`
+}
+
+// IssueBootstrapTokenReq 签发一次性 Agent 接入令牌请求（仅 super_admin）。
+type IssueBootstrapTokenReq struct {
+	g.Meta           `path:"/admin/nodes/bootstrap-token" method:"post" tags:"节点管理" summary:"签发 Agent 接入令牌"`
+	PoolSlug         string `json:"pool_slug"          v:"required|max-length:64"  dc:"目标节点池 slug"`
+	NodeName         string `json:"node_name"          v:"required|length:1,64"    dc:"节点名称"`
+	DirectIngressUrl string `json:"direct_ingress_url" v:"max-length:255"          dc:"可选：K3s 直连入口地址"`
+}
+
+// IssueBootstrapTokenRes 签发一次性 Agent 接入令牌响应。
+type IssueBootstrapTokenRes struct {
+	NodeUid     string `json:"node_uid"        dc:"节点全局唯一标识（X-Agent-ID）"`
+	AgentToken  string `json:"agent_token"     dc:"Agent 认证令牌（仅本次返回，用于启动 Agent）"`
+	DriverType  string `json:"driver_type"     dc:"目标驱动类型"`
+	ConnectPath string `json:"connect_path"    dc:"Hub WebSocket 接入路径"`
+}
+
+// ListReq 查看当前空间有权调度的节点池与在线节点概览。
+type ListReq struct {
+	g.Meta        `path:"/nodes" method:"get" tags:"节点管理" summary:"列出可用节点池与节点状态"`
+	WorkspaceSlug string `in:"query" json:"workspace" dc:"可选：按指定工作空间过滤可见节点池"`
+}
+
+// ListRes 节点池与节点列表响应。
+type ListRes struct {
+	Pools []NodePoolItem `json:"pools" dc:"可用节点池列表"`
+	Nodes []NodeItem     `json:"nodes" dc:"在线与已接入节点列表"`
+}

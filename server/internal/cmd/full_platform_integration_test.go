@@ -1,0 +1,446 @@
+package cmd_test
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	_ "github.com/gogf/gf/contrib/drivers/pgsql/v2"
+	"github.com/gogf/gf/v2/frame/g"
+	"github.com/joho/godotenv"
+	_ "github.com/lib/pq"
+
+	appv1 "github.com/ayflying/fndeck/server/api/app/v1"
+	authv1 "github.com/ayflying/fndeck/server/api/auth/v1"
+	datav1 "github.com/ayflying/fndeck/server/api/data/v1"
+	nodev1 "github.com/ayflying/fndeck/server/api/node/v1"
+	tokenv1 "github.com/ayflying/fndeck/server/api/token/v1"
+	"github.com/ayflying/fndeck/server/internal/cmd"
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/service/bootstrap"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+// fakeAgentDriver 用于在不依赖本机 Docker Daemon 的环境下，真实测试 WSS+yamux 隧道控制流与流量穿透。
+type fakeAgentDriver struct {
+	mu           sync.Mutex
+	lastSpecs    map[int64]tunnel.ReleaseSpec
+	deletedApps  map[int64]bool
+	seenDepsHash map[string]bool
+	rawLogs      map[int64][]string
+}
+
+func newFakeAgentDriver() *fakeAgentDriver {
+	return &fakeAgentDriver{
+		lastSpecs:    make(map[int64]tunnel.ReleaseSpec),
+		deletedApps:  make(map[int64]bool),
+		seenDepsHash: make(map[string]bool),
+		rawLogs:      make(map[int64][]string),
+	}
+}
+
+func (f *fakeAgentDriver) HandleApplyRelease(_ context.Context, spec tunnel.ReleaseSpec) (*tunnel.ApplyReleaseResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastSpecs[spec.AppID] = spec
+	hit := false
+	if spec.DepsHash != "" {
+		if f.seenDepsHash[spec.DepsHash] {
+			hit = true
+		} else {
+			f.seenDepsHash[spec.DepsHash] = true
+		}
+	}
+	secretVal := spec.EnvVars["OPENAI_API_KEY"]
+	f.rawLogs[spec.AppID] = []string{
+		fmt.Sprintf("boot app=%s release=%d", spec.AppSlug, spec.ReleaseID),
+		fmt.Sprintf("debug leaked_key=%s", secretVal),
+	}
+	return &tunnel.ApplyReleaseResult{
+		Status:       consts.AppStatusRunning,
+		Replicas:     1,
+		DepsCacheHit: hit,
+		BuildLogs:    "mock apply ok",
+	}, nil
+}
+
+func (f *fakeAgentDriver) HandleDeleteApp(_ context.Context, req tunnel.DeleteAppRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletedApps[req.AppID] = true
+	delete(f.lastSpecs, req.AppID)
+	return nil
+}
+
+func (f *fakeAgentDriver) HandleGetLogs(_ context.Context, req tunnel.GetLogsRequest) (*tunnel.GetLogsResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &tunnel.GetLogsResult{Lines: append([]string{}, f.rawLogs[req.AppID]...)}, nil
+}
+
+func (f *fakeAgentDriver) HandleProxyStream(_ context.Context, hdr tunnel.ProxyHeader, stream net.Conn, buffered io.Reader) error {
+	req, err := http.ReadRequest(bufio.NewReader(buffered))
+	if err != nil {
+		return err
+	}
+	body := fmt.Sprintf(`{"proxied":true,"workspace":"%s","app":"%s","path":"%s"}`, hdr.WorkspaceSlug, hdr.AppSlug, req.URL.Path)
+	respText := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+	_, err = stream.Write([]byte(respText))
+	return err
+}
+
+func (f *fakeAgentDriver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPayload {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	reps := make(map[int64]int, len(f.lastSpecs))
+	for id := range f.lastSpecs {
+		reps[id] = 1
+	}
+	return tunnel.HeartbeatPayload{
+		Arch:        "amd64",
+		ActiveApps:  len(f.lastSpecs),
+		AppReplicas: reps,
+	}
+}
+
+func cleanupAllTables(t *testing.T, ctx context.Context) {
+	t.Helper()
+	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE app_collection_items, app_kv, app_envs, app_releases, apps, nodes, node_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
+	if err != nil {
+		t.Fatalf("清理全量测试表失败: %v", err)
+	}
+}
+
+func callMCP(t *testing.T, baseURL, bearer, method string, params any) map[string]any {
+	t.Helper()
+	payload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  method,
+		"params":  params,
+	}
+	b, _ := json.Marshal(payload)
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(string(b)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求 /mcp %s 失败: %v", method, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/mcp %s 状态码异常=%d, body=%s", method, resp.StatusCode, string(raw))
+	}
+	var out map[string]any
+	if err = json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("解析 /mcp 响应失败: %v, raw=%s", err, string(raw))
+	}
+	return out
+}
+
+func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
+	envPath := filepath.Join("..", "..", ".env")
+	_ = godotenv.Load(envPath)
+	if os.Getenv("GF_DATABASE_DEFAULT_LINK") == "" {
+		t.Skip("未配置 GF_DATABASE_DEFAULT_LINK，跳过全链路端到端集成测试")
+	}
+	bootstrap.InitDatabaseFromEnv()
+	t.Setenv("FNDECK_ARTIFACT_DIR", t.TempDir())
+	t.Setenv("FNDECK_BASE_DOMAIN", "fn.local.test")
+
+	ctx := context.Background()
+	cleanupAllTables(t, ctx)
+	t.Cleanup(func() {
+		cleanupAllTables(t, ctx)
+	})
+
+	s := g.Server("fndeck-test-full")
+	s.SetAccessLogEnabled(false)
+	s.SetDumpRouterMap(false)
+	s.SetAddr("127.0.0.1:0")
+	cmd.RegisterRoutes(s)
+	if err := s.Start(); err != nil {
+		t.Fatalf("启动测试服务失败: %v", err)
+	}
+	defer func() { _ = s.Shutdown() }()
+
+	var port int
+	for i := 0; i < 20; i++ {
+		if p := s.GetListenedPort(); p > 0 {
+			port = p
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	wsBaseURL := fmt.Sprintf("ws://127.0.0.1:%d/agent/connect", port)
+	t.Setenv("FNDECK_HUB_INTERNAL_URL", baseURL)
+
+	// 1. 注册超管 alice 与普通用户 bob
+	_, regAlice := doJSON[authv1.RegisterRes](t, baseURL, http.MethodPost, "/api/v1/auth/register", "", map[string]any{
+		"username": "alice", "email": "alice@fndeck.test", "password": "AlicePass#2026",
+	})
+	_, regBob := doJSON[authv1.RegisterRes](t, baseURL, http.MethodPost, "/api/v1/auth/register", "", map[string]any{
+		"username": "bob", "email": "bob@fndeck.test", "password": "BobPass#2026",
+	})
+	aliceJWT := regAlice.Data.AccessToken
+	bobJWT := regBob.Data.AccessToken
+
+	// 2. 创建私有 Docker 池（仅超管）与公开 K3s 池，验证普通用户无法看到私有池
+	_, privPool := doJSON[nodev1.UpsertPoolRes](t, baseURL, http.MethodPost, "/api/v1/admin/node-pools", aliceJWT, map[string]any{
+		"slug": "private-docker", "name": "私有 Docker 池", "driver_type": consts.DriverDocker, "visibility": consts.PoolVisibilityAdminOnly,
+	})
+	_, pubPool := doJSON[nodev1.UpsertPoolRes](t, baseURL, http.MethodPost, "/api/v1/admin/node-pools", aliceJWT, map[string]any{
+		"slug": "public-k3s", "name": "公共 K3s 弹性池", "driver_type": consts.DriverK3sKnative, "visibility": consts.PoolVisibilityPublic,
+	})
+	if privPool.Code != 0 || pubPool.Code != 0 {
+		t.Fatalf("创建节点池失败: priv=%+v pub=%+v", privPool, pubPool)
+	}
+
+	_, bobNodes := doJSON[nodev1.ListRes](t, baseURL, http.MethodGet, "/api/v1/nodes?workspace=bob", bobJWT, nil)
+	if len(bobNodes.Data.Pools) != 1 || bobNodes.Data.Pools[0].Slug != "public-k3s" {
+		t.Fatalf("普通用户只能看到 public-k3s，实际=%+v", bobNodes.Data.Pools)
+	}
+	_, bobPrivApp := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/bob/apps", bobJWT, map[string]any{
+		"slug": "bad-app", "pool_slug": "private-docker", "mode": "code", "runtime": "node",
+	})
+	if bobPrivApp.Code == 0 {
+		t.Fatalf("普通用户不应被允许在 admin_only 节点池创建应用")
+	}
+
+	// 3. 签发两个 Agent 凭据并通过真实 WSS+yamux 隧道接入 Hub
+	_, dockerCred := doJSON[nodev1.IssueBootstrapTokenRes](t, baseURL, http.MethodPost, "/api/v1/admin/nodes/bootstrap-token", aliceJWT, map[string]any{
+		"pool_slug": "private-docker", "node_name": "edge-docker-01",
+	})
+	_, k3sCred := doJSON[nodev1.IssueBootstrapTokenRes](t, baseURL, http.MethodPost, "/api/v1/admin/nodes/bootstrap-token", aliceJWT, map[string]any{
+		"pool_slug": "public-k3s", "node_name": "k3s-cluster-01",
+	})
+
+	agentCtx, cancelAgents := context.WithCancel(context.Background())
+	defer cancelAgents()
+
+	dockerFake := newFakeAgentDriver()
+	k3sFake := newFakeAgentDriver()
+	go func() {
+		_ = (&tunnel.AgentClient{HubWSURL: wsBaseURL, NodeUID: dockerCred.Data.NodeUid, AgentToken: dockerCred.Data.AgentToken, Handler: dockerFake}).RunForever(agentCtx)
+	}()
+	go func() {
+		_ = (&tunnel.AgentClient{HubWSURL: wsBaseURL, NodeUID: k3sCred.Data.NodeUid, AgentToken: k3sCred.Data.AgentToken, Handler: k3sFake}).RunForever(agentCtx)
+	}()
+
+	// 等待两个 Agent 隧道上线
+	for i := 0; i < 40; i++ {
+		if tunnel.DefaultHub().IsOnline(dockerCred.Data.NodeUid) && tunnel.DefaultHub().IsOnline(k3sCred.Data.NodeUid) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !tunnel.DefaultHub().IsOnline(dockerCred.Data.NodeUid) || !tunnel.DefaultHub().IsOnline(k3sCred.Data.NodeUid) {
+		t.Fatalf("模拟 Agent 隧道未能成功连上 Hub")
+	}
+
+	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 10 工具闭环
+	_, patRes := doJSON[tokenv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/tokens", aliceJWT, map[string]any{
+		"name": "ai-agent", "workspace_slug": "alice", "scopes": []string{consts.ScopeAll},
+	})
+	aiPAT := patRes.Data.PlainToken
+
+	initResp := callMCP(t, baseURL, aiPAT, "initialize", map[string]any{})
+	if initResp["error"] != nil {
+		t.Fatalf("MCP initialize 失败: %+v", initResp)
+	}
+	toolsResp := callMCP(t, baseURL, aiPAT, "tools/list", map[string]any{})
+	tools := toolsResp["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 10 {
+		t.Fatalf("MCP 工具数量应为 10，实际=%d", len(tools))
+	}
+
+	// 通过 MCP create_app 创建开启独立 PG Schema 且 token 保护的应用
+	createCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "create_app",
+		"arguments": map[string]any{
+			"name": "score-board", "mode": "code", "runtime": "node", "pool": "private-docker",
+			"auth_mode": "token", "enable_postgres": true,
+		},
+	})
+	createResult := createCall["result"].(map[string]any)
+	if createResult["isError"].(bool) {
+		t.Fatalf("MCP create_app 失败: %+v", createResult)
+	}
+	structuredCreate := createResult["structuredContent"].(map[string]any)
+	appAccessToken := structuredCreate["access_token"].(string)
+	appObj := structuredCreate["app"].(map[string]any)
+	appID := int64(appObj["id"].(float64))
+	pgSchemaName := appObj["pg_schema_name"].(string)
+	if pgSchemaName == "" || appAccessToken == "" {
+		t.Fatalf("未返回独立 PG Schema 或访问令牌: %+v", structuredCreate)
+	}
+
+	// 设置加密环境变量（OPENAI_API_KEY）
+	secretKey := "sk-super-secret-value-9988"
+	_ = callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "set_env",
+		"arguments": map[string]any{
+			"app":  "score-board",
+			"vars": map[string]any{"OPENAI_API_KEY": secretKey},
+		},
+	})
+
+	// 首次 deploy_code（含依赖）→ 应未命中缓存；修改业务代码不改依赖再次 deploy_code → 应命中缓存！
+	d1 := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "deploy_code",
+		"arguments": map[string]any{
+			"app":          "score-board",
+			"files":        map[string]string{"index.js": "export default (req,res)=>res.end('v1')"},
+			"dependencies": `{"dependencies":{"nanoid":"^5.0.0"}}`,
+			"note":         "v1",
+		},
+	})["result"].(map[string]any)["structuredContent"].(map[string]any)
+	if d1["deps_cache_hit"].(bool) {
+		t.Fatalf("首次带依赖发版不应命中缓存")
+	}
+
+	d2 := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "deploy_code",
+		"arguments": map[string]any{
+			"app":          "score-board",
+			"files":        map[string]string{"index.js": "export default (req,res)=>res.end('v2')"},
+			"dependencies": `{"dependencies":{"nanoid":"^5.0.0"}}`,
+			"note":         "v2",
+		},
+	})["result"].(map[string]any)["structuredContent"].(map[string]any)
+	if !d2["deps_cache_hit"].(bool) {
+		t.Fatalf("相同依赖清单二次发版应命中 deps_cache_hit=true")
+	}
+
+	// 验证 get_logs 自动脱敏 OPENAI_API_KEY（绝不能返回明文）
+	logsCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "get_logs", "arguments": map[string]any{"app": "score-board", "type": "runtime"},
+	})["result"].(map[string]any)["structuredContent"].(map[string]any)
+	logsJSON, _ := json.Marshal(logsCall)
+	if strings.Contains(string(logsJSON), secretKey) || !strings.Contains(string(logsJSON), "***REDACTED***") {
+		t.Fatalf("日志密钥脱敏未生效: %s", string(logsJSON))
+	}
+
+	// 验证代码包签名下载地址真实可用
+	dockerFake.mu.Lock()
+	dispatchedSpec := dockerFake.lastSpecs[appID]
+	dockerFake.mu.Unlock()
+	artResp, err := http.Get(dispatchedSpec.ArtifactURL)
+	if err != nil || artResp.StatusCode != http.StatusOK {
+		t.Fatalf("Agent 签名下载代码包失败: err=%v, resp=%v", err, artResp)
+	}
+	_ = artResp.Body.Close()
+
+	// 5. 验证真实 PostgreSQL 独立 Schema 隔离权限（专属账号只能在自己 Schema 建表，禁止读 public.users）
+	tenantDSN := dispatchedSpec.EnvVars["DATABASE_URL"]
+	if tenantDSN == "" {
+		t.Fatalf("开启 enable_postgres 后未注入 DATABASE_URL")
+	}
+	tenantDB, err := sql.Open("postgres", tenantDSN)
+	if err != nil {
+		t.Fatalf("打开租户独立 PG 连接失败: %v", err)
+	}
+	defer tenantDB.Close()
+	if _, err = tenantDB.Exec(`CREATE TABLE highscores (id SERIAL PRIMARY KEY, player TEXT)`); err != nil {
+		t.Fatalf("租户在专属 Schema 建表失败: %v", err)
+	}
+	if _, err = tenantDB.Exec(`SELECT id FROM public.users LIMIT 1`); err == nil {
+		t.Fatalf("安全红线失效：租户低权限账号竟然能读取 public.users！")
+	}
+
+	// 6. 验证内置轻量 Data API（KV + Collection）与跨应用隔离
+	appADataToken := dispatchedSpec.EnvVars["FNDECK_DATA_TOKEN"]
+	_, kvPut := doJSON[datav1.KVPutRes](t, baseURL, http.MethodPut, "/data/v1/kv/top-score", appADataToken, map[string]any{
+		"value": map[string]any{"player": "alice", "score": 999}, "ttl_seconds": 300,
+	})
+	if kvPut.Code != 0 {
+		t.Fatalf("Data API 写 KV 失败: %+v", kvPut)
+	}
+	_, colCreate := doJSON[datav1.CollectionCreateRes](t, baseURL, http.MethodPost, "/data/v1/collections/scores/items", appADataToken, map[string]any{
+		"doc": map[string]any{"player": "alice", "mode": "hard", "score": 999},
+	})
+	if colCreate.Code != 0 {
+		t.Fatalf("Data API 写集合文档失败: %+v", colCreate)
+	}
+	_, colList := doJSON[datav1.CollectionListRes](t, baseURL, http.MethodGet, `/data/v1/collections/scores/items?filter=%7B%22mode%22%3A%22hard%22%7D`, appADataToken, nil)
+	if colList.Code != 0 || colList.Data.Total != 1 {
+		t.Fatalf("Data API JSONB 筛选查询失败: %+v", colList)
+	}
+
+	// 通过 MCP query_kv 也能读到刚写入的数据
+	kvMCP := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "query_kv", "arguments": map[string]any{"app": "score-board", "action": "get", "key": "top-score"},
+	})["result"].(map[string]any)
+	if kvMCP["isError"].(bool) {
+		t.Fatalf("MCP query_kv 读取失败: %+v", kvMCP)
+	}
+
+	// 7. 验证泛域名网关访问控制 + 经由 yamux 加密隧道真实转发 HTTP 流量
+	gwReqNoTok, _ := http.NewRequest(http.MethodGet, baseURL+"/api/ping", nil)
+	gwReqNoTok.Host = "score-board.alice.fn.local.test"
+	gwRespNoTok, err := http.DefaultClient.Do(gwReqNoTok)
+	if err != nil || gwRespNoTok.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("开启 token 保护的应用未带令牌应返回 401，实际 err=%v resp=%v", err, gwRespNoTok)
+	}
+	_ = gwRespNoTok.Body.Close()
+
+	gwReqOK, _ := http.NewRequest(http.MethodGet, baseURL+"/api/ping", nil)
+	gwReqOK.Host = "score-board.alice.fn.local.test"
+	gwReqOK.Header.Set("X-Fndeck-Token", appAccessToken)
+	gwRespOK, err := http.DefaultClient.Do(gwReqOK)
+	if err != nil || gwRespOK.StatusCode != http.StatusOK {
+		t.Fatalf("经由加密隧道访问泛域名应用失败: err=%v resp=%v", err, gwRespOK)
+	}
+	gwBody, _ := io.ReadAll(gwRespOK.Body)
+	_ = gwRespOK.Body.Close()
+	if !strings.Contains(string(gwBody), `"proxied":true`) || !strings.Contains(string(gwBody), `"/api/ping"`) {
+		t.Fatalf("隧道穿透返回响应体不符合预期: %s", string(gwBody))
+	}
+
+	// 8. 一键迁移：将应用从 private-docker 迁到 public-k3s，验证新节点收到部署、旧节点收到清理
+	_, migRes := doJSON[appv1.UpdateRes](t, baseURL, http.MethodPatch, "/api/v1/workspaces/alice/apps/score-board", aliceJWT, map[string]any{
+		"pool_slug": "public-k3s",
+	})
+	if migRes.Code != 0 || migRes.Data.App.PoolSlug != "public-k3s" {
+		t.Fatalf("一键迁移节点池失败: %+v", migRes)
+	}
+	k3sFake.mu.Lock()
+	_, onK3s := k3sFake.lastSpecs[appID]
+	k3sFake.mu.Unlock()
+	dockerFake.mu.Lock()
+	removedFromDocker := dockerFake.deletedApps[appID]
+	dockerFake.mu.Unlock()
+	if !onK3s || !removedFromDocker {
+		t.Fatalf("迁移联动异常: onK3s=%v removedFromDocker=%v", onK3s, removedFromDocker)
+	}
+
+	// 9. 通过 MCP 回滚与销毁应用（keep_data=false 同步清理独立 PG Schema）
+	rbCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "rollback_app", "arguments": map[string]any{"app": "score-board"},
+	})["result"].(map[string]any)
+	if rbCall["isError"].(bool) {
+		t.Fatalf("MCP rollback_app 失败: %+v", rbCall)
+	}
+
+	// 关闭租户连接后删除应用，确认独立 Schema 被干净回收
+	_ = tenantDB.Close()
+	delCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "delete_app", "arguments": map[string]any{"app": "score-board", "keep_data": false},
+	})["result"].(map[string]any)
+	if delCall["isError"].(bool) {
+		t.Fatalf("MCP delete_app 失败: %+v", delCall)
+	}
+}

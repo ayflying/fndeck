@@ -1,0 +1,108 @@
+// Package main 提供轻量跨架构 fndeck Agent 入口二进制。
+// 同一可执行文件通过 -driver 参数支持 docker（纯 Docker/NAS）与 k3s-knative（K3s 弹性集群）双驱动。
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/driver"
+	dockerDriver "github.com/ayflying/fndeck/server/internal/driver/docker"
+	knativeDriver "github.com/ayflying/fndeck/server/internal/driver/knative"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+func main() {
+	var (
+		hubWSURL    string
+		nodeUID     string
+		agentToken  string
+		driverType  string
+		dockerSock  string
+		workDir     string
+		kubeAPI     string
+		kubeToken   string
+		kourierAddr string
+		kubeInsec   bool
+	)
+
+	flag.StringVar(&hubWSURL, "hub", os.Getenv("FNDECK_HUB_WS_URL"), "Hub WebSocket 隧道地址（如 wss://fn.example.com/agent/connect）")
+	flag.StringVar(&nodeUID, "node-id", os.Getenv("FNDECK_NODE_UID"), "节点唯一标识（X-Agent-ID）")
+	flag.StringVar(&agentToken, "token", os.Getenv("FNDECK_AGENT_TOKEN"), "节点持久认证令牌（X-Agent-Token）")
+	flag.StringVar(&driverType, "driver", envOr("FNDECK_DRIVER", consts.DriverDocker), "驱动类型：docker 或 k3s-knative")
+	flag.StringVar(&dockerSock, "docker-sock", envOr("FNDECK_DOCKER_SOCK", "/var/run/docker.sock"), "Docker Socket 路径或 HTTP 地址")
+	flag.StringVar(&workDir, "work-dir", envOr("FNDECK_WORK_DIR", "/var/lib/fndeck"), "Agent 本地代码包与依赖缓存目录")
+	flag.StringVar(&kubeAPI, "kube-api", os.Getenv("FNDECK_KUBE_API"), "可选：Kubernetes API Server 地址（集群内自动发现）")
+	flag.StringVar(&kubeToken, "kube-token", os.Getenv("FNDECK_KUBE_TOKEN"), "可选：Kubernetes Bearer Token")
+	flag.StringVar(&kourierAddr, "kourier-addr", envOr("FNDECK_KOURIER_ADDR", "kourier.kourier-system.svc.cluster.local:80"), "K3s 集群内 Knative 入口地址")
+	flag.BoolVar(&kubeInsec, "kube-insecure", false, "是否跳过 K8s API TLS 证书校验（仅测试用）")
+	flag.Parse()
+
+	if strings.TrimSpace(hubWSURL) == "" || strings.TrimSpace(nodeUID) == "" || strings.TrimSpace(agentToken) == "" {
+		fmt.Fprintln(os.Stderr, "错误：必须通过参数或环境变量提供 -hub、-node-id 与 -token")
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var (
+		drv driver.RuntimeDriver
+		err error
+	)
+	switch driverType {
+	case consts.DriverDocker:
+		drv = dockerDriver.New(dockerDriver.Config{
+			SocketPath: dockerSock,
+			WorkDir:    workDir,
+		})
+	case consts.DriverK3sKnative:
+		drv, err = knativeDriver.New(knativeDriver.Config{
+			APIServer:   kubeAPI,
+			BearerToken: kubeToken,
+			InsecureTLS: kubeInsec,
+			KourierAddr: kourierAddr,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "错误：初始化 K3s-Knative 驱动失败：%v\n", err)
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "错误：不支持的驱动类型 %q（仅支持 docker 或 k3s-knative）\n", driverType)
+		os.Exit(1)
+	}
+
+	if err = drv.Start(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：启动驱动失败：%v\n", err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = drv.Stop(context.Background())
+	}()
+
+	fmt.Printf("fndeck Agent 启动成功：node=%s, driver=%s, hub=%s\n", nodeUID, driverType, hubWSURL)
+	client := &tunnel.AgentClient{
+		HubWSURL:   hubWSURL,
+		NodeUID:    nodeUID,
+		AgentToken: agentToken,
+		Handler:    drv,
+	}
+	if err = client.RunForever(ctx); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(os.Stderr, "Agent 异常退出：%v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("fndeck Agent 已优雅停止")
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}

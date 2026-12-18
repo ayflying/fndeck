@@ -1,0 +1,604 @@
+// Package app 实现迷你应用全生命周期管理、节点池调度、一键迁移、加密环境变量与版本发布。
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+
+	v1 "github.com/ayflying/fndeck/server/api/app/v1"
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/bizctx"
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
+	"github.com/ayflying/fndeck/server/internal/service/pgschema"
+	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+// Service 提供应用管理与发版编排能力。
+type Service struct {
+	wsSvc       *svcWorkspace.Service
+	nodeSvc     *svcNode.Service
+	artifactSvc *artifact.Service
+	pgSchemaSvc *pgschema.Service
+	hub         *tunnel.Hub
+}
+
+// New 创建应用服务实例。
+func New() *Service {
+	return &Service{
+		wsSvc:       svcWorkspace.New(),
+		nodeSvc:     svcNode.New(),
+		artifactSvc: artifact.New(),
+		pgSchemaSvc: pgschema.New(),
+		hub:         tunnel.DefaultHub(),
+	}
+}
+
+// BuildAppURL 构造应用的标准泛域名访问地址。
+func BuildAppURL(wsSlug, appSlug string) string {
+	baseDomain := strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN"))
+	if baseDomain == "" {
+		baseDomain = "fn.local.test"
+	}
+	scheme := strings.TrimSpace(os.Getenv("FNDECK_PUBLIC_SCHEME"))
+	if scheme == "" {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s.%s.%s", scheme, appSlug, wsSlug, baseDomain)
+}
+
+// Create 创建迷你应用（校验 RBAC、节点池可见性、镜像权限红线，并按需自动分配独立 PG Schema）。
+func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes, error) {
+	ws, _, err := s.wsSvc.RequireWorkspaceRole(ctx, req.Ws, consts.WorkspaceRoleDev, consts.ScopeAppsWrite)
+	if err != nil {
+		return nil, err
+	}
+	authUser, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if req.Mode == consts.AppModeCode && req.Runtime == "" {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码热加载轨道必须指定 runtime（node 或 python）")
+	}
+	// 自定义镜像安全红线：普通用户空间默认禁止自定义镜像，需平台超管或空间配额开启
+	if req.Mode == consts.AppModeImage && !authUser.IsSuperAdmin() && !workspaceAllowsCustomImage(ws.QuotaJson) {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前工作空间未开通自定义容器镜像权限，请联系管理员")
+	}
+
+	var pool *entity.NodePools
+	err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: strings.TrimSpace(req.PoolSlug)}).Scan(&pool)
+	if err != nil {
+		return nil, gerror.Wrap(err, "查询目标节点池失败")
+	}
+	if pool == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "目标节点池不存在")
+	}
+	if !svcNode.CanAccessPool(authUser, pool, ws.Id) {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前工作空间无权调度至该节点池")
+	}
+
+	slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	dupCount, err := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: ws.Id, Slug: slug}).Count()
+	if err != nil {
+		return nil, gerror.Wrap(err, "校验应用名称唯一性失败")
+	}
+	if dupCount > 0 {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "工作空间内已存在同名应用")
+	}
+
+	authMode := req.AuthMode
+	if authMode == "" {
+		authMode = consts.AppAuthPublic
+	}
+
+	var (
+		plainAccessToken string
+		accessTokenHash  string
+	)
+	if authMode == consts.AppAuthToken {
+		plainAccessToken, err = crypto.GenerateRandomToken("fna_", 24)
+		if err != nil {
+			return nil, err
+		}
+		accessTokenHash = crypto.SHA256Hex(plainAccessToken)
+	}
+
+	plainDataToken, err := crypto.GenerateRandomToken("fndat_", 24)
+	if err != nil {
+		return nil, err
+	}
+	dataTokenHash := crypto.SHA256Hex(plainDataToken)
+
+	scaleCfg := normalizeScaleConfig(req.ScaleConfig, pool.DriverType)
+	scaleBytes, _ := json.Marshal(scaleCfg)
+
+	var assignedNodeId any
+	if selected, selErr := s.nodeSvc.SelectOnlineNode(ctx, pool.Id); selErr == nil && selected != nil {
+		assignedNodeId = selected.Id
+	}
+
+	appID, err := dao.Apps.Ctx(ctx).Data(do.Apps{
+		WorkspaceId:     ws.Id,
+		PoolId:          pool.Id,
+		AssignedNodeId:  assignedNodeId,
+		Slug:            slug,
+		Mode:            req.Mode,
+		Runtime:         req.Runtime,
+		AuthMode:        authMode,
+		AccessTokenHash: accessTokenHash,
+		DataTokenHash:   dataTokenHash,
+		EnablePostgres:  req.EnablePostgres,
+		ScaleConfigJson: string(scaleBytes),
+		RateLimitQps:    20,
+		Status:          consts.AppStatusCreated,
+	}).InsertAndGetId()
+	if err != nil {
+		return nil, gerror.Wrap(err, "创建应用记录失败")
+	}
+
+	// 将内置数据令牌明文以加密形式写入 app_envs（键名 FNDECK_DATA_TOKEN），供容器自动注入
+	dataTokenCipher, err := crypto.EncryptSecret(plainDataToken)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = dao.AppEnvs.Ctx(ctx).Data(do.AppEnvs{
+		AppId:          appID,
+		EnvKey:         "FNDECK_DATA_TOKEN",
+		EnvValueCipher: dataTokenCipher,
+		IsSecret:       true,
+	}).Insert()
+
+	var pgSchemaName string
+	if req.EnablePostgres {
+		prov, provErr := s.pgSchemaSvc.Provision(ctx, ws.Id, appID)
+		if provErr != nil {
+			// 分配失败时回滚清理刚建的应用记录，避免半残数据
+			_, _ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Delete()
+			return nil, provErr
+		}
+		pgSchemaName = prov.SchemaName
+		_, err = dao.Apps.Ctx(ctx).
+			Where(do.Apps{Id: appID}).
+			Data(do.Apps{
+				PgSchemaName: prov.SchemaName,
+				PgDsnCipher:  prov.DSNCipher,
+			}).Update()
+		if err != nil {
+			return nil, gerror.Wrap(err, "保存应用独立 PG Schema 信息失败")
+		}
+	}
+
+	var created *entity.Apps
+	_ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&created)
+	item := s.toAppItem(created, ws.Slug, pool.Slug, pool.DriverType)
+	item.PgSchemaName = pgSchemaName
+
+	return &v1.CreateRes{
+		App:         item,
+		AccessToken: plainAccessToken,
+	}, nil
+}
+
+// List 列出工作空间内全部应用。
+func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error) {
+	ws, _, err := s.wsSvc.RequireWorkspaceRole(ctx, req.Ws, consts.WorkspaceRoleViewer, consts.ScopeAppsRead)
+	if err != nil {
+		return nil, err
+	}
+	var apps []*entity.Apps
+	err = dao.Apps.Ctx(ctx).
+		Where(do.Apps{WorkspaceId: ws.Id}).
+		OrderDesc(dao.Apps.Columns().Id).
+		Scan(&apps)
+	if err != nil {
+		return nil, gerror.Wrap(err, "查询应用列表失败")
+	}
+
+	poolMap := s.loadPoolMap(ctx)
+	items := make([]v1.AppItem, 0, len(apps))
+	for _, a := range apps {
+		p := poolMap[a.PoolId]
+		pSlug, driverType := "", ""
+		if p != nil {
+			pSlug, driverType = p.Slug, p.DriverType
+		}
+		items = append(items, s.toAppItem(a, ws.Slug, pSlug, driverType))
+	}
+	return &v1.ListRes{Items: items}, nil
+}
+
+// Detail 查看应用详情、版本历史与环境变量键名列表（不回显密文）。
+func (s *Service) Detail(ctx context.Context, req *v1.DetailReq) (*v1.DetailRes, error) {
+	ws, appRec, pool, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleViewer, consts.ScopeAppsRead)
+	if err != nil {
+		return nil, err
+	}
+
+	var releases []*entity.AppReleases
+	_ = dao.AppReleases.Ctx(ctx).
+		Where(do.AppReleases{AppId: appRec.Id}).
+		OrderDesc(dao.AppReleases.Columns().VersionNo).
+		Limit(20).
+		Scan(&releases)
+
+	relItems := make([]v1.ReleaseItem, 0, len(releases))
+	for _, r := range releases {
+		relItems = append(relItems, toReleaseItem(r))
+	}
+
+	envKeys, err := s.listEnvKeys(ctx, appRec.Id)
+	if err != nil {
+		return nil, err
+	}
+	return &v1.DetailRes{
+		App:      s.toAppItem(appRec, ws.Slug, pool.Slug, pool.DriverType),
+		Releases: relItems,
+		EnvKeys:  envKeys,
+	}, nil
+}
+
+// Update 更新应用配置，并支持通过切换 pool_slug 实现跨节点池（如 Docker 池 → K3s 弹性池）一键迁移。
+func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes, error) {
+	ws, appRec, pool, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleDev, consts.ScopeAppsWrite)
+	if err != nil {
+		return nil, err
+	}
+	authUser, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		updateData       = do.Apps{}
+		newPool          = pool
+		plainAccessToken string
+		migrating        bool
+		oldNodeUID       string
+	)
+
+	if targetSlug := strings.TrimSpace(req.PoolSlug); targetSlug != "" && targetSlug != pool.Slug {
+		var targetPool *entity.NodePools
+		err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: targetSlug}).Scan(&targetPool)
+		if err != nil {
+			return nil, gerror.Wrap(err, "查询迁移目标节点池失败")
+		}
+		if targetPool == nil {
+			return nil, gerror.NewCode(gcode.CodeNotFound, "迁移目标节点池不存在")
+		}
+		if !svcNode.CanAccessPool(authUser, targetPool, ws.Id) {
+			return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前工作空间无权迁移至该节点池")
+		}
+		if appRec.AssignedNodeId > 0 {
+			if oldNode := s.getNodeByID(ctx, appRec.AssignedNodeId); oldNode != nil {
+				oldNodeUID = oldNode.NodeUid
+			}
+		}
+		newPool = targetPool
+		updateData.PoolId = targetPool.Id
+		if selected, selErr := s.nodeSvc.SelectOnlineNode(ctx, targetPool.Id); selErr == nil && selected != nil {
+			updateData.AssignedNodeId = selected.Id
+		}
+		migrating = true
+	}
+
+	if req.AuthMode != "" && req.AuthMode != appRec.AuthMode {
+		updateData.AuthMode = req.AuthMode
+		if req.AuthMode == consts.AppAuthToken {
+			plainAccessToken, err = crypto.GenerateRandomToken("fna_", 24)
+			if err != nil {
+				return nil, err
+			}
+			updateData.AccessTokenHash = crypto.SHA256Hex(plainAccessToken)
+		} else {
+			updateData.AccessTokenHash = ""
+		}
+	}
+
+	if req.RateLimitQps != nil && *req.RateLimitQps > 0 {
+		updateData.RateLimitQps = *req.RateLimitQps
+	}
+
+	if req.ScaleConfig != nil || migrating {
+		curScale := parseScaleConfig(appRec.ScaleConfigJson, newPool.DriverType)
+		if req.ScaleConfig != nil {
+			curScale = normalizeScaleConfig(req.ScaleConfig, newPool.DriverType)
+		} else {
+			curScale = normalizeScaleConfig(&curScale, newPool.DriverType)
+		}
+		b, _ := json.Marshal(curScale)
+		updateData.ScaleConfigJson = string(b)
+	}
+
+	_, err = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Data(updateData).Update()
+	if err != nil {
+		return nil, gerror.Wrap(err, "更新应用配置失败")
+	}
+
+	var refreshed *entity.Apps
+	_ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Scan(&refreshed)
+
+	// 若发生了节点池迁移且已有生效版本，在新节点重新下发并通知旧节点清理
+	if migrating && refreshed.ActiveReleaseId > 0 {
+		var rel *entity.AppReleases
+		_ = dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: refreshed.ActiveReleaseId}).Scan(&rel)
+		if rel != nil {
+			_, _ = s.dispatchReleaseToNode(ctx, ws, refreshed, rel)
+		}
+		if oldNodeUID != "" && s.hub.IsOnline(oldNodeUID) {
+			_ = s.hub.CallControl(ctx, oldNodeUID, tunnel.CmdDeleteApp, tunnel.DeleteAppRequest{
+				AppID:         refreshed.Id,
+				WorkspaceSlug: ws.Slug,
+				AppSlug:       refreshed.Slug,
+			}, nil)
+		}
+	}
+
+	return &v1.UpdateRes{
+		App:         s.toAppItem(refreshed, ws.Slug, newPool.Slug, newPool.DriverType),
+		AccessToken: plainAccessToken,
+	}, nil
+}
+
+// Delete 删除应用（仅 workspace_owner 或 super_admin 可操作），按 keep_data 决定是否回收内置数据与 PG Schema。
+func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes, error) {
+	ws, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleOwner, consts.ScopeAppsWrite)
+	if err != nil {
+		return nil, err
+	}
+
+	if appRec.AssignedNodeId > 0 {
+		if n := s.getNodeByID(ctx, appRec.AssignedNodeId); n != nil && s.hub.IsOnline(n.NodeUid) {
+			_ = s.hub.CallControl(ctx, n.NodeUid, tunnel.CmdDeleteApp, tunnel.DeleteAppRequest{
+				AppID:         appRec.Id,
+				WorkspaceSlug: ws.Slug,
+				AppSlug:       appRec.Slug,
+			}, nil)
+		}
+	}
+
+	if !req.KeepData {
+		_, _ = dao.AppKv.Ctx(ctx).Where(do.AppKv{AppId: appRec.Id}).Delete()
+		_, _ = dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{AppId: appRec.Id}).Delete()
+		if appRec.EnablePostgres && appRec.PgSchemaName != "" {
+			_ = s.pgSchemaSvc.Drop(ctx, ws.Id, appRec.Id, appRec.PgSchemaName)
+		}
+	}
+
+	_, err = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Delete()
+	if err != nil {
+		return nil, gerror.Wrap(err, "删除应用失败")
+	}
+	return &v1.DeleteRes{Deleted: true}, nil
+}
+
+// SetEnv 批量写入或删除应用加密环境变量（AES-256-GCM 密文存储，永不回显明文）。
+func (s *Service) SetEnv(ctx context.Context, req *v1.SetEnvReq) (*v1.SetEnvRes, error) {
+	_, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleDev, consts.ScopeEnvWrite)
+	if err != nil {
+		return nil, err
+	}
+
+	for rawKey, valPtr := range req.Vars {
+		key := strings.TrimSpace(rawKey)
+		if key == "" || key == "FNDECK_DATA_TOKEN" || key == "PORT" {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "禁止修改系统保留环境变量："+key)
+		}
+		if valPtr == nil {
+			_, _ = dao.AppEnvs.Ctx(ctx).Where(do.AppEnvs{AppId: appRec.Id, EnvKey: key}).Delete()
+			continue
+		}
+		cipherVal, encErr := crypto.EncryptSecret(*valPtr)
+		if encErr != nil {
+			return nil, encErr
+		}
+		var existing *entity.AppEnvs
+		_ = dao.AppEnvs.Ctx(ctx).Where(do.AppEnvs{AppId: appRec.Id, EnvKey: key}).Scan(&existing)
+		if existing == nil {
+			_, err = dao.AppEnvs.Ctx(ctx).Data(do.AppEnvs{
+				AppId:          appRec.Id,
+				EnvKey:         key,
+				EnvValueCipher: cipherVal,
+				IsSecret:       true,
+			}).Insert()
+		} else {
+			_, err = dao.AppEnvs.Ctx(ctx).
+				Where(do.AppEnvs{Id: existing.Id}).
+				Data(do.AppEnvs{EnvValueCipher: cipherVal, IsSecret: true}).
+				Update()
+		}
+		if err != nil {
+			return nil, gerror.Wrap(err, "保存加密环境变量失败")
+		}
+	}
+
+	keys, err := s.listEnvKeys(ctx, appRec.Id)
+	if err != nil {
+		return nil, err
+	}
+	return &v1.SetEnvRes{EnvKeys: keys}, nil
+}
+
+// ResolveAppForInternal 供 MCP、网关等内部模块复用权限校验并解析应用实体。
+func (s *Service) ResolveAppForInternal(ctx context.Context, wsSlug, appSlug, minRole, scope string) (*entity.Workspaces, *entity.Apps, *entity.NodePools, error) {
+	return s.resolveApp(ctx, wsSlug, appSlug, minRole, scope)
+}
+
+func (s *Service) resolveApp(ctx context.Context, wsSlug, appSlug, minRole, scope string) (*entity.Workspaces, *entity.Apps, *entity.NodePools, error) {
+	ws, _, err := s.wsSvc.RequireWorkspaceRole(ctx, wsSlug, minRole, scope)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var appRec *entity.Apps
+	err = dao.Apps.Ctx(ctx).
+		Where(do.Apps{WorkspaceId: ws.Id, Slug: strings.ToLower(strings.TrimSpace(appSlug))}).
+		Scan(&appRec)
+	if err != nil {
+		return nil, nil, nil, gerror.Wrap(err, "查询应用失败")
+	}
+	if appRec == nil {
+		return nil, nil, nil, gerror.NewCode(gcode.CodeNotFound, "应用不存在")
+	}
+	var pool *entity.NodePools
+	_ = dao.NodePools.Ctx(ctx).Where(do.NodePools{Id: appRec.PoolId}).Scan(&pool)
+	if pool == nil {
+		pool = &entity.NodePools{}
+	}
+	return ws, appRec, pool, nil
+}
+
+func (s *Service) listEnvKeys(ctx context.Context, appID int64) ([]string, error) {
+	var envs []*entity.AppEnvs
+	err := dao.AppEnvs.Ctx(ctx).
+		Where(do.AppEnvs{AppId: appID}).
+		OrderAsc(dao.AppEnvs.Columns().EnvKey).
+		Scan(&envs)
+	if err != nil {
+		return nil, gerror.Wrap(err, "查询环境变量键名列表失败")
+	}
+	keys := make([]string, 0, len(envs))
+	for _, e := range envs {
+		if e.EnvKey == "FNDECK_DATA_TOKEN" {
+			continue
+		}
+		keys = append(keys, e.EnvKey)
+	}
+	return keys, nil
+}
+
+func (s *Service) loadPoolMap(ctx context.Context) map[int64]*entity.NodePools {
+	var pools []*entity.NodePools
+	_ = dao.NodePools.Ctx(ctx).Scan(&pools)
+	res := make(map[int64]*entity.NodePools, len(pools))
+	for _, p := range pools {
+		res[p.Id] = p
+	}
+	return res
+}
+
+func (s *Service) getNodeByID(ctx context.Context, nodeID int64) *entity.Nodes {
+	var n *entity.Nodes
+	_ = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: nodeID}).Scan(&n)
+	return n
+}
+
+func (s *Service) toAppItem(a *entity.Apps, wsSlug, poolSlug, driverType string) v1.AppItem {
+	crt := ""
+	if a.CreatedAt != nil && !a.CreatedAt.IsZero() {
+		crt = a.CreatedAt.Time.Format(time.RFC3339)
+	}
+	return v1.AppItem{
+		Id:              a.Id,
+		WorkspaceSlug:   wsSlug,
+		PoolSlug:        poolSlug,
+		DriverType:      driverType,
+		Slug:            a.Slug,
+		Url:             BuildAppURL(wsSlug, a.Slug),
+		Mode:            a.Mode,
+		Runtime:         a.Runtime,
+		AuthMode:        a.AuthMode,
+		EnablePostgres:  a.EnablePostgres,
+		PgSchemaName:    a.PgSchemaName,
+		ActiveReleaseId: a.ActiveReleaseId,
+		Status:          a.Status,
+		Replicas:        s.hub.GetAppReplicas(a.Id),
+		RateLimitQps:    a.RateLimitQps,
+		ScaleConfig:     parseScaleConfig(a.ScaleConfigJson, driverType),
+		CreatedAt:       crt,
+	}
+}
+
+func toReleaseItem(r *entity.AppReleases) v1.ReleaseItem {
+	crt := ""
+	if r.CreatedAt != nil && !r.CreatedAt.IsZero() {
+		crt = r.CreatedAt.Time.Format(time.RFC3339)
+	}
+	return v1.ReleaseItem{
+		Id:            r.Id,
+		VersionNo:     r.VersionNo,
+		Mode:          r.Mode,
+		ArtifactSha:   r.ArtifactSha256,
+		DepsHash:      r.DepsHash,
+		EntryPoint:    r.EntryPoint,
+		ImageRef:      r.ImageRef,
+		ContainerPort: r.ContainerPort,
+		Status:        r.Status,
+		Note:          r.Note,
+		CreatedAt:     crt,
+	}
+}
+
+func workspaceAllowsCustomImage(quotaJSON string) bool {
+	var q struct {
+		AllowCustomImage bool `json:"allow_custom_image"`
+	}
+	_ = json.Unmarshal([]byte(quotaJSON), &q)
+	return q.AllowCustomImage
+}
+
+// normalizeScaleConfig 强制应用单容器默认安全护栏，防止 AI 误配导致宿主机资源耗尽。
+func normalizeScaleConfig(in *v1.ScaleConfig, driverType string) v1.ScaleConfig {
+	cfg := v1.ScaleConfig{
+		MinScale:    0,
+		MaxScale:    5,
+		Concurrency: 20,
+		IdleTimeout: 600,
+		CPUCores:    0.5,
+		MemoryMB:    256,
+		TimeoutSec:  30,
+	}
+	if in != nil {
+		if in.MinScale >= 0 && in.MinScale <= 5 {
+			cfg.MinScale = in.MinScale
+		}
+		if in.MaxScale >= 1 && in.MaxScale <= 20 {
+			cfg.MaxScale = in.MaxScale
+		}
+		if in.Concurrency >= 1 && in.Concurrency <= 200 {
+			cfg.Concurrency = in.Concurrency
+		}
+		if in.IdleTimeout >= 30 && in.IdleTimeout <= 86400 {
+			cfg.IdleTimeout = in.IdleTimeout
+		}
+		if in.CPUCores > 0 && in.CPUCores <= 4 {
+			cfg.CPUCores = in.CPUCores
+		}
+		if in.MemoryMB >= 64 && in.MemoryMB <= 4096 {
+			cfg.MemoryMB = in.MemoryMB
+		}
+		if in.TimeoutSec >= 1 && in.TimeoutSec <= 300 {
+			cfg.TimeoutSec = in.TimeoutSec
+		}
+	}
+	// 纯 Docker 驱动仅支持 0↔1 唤醒或常驻，强制 max_scale=1
+	if driverType == consts.DriverDocker {
+		cfg.MaxScale = 1
+		if cfg.MinScale > 1 {
+			cfg.MinScale = 1
+		}
+	}
+	if cfg.MinScale > cfg.MaxScale {
+		cfg.MinScale = cfg.MaxScale
+	}
+	return cfg
+}
+
+func parseScaleConfig(raw, driverType string) v1.ScaleConfig {
+	var parsed v1.ScaleConfig
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &parsed)
+	}
+	return normalizeScaleConfig(&parsed, driverType)
+}

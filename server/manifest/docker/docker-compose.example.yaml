@@ -1,0 +1,42 @@
+# fndeck 生产部署参考模板（包含 Hub + PostgreSQL，建议配合前置 Caddy/Nginx 泛域名反代）
+# 使用前请创建同目录 .env 文件填入真实密钥与数据库密码（严禁提交 .env 到仓库）
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-fndeck}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中配置 POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-fndeck}
+      TZ: Asia/Shanghai
+    volumes:
+      - fndeck_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fndeck} -d ${POSTGRES_DB:-fndeck}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  hub:
+    image: ghcr.io/ayflying/fndeck-hub:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      FNDECK_DB_DSN: postgres://${POSTGRES_USER:-fndeck}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fndeck}?sslmode=disable
+      GF_DATABASE_DEFAULT_LINK: pgsql:${POSTGRES_USER:-fndeck}:${POSTGRES_PASSWORD}@tcp(postgres:5432)/${POSTGRES_DB:-fndeck}?sslmode=disable
+      FNDECK_MASTER_KEY: ${FNDECK_MASTER_KEY:?请在 .env 中配置 32 字节 FNDECK_MASTER_KEY}
+      FNDECK_JWT_SECRET: ${FNDECK_JWT_SECRET:?请在 .env 中配置 FNDECK_JWT_SECRET}
+      FNDECK_BASE_DOMAIN: ${FNDECK_BASE_DOMAIN:-fn.example.com}
+      FNDECK_HUB_INTERNAL_URL: ${FNDECK_HUB_INTERNAL_URL:-https://fn.example.com}
+      FNDECK_ARTIFACT_DIR: /data/artifacts
+    volumes:
+      - fndeck_artifacts:/data/artifacts
+    command: ["/bin/sh", "-c", "/app/fndeck-migrate -action up && exec /app/fndeck-hub"]
+
+volumes:
+  fndeck_pg_data:
+  fndeck_artifacts:

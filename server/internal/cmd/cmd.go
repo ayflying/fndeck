@@ -2,32 +2,95 @@ package cmd
 
 import (
 	"context"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
 
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/net/ghttp"
 	"github.com/gogf/gf/v2/os/gcmd"
 
+	ctrlApp "github.com/ayflying/fndeck/server/internal/controller/app"
 	ctrlAuth "github.com/ayflying/fndeck/server/internal/controller/auth"
+	ctrlData "github.com/ayflying/fndeck/server/internal/controller/data"
+	ctrlNode "github.com/ayflying/fndeck/server/internal/controller/node"
 	ctrlToken "github.com/ayflying/fndeck/server/internal/controller/token"
 	ctrlWorkspace "github.com/ayflying/fndeck/server/internal/controller/workspace"
+	"github.com/ayflying/fndeck/server/internal/gateway"
+	"github.com/ayflying/fndeck/server/internal/mcp"
+	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
+	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
-// RegisterRoutes 统一装配 Hub 的 HTTP 路由与中间件，供主进程与集成测试复用。
+// RegisterRoutes 统一装配 Hub 的泛域名网关、隧道入口、控制面 REST API、内置数据 API 与 MCP 服务。
 func RegisterRoutes(s *ghttp.Server) {
 	var (
 		middlewareSvc = svcMiddleware.New()
+		nodeSvc       = svcNode.New()
+		artifactSvc   = artifact.New()
+		tunnelHub     = tunnel.DefaultHub()
+		gw            = gateway.New(tunnelHub)
+		mcpSrv        = mcp.New()
 		publicRoutes  = map[string]struct{}{
 			"POST /api/v1/auth/register": {},
 			"POST /api/v1/auth/login":    {},
 		}
 	)
 
-	// 健康检查接口（免鉴权，用于容器探针与前置反代健康探测）
+	// 绑定 Agent 握手鉴权、心跳更新与断线回调
+	tunnelHub.SetCallbacks(
+		nodeSvc.VerifyAgentCredentials,
+		nodeSvc.OnAgentHeartbeat,
+		nodeSvc.OnAgentDisconnect,
+	)
+
+	// 最外层中间件：识别 <app>.<ws>.<base_domain> 泛域名请求并透传至对应节点，其余放行给控制面
+	s.BindMiddlewareDefault(gw.Middleware)
+
+	// 健康检查接口（免鉴权）
 	s.BindHandler("GET:/health", func(r *ghttp.Request) {
-		r.Response.WriteJson(g.Map{
-			"status": "ok",
-		})
+		r.Response.WriteJson(g.Map{"status": "ok"})
+	})
+
+	// Agent 加密 WebSocket + yamux 长连接入口
+	s.BindHandler("GET:/agent/connect", tunnelHub.HandleAgentConnect)
+
+	// Agent 短期签名代码包下载接口（仅校验 HMAC 签名与有效期）
+	s.BindHandler("GET:/internal/artifacts/download", func(r *ghttp.Request) {
+		relPath := strings.TrimSpace(r.Get("path").String())
+		expires, _ := strconv.ParseInt(r.Get("expires").String(), 10, 64)
+		sig := strings.TrimSpace(r.Get("sig").String())
+		if !artifact.VerifyDownloadSignature(relPath, expires, sig) {
+			r.Response.WriteHeader(http.StatusForbidden)
+			r.Response.WriteJson(g.Map{"code": 403, "message": "代码包下载签名无效或已过期"})
+			return
+		}
+		raw, err := artifactSvc.ReadBundle(relPath)
+		if err != nil {
+			r.Response.WriteHeader(http.StatusNotFound)
+			r.Response.WriteJson(g.Map{"code": 404, "message": "代码包不存在"})
+			return
+		}
+		r.Response.Header().Set("Content-Type", "application/gzip")
+		r.Response.Write(raw)
+	})
+
+	// 面向 AI 客户端的 MCP Streamable HTTP 端点（复用标准 Bearer JWT/PAT 认证）
+	s.Group("/mcp", func(group *ghttp.RouterGroup) {
+		group.Middleware(middlewareSvc.Auth)
+		group.POST("/", mcpSrv.HandleHTTP)
+	})
+
+	// 面向迷你应用运行期的内置轻量数据 API（按 FNDECK_DATA_TOKEN 强隔离应用命名空间）
+	s.Group("/data/v1", func(group *ghttp.RouterGroup) {
+		group.Middleware(
+			ghttp.MiddlewareHandlerResponse,
+			middlewareSvc.AppDataAuth,
+		)
+		group.Bind(ctrlData.NewV1())
 	})
 
 	// 平台控制面 REST API
@@ -40,8 +103,18 @@ func RegisterRoutes(s *ghttp.Server) {
 			ctrlAuth.NewV1(),
 			ctrlWorkspace.NewV1(),
 			ctrlToken.NewV1(),
+			ctrlNode.NewV1(),
+			ctrlApp.NewV1(),
 		)
 	})
+
+	// 若配置了 Vue 3 静态构建目录则自动挂载只读状态页
+	if webDist := strings.TrimSpace(os.Getenv("FNDECK_WEB_DIST_DIR")); webDist != "" {
+		if st, err := os.Stat(webDist); err == nil && st.IsDir() {
+			s.SetServerRoot(webDist)
+			s.SetIndexFiles([]string{"index.html"})
+		}
+	}
 }
 
 var (

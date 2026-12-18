@@ -40,6 +40,44 @@ const (
 	ScopeAdminWrite = "admin:write"
 )
 
+// 节点驱动类型、可见策略与状态常量
+const (
+	DriverDocker     = "docker"
+	DriverK3sKnative = "k3s-knative"
+
+	PoolVisibilityPublic    = "public"
+	PoolVisibilityWhitelist = "whitelist"
+	PoolVisibilityAdminOnly = "admin_only"
+
+	NodeStatusOnline   = "online"
+	NodeStatusOffline  = "offline"
+	NodeStatusDraining = "draining"
+)
+
+// 应用运行轨道、运行时、访问控制与状态常量
+const (
+	AppModeCode  = "code"
+	AppModeImage = "image"
+
+	RuntimeNode   = "node"
+	RuntimePython = "python"
+
+	AppAuthPublic = "public"
+	AppAuthToken  = "token"
+
+	AppStatusCreated   = "created"
+	AppStatusDeploying = "deploying"
+	AppStatusSleeping  = "sleeping"
+	AppStatusRunning   = "running"
+	AppStatusError     = "error"
+
+	ReleaseStatusPending      = "pending"
+	ReleaseStatusBuildingDeps = "building_deps"
+	ReleaseStatusActive       = "active"
+	ReleaseStatusSuperseded   = "superseded"
+	ReleaseStatusFailed       = "failed"
+)
+
 // WorkspaceRoleRank 返回空间角色权重，用于统一比较“至少具备某角色”的权限检查。
 func WorkspaceRoleRank(role string) int {
 	switch role {

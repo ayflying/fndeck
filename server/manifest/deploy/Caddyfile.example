@@ -1,0 +1,8 @@
+# 前置 Caddy 泛域名反代参考（同时承载控制面、WebSocket 隧道与 *.fn.example.com 业务流量）
+fn.example.com, *.fn.example.com {
+    reverse_proxy 127.0.0.1:8000 {
+        flush_interval -1
+        header_up Host {http.request.host}
+        header_up X-Real-IP {remote_host}
+    }
+}

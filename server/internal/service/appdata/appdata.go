@@ -1,0 +1,315 @@
+// Package appdata 实现面向迷你应用运行期的内置轻量 KV 与 JSONB 集合/文档存储服务。
+// 所有操作强制按 app_id 隔离命名空间，杜绝跨应用数据串读与越权篡改。
+package appdata
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/os/gtime"
+
+	v1 "github.com/ayflying/fndeck/server/api/data/v1"
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
+)
+
+type appDataCtxKeyType struct{}
+
+var appIDCtxKey = appDataCtxKeyType{}
+
+// WithDataAppID 将通过 FNDECK_DATA_TOKEN 认证的应用主键 ID 写入请求上下文。
+func WithDataAppID(ctx context.Context, appID int64) context.Context {
+	return context.WithValue(ctx, appIDCtxKey, appID)
+}
+
+// MustDataAppID 读取当前内置数据 API 绑定的应用 ID。
+func MustDataAppID(ctx context.Context) (int64, error) {
+	if ctx != nil {
+		if id, ok := ctx.Value(appIDCtxKey).(int64); ok && id > 0 {
+			return id, nil
+		}
+	}
+	return 0, gerror.NewCode(gcode.CodeNotAuthorized, "缺少有效的应用数据令牌 FNDECK_DATA_TOKEN")
+}
+
+// Service 提供按应用隔离的 KV 与轻量集合 CRUD 能力。
+type Service struct{}
+
+// New 创建内置轻量数据服务实例。
+func New() *Service {
+	return &Service{}
+}
+
+// AuthenticateDataToken 通过 FNDECK_DATA_TOKEN 校验并返回绑定的应用主键 ID。
+func (s *Service) AuthenticateDataToken(ctx context.Context, plainToken string) (int64, error) {
+	token := strings.TrimSpace(plainToken)
+	if token == "" {
+		return 0, gerror.NewCode(gcode.CodeNotAuthorized, "缺少应用数据令牌")
+	}
+	var appRec *entity.Apps
+	err := dao.Apps.Ctx(ctx).
+		Where(do.Apps{DataTokenHash: crypto.SHA256Hex(token)}).
+		Scan(&appRec)
+	if err != nil {
+		return 0, gerror.Wrap(err, "校验应用数据令牌失败")
+	}
+	if appRec == nil {
+		return 0, gerror.NewCode(gcode.CodeNotAuthorized, "应用数据令牌无效")
+	}
+	return appRec.Id, nil
+}
+
+// KVGetByApp 按应用 ID 读取单个未过期的 KV 键（供 Data API 与 MCP query_kv 共用）。
+func (s *Service) KVGetByApp(ctx context.Context, appID int64, key string) (*v1.KVItem, error) {
+	var rec *entity.AppKv
+	err := dao.AppKv.Ctx(ctx).
+		Where(do.AppKv{AppId: appID, KvKey: key}).
+		Scan(&rec)
+	if err != nil {
+		return nil, gerror.Wrap(err, "读取 KV 失败")
+	}
+	if rec == nil || isExpired(rec.ExpiresAt) {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "指定的键不存在或已过期")
+	}
+	item := toKVItem(rec)
+	return &item, nil
+}
+
+// KVPutByApp 按应用 ID 写入或覆盖单个 KV 键。
+func (s *Service) KVPutByApp(ctx context.Context, appID int64, key string, val json.RawMessage, ttlSec int) (*v1.KVItem, error) {
+	if !json.Valid(val) {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "value 必须是合法的 JSON 内容")
+	}
+	var expiresAt *gtime.Time
+	if ttlSec > 0 {
+		expiresAt = gtime.NewFromTime(time.Now().Add(time.Duration(ttlSec) * time.Second))
+	}
+
+	var existing *entity.AppKv
+	err := dao.AppKv.Ctx(ctx).
+		Where(do.AppKv{AppId: appID, KvKey: key}).
+		Scan(&existing)
+	if err != nil {
+		return nil, gerror.Wrap(err, "查询 KV 记录失败")
+	}
+
+	if existing == nil {
+		_, err = dao.AppKv.Ctx(ctx).Data(do.AppKv{
+			AppId:     appID,
+			KvKey:     key,
+			KvValue:   string(val),
+			ExpiresAt: expiresAt,
+		}).Insert()
+	} else {
+		_, err = dao.AppKv.Ctx(ctx).
+			Where(do.AppKv{AppId: appID, KvKey: key}).
+			Data(do.AppKv{
+				KvValue:   string(val),
+				ExpiresAt: expiresAt,
+			}).Update()
+	}
+	if err != nil {
+		return nil, gerror.Wrap(err, "保存 KV 失败")
+	}
+	return s.KVGetByApp(ctx, appID, key)
+}
+
+// KVDeleteByApp 删除指定应用的 KV 键。
+func (s *Service) KVDeleteByApp(ctx context.Context, appID int64, key string) error {
+	_, err := dao.AppKv.Ctx(ctx).
+		Where(do.AppKv{AppId: appID, KvKey: key}).
+		Delete()
+	if err != nil {
+		return gerror.Wrap(err, "删除 KV 失败")
+	}
+	return nil
+}
+
+// KVListByApp 按前缀列举未过期的 KV 记录。
+func (s *Service) KVListByApp(ctx context.Context, appID int64, prefix string, limit int) ([]v1.KVItem, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	cols := dao.AppKv.Columns()
+	m := dao.AppKv.Ctx(ctx).Where(do.AppKv{AppId: appID})
+	if prefix != "" {
+		m = m.WhereLike(cols.KvKey, prefix+"%")
+	}
+	m = m.Wheref("(%s IS NULL OR %s > NOW())", cols.ExpiresAt, cols.ExpiresAt).
+		OrderAsc(cols.KvKey).
+		Limit(limit)
+
+	var recs []*entity.AppKv
+	if err := m.Scan(&recs); err != nil {
+		return nil, gerror.Wrap(err, "列举 KV 失败")
+	}
+	items := make([]v1.KVItem, 0, len(recs))
+	for _, r := range recs {
+		items = append(items, toKVItem(r))
+	}
+	return items, nil
+}
+
+// CollectionCreate 向应用专属集合插入一条 JSON 文档。
+func (s *Service) CollectionCreate(ctx context.Context, req *v1.CollectionCreateReq) (*v1.CollectionCreateRes, error) {
+	appID, err := MustDataAppID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !json.Valid(req.Doc) {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "doc 必须是合法的 JSON 文档")
+	}
+	id, err := dao.AppCollectionItems.Ctx(ctx).Data(do.AppCollectionItems{
+		AppId:          appID,
+		CollectionName: req.Col,
+		Doc:            string(req.Doc),
+	}).InsertAndGetId()
+	if err != nil {
+		return nil, gerror.Wrap(err, "插入集合文档失败")
+	}
+	var rec *entity.AppCollectionItems
+	if err = dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{Id: id, AppId: appID}).Scan(&rec); err != nil {
+		return nil, gerror.Wrap(err, "读取新建文档失败")
+	}
+	return &v1.CollectionCreateRes{Item: toCollectionItem(rec)}, nil
+}
+
+// CollectionList 分页查询集合文档，支持 PostgreSQL JSONB @> 简单等值过滤。
+func (s *Service) CollectionList(ctx context.Context, req *v1.CollectionListReq) (*v1.CollectionListRes, error) {
+	appID, err := MustDataAppID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 20
+	}
+	cols := dao.AppCollectionItems.Columns()
+	m := dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{
+		AppId:          appID,
+		CollectionName: req.Col,
+	})
+	if filter := strings.TrimSpace(req.Filter); filter != "" {
+		if !json.Valid([]byte(filter)) {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "filter 必须是合法的 JSON 对象")
+		}
+		m = m.Wheref("%s @> ?::jsonb", cols.Doc, filter)
+	}
+
+	total, err := m.Count()
+	if err != nil {
+		return nil, gerror.Wrap(err, "统计集合文档数失败")
+	}
+
+	orderDir := strings.ToLower(strings.TrimSpace(req.Order))
+	if orderDir == "asc" {
+		m = m.OrderAsc(cols.Id)
+	} else {
+		m = m.OrderDesc(cols.Id)
+	}
+
+	var recs []*entity.AppCollectionItems
+	if err = m.Offset(req.Offset).Limit(limit).Scan(&recs); err != nil {
+		return nil, gerror.Wrap(err, "查询集合文档列表失败")
+	}
+	items := make([]v1.CollectionItem, 0, len(recs))
+	for _, r := range recs {
+		items = append(items, toCollectionItem(r))
+	}
+	return &v1.CollectionListRes{Items: items, Total: total}, nil
+}
+
+// CollectionPatch 更新应用专属集合中的指定文档。
+func (s *Service) CollectionPatch(ctx context.Context, req *v1.CollectionPatchReq) (*v1.CollectionPatchRes, error) {
+	appID, err := MustDataAppID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !json.Valid(req.Doc) {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "doc 必须是合法的 JSON 文档")
+	}
+	var existing *entity.AppCollectionItems
+	err = dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{
+		Id:             req.Id,
+		AppId:          appID,
+		CollectionName: req.Col,
+	}).Scan(&existing)
+	if err != nil {
+		return nil, gerror.Wrap(err, "查询待更新文档失败")
+	}
+	if existing == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "文档不存在")
+	}
+	_, err = dao.AppCollectionItems.Ctx(ctx).
+		Where(do.AppCollectionItems{Id: req.Id, AppId: appID}).
+		Data(do.AppCollectionItems{Doc: string(req.Doc)}).
+		Update()
+	if err != nil {
+		return nil, gerror.Wrap(err, "更新集合文档失败")
+	}
+	if err = dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{Id: req.Id, AppId: appID}).Scan(&existing); err != nil {
+		return nil, gerror.Wrap(err, "读取更新后文档失败")
+	}
+	return &v1.CollectionPatchRes{Item: toCollectionItem(existing)}, nil
+}
+
+// CollectionDelete 删除应用专属集合中的指定文档。
+func (s *Service) CollectionDelete(ctx context.Context, req *v1.CollectionDeleteReq) (*v1.CollectionDeleteRes, error) {
+	appID, err := MustDataAppID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_, err = dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{
+		Id:             req.Id,
+		AppId:          appID,
+		CollectionName: req.Col,
+	}).Delete()
+	if err != nil {
+		return nil, gerror.Wrap(err, "删除集合文档失败")
+	}
+	return &v1.CollectionDeleteRes{Deleted: true}, nil
+}
+
+func isExpired(t *gtime.Time) bool {
+	return t != nil && !t.IsZero() && t.Time.Before(time.Now())
+}
+
+func toKVItem(r *entity.AppKv) v1.KVItem {
+	exp := ""
+	if r.ExpiresAt != nil && !r.ExpiresAt.IsZero() {
+		exp = r.ExpiresAt.Time.Format(time.RFC3339)
+	}
+	upd := ""
+	if r.UpdatedAt != nil && !r.UpdatedAt.IsZero() {
+		upd = r.UpdatedAt.Time.Format(time.RFC3339)
+	}
+	return v1.KVItem{
+		Key:       r.KvKey,
+		Value:     json.RawMessage(r.KvValue),
+		ExpiresAt: exp,
+		UpdatedAt: upd,
+	}
+}
+
+func toCollectionItem(r *entity.AppCollectionItems) v1.CollectionItem {
+	crt, upd := "", ""
+	if r.CreatedAt != nil && !r.CreatedAt.IsZero() {
+		crt = r.CreatedAt.Time.Format(time.RFC3339)
+	}
+	if r.UpdatedAt != nil && !r.UpdatedAt.IsZero() {
+		upd = r.UpdatedAt.Time.Format(time.RFC3339)
+	}
+	return v1.CollectionItem{
+		Id:         r.Id,
+		Collection: r.CollectionName,
+		Doc:        json.RawMessage(r.Doc),
+		CreatedAt:  crt,
+		UpdatedAt:  upd,
+	}
+}

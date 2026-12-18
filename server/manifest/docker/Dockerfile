@@ -1,16 +1,31 @@
-FROM loads/alpine:3.8
+# fndeck Hub + Vue 3 只读状态页 多阶段构建清单
+FROM node:22-alpine AS web-builder
+WORKDIR /src/web
+COPY web/package.json web/pnpm-lock.yaml* ./
+RUN corepack enable && pnpm install --frozen-lockfile || pnpm install
+COPY web/ ./
+RUN pnpm run build
 
-###############################################################################
-#                                INSTALLATION
-###############################################################################
+FROM golang:1.26-alpine AS go-builder
+WORKDIR /src/server
+COPY server/go.mod server/go.sum ./
+RUN go mod download
+COPY server/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /out/fndeck-hub . \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /out/fndeck-migrate ./cmd/migrate
 
-ENV WORKDIR                 /app
-ADD resource                $WORKDIR/
-ADD ./temp/linux_amd64/main $WORKDIR/main
-RUN chmod +x $WORKDIR/main
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+COPY --from=go-builder /out/fndeck-hub /app/fndeck-hub
+COPY --from=go-builder /out/fndeck-migrate /app/fndeck-migrate
+COPY server/manifest/config/config.yaml /app/manifest/config/config.yaml
+COPY server/manifest/migrations /app/manifest/migrations
+COPY --from=web-builder /src/web/dist /app/web/dist
 
-###############################################################################
-#                                   START
-###############################################################################
-WORKDIR $WORKDIR
-CMD ./main
+ENV TZ=Asia/Shanghai \
+    FNDECK_WEB_DIST_DIR=/app/web/dist \
+    FNDECK_ARTIFACT_DIR=/data/artifacts
+
+EXPOSE 8000
+CMD ["/app/fndeck-hub"]

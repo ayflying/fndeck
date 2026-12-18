@@ -1,0 +1,230 @@
+// Package artifact 负责热加载代码包的本地持久化打包存储、依赖哈希计算与短期签名下载验证。
+// 一期使用 Hub 本地挂载卷（FNDECK_ARTIFACT_DIR），保证零额外对象存储组件即可落地。
+package artifact
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+)
+
+// BundleResult 描述打包后的代码包元数据。
+type BundleResult struct {
+	RelPath   string // 相对 FNDECK_ARTIFACT_DIR 的存储路径
+	SHA256    string // 归档内容 SHA-256 摘要
+	DepsHash  string // 依赖清单规范化哈希（无依赖时为空）
+	EntryFile string // 入口文件路径
+}
+
+// Service 提供代码包持久化与签名校验能力。
+type Service struct {
+	baseDir string
+}
+
+// New 创建代码包服务，默认目录读取环境变量 FNDECK_ARTIFACT_DIR。
+func New() *Service {
+	dir := strings.TrimSpace(os.Getenv("FNDECK_ARTIFACT_DIR"))
+	if dir == "" {
+		dir = filepath.Join("data", "artifacts")
+	}
+	return &Service{baseDir: dir}
+}
+
+// BaseDir 返回代码包存储根目录。
+func (s *Service) BaseDir() string {
+	return s.baseDir
+}
+
+// SaveCodeBundle 将 AI/开发者提交的源码文件映射与可选依赖清单打包为确定性 tar.gz 归档并落盘。
+func (s *Service) SaveCodeBundle(
+	appId int64,
+	versionNo int,
+	runtime string,
+	files map[string]string,
+	dependencies string,
+	entry string,
+) (*BundleResult, error) {
+	if len(files) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码文件映射不能为空")
+	}
+
+	// 规范化文件映射，校验路径防止目录穿越（.. 或绝对路径）
+	cleanFiles := make(map[string]string, len(files)+1)
+	for rawPath, content := range files {
+		cleanPath, err := sanitizeRelPath(rawPath)
+		if err != nil {
+			return nil, err
+		}
+		cleanFiles[cleanPath] = content
+	}
+
+	// 处理可选依赖清单并计算规范化依赖哈希（同依赖清单命中节点缓存）
+	depsTrimmed := strings.TrimSpace(dependencies)
+	depsHash := ""
+	if depsTrimmed != "" {
+		depsFileName := "requirements.txt"
+		if runtime == "node" {
+			depsFileName = "package.json"
+		}
+		cleanFiles[depsFileName] = depsTrimmed + "\n"
+		depsHash = ComputeDepsHash(runtime, depsTrimmed)
+	}
+
+	entryFile := strings.TrimSpace(entry)
+	if entryFile == "" {
+		if runtime == "node" {
+			entryFile = "index.js"
+			if _, ok := cleanFiles["index.ts"]; ok {
+				entryFile = "index.ts"
+			}
+		} else {
+			entryFile = "main.py"
+		}
+	} else {
+		var err error
+		entryFile, err = sanitizeRelPath(entryFile)
+		if err != nil {
+			return nil, gerror.Wrap(err, "入口文件路径不合法")
+		}
+	}
+
+	// 按路径排序写出确定性 tar.gz（固定时间戳，保证相同源码产生相同 SHA-256）
+	keys := make([]string, 0, len(cleanFiles))
+	for k := range cleanFiles {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	fixedTime := time.Unix(0, 0).UTC()
+
+	for _, name := range keys {
+		data := []byte(cleanFiles[name])
+		hdr := &tar.Header{
+			Name:    name,
+			Mode:    0o644,
+			Size:    int64(len(data)),
+			ModTime: fixedTime,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, gerror.Wrap(err, "写入代码包归档头失败")
+		}
+		if _, err := tw.Write(data); err != nil {
+			return nil, gerror.Wrap(err, "写入代码包归档内容失败")
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, gerror.Wrap(err, "封包 tar 失败")
+	}
+	if err := gzw.Close(); err != nil {
+		return nil, gerror.Wrap(err, "压缩 gzip 失败")
+	}
+
+	archiveBytes := buf.Bytes()
+	sum := sha256.Sum256(archiveBytes)
+	shaHex := hex.EncodeToString(sum[:])
+
+	relPath := filepath.ToSlash(filepath.Join(fmt.Sprintf("app-%d", appId), fmt.Sprintf("v%d-%s.tar.gz", versionNo, shaHex[:12])))
+	fullPath := filepath.Join(s.baseDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		return nil, gerror.Wrap(err, "创建代码包存储目录失败")
+	}
+	if err := os.WriteFile(fullPath, archiveBytes, 0o644); err != nil {
+		return nil, gerror.Wrap(err, "写入代码包文件失败")
+	}
+
+	return &BundleResult{
+		RelPath:   relPath,
+		SHA256:    shaHex,
+		DepsHash:  depsHash,
+		EntryFile: entryFile,
+	}, nil
+}
+
+// ReadBundle 按相对路径安全读取已落盘的代码包字节内容。
+func (s *Service) ReadBundle(relPath string) ([]byte, error) {
+	clean, err := sanitizeRelPath(relPath)
+	if err != nil {
+		return nil, err
+	}
+	fullPath := filepath.Join(s.baseDir, filepath.FromSlash(clean))
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		return nil, gerror.Wrap(err, "读取代码包文件失败")
+	}
+	return data, nil
+}
+
+// ComputeDepsHash 对依赖清单去除多余空行与首尾空格后计算 SHA-256，确保不同格式等价命中缓存。
+func ComputeDepsHash(runtime, rawDeps string) string {
+	lines := strings.Split(strings.ReplaceAll(rawDeps, "\r\n", "\n"), "\n")
+	norm := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		norm = append(norm, trimmed)
+	}
+	canonical := runtime + "\n" + strings.Join(norm, "\n")
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:])
+}
+
+// SignDownloadPath 生成供 Agent 内网拉取代码包的短期 HMAC 签名查询参数（expires 与 sig）。
+func SignDownloadPath(relPath string, ttl time.Duration) (int64, string) {
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	expires := time.Now().Add(ttl).Unix()
+	return expires, computeHMAC(relPath, expires)
+}
+
+// VerifyDownloadSignature 校验 Agent 下载代码包请求中的签名与有效期。
+func VerifyDownloadSignature(relPath string, expires int64, sig string) bool {
+	if expires < time.Now().Unix() || sig == "" {
+		return false
+	}
+	expected := computeHMAC(relPath, expires)
+	return hmac.Equal([]byte(expected), []byte(sig))
+}
+
+func computeHMAC(relPath string, expires int64) string {
+	secret := strings.TrimSpace(os.Getenv("FNDECK_JWT_SECRET"))
+	if secret == "" {
+		secret = "fndeck-artifact-signing-fallback"
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(relPath))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(strconv.FormatInt(expires, 10)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func sanitizeRelPath(p string) (string, error) {
+	normalized := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	normalized = strings.TrimPrefix(normalized, "./")
+	if normalized == "" || strings.HasPrefix(normalized, "/") || strings.Contains(normalized, ":") {
+		return "", gerror.NewCode(gcode.CodeValidationFailed, "文件路径不合法："+p)
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(normalized))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return "", gerror.NewCode(gcode.CodeValidationFailed, "文件路径禁止包含目录穿越："+p)
+	}
+	return cleaned, nil
+}

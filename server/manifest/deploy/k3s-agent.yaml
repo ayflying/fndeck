@@ -1,0 +1,80 @@
+# K3s 集群部署 fndeck Knative Agent 参考清单
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fndeck-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fndeck-agent
+  namespace: fndeck-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fndeck-agent-role
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "resourcequotas", "pods", "pods/log"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "update", "patch"]
+  - apiGroups: ["serving.knative.dev"]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fndeck-agent-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fndeck-agent-role
+subjects:
+  - kind: ServiceAccount
+    name: fndeck-agent
+    namespace: fndeck-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fndeck-agent
+  namespace: fndeck-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fndeck-agent
+  template:
+    metadata:
+      labels:
+        app: fndeck-agent
+    spec:
+      serviceAccountName: fndeck-agent
+      containers:
+        - name: agent
+          image: ghcr.io/ayflying/fndeck-agent:latest
+          env:
+            - name: FNDECK_DRIVER
+              value: "k3s-knative"
+            - name: FNDECK_HUB_WS_URL
+              value: "wss://fn.example.com/agent/connect"
+            - name: FNDECK_NODE_UID
+              valueFrom:
+                secretKeyRef:
+                  name: fndeck-agent-secret
+                  key: node_uid
+            - name: FNDECK_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: fndeck-agent-secret
+                  key: agent_token
+            - name: FNDECK_KOURIER_ADDR
+              value: "kourier.kourier-system.svc.cluster.local:80"
+          resources:
+            limits:
+              cpu: "200m"
+              memory: "128Mi"

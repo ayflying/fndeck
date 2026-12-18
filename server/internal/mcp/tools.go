@@ -1,0 +1,399 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+
+	appv1 "github.com/ayflying/fndeck/server/api/app/v1"
+	nodev1 "github.com/ayflying/fndeck/server/api/node/v1"
+	"github.com/ayflying/fndeck/server/internal/consts"
+)
+
+func toolDefinitions() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "list_nodes",
+			"description": "查看当前空间有权调度的在线节点池（k3s-knative / docker）与节点健康状态",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string", "description": "可选工作空间 slug"},
+				},
+			},
+		},
+		{
+			"name":        "create_app",
+			"description": "在指定工作空间和节点池创建迷你应用，自动分配泛域名与内置轻量数据层",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"name", "mode", "pool"},
+				"properties": map[string]any{
+					"workspace":       map[string]any{"type": "string", "description": "可选工作空间 slug（默认使用个人或 PAT 绑定空间）"},
+					"name":            map[string]any{"type": "string", "description": "应用短名（小写字母数字连字符）"},
+					"mode":            map[string]any{"type": "string", "enum": []string{"code", "image"}},
+					"pool":            map[string]any{"type": "string", "description": "目标节点池 slug"},
+					"runtime":         map[string]any{"type": "string", "enum": []string{"node", "python"}},
+					"auth_mode":       map[string]any{"type": "string", "enum": []string{"public", "token"}},
+					"enable_postgres": map[string]any{"type": "boolean"},
+					"min_scale":       map[string]any{"type": "integer"},
+					"max_scale":       map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "list_apps",
+			"description": "列出工作空间内已有应用、公网地址、当前状态与运行副本数",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "delete_app",
+			"description": "销毁指定应用（可指定是否保留内置 KV 与 PG Schema 数据）",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app"},
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"app":       map[string]any{"type": "string"},
+					"keep_data": map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			"name":        "deploy_code",
+			"description": "上传热加载源码文件与可选依赖清单，生成新版本并秒级上线",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app", "files"},
+				"properties": map[string]any{
+					"workspace":    map[string]any{"type": "string"},
+					"app":          map[string]any{"type": "string"},
+					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					"dependencies": map[string]any{"type": "string"},
+					"entry":        map[string]any{"type": "string"},
+					"note":         map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "deploy_image",
+			"description": "提交自定义 OCI 容器镜像发布",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app", "image"},
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"app":       map[string]any{"type": "string"},
+					"image":     map[string]any{"type": "string"},
+					"port":      map[string]any{"type": "integer"},
+					"command":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"note":      map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "rollback_app",
+			"description": "一键回滚应用到指定或上一个稳定版本",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app"},
+				"properties": map[string]any{
+					"workspace":  map[string]any{"type": "string"},
+					"app":        map[string]any{"type": "string"},
+					"release_id": map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "set_env",
+			"description": "批量新增、更新或删除应用加密环境变量（值为 null 表示删除，不回显密文）",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app", "vars"},
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"app":       map[string]any{"type": "string"},
+					"vars":      map[string]any{"type": "object"},
+				},
+			},
+		},
+		{
+			"name":        "query_kv",
+			"description": "查看、写入或删除应用内置 KV 数据（方便 AI 联调验证持久化结果）",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app", "action"},
+				"properties": map[string]any{
+					"workspace":   map[string]any{"type": "string"},
+					"app":         map[string]any{"type": "string"},
+					"action":      map[string]any{"type": "string", "enum": []string{"list", "get", "set", "delete"}},
+					"key":         map[string]any{"type": "string"},
+					"prefix":      map[string]any{"type": "string"},
+					"value":       map[string]any{"description": "set 操作时的任意 JSON 值"},
+					"ttl_seconds": map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "get_logs",
+			"description": "拉取应用最近运行日志或发版装包日志（自动脱敏密钥，供 AI 自主排障）",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app"},
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"app":       map[string]any{"type": "string"},
+					"lines":     map[string]any{"type": "integer"},
+					"type":      map[string]any{"type": "string", "enum": []string{"runtime", "build"}},
+				},
+			},
+		},
+	}
+}
+
+func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawMessage) (any, error) {
+	if len(rawArgs) == 0 {
+		rawArgs = []byte(`{}`)
+	}
+
+	switch name {
+	case "list_nodes":
+		var args struct {
+			Workspace string `json:"workspace"`
+		}
+		_ = json.Unmarshal(rawArgs, &args)
+		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.nodeSvc.List(ctx, &nodev1.ListReq{WorkspaceSlug: ws})
+
+	case "create_app":
+		var args struct {
+			Workspace      string `json:"workspace"`
+			Name           string `json:"name"`
+			Mode           string `json:"mode"`
+			Pool           string `json:"pool"`
+			Runtime        string `json:"runtime"`
+			AuthMode       string `json:"auth_mode"`
+			EnablePostgres bool   `json:"enable_postgres"`
+			MinScale       *int   `json:"min_scale"`
+			MaxScale       *int   `json:"max_scale"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, gerror.Wrap(err, "解析 create_app 参数失败")
+		}
+		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		var sc *appv1.ScaleConfig
+		if args.MinScale != nil || args.MaxScale != nil {
+			sc = &appv1.ScaleConfig{}
+			if args.MinScale != nil {
+				sc.MinScale = *args.MinScale
+			}
+			if args.MaxScale != nil {
+				sc.MaxScale = *args.MaxScale
+			}
+		}
+		return s.appSvc.Create(ctx, &appv1.CreateReq{
+			Ws:             ws,
+			Slug:           args.Name,
+			PoolSlug:       args.Pool,
+			Mode:           args.Mode,
+			Runtime:        args.Runtime,
+			AuthMode:       args.AuthMode,
+			EnablePostgres: args.EnablePostgres,
+			ScaleConfig:    sc,
+		})
+
+	case "list_apps":
+		var args struct {
+			Workspace string `json:"workspace"`
+		}
+		_ = json.Unmarshal(rawArgs, &args)
+		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.appSvc.List(ctx, &appv1.ListReq{Ws: ws})
+
+	case "delete_app":
+		var args struct {
+			Workspace string `json:"workspace"`
+			App       string `json:"app"`
+			KeepData  bool   `json:"keep_data"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, gerror.Wrap(err, "解析 delete_app 参数失败")
+		}
+		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.appSvc.Delete(ctx, &appv1.DeleteReq{Ws: ws, App: args.App, KeepData: args.KeepData})
+
+	case "deploy_code":
+		var args struct {
+			Workspace    string            `json:"workspace"`
+			App          string            `json:"app"`
+			Files        map[string]string `json:"files"`
+			Dependencies string            `json:"dependencies"`
+			Entry        string            `json:"entry"`
+			Note         string            `json:"note"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, gerror.Wrap(err, "解析 deploy_code 参数失败")
+		}
+		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.appSvc.DeployCode(ctx, &appv1.DeployCodeReq{
+			Ws:           ws,
+			App:          args.App,
+			Files:        args.Files,
+			Dependencies: args.Dependencies,
+			Entry:        args.Entry,
+			Note:         args.Note,
+		})
+
+	case "deploy_image":
+		var args struct {
+			Workspace string   `json:"workspace"`
+			App       string   `json:"app"`
+			Image     string   `json:"image"`
+			Port      int      `json:"port"`
+			Command   []string `json:"command"`
+			Note      string   `json:"note"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, gerror.Wrap(err, "解析 deploy_image 参数失败")
+		}
+		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.appSvc.DeployImage(ctx, &appv1.DeployImageReq{
+			Ws:      ws,
+			App:     args.App,
+			Image:   args.Image,
+			Port:    args.Port,
+			Command: args.Command,
+			Note:    args.Note,
+		})
+
+	case "rollback_app":
+		var args struct {
+			Workspace string `json:"workspace"`
+			App       string `json:"app"`
+			ReleaseId int64  `json:"release_id"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, gerror.Wrap(err, "解析 rollback_app 参数失败")
+		}
+		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.appSvc.Rollback(ctx, &appv1.RollbackReq{Ws: ws, App: args.App, ReleaseId: args.ReleaseId})
+
+	case "set_env":
+		var args struct {
+			Workspace string             `json:"workspace"`
+			App       string             `json:"app"`
+			Vars      map[string]*string `json:"vars"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, gerror.Wrap(err, "解析 set_env 参数失败")
+		}
+		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.appSvc.SetEnv(ctx, &appv1.SetEnvReq{Ws: ws, App: args.App, Vars: args.Vars})
+
+	case "query_kv":
+		return s.handleQueryKV(ctx, rawArgs)
+
+	case "get_logs":
+		var args struct {
+			Workspace string `json:"workspace"`
+			App       string `json:"app"`
+			Lines     int    `json:"lines"`
+			Type      string `json:"type"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, gerror.Wrap(err, "解析 get_logs 参数失败")
+		}
+		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.appSvc.Logs(ctx, &appv1.LogsReq{Ws: ws, App: args.App, Lines: args.Lines, Type: args.Type})
+
+	default:
+		return nil, gerror.NewCode(gcode.CodeInvalidParameter, "未知 MCP 工具："+name)
+	}
+}
+
+func (s *Server) handleQueryKV(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Workspace  string          `json:"workspace"`
+		App        string          `json:"app"`
+		Action     string          `json:"action"`
+		Key        string          `json:"key"`
+		Prefix     string          `json:"prefix"`
+		Value      json.RawMessage `json:"value"`
+		TTLSeconds int             `json:"ttl_seconds"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, gerror.Wrap(err, "解析 query_kv 参数失败")
+	}
+	ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+	if err != nil {
+		return nil, err
+	}
+
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	minRole := consts.WorkspaceRoleViewer
+	scope := consts.ScopeKVRead
+	if action == "set" || action == "delete" {
+		minRole = consts.WorkspaceRoleDev
+		scope = consts.ScopeKVWrite
+	}
+
+	_, appRec, _, err := s.appSvc.ResolveAppForInternal(ctx, ws, args.App, minRole, scope)
+	if err != nil {
+		return nil, err
+	}
+
+	switch action {
+	case "list":
+		items, listErr := s.dataSvc.KVListByApp(ctx, appRec.Id, args.Prefix, 50)
+		if listErr != nil {
+			return nil, listErr
+		}
+		return map[string]any{"items": items}, nil
+	case "get":
+		return s.dataSvc.KVGetByApp(ctx, appRec.Id, args.Key)
+	case "set":
+		return s.dataSvc.KVPutByApp(ctx, appRec.Id, args.Key, args.Value, args.TTLSeconds)
+	case "delete":
+		if delErr := s.dataSvc.KVDeleteByApp(ctx, appRec.Id, args.Key); delErr != nil {
+			return nil, delErr
+		}
+		return map[string]any{"deleted": true}, nil
+	default:
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "query_kv 仅支持 list / get / set / delete")
+	}
+}
