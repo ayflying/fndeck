@@ -27,6 +27,8 @@ import (
 
 // RegisterRoutes 统一装配 Hub 的泛域名网关、隧道入口、控制面 REST API、内置数据 API 与 MCP 服务。
 func RegisterRoutes(s *ghttp.Server) {
+	configureOpenAPI(s)
+
 	var (
 		middlewareSvc = svcMiddleware.New()
 		nodeSvc       = svcNode.New()
