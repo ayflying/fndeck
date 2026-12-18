@@ -1,0 +1,72 @@
+# AGENTS.md - fndeck 项目开发规范
+
+本文档为在 `fndeck` 仓库中工作的开发者与 AI 编程助手提供统一的工程规范与行为边界。
+
+---
+
+## 1. 语言与沟通规范
+
+- 全程使用中文（简体）进行交流、编写代码注释、文档和 Git 提交信息；必要英文技术术语可保留，但应清晰表达业务含义。
+- 先对齐边界与设计再改代码，拒绝私自添加未约定功能。
+- 文档与代码修改涉及接口、表结构或部署方式时，需同步更新 `docs/` 对应文档。
+
+---
+
+## 2. 技术栈与项目边界
+
+- **后端（`server/`）**：Go + **GoFrame v2（`gf`）**，严格遵循 GoFrame 脚手架与分层规范。
+- **主数据库**：优先使用 **PostgreSQL**，通过 `golang-migrate` 管理版本化迁移脚本（`server/manifest/migrations/*.up.sql` / `*.down.sql`）。
+- **节点代理（`server/cmd/agent`）**：轻量 Go 二进制，统一支持 `docker`（纯 Docker / NAS 设备）与 `k3s-knative`（K3s + Knative Serving）双驱动。
+- **前端（`web/`）**：**Vue 3（Composition API + `<script setup>`）+ TypeScript + Vite**。
+- **通用运行时（`runtimes/`）**：Node/Bun 与 Python 热加载运行时镜像。
+
+设计依据详见：
+- [系统架构总览](docs/ARCHITECTURE.md)
+- [主库表结构设计](docs/DATABASE.md)
+- [通信协议与驱动规范](docs/PROTOCOL.md)
+- [API 与 MCP 契约](docs/API-AND-MCP.md)
+- [一期实施与验收计划](docs/ROADMAP.md)
+
+---
+
+## 3. GoFrame v2 后端开发红线
+
+1. **脚手架与代码生成**：
+   - 使用 `gf init` 初始化 `server/` 工程。
+   - `api/*/v1/*.go` 手动维护请求/响应结构体与校验标签；`api/*/*.go` 接口文件与控制器骨架通过 `gf gen ctrl` 生成。
+   - `internal/dao/`、`internal/model/do/`、`internal/model/entity/` 全部通过 `gf gen dao` 自动生成，**严禁手工创建或修改生成文件**。
+2. **分层职责**：
+   - `internal/controller/` 保持轻薄，只做参数接收与响应封装，不堆积业务逻辑。
+   - 业务逻辑统一放在 `internal/service/`，按领域拆成短小独立文件，不额外叠加 `logic/` 转发层。
+3. **ORM 与错误处理规范**：
+   - 数据库写入、更新和条件筛选**必须使用 `do` 结构体**（`internal/model/do/`），严禁使用 `g.Map` 拼接不受控字段。
+   - 业务表标准 `created_at`、`updated_at`、`deleted_at` 由 GoFrame ORM 自动维护，**严禁手工设置时间字段或手写 `deleted_at IS NULL`**；删除统一调用 `Delete()` 触发软删除。
+   - 错误统一使用 `gerror` 包装，保留错误码与堆栈。
+4. **PostgreSQL 迁移流程**：
+   - 任何表结构变更必须新增成对 `*.up.sql` / `*.down.sql` 迁移文件，并为每张表及核心字段写明中文 `COMMENT`。
+   - 固定流程：**编写迁移 SQL → 执行 `cmd/migrate -action up` → 执行 `gf gen dao` → 跑回归测试**。
+   - 禁止把数据库密码、JWT 密钥、加密主密钥写入 `manifest/config/config.yaml` 或容器镜像，一律走 `.env` 或部署环境变量。
+
+---
+
+## 4. 模块化与代码质量要求
+
+- 按职责拆成短小、独立的模块与多文件，避免失控单文件导致功能耦合与并行修改冲突。
+- 共用逻辑统一抽取复用，修复一处全局生效，禁止复制粘贴重复实现。
+- 关键逻辑、并发控制（如唤醒 `singleflight`、隧道复用、多租户隔离边界）必须写明中文注释，解释设计原因与边界条件。
+- 多用户与容器安全红线不可弱化：严禁普通用户挂载宿主机目录、开启特权容器、跨空间访问数据或回显敏感环境变量明文。
+
+---
+
+## 5. Vue 3 前端规范（`web/`）
+
+- 统一使用 Vue 3 `<script setup lang="ts">`，逻辑复用到 `composables/`，接口统一收口到 `api/`。
+- 一期聚焦极简只读状态页（节点在线、应用列表与状态、实时日志流），不擅自膨胀为重型在线 IDE。
+
+---
+
+## 6. 验证与 Git 提交规范
+
+- 改动完成后必须运行对应静态检查与测试（如 `go vet ./...`、`go test ./...`、前端 `build` / 类型检查）；涉及数据库或容器行为时必须做端到端真实验证。
+- 提交信息统一使用中文，保留 Conventional Commits 前缀（如 `feat:`、`fix:`、`docs:`、`chore:`），正文说明改动范围、是否涉及数据库迁移或接口变更以及已执行的验证。
+- 精确暂存本次改动文件，禁止把 `.env`、临时构建产物或无关修改混入提交。

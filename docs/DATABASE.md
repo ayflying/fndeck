@@ -1,0 +1,215 @@
+# fndeck 主数据库表结构设计（PostgreSQL）
+
+> 文档状态：讨论定稿（作为 `000001_init_schema.up.sql` 编写依据）  
+> 数据库：PostgreSQL 16+（优先）  
+> 迁移工具：`golang-migrate`（脚本目录：`server/manifest/migrations/`）
+
+---
+
+## 1. 全局设计约定
+
+1. **统一命名**：全部表名与字段名使用小写蛇形命名（`snake_case`），业务表统一使用复数形式，不加无意义前缀（主库本身为 `fndeck` 专用库）。
+2. **主键策略**：主库内部主键统一使用 `BIGSERIAL` 自增 `id`；面向外部 URL、API 与跨节点协议暴露的标识使用唯一 `slug` 或短随机标识（如 `public_id` / `node_uid`），避免暴露自增规律。
+3. **GoFrame 自动时间与软删除**：
+   - 所有核心业务表统一包含 `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`、`updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`。
+   - 支持逻辑删除的表包含 `deleted_at TIMESTAMPTZ NULL`，由 GoFrame ORM 自动维护时间与软删除过滤；**禁止在业务代码手工写入时间字段或手写 `deleted_at IS NULL`**。
+   - 软删除表的业务唯一索引统一采用 PostgreSQL 部分唯一索引：`WHERE deleted_at IS NULL`，确保删除后同名资源可重新创建。
+4. **中文注释强制要求**：在迁移 SQL 中必须为每张表和每个核心字段编写 `COMMENT ON TABLE / COLUMN`，确保 `gf gen dao` 自动同步生成清晰字段注释。
+5. **敏感字段加密**：用户密码使用 `bcrypt` / `argon2id` 单向哈希；PAT 令牌仅存 `SHA-256` 哈希（明文仅创建时返回一次）；应用环境变量值使用 `AES-256-GCM` 密文落盘。
+
+---
+
+## 2. 首版核心表清单（共 11 张）
+
+### 一、用户与 RBAC 权限域（4 张）
+
+#### 1. `users`（平台用户表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 用户主键 ID |
+| `username` | `VARCHAR(64)` | NOT NULL | 登录用户名（未删除唯一） |
+| `email` | `VARCHAR(128)` | NOT NULL | 邮箱地址（未删除唯一） |
+| `password_hash` | `VARCHAR(255)` | NOT NULL | 密码单向哈希值 |
+| `display_name` | `VARCHAR(64)` | NOT NULL DEFAULT '' | 显示昵称 |
+| `system_role` | `VARCHAR(32)` | NOT NULL DEFAULT 'user' | 系统级角色：`super_admin` / `user` |
+| `status` | `SMALLINT` | NOT NULL DEFAULT 1 | 账号状态：`1` 正常、`0` 禁用 |
+| `last_login_at` | `TIMESTAMPTZ` | NULL | 最近登录时间 |
+| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
+
+- **索引**：`UNIQUE(username) WHERE deleted_at IS NULL`、`UNIQUE(email) WHERE deleted_at IS NULL`。
+
+#### 2. `workspaces`（工作空间表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 工作空间主键 ID |
+| `slug` | `VARCHAR(64)` | NOT NULL | 空间唯一标识（用于泛域名第二段，小写字母/数字/连字符） |
+| `name` | `VARCHAR(64)` | NOT NULL | 空间显示名称 |
+| `owner_user_id` | `BIGINT` | NOT NULL, FK -> `users.id` | 空间创建者/所有者用户 ID |
+| `quota_json` | `JSONB` | NOT NULL DEFAULT '{}' | 空间配额（最大应用数、总 CPU/内存、最大 PG Schema 数、是否允许自定义镜像） |
+| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
+
+- **索引**：`UNIQUE(slug) WHERE deleted_at IS NULL`、`INDEX(owner_user_id)`。
+
+#### 3. `workspace_members`（工作空间成员与角色表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 成员关系主键 ID |
+| `workspace_id` | `BIGINT` | NOT NULL, FK -> `workspaces.id` | 所属工作空间 ID |
+| `user_id` | `BIGINT` | NOT NULL, FK -> `users.id` | 成员用户 ID |
+| `role` | `VARCHAR(32)` | NOT NULL | 空间角色：`workspace_owner` / `developer` / `viewer` |
+| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
+
+- **索引**：`UNIQUE(workspace_id, user_id) WHERE deleted_at IS NULL`、`INDEX(user_id)`。
+
+#### 4. `api_tokens`（个人访问令牌 PAT 表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 令牌主键 ID |
+| `user_id` | `BIGINT` | NOT NULL, FK -> `users.id` | 令牌所属用户 ID |
+| `workspace_id` | `BIGINT` | NULL, FK -> `workspaces.id` | 限定作用的工作空间 ID（NULL 表示按用户权限跨空间） |
+| `name` | `VARCHAR(64)` | NOT NULL | 令牌备注名称（如 `cursor-mcp`、`ci-cli`） |
+| `token_prefix` | `VARCHAR(16)` | NOT NULL | 令牌明文前 8 位（用于列表识别，不含完整密文） |
+| `token_hash` | `CHAR(64)` | NOT NULL UNIQUE | 完整令牌 SHA-256 哈希 |
+| `scopes` | `JSONB` | NOT NULL DEFAULT '[]' | 授权范围数组（如 `["apps:read","apps:write","logs:read"]`） |
+| `last_used_at` | `TIMESTAMPTZ` | NULL | 最近使用时间 |
+| `expires_at` | `TIMESTAMPTZ` | NULL | 过期时间（NULL 表示不过期） |
+| `revoked_at` | `TIMESTAMPTZ` | NULL | 吊销时间 |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新时间 |
+
+- **索引**：`UNIQUE(token_hash)`、`INDEX(user_id)`、`INDEX(workspace_id)`。
+
+---
+
+### 二、异构节点与调度池域（2 张）
+
+#### 5. `node_pools`（节点池表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 节点池主键 ID |
+| `slug` | `VARCHAR(64)` | NOT NULL | 节点池唯一标识（如 `public-k3s`、`private-docker`） |
+| `name` | `VARCHAR(64)` | NOT NULL | 节点池显示名称 |
+| `driver_type` | `VARCHAR(32)` | NOT NULL | 底层驱动类型：`k3s-knative` / `docker` |
+| `visibility` | `VARCHAR(32)` | NOT NULL DEFAULT 'private' | 可见策略：`public`（全部空间可用）/ `whitelist`（指定空间）/ `admin_only`（仅超管） |
+| `allowed_workspaces` | `JSONB` | NOT NULL DEFAULT '[]' | 白名单空间 ID 数组（`visibility=whitelist` 时生效） |
+| `default_limits_json` | `JSONB` | NOT NULL DEFAULT '{}' | 该节点池默认单应用资源上限（CPU、内存、最大副本、超时） |
+| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
+
+- **索引**：`UNIQUE(slug) WHERE deleted_at IS NULL`。
+
+#### 6. `nodes`（接入节点表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 节点主键 ID |
+| `node_uid` | `VARCHAR(64)` | NOT NULL UNIQUE | 节点全局唯一标识（Agent 握手 `X-Agent-ID`） |
+| `pool_id` | `BIGINT` | NOT NULL, FK -> `node_pools.id` | 归属节点池 ID |
+| `name` | `VARCHAR(64)` | NOT NULL | 节点备注名 |
+| `driver_type` | `VARCHAR(32)` | NOT NULL | 驱动类型：`k3s-knative` / `docker`（与所属池一致） |
+| `agent_token_hash` | `CHAR(64)` | NOT NULL | Agent 持久认证令牌 SHA-256 哈希 |
+| `direct_ingress_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 可选直连入口地址（K3s 有同网段/公网 Ingress 时使用，空则走隧道） |
+| `status` | `VARCHAR(32)` | NOT NULL DEFAULT 'offline' | 节点状态：`online` / `offline` / `draining` |
+| `arch` | `VARCHAR(32)` | NOT NULL DEFAULT '' | CPU 架构（`amd64` / `arm64`） |
+| `metrics_json` | `JSONB` | NOT NULL DEFAULT '{}' | 最近心跳上报的资源概览（CPU/内存/活跃实例数） |
+| `last_heartbeat_at` | `TIMESTAMPTZ` | NULL | 最近心跳时间 |
+| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
+
+- **索引**：`UNIQUE(node_uid)`、`INDEX(pool_id, status)`。
+
+---
+
+### 三、应用与发版配置域（3 张）
+
+#### 7. `apps`（迷你应用主表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 应用主键 ID |
+| `workspace_id` | `BIGINT` | NOT NULL, FK -> `workspaces.id` | 所属工作空间 ID |
+| `pool_id` | `BIGINT` | NOT NULL, FK -> `node_pools.id` | 目标调度节点池 ID（支持修改实现一键迁移） |
+| `assigned_node_id` | `BIGINT` | NULL, FK -> `nodes.id` | 当前绑定执行节点 ID（Docker 驱动固定落地节点，K3s 对应集群 Agent） |
+| `slug` | `VARCHAR(64)` | NOT NULL | 应用短名（空间内唯一，构成 `<app>.<ws>.fn.<domain>`） |
+| `mode` | `VARCHAR(16)` | NOT NULL | 运行轨道：`code`（热加载）/ `image`（自定义镜像） |
+| `runtime` | `VARCHAR(32)` | NOT NULL DEFAULT '' | 代码运行时：`node` / `python`（`mode=code` 时必填） |
+| `active_release_id` | `BIGINT` | NULL | 当前生效发布版本 ID |
+| `auth_mode` | `VARCHAR(16)` | NOT NULL DEFAULT 'public' | 访问控制：`public`（公开）/ `token`（需携带访问令牌） |
+| `access_token_hash` | `CHAR(64)` | NOT NULL DEFAULT '' | 应用访问令牌哈希（`auth_mode=token` 时生效） |
+| `data_token_hash` | `CHAR(64)` | NOT NULL | 应用内置数据 API 专属令牌哈希 |
+| `enable_postgres` | `BOOLEAN` | NOT NULL DEFAULT FALSE | 是否开启进阶独立 PostgreSQL Schema |
+| `pg_schema_name` | `VARCHAR(64)` | NOT NULL DEFAULT '' | 分配的独立 PG Schema 名称 |
+| `pg_dsn_cipher` | `TEXT` | NOT NULL DEFAULT '' | 加密存储的独立 PG 连接串（AES-256-GCM） |
+| `scale_config_json` | `JSONB` | NOT NULL DEFAULT '{}' | 扩缩容与资源上限（`min_scale`/`max_scale`/`concurrency`/`idle_timeout`/`cpu`/`memory`/`timeout`） |
+| `rate_limit_qps` | `INTEGER` | NOT NULL DEFAULT 20 | 网关入口默认 QPS 限流阈值 |
+| `status` | `VARCHAR(32)` | NOT NULL DEFAULT 'created' | 应用状态：`created` / `deploying` / `sleeping` / `running` / `error` |
+| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
+
+- **索引**：`UNIQUE(workspace_id, slug) WHERE deleted_at IS NULL`、`INDEX(pool_id)`、`INDEX(assigned_node_id)`。
+
+#### 8. `app_releases`（应用发布版本表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 发布版本主键 ID |
+| `app_id` | `BIGINT` | NOT NULL, FK -> `apps.id` | 所属应用 ID |
+| `version_no` | `INTEGER` | NOT NULL | 应用内递增版本号（1, 2, 3...） |
+| `mode` | `VARCHAR(16)` | NOT NULL | 本次发布轨道：`code` / `image` |
+| `artifact_path` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 代码包相对存储路径（位于 Hub 持久化卷） |
+| `artifact_sha256` | `CHAR(64)` | NOT NULL DEFAULT '' | 代码包内容 SHA-256 校验值 |
+| `deps_hash` | `CHAR(64)` | NOT NULL DEFAULT '' | 依赖清单规范化哈希（用于命中节点缓存） |
+| `entry_point` | `VARCHAR(128)` | NOT NULL DEFAULT '' | 代码入口文件（如 `index.js` / `main.py`） |
+| `image_ref` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 自定义容器镜像地址（`mode=image` 时使用） |
+| `container_port` | `INTEGER` | NOT NULL DEFAULT 8080 | 容器监听端口 |
+| `status` | `VARCHAR(32)` | NOT NULL DEFAULT 'pending' | 发布状态：`pending` / `building_deps` / `active` / `superseded` / `failed` |
+| `build_logs` | `TEXT` | NOT NULL DEFAULT '' | 依赖装包或发布阶段摘要日志 |
+| `note` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 发布说明 |
+| `created_by` | `BIGINT` | NOT NULL, FK -> `users.id` | 发布操作人用户 ID |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新时间 |
+
+- **索引**：`UNIQUE(app_id, version_no)`、`INDEX(app_id, created_at DESC)`。
+
+#### 9. `app_envs`（应用加密环境变量表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 环境变量主键 ID |
+| `app_id` | `BIGINT` | NOT NULL, FK -> `apps.id` | 所属应用 ID |
+| `env_key` | `VARCHAR(128)` | NOT NULL | 环境变量键名（如 `OPENAI_API_KEY`） |
+| `env_value_cipher` | `TEXT` | NOT NULL | 环境变量值密文（AES-256-GCM 编码） |
+| `is_secret` | `BOOLEAN` | NOT NULL DEFAULT TRUE | 是否敏感字段（为真时接口与日志永不回显明文） |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新时间 |
+
+- **索引**：`UNIQUE(app_id, env_key)`。
+
+---
+
+### 四、内置轻量数据层域（2 张）
+
+#### 10. `app_kv`（应用内置 KV 存储表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `app_id` | `BIGINT` | PK(复合), FK -> `apps.id` | 所属应用 ID（强隔离命名空间） |
+| `kv_key` | `VARCHAR(255)` | PK(复合) | 键名（支持按前缀查询） |
+| `kv_value` | `JSONB` | NOT NULL | JSON 格式键值内容 |
+| `expires_at` | `TIMESTAMPTZ` | NULL | 过期时间（NULL 表示永不过期） |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新时间 |
+
+- **索引**：主键 `(app_id, kv_key)`（同时支撑 `kv_key LIKE 'prefix%'` 前缀扫描，搭配 `varchar_pattern_ops`）、`INDEX(expires_at) WHERE expires_at IS NOT NULL`（供后台定时清理过期键）。
+
+#### 11. `app_collection_items`（应用内置轻量文档/集合表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 文档主键 ID |
+| `app_id` | `BIGINT` | NOT NULL, FK -> `apps.id` | 所属应用 ID（强隔离命名空间） |
+| `collection_name` | `VARCHAR(64)` | NOT NULL | 集合/表名称（如 `scores`、`messages`） |
+| `doc` | `JSONB` | NOT NULL | 文档 JSON 数据 |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新时间 |
+
+- **索引**：`INDEX(app_id, collection_name, id DESC)`、`GIN(doc jsonb_path_ops)`（支撑轻量字段等值筛选）。
+
+---
+
+## 3. 迁移升级与代码生成工作流
+
+每次修改主数据库结构时，严格执行以下固定步骤：
+1. 在 `server/manifest/migrations/` 新增成对 SQL 脚本（如 `000002_add_xxx.up.sql` 与 `000002_add_xxx.down.sql`），补齐 `COMMENT ON TABLE / COLUMN`。
+2. 对目标 PostgreSQL 执行迁移验证升级与回滚：
+   - 升级：`go run ./cmd/migrate -action up`
+   - 核验版本：`go run ./cmd/migrate -action version`
+   - 必要时测试回滚：`go run ./cmd/migrate -action down -steps 1`
+3. 迁移成功后，在 `server/` 目录执行 `gf gen dao`，同步更新 `internal/dao`、`internal/model/do`、`internal/model/entity`。
+4. 严禁手工修改 `dao` / `do` / `entity` 生成文件来绕过迁移脚本。
