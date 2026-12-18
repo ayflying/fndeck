@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/gogf/gf/v2/frame/g"
+
+	"github.com/ayflying/fndeck/server/internal/consts"
 )
 
 func TestConfigureOpenAPIEmbeddedTemplate(t *testing.T) {
@@ -19,5 +21,8 @@ func TestConfigureOpenAPIEmbeddedTemplate(t *testing.T) {
 	configureOpenAPI(s)
 	if s.GetOpenApi().Info.Title != "fndeck API" {
 		t.Fatalf("期望 OpenAPI 标题为 fndeck API，实际为 %q", s.GetOpenApi().Info.Title)
+	}
+	if wantVer := "v" + consts.CurrentVersion(); s.GetOpenApi().Info.Version != wantVer {
+		t.Fatalf("期望 OpenAPI 版本为 %q，实际为 %q", wantVer, s.GetOpenApi().Info.Version)
 	}
 }

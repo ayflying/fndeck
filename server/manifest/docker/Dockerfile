@@ -10,9 +10,11 @@ FROM golang:1.26-alpine AS go-builder
 WORKDIR /src/server
 COPY server/go.mod server/go.sum ./
 RUN go mod download
+COPY VERSION /src/VERSION
 COPY server/ ./
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /out/fndeck-hub . \
- && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /out/fndeck-migrate ./cmd/migrate
+RUN APP_VERSION="$(tr -d '\r\n ' < /src/VERSION)" \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-hub . \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-migrate ./cmd/migrate
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata

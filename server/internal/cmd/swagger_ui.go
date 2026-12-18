@@ -5,6 +5,8 @@ import (
 
 	"github.com/gogf/gf/v2/net/ghttp"
 	"github.com/gogf/gf/v2/net/goai"
+
+	"github.com/ayflying/fndeck/server/internal/consts"
 )
 
 //go:embed swagger_ui.html
@@ -18,7 +20,7 @@ func configureOpenAPI(s *ghttp.Server) {
 	oai := s.GetOpenApi()
 	oai.Info = goai.Info{
 		Title:       "fndeck API",
-		Version:     "v0.1.0",
+		Version:     "v" + consts.CurrentVersion(),
 		Description: "fndeck 自托管异构云函数与弹性容器平台控制面及内置数据 API 文档",
 	}
 	s.SetSwaggerUITemplate(embeddedSwaggerUITemplate)

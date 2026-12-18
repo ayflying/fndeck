@@ -11,6 +11,7 @@ import (
 	"github.com/gogf/gf/v2/net/ghttp"
 	"github.com/gogf/gf/v2/os/gcmd"
 
+	"github.com/ayflying/fndeck/server/internal/consts"
 	ctrlApp "github.com/ayflying/fndeck/server/internal/controller/app"
 	ctrlAuth "github.com/ayflying/fndeck/server/internal/controller/auth"
 	ctrlData "github.com/ayflying/fndeck/server/internal/controller/data"
@@ -52,9 +53,12 @@ func RegisterRoutes(s *ghttp.Server) {
 	// 最外层中间件：识别 <app>.<ws>.<base_domain> 泛域名请求并透传至对应节点，其余放行给控制面
 	s.BindMiddlewareDefault(gw.Middleware)
 
-	// 健康检查接口（免鉴权）
+	// 健康检查接口（免鉴权），附带当前服务版本号便于确认线上版本
 	s.BindHandler("GET:/health", func(r *ghttp.Request) {
-		r.Response.WriteJson(g.Map{"status": "ok"})
+		r.Response.WriteJson(g.Map{
+			"status":  "ok",
+			"version": consts.CurrentVersion(),
+		})
 	})
 
 	// Agent 加密 WebSocket + yamux 长连接入口
