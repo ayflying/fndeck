@@ -21,6 +21,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
@@ -183,6 +184,7 @@ func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
 		ResponseHeaderTimeout: 30 * time.Second,
 		DisableKeepAlives:     true, // 单代理流对应单次请求/WebSocket 会话，避免复用流错配目标应用
 	}
+	startedAt := time.Now()
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
 			req.URL.Scheme = "http"
@@ -192,7 +194,18 @@ func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
 		},
 		Transport:     transport,
 		FlushInterval: -1, // 立即刷新，原生支持大模型 SSE 流式输出
+		ModifyResponse: func(resp *http.Response) error {
+			telemetry.Default().RecordGatewayRequest(
+				ws.Slug, appRec.Slug, r.Method, r.URL.Path,
+				resp.StatusCode, float64(time.Since(startedAt).Microseconds())/1000.0,
+			)
+			return nil
+		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+			telemetry.Default().RecordGatewayRequest(
+				ws.Slug, appRec.Slug, r.Method, r.URL.Path,
+				http.StatusBadGateway, float64(time.Since(startedAt).Microseconds())/1000.0,
+			)
 			rw.Header().Set("Content-Type", "application/json; charset=utf-8")
 			rw.WriteHeader(http.StatusBadGateway)
 			_, _ = rw.Write([]byte(`{"code":502,"message":"上游应用实例唤醒或响应失败"}`))

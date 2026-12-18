@@ -1,0 +1,280 @@
+// 全站前后端 API 契约 TypeScript 类型单一来源定义
+
+export interface HealthInfo {
+  status: string;
+  version: string;
+  hub_mode: string;
+  kv_backend: string;
+  artifact_backend: string;
+  otlp_enabled: boolean;
+}
+
+export interface UserInfo {
+  id: number;
+  username: string;
+  email: string;
+  display_name: string;
+  system_role: 'super_admin' | 'user' | string;
+}
+
+export interface WorkspaceItem {
+  id: number;
+  slug: string;
+  name: string;
+  role: string;
+  owner_user_id: number;
+}
+
+export interface WorkspaceMemberItem {
+  user_id: number;
+  username: string;
+  email: string;
+  display_name: string;
+  role: string;
+}
+
+export interface NodePoolItem {
+  id: number;
+  slug: string;
+  name: string;
+  driver_type: 'k3s-knative' | 'docker' | string;
+  visibility: 'public' | 'whitelist' | 'admin_only' | string;
+  allowed_workspaces: number[];
+  online_nodes: number;
+  total_nodes: number;
+}
+
+export interface NodeItem {
+  id: number;
+  node_uid: string;
+  pool_id: number;
+  pool_slug: string;
+  name: string;
+  driver_type: string;
+  direct_ingress_url?: string;
+  status: string;
+  arch: string;
+  last_heartbeat_at: string;
+}
+
+export interface ScaleConfig {
+  min_scale: number;
+  max_scale: number;
+  concurrency: number;
+  idle_timeout: number;
+  cpu_cores: number;
+  memory_mb: number;
+  timeout_sec: number;
+}
+
+export interface AppItem {
+  id: number;
+  workspace_slug: string;
+  pool_slug: string;
+  driver_type: string;
+  slug: string;
+  url: string;
+  mode: 'code' | 'image' | string;
+  runtime: 'node' | 'python' | string;
+  auth_mode: 'public' | 'token' | string;
+  enable_postgres: boolean;
+  pg_schema_name: string;
+  active_release_id: number;
+  status: string;
+  replicas: number;
+  rate_limit_qps: number;
+  scale_config: ScaleConfig;
+  created_at: string;
+}
+
+export interface ReleaseItem {
+  id: number;
+  version_no: number;
+  mode: string;
+  artifact_sha: string;
+  deps_hash: string;
+  entry_point: string;
+  image_ref: string;
+  container_port: number;
+  status: string;
+  note: string;
+  created_at: string;
+}
+
+export interface AppDetailRes {
+  app: AppItem;
+  releases: ReleaseItem[];
+  env_keys: string[];
+}
+
+export interface KVItem {
+  key: string;
+  value: unknown;
+  expires_at: string;
+  updated_at: string;
+}
+
+export interface SQLQueryRes {
+  columns: string[];
+  rows: Record<string, unknown>[];
+  rows_affected: number;
+  truncated: boolean;
+}
+
+export interface TokenItem {
+  id: number;
+  name: string;
+  token_prefix: string;
+  workspace_id: number;
+  scopes: string[];
+  expires_at: string;
+  last_used_at: string;
+  revoked: boolean;
+  created_at: string;
+}
+
+export interface SeriesPoint {
+  time: string;
+  requests: number;
+  errors: number;
+  p95_ms: number;
+}
+
+export interface AppTrafficStat {
+  workspace: string;
+  app: string;
+  requests: number;
+  errors: number;
+  avg_ms: number;
+}
+
+export interface DashboardPoolSummary {
+  id: number;
+  slug: string;
+  name: string;
+  driver_type: string;
+  online_nodes: number;
+  total_nodes: number;
+  avg_cpu_pct: number;
+  avg_mem_pct: number;
+}
+
+export interface DashboardRecentEvent {
+  time: string;
+  kind: string;
+  title: string;
+  detail: string;
+  status: string;
+  workspace?: string;
+  app?: string;
+}
+
+export interface DashboardData {
+  version: string;
+  hub_mode: string;
+  kv_backend: string;
+  artifact_backend: string;
+  otlp_enabled: boolean;
+  otlp_external_url_tpl: string;
+  online_nodes: number;
+  total_nodes: number;
+  k3s_online_nodes: number;
+  docker_online_nodes: number;
+  running_apps: number;
+  total_apps: number;
+  total_replicas: number;
+  traffic: {
+    total_requests: number;
+    total_errors: number;
+    error_rate: number;
+    p95_ms: number;
+    series: SeriesPoint[];
+    top_apps: AppTrafficStat[];
+  };
+  pools: DashboardPoolSummary[];
+  recent_events: DashboardRecentEvent[];
+}
+
+export interface GroupBrief {
+  id: number;
+  slug: string;
+  name: string;
+}
+
+export interface AdminUserItem {
+  id: number;
+  username: string;
+  email: string;
+  display_name: string;
+  system_role: string;
+  status: number;
+  groups: GroupBrief[];
+  last_login_at: string;
+  created_at: string;
+}
+
+export interface GroupQuota {
+  max_apps: number;
+  max_replicas: number;
+  max_cpu_cores: number;
+  max_memory_mb: number;
+  allow_custom_image: boolean;
+  allow_postgres: boolean;
+}
+
+export interface GroupMemberBrief {
+  id: number;
+  username: string;
+  display_name: string;
+  email: string;
+}
+
+export interface AdminGroupItem {
+  id: number;
+  slug: string;
+  name: string;
+  description: string;
+  quota: GroupQuota;
+  allowed_pool_ids: number[];
+  members: GroupMemberBrief[];
+  created_at: string;
+}
+
+export interface OTLPConfig {
+  enabled: boolean;
+  enable_logs: boolean;
+  enable_metrics: boolean;
+  protocol: string;
+  endpoint: string;
+  logs_endpoint: string;
+  metrics_endpoint: string;
+  service_name: string;
+  metrics_interval_sec: number;
+  headers: Record<string, string>;
+  external_url_tpl: string;
+}
+
+export interface S3Config {
+  enabled: boolean;
+  endpoint: string;
+  bucket: string;
+  region: string;
+  prefix: string;
+  access_key: string;
+  secret_key: string;
+  path_style: boolean;
+}
+
+export interface GeneralConfig {
+  allow_register: boolean;
+  site_title: string;
+  default_domain: string;
+}
+
+export interface SystemSettingsView {
+  otlp: OTLPConfig;
+  otlp_header_keys_set: string[];
+  s3: S3Config;
+  s3_has_secret: boolean;
+  general: GeneralConfig;
+}

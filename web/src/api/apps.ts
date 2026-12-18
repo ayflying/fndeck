@@ -1,0 +1,150 @@
+import type {
+  AppDetailRes,
+  AppItem,
+  KVItem,
+  ReleaseItem,
+  ScaleConfig,
+  SQLQueryRes,
+} from '@/types/api';
+import { requestApi } from './http';
+
+export function listAppsApi(ws: string) {
+  return requestApi<{ items: AppItem[] }>(`/api/v1/workspaces/${encodeURIComponent(ws)}/apps`);
+}
+
+export function getAppDetailApi(ws: string, app: string) {
+  return requestApi<AppDetailRes>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}`,
+  );
+}
+
+export function createAppApi(
+  ws: string,
+  payload: {
+    slug: string;
+    pool_slug: string;
+    mode: string;
+    runtime?: string;
+    auth_mode?: string;
+    enable_postgres?: boolean;
+    scale_config?: Partial<ScaleConfig>;
+  },
+) {
+  return requestApi<{ app: AppItem; access_token?: string }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps`,
+    { method: 'POST', body: payload },
+  );
+}
+
+export function updateAppApi(
+  ws: string,
+  app: string,
+  payload: {
+    pool_slug?: string;
+    auth_mode?: string;
+    enable_postgres?: boolean;
+    rate_limit_qps?: number;
+    scale_config?: Partial<ScaleConfig>;
+  },
+) {
+  return requestApi<{ app: AppItem; access_token?: string }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}`,
+    { method: 'PATCH', body: payload },
+  );
+}
+
+export function deleteAppApi(ws: string, app: string, keepData: boolean) {
+  return requestApi<{ deleted: boolean }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}?keep_data=${keepData}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function deployCodeApi(
+  ws: string,
+  app: string,
+  payload: {
+    files: Record<string, string>;
+    dependencies?: string;
+    entry?: string;
+    note?: string;
+  },
+) {
+  return requestApi<{
+    release: ReleaseItem;
+    url: string;
+    deps_cache_hit: boolean;
+    build_logs: string;
+  }>(`/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/releases/code`, {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function deployImageApi(
+  ws: string,
+  app: string,
+  payload: {
+    image: string;
+    port?: number;
+    command?: string[];
+    note?: string;
+  },
+) {
+  return requestApi<{
+    release: ReleaseItem;
+    url: string;
+    build_logs: string;
+  }>(`/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/releases/image`, {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function rollbackAppApi(ws: string, app: string, releaseId?: number) {
+  return requestApi<{ active_release_id: number; status: string }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/rollback`,
+    { method: 'POST', body: { release_id: releaseId || 0 } },
+  );
+}
+
+export function setAppEnvApi(ws: string, app: string, vars: Record<string, string | null>) {
+  return requestApi<{ env_keys: string[] }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/env`,
+    { method: 'PUT', body: { vars } },
+  );
+}
+
+export function getAppLogsApi(ws: string, app: string, type: 'runtime' | 'build', lines = 150) {
+  return requestApi<{ type: string; lines: string[] }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/logs?type=${type}&lines=${lines}`,
+  );
+}
+
+export function listAppKVApi(ws: string, app: string, prefix = '', limit = 100) {
+  const qs = new URLSearchParams({ prefix, limit: String(limit) });
+  return requestApi<{ backend: string; items: KVItem[] }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/kv?${qs.toString()}`,
+  );
+}
+
+export function putAppKVApi(ws: string, app: string, key: string, value: unknown, ttlSeconds = 0) {
+  return requestApi<{ item: KVItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/kv/${encodeURIComponent(key)}`,
+    { method: 'PUT', body: { value, ttl_seconds: ttlSeconds } },
+  );
+}
+
+export function deleteAppKVApi(ws: string, app: string, key: string) {
+  return requestApi<{ deleted: boolean }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/kv/${encodeURIComponent(key)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function queryAppSQLApi(ws: string, app: string, sql: string, params: unknown[] = []) {
+  return requestApi<SQLQueryRes>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/sql`,
+    { method: 'POST', body: { sql, params } },
+  );
+}

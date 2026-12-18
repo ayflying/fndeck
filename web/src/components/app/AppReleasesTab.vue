@@ -1,0 +1,231 @@
+<script setup lang="ts">
+import { reactive, ref } from 'vue';
+import { Rocket, RotateCcw } from 'lucide-vue-next';
+import type { AppItem, ReleaseItem } from '@/types/api';
+import { deployCodeApi, deployImageApi, rollbackAppApi } from '@/api/apps';
+import { useToast } from '@/composables/useToast';
+import StatusBadge from '@/components/ui/StatusBadge.vue';
+import EmptyState from '@/components/ui/EmptyState.vue';
+import BaseModal from '@/components/ui/BaseModal.vue';
+import FormField from '@/components/ui/FormField.vue';
+
+const props = defineProps<{
+  workspace: string;
+  app: AppItem;
+  releases: ReleaseItem[];
+}>();
+
+const emit = defineEmits<{
+  (e: 'updated'): void;
+}>();
+
+const toast = useToast();
+const deployOpen = ref(false);
+const deploying = ref(false);
+const rollingBackId = ref<number | null>(null);
+
+const codeForm = reactive({
+  entry: 'index.mjs',
+  code: `export default {\n  async fetch(request) {\n    return Response.json({ ok: true, time: new Date().toISOString() });\n  }\n};\n`,
+  dependencies: '',
+  note: '',
+});
+
+const imageForm = reactive({
+  image: '',
+  port: 8080,
+  commandText: '',
+  note: '',
+});
+
+function openDeployModal() {
+  if (props.app.mode === 'code') {
+    codeForm.entry = props.app.runtime === 'python' ? 'main.py' : 'index.mjs';
+    if (props.app.runtime === 'python') {
+      codeForm.code = `def handler(event, context):\n    return {"statusCode": 200, "body": {"ok": True}}\n`;
+    }
+    codeForm.note = '';
+  } else {
+    imageForm.note = '';
+  }
+  deployOpen.value = true;
+}
+
+async function submitDeploy() {
+  deploying.value = true;
+  try {
+    if (props.app.mode === 'code') {
+      const entry = codeForm.entry.trim() || (props.app.runtime === 'python' ? 'main.py' : 'index.mjs');
+      const res = await deployCodeApi(props.workspace, props.app.slug, {
+        files: { [entry]: codeForm.code },
+        entry,
+        dependencies: codeForm.dependencies.trim() || undefined,
+        note: codeForm.note.trim() || undefined,
+      });
+      toast.success(`v${res.release.version_no} 发布成功${res.deps_cache_hit ? '（命中依赖缓存）' : ''}`);
+    } else {
+      const cmd = imageForm.commandText.trim()
+        ? imageForm.commandText.trim().split(/\s+/)
+        : undefined;
+      const res = await deployImageApi(props.workspace, props.app.slug, {
+        image: imageForm.image.trim(),
+        port: Number(imageForm.port) || 8080,
+        command: cmd,
+        note: imageForm.note.trim() || undefined,
+      });
+      toast.success(`镜像版本 v${res.release.version_no} 发布成功`);
+    }
+    deployOpen.value = false;
+    emit('updated');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '发布失败');
+  } finally {
+    deploying.value = false;
+  }
+}
+
+async function handleRollback(releaseId: number) {
+  rollingBackId.value = releaseId;
+  try {
+    await rollbackAppApi(props.workspace, props.app.slug, releaseId);
+    toast.success('已回滚至目标版本');
+    emit('updated');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '回滚失败');
+  } finally {
+    rollingBackId.value = null;
+  }
+}
+</script>
+
+<template>
+  <div class="w-full deck-panel overflow-hidden">
+    <div
+      class="px-4 py-3 border-b flex items-center justify-between gap-2"
+      style="border-color: var(--border-line)"
+    >
+      <div>
+        <h2 class="text-sm font-semibold">发布版本历史</h2>
+        <p class="text-xs" style="color: var(--text-muted)">
+          每次发版均保留不可变版本记录，支持一键秒级回滚
+        </p>
+      </div>
+      <button type="button" class="deck-btn deck-btn-primary" @click="openDeployModal">
+        <Rocket class="w-3.5 h-3.5" />
+        发布新版本
+      </button>
+    </div>
+
+    <EmptyState
+      v-if="releases.length === 0"
+      title="尚未发布过任何版本"
+      description="点击右上角「发布新版本」上传代码或镜像，也可以通过 MCP 让 AI 自动发版"
+    />
+
+    <div v-else class="deck-table-wrap">
+      <table class="deck-table">
+        <thead>
+          <tr>
+            <th>版本号</th>
+            <th>轨道</th>
+            <th>入口 / 镜像</th>
+            <th>校验摘要</th>
+            <th>状态</th>
+            <th>备注</th>
+            <th>发布时间</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="rel in releases" :key="rel.id">
+            <td class="font-mono-num font-semibold">v{{ rel.version_no }}</td>
+            <td class="font-mono-num text-xs">{{ rel.mode }}</td>
+            <td class="font-mono-num text-xs">
+              {{ rel.mode === 'code' ? rel.entry_point : `${rel.image_ref}:${rel.container_port}` }}
+            </td>
+            <td class="font-mono-num text-xs" style="color: var(--text-muted)">
+              {{ rel.artifact_sha ? rel.artifact_sha.slice(0, 12) : '-' }}
+            </td>
+            <td>
+              <StatusBadge :value="rel.id === app.active_release_id ? 'active' : rel.status" />
+            </td>
+            <td class="text-xs" style="color: var(--text-secondary)">{{ rel.note || '-' }}</td>
+            <td class="font-mono-num text-xs" style="color: var(--text-muted)">
+              {{ rel.created_at ? rel.created_at.slice(0, 19).replace('T', ' ') : '-' }}
+            </td>
+            <td>
+              <button
+                v-if="rel.id !== app.active_release_id && rel.status !== 'failed'"
+                type="button"
+                class="deck-btn deck-btn-sm"
+                :disabled="rollingBackId === rel.id"
+                @click="handleRollback(rel.id)"
+              >
+                <RotateCcw class="w-3 h-3" />
+                {{ rollingBackId === rel.id ? '回滚中...' : '回滚到此版' }}
+              </button>
+              <span v-else class="text-xs" style="color: var(--text-muted)">-</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- 发版小弹框 -->
+    <BaseModal
+      :open="deployOpen"
+      :title="app.mode === 'code' ? '热加载代码发版' : '自定义镜像发版'"
+      :subtitle="`目标应用：${app.slug}（${app.pool_slug}）`"
+      width="lg"
+      @close="deployOpen = false"
+    >
+      <div v-if="app.mode === 'code'" class="flex flex-col gap-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <FormField label="入口文件名" required>
+            <input v-model="codeForm.entry" class="deck-input font-mono-num" placeholder="index.mjs / main.py" />
+          </FormField>
+          <FormField label="发布备注">
+            <input v-model="codeForm.note" class="deck-input" placeholder="可选：简述本次变更" />
+          </FormField>
+        </div>
+        <FormField
+          label="源码内容（兼容 Workers / Vercel / AWS Lambda / FastAPI / Flask 标准写法）"
+          required
+        >
+          <textarea v-model="codeForm.code" class="deck-textarea min-h-[220px]" />
+        </FormField>
+        <FormField label="依赖清单（可选，package.json 或 requirements.txt 原文）">
+          <textarea
+            v-model="codeForm.dependencies"
+            class="deck-textarea min-h-[72px]"
+            placeholder="零依赖可留空，相同依赖自动命中节点缓存"
+          />
+        </FormField>
+      </div>
+
+      <div v-else class="flex flex-col gap-3.5">
+        <FormField label="OCI 容器镜像地址" required>
+          <input v-model="imageForm.image" class="deck-input font-mono-num" placeholder="nginx:alpine" />
+        </FormField>
+        <div class="grid grid-cols-2 gap-3.5">
+          <FormField label="容器监听端口">
+            <input v-model.number="imageForm.port" type="number" class="deck-input font-mono-num" />
+          </FormField>
+          <FormField label="发布备注">
+            <input v-model="imageForm.note" class="deck-input" placeholder="可选" />
+          </FormField>
+        </div>
+        <FormField label="可选启动命令覆盖（空格分隔）">
+          <input v-model="imageForm.commandText" class="deck-input font-mono-num" placeholder="留空使用镜像默认 CMD" />
+        </FormField>
+      </div>
+
+      <template #footer>
+        <button type="button" class="deck-btn" @click="deployOpen = false">取消</button>
+        <button type="button" class="deck-btn deck-btn-primary" :disabled="deploying" @click="submitDeploy">
+          {{ deploying ? '发布中...' : '立即发布上线' }}
+        </button>
+      </template>
+    </BaseModal>
+  </div>
+</template>

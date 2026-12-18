@@ -30,19 +30,17 @@ type BundleResult struct {
 	EntryFile string // 入口文件路径
 }
 
-// Service 提供代码包持久化与签名校验能力。
-type Service struct {
-	store Store
-}
+// Service 提供代码包持久化与签名校验能力（动态委托给全局 DefaultStore，确保系统管理热切换 S3 立即生效）。
+type Service struct{}
 
-// New 创建代码包服务，自动按环境变量选择 S3 兼容对象存储或本地目录存储。
+// New 创建代码包服务。
 func New() *Service {
-	return &Service{store: DefaultStore()}
+	return &Service{}
 }
 
 // Backend 返回当前生效的代码包存储后端类型（s3 或 local）。
 func (s *Service) Backend() string {
-	return s.store.Backend()
+	return DefaultStore().Backend()
 }
 
 // SaveCodeBundle 将 AI/开发者提交的源码文件映射与可选依赖清单打包为确定性 tar.gz 归档并落盘。
@@ -137,7 +135,7 @@ func (s *Service) SaveCodeBundle(
 	shaHex := hex.EncodeToString(sum[:])
 
 	relPath := filepath.ToSlash(filepath.Join(fmt.Sprintf("app-%d", appId), fmt.Sprintf("v%d-%s.tar.gz", versionNo, shaHex[:12])))
-	if err := s.store.Put(context.Background(), relPath, archiveBytes); err != nil {
+	if err := DefaultStore().Put(context.Background(), relPath, archiveBytes); err != nil {
 		return nil, err
 	}
 
@@ -155,7 +153,7 @@ func (s *Service) ReadBundle(relPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.store.Get(context.Background(), clean)
+	return DefaultStore().Get(context.Background(), clean)
 }
 
 // ComputeDepsHash 对依赖清单去除多余空行与首尾空格后计算 SHA-256，确保不同格式等价命中缓存。

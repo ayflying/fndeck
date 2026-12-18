@@ -95,6 +95,26 @@ func DefaultStore() Store {
 	return defaultStore
 }
 
+// ApplyDynamicS3Config 支持系统管理后台热切换代码包存储后端（启用 S3 或切回本地目录），无需重启 Hub。
+func ApplyDynamicS3Config(cfg S3Config) error {
+	defaultStoreMu.Lock()
+	defer defaultStoreMu.Unlock()
+	if !cfg.Enabled {
+		dir := strings.TrimSpace(os.Getenv("FNDECK_ARTIFACT_DIR"))
+		if dir == "" {
+			dir = filepath.Join("data", "artifacts")
+		}
+		defaultStore = newLocalStore(dir)
+		return nil
+	}
+	st, err := NewS3StoreFromConfig(cfg)
+	if err != nil {
+		return err
+	}
+	defaultStore = st
+	return nil
+}
+
 // ResetDefaultStore 重置全局存储单例（供单元测试切换环境变量时调用）。
 func ResetDefaultStore() {
 	defaultStoreMu.Lock()

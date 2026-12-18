@@ -1,0 +1,122 @@
+// Package admin 实现平台管理端核心业务逻辑：实时仪表盘汇总、用户管理、用户组管理与系统动态配置桥接。
+package admin
+
+import (
+	"context"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+
+	v1 "github.com/ayflying/fndeck/server/api/admin/v1"
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/service/bizctx"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
+	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+// Service 提供平台管理与仪表盘聚合能力。
+type Service struct {
+	wsSvc  *svcWorkspace.Service
+	cfgSvc *sysconfig.Service
+	hub    *tunnel.Hub
+}
+
+// New 创建平台管理服务实例。
+func New() *Service {
+	return &Service{
+		wsSvc:  svcWorkspace.New(),
+		cfgSvc: sysconfig.New(),
+		hub:    tunnel.DefaultHub(),
+	}
+}
+
+// requireSuperAdmin 统一校验当前调用方必须为平台超级管理员（且 PAT 需具备 admin:write 权限）。
+func requireSuperAdmin(ctx context.Context) (*bizctx.AuthUser, error) {
+	u, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !u.IsSuperAdmin() || !u.HasScope(consts.ScopeAdminWrite) {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "仅平台超级管理员可执行此操作")
+	}
+	return u, nil
+}
+
+// GetSettings 获取全部脱敏系统动态配置（仅 super_admin）。
+func (s *Service) GetSettings(ctx context.Context) (*v1.GetSettingsRes, error) {
+	if _, err := requireSuperAdmin(ctx); err != nil {
+		return nil, err
+	}
+	view, err := s.cfgSvc.GetAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &v1.GetSettingsRes{Settings: *view}, nil
+}
+
+// SaveOTLP 保存并热生效 OTLP 配置（仅 super_admin）。
+func (s *Service) SaveOTLP(ctx context.Context, req *v1.SaveOTLPReq) (*v1.SaveOTLPRes, error) {
+	actor, err := requireSuperAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.cfgSvc.SaveOTLP(ctx, actor.UserId, req.ToOTLPConfig())
+	if err != nil {
+		return nil, err
+	}
+	return &v1.SaveOTLPRes{Settings: *view}, nil
+}
+
+// TestOTLP 发送 OTLP 真实探针测试连通性（仅 super_admin）。
+func (s *Service) TestOTLP(ctx context.Context, req *v1.TestOTLPReq) (*v1.TestOTLPRes, error) {
+	if _, err := requireSuperAdmin(ctx); err != nil {
+		return nil, err
+	}
+	detail, err := s.cfgSvc.TestOTLP(ctx, req.ToOTLPConfig())
+	if err != nil {
+		return nil, err
+	}
+	return &v1.TestOTLPRes{Ok: true, Detail: detail}, nil
+}
+
+// SaveS3 保存并热生效 S3 配置（仅 super_admin）。
+func (s *Service) SaveS3(ctx context.Context, req *v1.SaveS3Req) (*v1.SaveS3Res, error) {
+	actor, err := requireSuperAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.cfgSvc.SaveS3(ctx, actor.UserId, req.ToS3Config())
+	if err != nil {
+		return nil, err
+	}
+	return &v1.SaveS3Res{Settings: *view}, nil
+}
+
+// TestS3 探测 S3 桶读写连通性（仅 super_admin）。
+func (s *Service) TestS3(ctx context.Context, req *v1.TestS3Req) (*v1.TestS3Res, error) {
+	if _, err := requireSuperAdmin(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.cfgSvc.TestS3(ctx, req.ToS3Config()); err != nil {
+		return nil, err
+	}
+	return &v1.TestS3Res{Ok: true, Message: "S3 桶读写连通性验证通过"}, nil
+}
+
+// SaveGeneral 保存平台基础策略（仅 super_admin）。
+func (s *Service) SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (*v1.SaveGeneralRes, error) {
+	actor, err := requireSuperAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.cfgSvc.SaveGeneral(ctx, actor.UserId, sysconfig.GeneralConfig{
+		AllowRegister: req.AllowRegister,
+		SiteTitle:     req.SiteTitle,
+		DefaultDomain: req.DefaultDomain,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &v1.SaveGeneralRes{Settings: *view}, nil
+}

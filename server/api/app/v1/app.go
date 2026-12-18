@@ -1,6 +1,12 @@
 package v1
 
-import "github.com/gogf/gf/v2/frame/g"
+import (
+	"encoding/json"
+
+	"github.com/gogf/gf/v2/frame/g"
+
+	datav1 "github.com/ayflying/fndeck/server/api/data/v1"
+)
 
 // ScaleConfig 应用扩缩容与资源硬上限配置。
 type ScaleConfig struct {
@@ -201,3 +207,58 @@ type LogsRes struct {
 	Type  string   `json:"type"  dc:"日志类型"`
 	Lines []string `json:"lines" dc:"按时间排序的脱敏日志行"`
 }
+
+// AppKVListReq 管理台按前缀查看应用内置 KV 列表。
+type AppKVListReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/kv" method:"get" tags:"应用数据调试" summary:"管理台查询应用 KV 列表"`
+	Ws     string `in:"path"  v:"required" dc:"工作空间 slug"`
+	App    string `in:"path"  v:"required" dc:"应用 slug"`
+	Prefix string `in:"query" json:"prefix" dc:"可选键名前缀"`
+	Limit  int    `in:"query" json:"limit"  v:"min:0|max:500" dc:"返回上限"`
+}
+
+// AppKVListRes 管理台应用 KV 列表响应。
+type AppKVListRes struct {
+	Backend string          `json:"backend" dc:"当前 KV 存储后端（redis 或 postgres）"`
+	Items   []datav1.KVItem `json:"items"   dc:"KV 列表"`
+}
+
+// AppKVPutReq 管理台写入或覆盖应用内置 KV 键。
+type AppKVPutReq struct {
+	g.Meta     `path:"/workspaces/{ws}/apps/{app}/kv/{key}" method:"put" tags:"应用数据调试" summary:"管理台写入应用 KV"`
+	Ws         string          `in:"path" v:"required" dc:"工作空间 slug"`
+	App        string          `in:"path" v:"required" dc:"应用 slug"`
+	Key        string          `in:"path" v:"required|max-length:255" dc:"键名"`
+	Value      json.RawMessage `json:"value" v:"required" dc:"JSON 值"`
+	TTLSeconds int             `json:"ttl_seconds" v:"min:0" dc:"可选过期秒数"`
+}
+
+// AppKVPutRes 管理台写入应用 KV 响应。
+type AppKVPutRes struct {
+	Item datav1.KVItem `json:"item" dc:"写入后的 KV 记录"`
+}
+
+// AppKVDeleteReq 管理台删除应用内置 KV 键。
+type AppKVDeleteReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/kv/{key}" method:"delete" tags:"应用数据调试" summary:"管理台删除应用 KV"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+	Key    string `in:"path" v:"required|max-length:255" dc:"键名"`
+}
+
+// AppKVDeleteRes 管理台删除应用 KV 响应。
+type AppKVDeleteRes struct {
+	Deleted bool `json:"deleted" dc:"是否删除成功"`
+}
+
+// AppSQLQueryReq 管理台在应用独立 PG Schema 中执行参数化 SQL。
+type AppSQLQueryReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/sql" method:"post" tags:"应用数据调试" summary:"管理台执行应用独立 PG SQL"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+	Sql    string `json:"sql"    v:"required|max-length:32768" dc:"单条参数化 PostgreSQL SQL"`
+	Params []any  `json:"params"                               dc:"可选位置参数数组"`
+}
+
+// AppSQLQueryRes 管理台 SQL 查询响应。
+type AppSQLQueryRes = datav1.SQLQueryRes

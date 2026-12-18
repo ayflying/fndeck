@@ -29,6 +29,8 @@ var allowedScopes = map[string]struct{}{
 	consts.ScopeEnvWrite:   {},
 	consts.ScopeKVRead:     {},
 	consts.ScopeKVWrite:    {},
+	consts.ScopeSQLRead:    {},
+	consts.ScopeSQLWrite:   {},
 	consts.ScopeNodesRead:  {},
 	consts.ScopeAdminWrite: {},
 }

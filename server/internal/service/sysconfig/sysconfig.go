@@ -1,0 +1,323 @@
+// Package sysconfig 实现系统管理动态配置中心（OTLP 可观测性、S3 对象存储与平台基础策略）。
+// 全部配置使用 AES-256-GCM 加密保存在 PostgreSQL system_settings 表，支持热生效与安全脱敏回显。
+package sysconfig
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/frame/g"
+
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/telemetry"
+)
+
+const (
+	KeyOTLP    = "otlp"
+	KeyS3      = "s3"
+	KeyGeneral = "general"
+
+	maskedPlaceholder = "********"
+)
+
+// GeneralConfig 平台基础策略动态配置。
+type GeneralConfig struct {
+	AllowRegister bool   `json:"allow_register"`
+	SiteTitle     string `json:"site_title"`
+	DefaultDomain string `json:"default_domain"`
+}
+
+// SanitizedSettingsView 返回给管理 Web 的脱敏配置快照（不回显密文，标明已配置的密钥字段）。
+type SanitizedSettingsView struct {
+	OTLP        telemetry.OTLPConfig `json:"otlp"`
+	OTLPKeysSet []string             `json:"otlp_header_keys_set"`
+	S3          artifact.S3Config    `json:"s3"`
+	S3HasSecret bool                 `json:"s3_has_secret"`
+	General     GeneralConfig        `json:"general"`
+}
+
+var (
+	generalMu  sync.RWMutex
+	generalCfg = GeneralConfig{
+		AllowRegister: true,
+		SiteTitle:     "fndeck",
+	}
+)
+
+// Service 提供系统动态配置读写、热应用与连通性探针校验。
+type Service struct{}
+
+// New 创建系统配置服务实例。
+func New() *Service {
+	return &Service{}
+}
+
+// AllowRegister 返回当前是否开放新用户自助注册（供认证服务动态读取）。
+func AllowRegister() bool {
+	generalMu.RLock()
+	defer generalMu.RUnlock()
+	return generalCfg.AllowRegister
+}
+
+// Bootstrap 在 Hub 启动时从数据库加载已保存的 OTLP、S3 与平台基础配置并热应用。
+func (s *Service) Bootstrap(ctx context.Context) {
+	if otlpCfg, ok := s.loadOTLP(ctx); ok {
+		telemetry.Default().Configure(otlpCfg)
+		g.Log().Infof(ctx, "已从系统管理加载 OTLP 配置（enabled=%v）", otlpCfg.Enabled)
+	}
+	if s3Cfg, ok := s.loadS3(ctx); ok {
+		if err := artifact.ApplyDynamicS3Config(s3Cfg); err != nil {
+			g.Log().Warningf(ctx, "应用数据库 S3 配置失败: %v", err)
+		} else {
+			g.Log().Infof(ctx, "已从系统管理加载 S3 配置（enabled=%v）", s3Cfg.Enabled)
+		}
+	}
+	if genCfg, ok := s.loadGeneral(ctx); ok {
+		setGeneralCache(genCfg)
+	}
+}
+
+// GetAll 返回当前全部系统配置（脱敏后供超管界面编辑）。
+func (s *Service) GetAll(ctx context.Context) (*SanitizedSettingsView, error) {
+	otlpCfg, ok := s.loadOTLP(ctx)
+	if !ok {
+		otlpCfg = telemetry.Default().CurrentConfig()
+	}
+	sanitizedHeaders := make(map[string]string, len(otlpCfg.Headers))
+	setKeys := make([]string, 0, len(otlpCfg.Headers))
+	for k, v := range otlpCfg.Headers {
+		setKeys = append(setKeys, k)
+		if isSensitiveHeader(k) && v != "" {
+			sanitizedHeaders[k] = maskedPlaceholder
+		} else {
+			sanitizedHeaders[k] = v
+		}
+	}
+	otlpCfg.Headers = sanitizedHeaders
+
+	s3Cfg, hasS3 := s.loadS3(ctx)
+	if !hasS3 {
+		s3Cfg = defaultS3FromEnv()
+	}
+	hasSecret := strings.TrimSpace(s3Cfg.SecretKey) != ""
+	if hasSecret {
+		s3Cfg.SecretKey = ""
+	}
+
+	genCfg, hasGen := s.loadGeneral(ctx)
+	if !hasGen {
+		genCfg = defaultGeneralFromEnv()
+	}
+
+	return &SanitizedSettingsView{
+		OTLP:        otlpCfg,
+		OTLPKeysSet: setKeys,
+		S3:          s3Cfg,
+		S3HasSecret: hasSecret,
+		General:     genCfg,
+	}, nil
+}
+
+// SaveOTLP 保存并热生效 OTLP 日志与指标配置（若敏感 Header 传入掩码或留空则保留原密文）。
+func (s *Service) SaveOTLP(ctx context.Context, userID int64, incoming telemetry.OTLPConfig) (*SanitizedSettingsView, error) {
+	merged := s.mergeOTLPSecrets(ctx, incoming)
+	if merged.Enabled && strings.TrimSpace(merged.Endpoint) == "" &&
+		strings.TrimSpace(merged.LogsEndpoint) == "" &&
+		strings.TrimSpace(merged.MetricsEndpoint) == "" {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "开启 OTLP 上报前请填写 Endpoint 地址")
+	}
+	if err := s.saveEncrypted(ctx, KeyOTLP, userID, merged); err != nil {
+		return nil, err
+	}
+	telemetry.Default().Configure(merged)
+	return s.GetAll(ctx)
+}
+
+// TestOTLP 使用前端提交的配置（自动合并库中保留的密文头）发送真实测试探针。
+func (s *Service) TestOTLP(ctx context.Context, incoming telemetry.OTLPConfig) (map[string]any, error) {
+	merged := s.mergeOTLPSecrets(ctx, incoming)
+	return telemetry.Default().SendTestProbe(ctx, merged)
+}
+
+// SaveS3 保存并热生效 S3 对象存储配置（留空 SecretKey 时保留库中原密文）。
+func (s *Service) SaveS3(ctx context.Context, userID int64, incoming artifact.S3Config) (*SanitizedSettingsView, error) {
+	merged := s.mergeS3Secret(ctx, incoming)
+	if err := artifact.ApplyDynamicS3Config(merged); err != nil {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, err.Error())
+	}
+	if err := s.saveEncrypted(ctx, KeyS3, userID, merged); err != nil {
+		return nil, err
+	}
+	return s.GetAll(ctx)
+}
+
+// TestS3 真实探测 S3 桶连通性（自动合并已保存的 SecretKey）。
+func (s *Service) TestS3(ctx context.Context, incoming artifact.S3Config) error {
+	merged := s.mergeS3Secret(ctx, incoming)
+	return artifact.TestS3Connection(ctx, merged)
+}
+
+// SaveGeneral 保存平台基础策略配置。
+func (s *Service) SaveGeneral(ctx context.Context, userID int64, cfg GeneralConfig) (*SanitizedSettingsView, error) {
+	if strings.TrimSpace(cfg.SiteTitle) == "" {
+		cfg.SiteTitle = "fndeck"
+	}
+	if err := s.saveEncrypted(ctx, KeyGeneral, userID, cfg); err != nil {
+		return nil, err
+	}
+	setGeneralCache(cfg)
+	return s.GetAll(ctx)
+}
+
+func (s *Service) mergeOTLPSecrets(ctx context.Context, incoming telemetry.OTLPConfig) telemetry.OTLPConfig {
+	prev, _ := s.loadOTLP(ctx)
+	if incoming.Headers == nil {
+		incoming.Headers = map[string]string{}
+	}
+	mergedHeaders := make(map[string]string, len(incoming.Headers))
+	for k, v := range incoming.Headers {
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		if (val == "" || val == maskedPlaceholder) && prev.Headers != nil {
+			if oldVal, ok := prev.Headers[key]; ok {
+				val = oldVal
+			}
+		}
+		if val != "" {
+			mergedHeaders[key] = val
+		}
+	}
+	incoming.Headers = mergedHeaders
+	return incoming
+}
+
+func (s *Service) mergeS3Secret(ctx context.Context, incoming artifact.S3Config) artifact.S3Config {
+	if strings.TrimSpace(incoming.SecretKey) == "" || strings.TrimSpace(incoming.SecretKey) == maskedPlaceholder {
+		if prev, ok := s.loadS3(ctx); ok && strings.TrimSpace(prev.SecretKey) != "" {
+			incoming.SecretKey = prev.SecretKey
+		} else {
+			incoming.SecretKey = strings.TrimSpace(os.Getenv("FNDECK_S3_SECRET_KEY"))
+		}
+	}
+	return incoming
+}
+
+func (s *Service) loadOTLP(ctx context.Context) (telemetry.OTLPConfig, bool) {
+	var cfg telemetry.OTLPConfig
+	ok := s.loadEncrypted(ctx, KeyOTLP, &cfg)
+	return cfg, ok
+}
+
+func (s *Service) loadS3(ctx context.Context) (artifact.S3Config, bool) {
+	var cfg artifact.S3Config
+	ok := s.loadEncrypted(ctx, KeyS3, &cfg)
+	return cfg, ok
+}
+
+func (s *Service) loadGeneral(ctx context.Context) (GeneralConfig, bool) {
+	var cfg GeneralConfig
+	ok := s.loadEncrypted(ctx, KeyGeneral, &cfg)
+	return cfg, ok
+}
+
+func (s *Service) loadEncrypted(ctx context.Context, key string, dest any) bool {
+	var rec *entity.SystemSettings
+	err := dao.SystemSettings.Ctx(ctx).Where(do.SystemSettings{SettingKey: key}).Scan(&rec)
+	if err != nil || rec == nil || strings.TrimSpace(rec.ValueCipher) == "" {
+		return false
+	}
+	plain, err := crypto.DecryptSecret(rec.ValueCipher)
+	if err != nil {
+		return false
+	}
+	return json.Unmarshal([]byte(plain), dest) == nil
+}
+
+func (s *Service) saveEncrypted(ctx context.Context, key string, userID int64, val any) error {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return gerror.Wrap(err, "序列化系统配置失败")
+	}
+	cipherText, err := crypto.EncryptSecret(string(raw))
+	if err != nil {
+		return gerror.Wrap(err, "加密系统配置失败")
+	}
+	var existing *entity.SystemSettings
+	_ = dao.SystemSettings.Ctx(ctx).Where(do.SystemSettings{SettingKey: key}).Scan(&existing)
+	if existing == nil {
+		_, err = dao.SystemSettings.Ctx(ctx).Data(do.SystemSettings{
+			SettingKey:  key,
+			ValueCipher: cipherText,
+			UpdatedBy:   userID,
+		}).Insert()
+	} else {
+		_, err = dao.SystemSettings.Ctx(ctx).
+			Where(do.SystemSettings{Id: existing.Id}).
+			Data(do.SystemSettings{
+				ValueCipher: cipherText,
+				UpdatedBy:   userID,
+			}).Update()
+	}
+	if err != nil {
+		return gerror.Wrap(err, "保存系统配置失败")
+	}
+	return nil
+}
+
+func isSensitiveHeader(k string) bool {
+	low := strings.ToLower(strings.TrimSpace(k))
+	return strings.Contains(low, "auth") || strings.Contains(low, "token") || strings.Contains(low, "key") || strings.Contains(low, "secret")
+}
+
+func defaultS3FromEnv() artifact.S3Config {
+	ep := strings.TrimSpace(os.Getenv("FNDECK_S3_ENDPOINT"))
+	bkt := strings.TrimSpace(os.Getenv("FNDECK_S3_BUCKET"))
+	region := strings.TrimSpace(os.Getenv("FNDECK_S3_REGION"))
+	if region == "" {
+		region = "us-east-1"
+	}
+	prefix := strings.TrimSpace(os.Getenv("FNDECK_S3_PREFIX"))
+	if prefix == "" {
+		prefix = "artifacts"
+	}
+	return artifact.S3Config{
+		Enabled:   ep != "" && bkt != "",
+		Endpoint:  ep,
+		Bucket:    bkt,
+		Region:    region,
+		Prefix:    prefix,
+		AccessKey: strings.TrimSpace(os.Getenv("FNDECK_S3_ACCESS_KEY")),
+		SecretKey: strings.TrimSpace(os.Getenv("FNDECK_S3_SECRET_KEY")),
+		PathStyle: !strings.EqualFold(strings.TrimSpace(os.Getenv("FNDECK_S3_PATH_STYLE")), "false"),
+	}
+}
+
+func defaultGeneralFromEnv() GeneralConfig {
+	dom := strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN"))
+	if dom == "" {
+		dom = "fn.local.test"
+	}
+	return GeneralConfig{
+		AllowRegister: AllowRegister(),
+		SiteTitle:     "fndeck",
+		DefaultDomain: dom,
+	}
+}
+
+func setGeneralCache(cfg GeneralConfig) {
+	generalMu.Lock()
+	generalCfg = cfg
+	generalMu.Unlock()
+}

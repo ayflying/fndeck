@@ -1,0 +1,388 @@
+package v1
+
+import (
+	"github.com/gogf/gf/v2/frame/g"
+
+	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
+	"github.com/ayflying/fndeck/server/internal/service/telemetry"
+)
+
+// ==================== 仪表盘 ====================
+
+// DashboardReq 获取首页实时运行仪表盘汇总数据。
+type DashboardReq struct {
+	g.Meta  `path:"/dashboard" method:"get" tags:"仪表盘" summary:"获取实时运行仪表盘汇总"`
+	Ws      string `in:"query" json:"ws"      dc:"可选工作空间 slug"`
+	Minutes int    `in:"query" json:"minutes" v:"min:0|max:60" dc:"趋势时间窗（15 或 60 分钟，默认 60）"`
+}
+
+// DashboardPoolSummary 节点池资源与健康摘要。
+type DashboardPoolSummary struct {
+	Id          int64   `json:"id"`
+	Slug        string  `json:"slug"`
+	Name        string  `json:"name"`
+	DriverType  string  `json:"driver_type"`
+	OnlineNodes int     `json:"online_nodes"`
+	TotalNodes  int     `json:"total_nodes"`
+	AvgCPUPct   float64 `json:"avg_cpu_pct"`
+	AvgMemPct   float64 `json:"avg_mem_pct"`
+}
+
+// DashboardRecentEvent 最近发版与平台动态项。
+type DashboardRecentEvent struct {
+	Time      string `json:"time"`
+	Kind      string `json:"kind"` // release / node
+	Title     string `json:"title"`
+	Detail    string `json:"detail"`
+	Status    string `json:"status"`
+	Workspace string `json:"workspace,omitempty"`
+	App       string `json:"app,omitempty"`
+}
+
+// DashboardRes 首页仪表盘完整响应。
+type DashboardRes struct {
+	Version            string                       `json:"version"`
+	HubMode            string                       `json:"hub_mode"`
+	KVBackend          string                       `json:"kv_backend"`
+	ArtifactBackend    string                       `json:"artifact_backend"`
+	OTLPEnabled        bool                         `json:"otlp_enabled"`
+	OTLPExternalURLTpl string                       `json:"otlp_external_url_tpl"`
+	OnlineNodes        int                          `json:"online_nodes"`
+	TotalNodes         int                          `json:"total_nodes"`
+	K3sOnlineNodes     int                          `json:"k3s_online_nodes"`
+	DockerOnlineNodes  int                          `json:"docker_online_nodes"`
+	RunningApps        int                          `json:"running_apps"`
+	TotalApps          int                          `json:"total_apps"`
+	TotalReplicas      int                          `json:"total_replicas"`
+	Traffic            telemetry.DashboardSnapshot  `json:"traffic"`
+	Pools              []DashboardPoolSummary       `json:"pools"`
+	RecentEvents       []DashboardRecentEvent       `json:"recent_events"`
+}
+
+// ==================== 用户管理（仅 super_admin） ====================
+
+// GroupBrief 用户所属用户组简要信息。
+type GroupBrief struct {
+	Id   int64  `json:"id"`
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+}
+
+// AdminUserItem 平台用户管理展示结构。
+type AdminUserItem struct {
+	Id          int64        `json:"id"`
+	Username    string       `json:"username"`
+	Email       string       `json:"email"`
+	DisplayName string       `json:"display_name"`
+	SystemRole  string       `json:"system_role"`
+	Status      int          `json:"status"`
+	Groups      []GroupBrief `json:"groups"`
+	LastLoginAt string       `json:"last_login_at"`
+	CreatedAt   string       `json:"created_at"`
+}
+
+// ListUsersReq 查询平台用户列表。
+type ListUsersReq struct {
+	g.Meta  `path:"/admin/users" method:"get" tags:"用户管理" summary:"获取平台用户列表"`
+	Keyword string `in:"query" json:"keyword"  dc:"按用户名/邮箱/昵称模糊搜索"`
+	Status  *int   `in:"query" json:"status"   dc:"按状态筛选（1正常/0禁用）"`
+	GroupId int64  `in:"query" json:"group_id" dc:"按所属用户组 ID 筛选"`
+}
+
+// ListUsersRes 平台用户列表响应。
+type ListUsersRes struct {
+	Items []AdminUserItem `json:"items"`
+}
+
+// CreateUserReq 超管新建平台用户。
+type CreateUserReq struct {
+	g.Meta      `path:"/admin/users" method:"post" tags:"用户管理" summary:"新建平台用户"`
+	Username    string  `json:"username"     v:"required|length:3,32|regex:^[a-zA-Z0-9_-]+$" dc:"登录用户名"`
+	Email       string  `json:"email"        v:"required|email|max-length:128"             dc:"邮箱地址"`
+	Password    string  `json:"password"     v:"required|length:8,72"                      dc:"初始密码（至少8位）"`
+	DisplayName string  `json:"display_name" v:"max-length:64"                             dc:"显示昵称"`
+	SystemRole  string  `json:"system_role"  v:"in:super_admin,user,"                      dc:"系统角色（默认 user）"`
+	GroupIds    []int64 `json:"group_ids"                                                  dc:"可选初始加入的用户组 ID 列表"`
+}
+
+// CreateUserRes 新建用户响应。
+type CreateUserRes struct {
+	User AdminUserItem `json:"user"`
+}
+
+// UpdateUserReq 超管编辑用户信息、角色、启用状态、重置密码或调整用户组。
+type UpdateUserReq struct {
+	g.Meta      `path:"/admin/users/{id}" method:"patch" tags:"用户管理" summary:"更新平台用户"`
+	Id          int64    `in:"path" v:"required|min:1" dc:"用户 ID"`
+	Email       *string  `json:"email"        v:"email|max-length:128"`
+	DisplayName *string  `json:"display_name" v:"max-length:64"`
+	SystemRole  *string  `json:"system_role"  v:"in:super_admin,user"`
+	Status      *int     `json:"status"       v:"in:0,1"`
+	Password    *string  `json:"password"     v:"length:8,72" dc:"可选：重置密码"`
+	GroupIds    *[]int64 `json:"group_ids"                    dc:"可选：覆盖所属用户组 ID 列表"`
+}
+
+// UpdateUserRes 更新用户响应。
+type UpdateUserRes struct {
+	User AdminUserItem `json:"user"`
+}
+
+// DeleteUserReq 超管删除平台用户。
+type DeleteUserReq struct {
+	g.Meta `path:"/admin/users/{id}" method:"delete" tags:"用户管理" summary:"删除平台用户"`
+	Id     int64 `in:"path" v:"required|min:1" dc:"用户 ID"`
+}
+
+// DeleteUserRes 删除用户响应。
+type DeleteUserRes struct {
+	Deleted bool `json:"deleted"`
+}
+
+// ==================== 用户组管理（仅 super_admin） ====================
+
+// GroupQuota 用户组资源配额模板。
+type GroupQuota struct {
+	MaxApps          int     `json:"max_apps"`
+	MaxReplicas      int     `json:"max_replicas"`
+	MaxCPUCores      float64 `json:"max_cpu_cores"`
+	MaxMemoryMB      int     `json:"max_memory_mb"`
+	AllowCustomImage bool    `json:"allow_custom_image"`
+	AllowPostgres    bool    `json:"allow_postgres"`
+}
+
+// GroupMemberBrief 组成员简要信息。
+type GroupMemberBrief struct {
+	Id          int64  `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Email       string `json:"email"`
+}
+
+// AdminGroupItem 用户组完整展示结构。
+type AdminGroupItem struct {
+	Id             int64              `json:"id"`
+	Slug           string             `json:"slug"`
+	Name           string             `json:"name"`
+	Description    string             `json:"description"`
+	Quota          GroupQuota         `json:"quota"`
+	AllowedPoolIds []int64            `json:"allowed_pool_ids"`
+	Members        []GroupMemberBrief `json:"members"`
+	CreatedAt      string             `json:"created_at"`
+}
+
+// ListGroupsReq 获取用户组列表。
+type ListGroupsReq struct {
+	g.Meta `path:"/admin/groups" method:"get" tags:"用户组管理" summary:"获取用户组列表"`
+}
+
+// ListGroupsRes 用户组列表响应。
+type ListGroupsRes struct {
+	Items []AdminGroupItem `json:"items"`
+}
+
+// CreateGroupReq 新建用户组。
+type CreateGroupReq struct {
+	g.Meta         `path:"/admin/groups" method:"post" tags:"用户组管理" summary:"新建用户组"`
+	Slug           string      `json:"slug"             v:"required|length:2,32|regex:^[a-z0-9][a-z0-9-]*[a-z0-9]$"`
+	Name           string      `json:"name"             v:"required|length:1,64"`
+	Description    string      `json:"description"      v:"max-length:255"`
+	Quota          *GroupQuota `json:"quota"`
+	AllowedPoolIds []int64     `json:"allowed_pool_ids"`
+	MemberUserIds  []int64     `json:"member_user_ids"`
+}
+
+// CreateGroupRes 新建用户组响应。
+type CreateGroupRes struct {
+	Group AdminGroupItem `json:"group"`
+}
+
+// UpdateGroupReq 更新用户组配置、配额模板、授权节点池与成员。
+type UpdateGroupReq struct {
+	g.Meta         `path:"/admin/groups/{id}" method:"patch" tags:"用户组管理" summary:"更新用户组"`
+	Id             int64       `in:"path" v:"required|min:1"`
+	Name           *string     `json:"name"             v:"length:1,64"`
+	Description    *string     `json:"description"      v:"max-length:255"`
+	Quota          *GroupQuota `json:"quota"`
+	AllowedPoolIds *[]int64    `json:"allowed_pool_ids"`
+	MemberUserIds  *[]int64    `json:"member_user_ids"`
+}
+
+// UpdateGroupRes 更新用户组响应。
+type UpdateGroupRes struct {
+	Group AdminGroupItem `json:"group"`
+}
+
+// DeleteGroupReq 删除用户组。
+type DeleteGroupReq struct {
+	g.Meta `path:"/admin/groups/{id}" method:"delete" tags:"用户组管理" summary:"删除用户组"`
+	Id     int64 `in:"path" v:"required|min:1"`
+}
+
+// DeleteGroupRes 删除用户组响应。
+type DeleteGroupRes struct {
+	Deleted bool `json:"deleted"`
+}
+
+// ==================== 系统管理（OTLP / S3 / 平台策略，仅 super_admin） ====================
+
+// GetSettingsReq 读取全部系统管理动态配置（脱敏）。
+type GetSettingsReq struct {
+	g.Meta `path:"/admin/settings" method:"get" tags:"系统管理" summary:"读取系统动态配置（OTLP/S3/平台策略）"`
+}
+
+// GetSettingsRes 系统动态配置响应。
+type GetSettingsRes struct {
+	Settings sysconfig.SanitizedSettingsView `json:"settings"`
+}
+
+// SaveOTLPReq 保存并热生效 OTLP 日志与指标配置。
+type SaveOTLPReq struct {
+	g.Meta             `path:"/admin/settings/otlp" method:"put" tags:"系统管理" summary:"保存并热生效 OTLP 配置"`
+	Enabled            bool              `json:"enabled"`
+	EnableLogs         bool              `json:"enable_logs"`
+	EnableMetrics      bool              `json:"enable_metrics"`
+	Protocol           string            `json:"protocol"`
+	Endpoint           string            `json:"endpoint"`
+	LogsEndpoint       string            `json:"logs_endpoint"`
+	MetricsEndpoint    string            `json:"metrics_endpoint"`
+	ServiceName        string            `json:"service_name"`
+	MetricsIntervalSec int               `json:"metrics_interval_sec"`
+	Headers            map[string]string `json:"headers"`
+	ExternalURLTpl     string            `json:"external_url_tpl"`
+}
+
+// SaveOTLPRes 保存 OTLP 配置响应。
+type SaveOTLPRes struct {
+	Settings sysconfig.SanitizedSettingsView `json:"settings"`
+}
+
+// TestOTLPReq 发送真实 OTLP 测试探针。
+type TestOTLPReq struct {
+	g.Meta             `path:"/admin/settings/otlp/test" method:"post" tags:"系统管理" summary:"测试 OTLP 日志与指标连通性"`
+	EnableLogs         bool              `json:"enable_logs"`
+	EnableMetrics      bool              `json:"enable_metrics"`
+	Protocol           string            `json:"protocol"`
+	Endpoint           string            `json:"endpoint"`
+	LogsEndpoint       string            `json:"logs_endpoint"`
+	MetricsEndpoint    string            `json:"metrics_endpoint"`
+	ServiceName        string            `json:"service_name"`
+	MetricsIntervalSec int               `json:"metrics_interval_sec"`
+	Headers            map[string]string `json:"headers"`
+}
+
+// TestOTLPRes OTLP 测试探针结果。
+type TestOTLPRes struct {
+	Ok     bool           `json:"ok"`
+	Detail map[string]any `json:"detail"`
+}
+
+// SaveS3Req 保存并热生效 S3 对象存储配置。
+type SaveS3Req struct {
+	g.Meta    `path:"/admin/settings/s3" method:"put" tags:"系统管理" summary:"保存并热生效 S3 对象存储配置"`
+	Enabled   bool   `json:"enabled"`
+	Endpoint  string `json:"endpoint"`
+	Bucket    string `json:"bucket"`
+	Region    string `json:"region"`
+	Prefix    string `json:"prefix"`
+	AccessKey string `json:"access_key"`
+	SecretKey string `json:"secret_key"`
+	PathStyle bool   `json:"path_style"`
+}
+
+// SaveS3Res 保存 S3 配置响应。
+type SaveS3Res struct {
+	Settings sysconfig.SanitizedSettingsView `json:"settings"`
+}
+
+// TestS3Req 测试 S3 桶连通性。
+type TestS3Req struct {
+	g.Meta    `path:"/admin/settings/s3/test" method:"post" tags:"系统管理" summary:"测试 S3 桶读写连通性"`
+	Endpoint  string `json:"endpoint"`
+	Bucket    string `json:"bucket"`
+	Region    string `json:"region"`
+	Prefix    string `json:"prefix"`
+	AccessKey string `json:"access_key"`
+	SecretKey string `json:"secret_key"`
+	PathStyle bool   `json:"path_style"`
+}
+
+// TestS3Res S3 连通性测试结果。
+type TestS3Res struct {
+	Ok      bool   `json:"ok"`
+	Message string `json:"message"`
+}
+
+// SaveGeneralReq 保存平台基础策略配置。
+type SaveGeneralReq struct {
+	g.Meta        `path:"/admin/settings/general" method:"put" tags:"系统管理" summary:"保存平台基础策略"`
+	AllowRegister bool   `json:"allow_register"`
+	SiteTitle     string `json:"site_title"`
+	DefaultDomain string `json:"default_domain"`
+}
+
+// SaveGeneralRes 保存基础策略响应。
+type SaveGeneralRes struct {
+	Settings sysconfig.SanitizedSettingsView `json:"settings"`
+}
+
+// ToOTLPConfig 将请求转换为遥测配置结构。
+func (r *SaveOTLPReq) ToOTLPConfig() telemetry.OTLPConfig {
+	return telemetry.OTLPConfig{
+		Enabled:            r.Enabled,
+		EnableLogs:         r.EnableLogs,
+		EnableMetrics:      r.EnableMetrics,
+		Protocol:           r.Protocol,
+		Endpoint:           r.Endpoint,
+		LogsEndpoint:       r.LogsEndpoint,
+		MetricsEndpoint:    r.MetricsEndpoint,
+		ServiceName:        r.ServiceName,
+		MetricsIntervalSec: r.MetricsIntervalSec,
+		Headers:            r.Headers,
+		ExternalURLTpl:     r.ExternalURLTpl,
+	}
+}
+
+// ToOTLPConfig 将测试请求转换为遥测配置结构。
+func (r *TestOTLPReq) ToOTLPConfig() telemetry.OTLPConfig {
+	return telemetry.OTLPConfig{
+		Enabled:            true,
+		EnableLogs:         r.EnableLogs,
+		EnableMetrics:      r.EnableMetrics,
+		Protocol:           r.Protocol,
+		Endpoint:           r.Endpoint,
+		LogsEndpoint:       r.LogsEndpoint,
+		MetricsEndpoint:    r.MetricsEndpoint,
+		ServiceName:        r.ServiceName,
+		MetricsIntervalSec: r.MetricsIntervalSec,
+		Headers:            r.Headers,
+	}
+}
+
+// ToS3Config 将请求转换为 S3 配置结构。
+func (r *SaveS3Req) ToS3Config() artifact.S3Config {
+	return artifact.S3Config{
+		Enabled:   r.Enabled,
+		Endpoint:  r.Endpoint,
+		Bucket:    r.Bucket,
+		Region:    r.Region,
+		Prefix:    r.Prefix,
+		AccessKey: r.AccessKey,
+		SecretKey: r.SecretKey,
+		PathStyle: r.PathStyle,
+	}
+}
+
+// ToS3Config 将测试请求转换为 S3 配置结构。
+func (r *TestS3Req) ToS3Config() artifact.S3Config {
+	return artifact.S3Config{
+		Enabled:   true,
+		Endpoint:  r.Endpoint,
+		Bucket:    r.Bucket,
+		Region:    r.Region,
+		Prefix:    r.Prefix,
+		AccessKey: r.AccessKey,
+		SecretKey: r.SecretKey,
+		PathStyle: r.PathStyle,
+	}
+}

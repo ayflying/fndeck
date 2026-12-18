@@ -1,0 +1,77 @@
+import { createRouter, createWebHashHistory } from 'vue-router';
+import { useSession } from '@/composables/useSession';
+import AppShell from '@/components/layout/AppShell.vue';
+import LoginView from '@/views/LoginView.vue';
+import DashboardView from '@/views/DashboardView.vue';
+import AppsView from '@/views/AppsView.vue';
+import AppDetailView from '@/views/AppDetailView.vue';
+import NodesView from '@/views/NodesView.vue';
+import AccessView from '@/views/AccessView.vue';
+import UsersView from '@/views/UsersView.vue';
+import GroupsView from '@/views/GroupsView.vue';
+import SettingsView from '@/views/SettingsView.vue';
+
+const router = createRouter({
+  history: createWebHashHistory(),
+  routes: [
+    {
+      path: '/login',
+      name: 'login',
+      component: LoginView,
+      meta: { public: true },
+    },
+    {
+      path: '/',
+      component: AppShell,
+      redirect: '/dashboard',
+      children: [
+        { path: 'dashboard', name: 'dashboard', component: DashboardView },
+        { path: 'apps', name: 'apps', component: AppsView },
+        { path: 'apps/:slug', name: 'app-detail', component: AppDetailView },
+        { path: 'nodes', name: 'nodes', component: NodesView },
+        { path: 'access', name: 'access', component: AccessView },
+        {
+          path: 'admin/users',
+          name: 'admin-users',
+          component: UsersView,
+          meta: { superAdmin: true },
+        },
+        {
+          path: 'admin/groups',
+          name: 'admin-groups',
+          component: GroupsView,
+          meta: { superAdmin: true },
+        },
+        {
+          path: 'admin/settings',
+          name: 'admin-settings',
+          component: SettingsView,
+          meta: { superAdmin: true },
+        },
+      ],
+    },
+    { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
+  ],
+});
+
+router.beforeEach(async (to) => {
+  const { user, initialized, isSuperAdmin, initSession } = useSession();
+  if (!initialized.value) {
+    await initSession();
+  }
+  if (to.meta.public) {
+    if (user.value && to.path === '/login') {
+      return '/dashboard';
+    }
+    return true;
+  }
+  if (!user.value) {
+    return '/login';
+  }
+  if (to.meta.superAdmin && !isSuperAdmin.value) {
+    return '/dashboard';
+  }
+  return true;
+});
+
+export default router;

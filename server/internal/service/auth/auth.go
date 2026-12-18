@@ -21,6 +21,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/jwtutil"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 )
 
 // Service 提供用户认证与令牌解析能力。
@@ -78,6 +79,8 @@ func (s *Service) Register(ctx context.Context, req *v1.RegisterReq) (*v1.Regist
 		}
 		if totalUsers == 0 {
 			systemRole = consts.SystemRoleSuperAdmin
+		} else if !sysconfig.AllowRegister() {
+			return gerror.NewCode(gcode.CodeNotAuthorized, "当前平台已关闭自助注册，请联系管理员开通账号")
 		}
 
 		userId, txErr = dao.Users.Ctx(ctx).Data(do.Users{

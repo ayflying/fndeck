@@ -1,0 +1,63 @@
+<script setup lang="ts">
+import { computed } from 'vue';
+
+const props = defineProps<{
+  value: string;
+  label?: string;
+}>();
+
+const tone = computed(() => {
+  const v = (props.value || '').toLowerCase();
+  if (['online', 'running', 'active', 'ok', 'redis', 's3', 'cluster', 'enabled', '1'].includes(v)) {
+    return { bg: 'var(--ok-soft)', color: 'var(--ok)' };
+  }
+  if (['sleeping', 'pending', 'building_deps', 'draining', 'whitelist', 'created'].includes(v)) {
+    return { bg: 'var(--warn-soft)', color: 'var(--warn)' };
+  }
+  if (['offline', 'error', 'failed', 'disabled', 'revoked', '0'].includes(v)) {
+    return { bg: 'var(--danger-soft)', color: 'var(--danger)' };
+  }
+  if (['k3s-knative', 'super_admin', 'workspace_owner', 'public'].includes(v)) {
+    return { bg: 'var(--accent-soft)', color: 'var(--accent)' };
+  }
+  return { bg: 'var(--bg-subtle)', color: 'var(--text-secondary)' };
+});
+
+const displayText = computed(() => {
+  if (props.label) return props.label;
+  const map: Record<string, string> = {
+    online: '在线',
+    offline: '离线',
+    draining: '排水中',
+    running: '运行中',
+    sleeping: '休眠中',
+    created: '已创建',
+    deploying: '发布中',
+    error: '异常',
+    active: '生效中',
+    superseded: '已替换',
+    failed: '失败',
+    super_admin: '超级管理员',
+    user: '普通用户',
+    workspace_owner: '空间所有者',
+    developer: '开发者',
+    viewer: '只读成员',
+    public: '公开',
+    whitelist: '白名单',
+    admin_only: '仅超管',
+    'k3s-knative': 'K3s 弹性',
+    docker: 'Docker 单机',
+  };
+  return map[props.value] || props.value;
+});
+</script>
+
+<template>
+  <span
+    class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-medium leading-tight whitespace-nowrap"
+    :style="{ background: tone.bg, color: tone.color }"
+  >
+    <span class="w-1.5 h-1.5 rounded-full" :style="{ background: tone.color }" />
+    {{ displayText }}
+  </span>
+</template>

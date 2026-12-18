@@ -31,6 +31,74 @@ type s3Store struct {
 	client    *http.Client
 }
 
+// S3Config 描述系统管理中可动态热更新的 S3 兼容对象存储配置。
+type S3Config struct {
+	Enabled   bool   `json:"enabled"`
+	Endpoint  string `json:"endpoint"`
+	Bucket    string `json:"bucket"`
+	Region    string `json:"region"`
+	Prefix    string `json:"prefix"`
+	AccessKey string `json:"access_key"`
+	SecretKey string `json:"secret_key"`
+	PathStyle bool   `json:"path_style"`
+}
+
+// NewS3StoreFromConfig 根据显式配置创建 S3 存储客户端（供系统管理热更新与连通性测试复用）。
+func NewS3StoreFromConfig(cfg S3Config) (Store, error) {
+	endpoint := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
+	bucket := strings.TrimSpace(cfg.Bucket)
+	accessKey := strings.TrimSpace(cfg.AccessKey)
+	secretKey := strings.TrimSpace(cfg.SecretKey)
+	if endpoint == "" || bucket == "" || accessKey == "" || secretKey == "" {
+		return nil, gerror.New("启用 S3 存储需填写 Endpoint、Bucket、AccessKey 与 SecretKey")
+	}
+	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+		endpoint = "http://" + endpoint
+	}
+	if _, err := url.Parse(endpoint); err != nil {
+		return nil, gerror.Wrap(err, "S3 Endpoint 格式不合法")
+	}
+	region := strings.TrimSpace(cfg.Region)
+	if region == "" {
+		region = "us-east-1"
+	}
+	prefix := strings.Trim(strings.TrimSpace(cfg.Prefix), "/")
+	if prefix == "" {
+		prefix = "artifacts"
+	}
+	return &s3Store{
+		endpoint:  endpoint,
+		bucket:    bucket,
+		region:    region,
+		accessKey: accessKey,
+		secretKey: secretKey,
+		prefix:    prefix,
+		pathStyle: cfg.PathStyle,
+		client:    &http.Client{Timeout: 30 * time.Second},
+	}, nil
+}
+
+// TestS3Connection 真实探测 S3 桶读写连通性（写入探针对象并读回校验，验证签名与权限可用）。
+func TestS3Connection(ctx context.Context, cfg S3Config) error {
+	st, err := NewS3StoreFromConfig(cfg)
+	if err != nil {
+		return err
+	}
+	probeKey := "_fndeck_probe/health.txt"
+	probeData := []byte("fndeck-s3-ok")
+	if err = st.Put(ctx, probeKey, probeData); err != nil {
+		return err
+	}
+	got, err := st.Get(ctx, probeKey)
+	if err != nil {
+		return err
+	}
+	if string(got) != string(probeData) {
+		return gerror.New("S3 读回内容校验不一致")
+	}
+	return nil
+}
+
 func newS3StoreFromEnv() (Store, bool, error) {
 	endpoint := strings.TrimRight(strings.TrimSpace(os.Getenv("FNDECK_S3_ENDPOINT")), "/")
 	bucket := strings.TrimSpace(os.Getenv("FNDECK_S3_BUCKET"))
@@ -39,36 +107,20 @@ func newS3StoreFromEnv() (Store, bool, error) {
 	if endpoint == "" && bucket == "" {
 		return nil, false, nil
 	}
-	if endpoint == "" || bucket == "" || accessKey == "" || secretKey == "" {
-		return nil, false, gerror.New("启用 S3 存储需同时配置 FNDECK_S3_ENDPOINT、FNDECK_S3_BUCKET、FNDECK_S3_ACCESS_KEY 与 FNDECK_S3_SECRET_KEY")
+	st, err := NewS3StoreFromConfig(S3Config{
+		Enabled:   true,
+		Endpoint:  endpoint,
+		Bucket:    bucket,
+		Region:    os.Getenv("FNDECK_S3_REGION"),
+		Prefix:    os.Getenv("FNDECK_S3_PREFIX"),
+		AccessKey: accessKey,
+		SecretKey: secretKey,
+		PathStyle: !strings.EqualFold(strings.TrimSpace(os.Getenv("FNDECK_S3_PATH_STYLE")), "false"),
+	})
+	if err != nil {
+		return nil, false, err
 	}
-	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
-		endpoint = "http://" + endpoint
-	}
-	if _, err := url.Parse(endpoint); err != nil {
-		return nil, false, gerror.Wrap(err, "FNDECK_S3_ENDPOINT 格式不合法")
-	}
-
-	region := strings.TrimSpace(os.Getenv("FNDECK_S3_REGION"))
-	if region == "" {
-		region = "us-east-1"
-	}
-	prefix := strings.Trim(strings.TrimSpace(os.Getenv("FNDECK_S3_PREFIX")), "/")
-	if prefix == "" {
-		prefix = "artifacts"
-	}
-	pathStyle := !strings.EqualFold(strings.TrimSpace(os.Getenv("FNDECK_S3_PATH_STYLE")), "false")
-
-	return &s3Store{
-		endpoint:  endpoint,
-		bucket:    bucket,
-		region:    region,
-		accessKey: accessKey,
-		secretKey: secretKey,
-		prefix:    prefix,
-		pathStyle: pathStyle,
-		client:    &http.Client{Timeout: 30 * time.Second},
-	}, true, nil
+	return st, true, nil
 }
 
 func (s *s3Store) Backend() string {

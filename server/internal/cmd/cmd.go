@@ -12,6 +12,7 @@ import (
 	"github.com/gogf/gf/v2/os/gcmd"
 
 	"github.com/ayflying/fndeck/server/internal/consts"
+	ctrlAdmin "github.com/ayflying/fndeck/server/internal/controller/admin"
 	ctrlApp "github.com/ayflying/fndeck/server/internal/controller/app"
 	ctrlAuth "github.com/ayflying/fndeck/server/internal/controller/auth"
 	ctrlData "github.com/ayflying/fndeck/server/internal/controller/data"
@@ -24,6 +25,8 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
+	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
@@ -55,7 +58,7 @@ func RegisterRoutes(s *ghttp.Server) {
 	// 防止泛域名根路径 `/` 或同名静态路径被 Vue 控制台的 index.html 拦截，其余放行给控制面与前端页。
 	s.BindHookHandler("/*", ghttp.HookBeforeServe, gw.HookBeforeServe)
 
-	// 健康检查接口（免鉴权），附带当前服务版本号、运行模式与存储后端状态
+	// 健康检查接口（免鉴权），附带当前服务版本号、运行模式、存储后端与 OTLP 状态
 	s.BindHandler("GET:/health", func(r *ghttp.Request) {
 		r.Response.WriteJson(g.Map{
 			"status":           "ok",
@@ -63,6 +66,7 @@ func RegisterRoutes(s *ghttp.Server) {
 			"hub_mode":         tunnelHub.HubMode(),
 			"kv_backend":       appdata.DefaultKVStore().Backend(),
 			"artifact_backend": artifactSvc.Backend(),
+			"otlp_enabled":     telemetry.Default().Enabled(),
 		})
 	})
 
@@ -119,6 +123,7 @@ func RegisterRoutes(s *ghttp.Server) {
 			ctrlToken.NewV1(),
 			ctrlNode.NewV1(),
 			ctrlApp.NewV1(),
+			ctrlAdmin.NewV1(),
 		)
 	})
 
@@ -137,6 +142,8 @@ var (
 		Usage: "main",
 		Brief: "start fndeck hub http server",
 		Func: func(ctx context.Context, parser *gcmd.Parser) (err error) {
+			// 启动时从数据库热加载系统管理配置（OTLP、S3 与平台策略）
+			sysconfig.New().Bootstrap(ctx)
 			s := g.Server()
 			RegisterRoutes(s)
 			s.Run()
