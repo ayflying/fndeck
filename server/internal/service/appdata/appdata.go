@@ -38,12 +38,26 @@ func MustDataAppID(ctx context.Context) (int64, error) {
 	return 0, gerror.NewCode(gcode.CodeNotAuthorized, "缺少有效的应用数据令牌 FNDECK_DATA_TOKEN")
 }
 
-// Service 提供按应用隔离的 KV 与轻量集合 CRUD 能力。
-type Service struct{}
+// Service 提供按应用隔离的 KV（支持 Redis / PG 双后端）、轻量集合与云关系数据库 SQL 代理能力。
+type Service struct {
+	kvStore KVStore
+}
 
-// New 创建内置轻量数据服务实例。
+// New 创建内置数据服务实例，默认挂载全局自适应 KV 后端。
 func New() *Service {
-	return &Service{}
+	return &Service{
+		kvStore: DefaultKVStore(),
+	}
+}
+
+// KVBackend 返回当前生效的 KV 存储后端名称（redis 或 postgres）。
+func (s *Service) KVBackend() string {
+	return s.kvStore.Backend()
+}
+
+// KVPurgeByApp 清理指定应用的全部 KV 数据（供删除应用且 keep_data=false 时调用）。
+func (s *Service) KVPurgeByApp(ctx context.Context, appID int64) error {
+	return s.kvStore.PurgeApp(ctx, appID)
 }
 
 // AuthenticateDataToken 通过 FNDECK_DATA_TOKEN 校验并返回绑定的应用主键 ID。
@@ -67,93 +81,22 @@ func (s *Service) AuthenticateDataToken(ctx context.Context, plainToken string) 
 
 // KVGetByApp 按应用 ID 读取单个未过期的 KV 键（供 Data API 与 MCP query_kv 共用）。
 func (s *Service) KVGetByApp(ctx context.Context, appID int64, key string) (*v1.KVItem, error) {
-	var rec *entity.AppKv
-	err := dao.AppKv.Ctx(ctx).
-		Where(do.AppKv{AppId: appID, KvKey: key}).
-		Scan(&rec)
-	if err != nil {
-		return nil, gerror.Wrap(err, "读取 KV 失败")
-	}
-	if rec == nil || isExpired(rec.ExpiresAt) {
-		return nil, gerror.NewCode(gcode.CodeNotFound, "指定的键不存在或已过期")
-	}
-	item := toKVItem(rec)
-	return &item, nil
+	return s.kvStore.Get(ctx, appID, key)
 }
 
 // KVPutByApp 按应用 ID 写入或覆盖单个 KV 键。
 func (s *Service) KVPutByApp(ctx context.Context, appID int64, key string, val json.RawMessage, ttlSec int) (*v1.KVItem, error) {
-	if !json.Valid(val) {
-		return nil, gerror.NewCode(gcode.CodeValidationFailed, "value 必须是合法的 JSON 内容")
-	}
-	var expiresAt *gtime.Time
-	if ttlSec > 0 {
-		expiresAt = gtime.NewFromTime(time.Now().Add(time.Duration(ttlSec) * time.Second))
-	}
-
-	var existing *entity.AppKv
-	err := dao.AppKv.Ctx(ctx).
-		Where(do.AppKv{AppId: appID, KvKey: key}).
-		Scan(&existing)
-	if err != nil {
-		return nil, gerror.Wrap(err, "查询 KV 记录失败")
-	}
-
-	if existing == nil {
-		_, err = dao.AppKv.Ctx(ctx).Data(do.AppKv{
-			AppId:     appID,
-			KvKey:     key,
-			KvValue:   string(val),
-			ExpiresAt: expiresAt,
-		}).Insert()
-	} else {
-		_, err = dao.AppKv.Ctx(ctx).
-			Where(do.AppKv{AppId: appID, KvKey: key}).
-			Data(do.AppKv{
-				KvValue:   string(val),
-				ExpiresAt: expiresAt,
-			}).Update()
-	}
-	if err != nil {
-		return nil, gerror.Wrap(err, "保存 KV 失败")
-	}
-	return s.KVGetByApp(ctx, appID, key)
+	return s.kvStore.Put(ctx, appID, key, val, ttlSec)
 }
 
 // KVDeleteByApp 删除指定应用的 KV 键。
 func (s *Service) KVDeleteByApp(ctx context.Context, appID int64, key string) error {
-	_, err := dao.AppKv.Ctx(ctx).
-		Where(do.AppKv{AppId: appID, KvKey: key}).
-		Delete()
-	if err != nil {
-		return gerror.Wrap(err, "删除 KV 失败")
-	}
-	return nil
+	return s.kvStore.Delete(ctx, appID, key)
 }
 
 // KVListByApp 按前缀列举未过期的 KV 记录。
 func (s *Service) KVListByApp(ctx context.Context, appID int64, prefix string, limit int) ([]v1.KVItem, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 50
-	}
-	cols := dao.AppKv.Columns()
-	m := dao.AppKv.Ctx(ctx).Where(do.AppKv{AppId: appID})
-	if prefix != "" {
-		m = m.WhereLike(cols.KvKey, prefix+"%")
-	}
-	m = m.Wheref("(%s IS NULL OR %s > NOW())", cols.ExpiresAt, cols.ExpiresAt).
-		OrderAsc(cols.KvKey).
-		Limit(limit)
-
-	var recs []*entity.AppKv
-	if err := m.Scan(&recs); err != nil {
-		return nil, gerror.Wrap(err, "列举 KV 失败")
-	}
-	items := make([]v1.KVItem, 0, len(recs))
-	for _, r := range recs {
-		items = append(items, toKVItem(r))
-	}
-	return items, nil
+	return s.kvStore.List(ctx, appID, prefix, limit)
 }
 
 // CollectionCreate 向应用专属集合插入一条 JSON 文档。

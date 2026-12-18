@@ -17,6 +17,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
@@ -263,11 +264,20 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 
 	var (
 		updateData       = do.Apps{}
+		hasUpdateFields  bool
 		newPool          = pool
 		plainAccessToken string
 		migrating        bool
+		pgEnabledNow     bool
 		oldNodeUID       string
 	)
+
+	if req.EnablePostgres != nil && *req.EnablePostgres && !appRec.EnablePostgres {
+		if _, err = s.EnsurePostgres(ctx, ws.Id, appRec); err != nil {
+			return nil, err
+		}
+		pgEnabledNow = true
+	}
 
 	if targetSlug := strings.TrimSpace(req.PoolSlug); targetSlug != "" && targetSlug != pool.Slug {
 		var targetPool *entity.NodePools
@@ -288,6 +298,7 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		}
 		newPool = targetPool
 		updateData.PoolId = targetPool.Id
+		hasUpdateFields = true
 		if selected, selErr := s.nodeSvc.SelectOnlineNode(ctx, targetPool.Id); selErr == nil && selected != nil {
 			updateData.AssignedNodeId = selected.Id
 		}
@@ -296,6 +307,7 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 
 	if req.AuthMode != "" && req.AuthMode != appRec.AuthMode {
 		updateData.AuthMode = req.AuthMode
+		hasUpdateFields = true
 		if req.AuthMode == consts.AppAuthToken {
 			plainAccessToken, err = crypto.GenerateRandomToken("fna_", 24)
 			if err != nil {
@@ -309,6 +321,7 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 
 	if req.RateLimitQps != nil && *req.RateLimitQps > 0 {
 		updateData.RateLimitQps = *req.RateLimitQps
+		hasUpdateFields = true
 	}
 
 	if req.ScaleConfig != nil || migrating {
@@ -320,24 +333,27 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		}
 		b, _ := json.Marshal(curScale)
 		updateData.ScaleConfigJson = string(b)
+		hasUpdateFields = true
 	}
 
-	_, err = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Data(updateData).Update()
-	if err != nil {
-		return nil, gerror.Wrap(err, "更新应用配置失败")
+	if hasUpdateFields {
+		_, err = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Data(updateData).Update()
+		if err != nil {
+			return nil, gerror.Wrap(err, "更新应用配置失败")
+		}
 	}
 
 	var refreshed *entity.Apps
 	_ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Scan(&refreshed)
 
-	// 若发生了节点池迁移且已有生效版本，在新节点重新下发并通知旧节点清理
-	if migrating && refreshed.ActiveReleaseId > 0 {
+	// 若发生了节点池迁移或刚补开独立 PG 且已有生效版本，重新下发并通知旧节点清理
+	if (migrating || pgEnabledNow) && refreshed.ActiveReleaseId > 0 {
 		var rel *entity.AppReleases
 		_ = dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: refreshed.ActiveReleaseId}).Scan(&rel)
 		if rel != nil {
 			_, _ = s.dispatchReleaseToNode(ctx, ws, refreshed, rel)
 		}
-		if oldNodeUID != "" && s.hub.IsOnline(oldNodeUID) {
+		if migrating && oldNodeUID != "" && s.hub.IsOnline(oldNodeUID) {
 			_ = s.hub.CallControl(ctx, oldNodeUID, tunnel.CmdDeleteApp, tunnel.DeleteAppRequest{
 				AppID:         refreshed.Id,
 				WorkspaceSlug: ws.Slug,
@@ -370,6 +386,7 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 	}
 
 	if !req.KeepData {
+		_ = appdata.DefaultKVStore().PurgeApp(ctx, appRec.Id)
 		_, _ = dao.AppKv.Ctx(ctx).Where(do.AppKv{AppId: appRec.Id}).Delete()
 		_, _ = dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{AppId: appRec.Id}).Delete()
 		if appRec.EnablePostgres && appRec.PgSchemaName != "" {
@@ -429,6 +446,34 @@ func (s *Service) SetEnv(ctx context.Context, req *v1.SetEnvReq) (*v1.SetEnvRes,
 		return nil, err
 	}
 	return &v1.SetEnvRes{EnvKeys: keys}, nil
+}
+
+// EnsurePostgres 为尚未开启独立 PG Schema 的应用幂等补开并回写 apps 记录（供 PATCH 与 MCP 共用）。
+func (s *Service) EnsurePostgres(ctx context.Context, workspaceID int64, appRec *entity.Apps) (*entity.Apps, error) {
+	if appRec == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "应用不存在")
+	}
+	if appRec.EnablePostgres && strings.TrimSpace(appRec.PgSchemaName) != "" {
+		return appRec, nil
+	}
+	prov, err := s.pgSchemaSvc.Provision(ctx, workspaceID, appRec.Id)
+	if err != nil {
+		return nil, err
+	}
+	_, err = dao.Apps.Ctx(ctx).
+		Where(do.Apps{Id: appRec.Id}).
+		Data(do.Apps{
+			EnablePostgres: true,
+			PgSchemaName:   prov.SchemaName,
+			PgDsnCipher:    prov.DSNCipher,
+		}).Update()
+	if err != nil {
+		return nil, gerror.Wrap(err, "保存应用独立 PG Schema 信息失败")
+	}
+	appRec.EnablePostgres = true
+	appRec.PgSchemaName = prov.SchemaName
+	appRec.PgDsnCipher = prov.DSNCipher
+	return appRec, nil
 }
 
 // ResolveAppForInternal 供 MCP、网关等内部模块复用权限校验并解析应用实体。

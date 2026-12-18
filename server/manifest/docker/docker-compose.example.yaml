@@ -1,4 +1,7 @@
-# fndeck 生产部署参考模板（包含 Hub + PostgreSQL，建议配合前置 Caddy/Nginx 泛域名反代）
+# fndeck 统一单编排参考模板（默认一条 docker compose up -d 同时拉起 Hub + PostgreSQL + Redis）
+# 1. 标准默认档：docker compose up -d（3 个轻量容器，开箱即享 Redis KV + PG 独立关系库 + /data/v1/sql）
+# 2. 极简降级档：去掉 redis 服务且留空 FNDECK_REDIS_URL，KV 自动降级回 PG app_kv
+# 3. 扩展对象存储档（三期可选）：docker compose --profile s3 up -d
 # 使用前请创建同目录 .env 文件填入真实密钥与数据库密码（严禁提交 .env 到仓库）
 services:
   postgres:
@@ -17,17 +20,33 @@ services:
       timeout: 3s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - fndeck_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   hub:
     image: ghcr.io/ayflying/fndeck-hub:latest
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     ports:
       - "8000:8000"
     environment:
       FNDECK_DB_DSN: postgres://${POSTGRES_USER:-fndeck}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fndeck}?sslmode=disable
       GF_DATABASE_DEFAULT_LINK: pgsql:${POSTGRES_USER:-fndeck}:${POSTGRES_PASSWORD}@tcp(postgres:5432)/${POSTGRES_DB:-fndeck}?sslmode=disable
+      # 支持单机 redis://redis:6379/0 或逗号分隔 Redis Cluster 节点；留空自动降级 PG KV
+      FNDECK_REDIS_URL: ${FNDECK_REDIS_URL:-redis://redis:6379/0}
       FNDECK_MASTER_KEY: ${FNDECK_MASTER_KEY:?请在 .env 中配置 32 字节 FNDECK_MASTER_KEY}
       FNDECK_JWT_SECRET: ${FNDECK_JWT_SECRET:?请在 .env 中配置 FNDECK_JWT_SECRET}
       FNDECK_BASE_DOMAIN: ${FNDECK_BASE_DOMAIN:-fn.example.com}
@@ -37,6 +56,20 @@ services:
       - fndeck_artifacts:/data/artifacts
     command: ["/bin/sh", "-c", "/app/fndeck-migrate -action up && exec /app/fndeck-hub"]
 
+  # 可选：需要本地 S3 兼容对象存储时使用 docker compose --profile s3 up -d 按需拉起
+  minio:
+    image: minio/minio:latest
+    profiles: ["s3"]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-fndeck}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_strong_pass}
+    volumes:
+      - fndeck_minio_data:/data
+
 volumes:
   fndeck_pg_data:
+  fndeck_redis_data:
   fndeck_artifacts:
+  fndeck_minio_data:

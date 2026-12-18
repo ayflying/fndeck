@@ -20,6 +20,7 @@ import (
 	ctrlWorkspace "github.com/ayflying/fndeck/server/internal/controller/workspace"
 	"github.com/ayflying/fndeck/server/internal/gateway"
 	"github.com/ayflying/fndeck/server/internal/mcp"
+	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
@@ -53,11 +54,12 @@ func RegisterRoutes(s *ghttp.Server) {
 	// 最外层中间件：识别 <app>.<ws>.<base_domain> 泛域名请求并透传至对应节点，其余放行给控制面
 	s.BindMiddlewareDefault(gw.Middleware)
 
-	// 健康检查接口（免鉴权），附带当前服务版本号便于确认线上版本
+	// 健康检查接口（免鉴权），附带当前服务版本号与生效 KV 后端类型
 	s.BindHandler("GET:/health", func(r *ghttp.Request) {
 		r.Response.WriteJson(g.Map{
-			"status":  "ok",
-			"version": consts.CurrentVersion(),
+			"status":     "ok",
+			"version":    consts.CurrentVersion(),
+			"kv_backend": appdata.DefaultKVStore().Backend(),
 		})
 	})
 

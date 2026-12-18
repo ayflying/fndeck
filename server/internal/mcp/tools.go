@@ -9,6 +9,7 @@ import (
 	"github.com/gogf/gf/v2/errors/gerror"
 
 	appv1 "github.com/ayflying/fndeck/server/api/app/v1"
+	datav1 "github.com/ayflying/fndeck/server/api/data/v1"
 	nodev1 "github.com/ayflying/fndeck/server/api/node/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
 )
@@ -127,7 +128,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "query_kv",
-			"description": "查看、写入或删除应用内置 KV 数据（方便 AI 联调验证持久化结果）",
+			"description": "查看、写入或删除应用内置 KV 数据（自动适配 Redis/PG 后端，方便 AI 联调验证持久化结果）",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app", "action"},
@@ -139,6 +140,22 @@ func toolDefinitions() []map[string]any {
 					"prefix":      map[string]any{"type": "string"},
 					"value":       map[string]any{"description": "set 操作时的任意 JSON 值"},
 					"ttl_seconds": map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "query_app_sql",
+			"description": "在应用专属 PostgreSQL 独立 Schema 内执行参数化 SQL（建表、迁移、查询或单事务批处理），走共享连接池与租户角色强隔离",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app"},
+				"properties": map[string]any{
+					"workspace":       map[string]any{"type": "string"},
+					"app":             map[string]any{"type": "string"},
+					"sql":             map[string]any{"type": "string", "description": "单条参数化 PostgreSQL SQL（使用 $1, $2... 占位符）"},
+					"params":          map[string]any{"type": "array", "description": "单条 SQL 的位置参数数组"},
+					"statements":      map[string]any{"type": "array", "description": "单事务原子执行的语句数组：[{sql, params}]"},
+					"enable_postgres": map[string]any{"type": "boolean", "description": "若应用尚未开启独立 PG Schema，设为 true 自动补开"},
 				},
 			},
 		},
@@ -325,6 +342,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 	case "query_kv":
 		return s.handleQueryKV(ctx, rawArgs)
 
+	case "query_app_sql":
+		return s.handleQueryAppSQL(ctx, rawArgs)
+
 	case "get_logs":
 		var args struct {
 			Workspace string `json:"workspace"`
@@ -396,4 +416,42 @@ func (s *Server) handleQueryKV(ctx context.Context, rawArgs json.RawMessage) (an
 	default:
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "query_kv 仅支持 list / get / set / delete")
 	}
+}
+
+func (s *Server) handleQueryAppSQL(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Workspace      string                     `json:"workspace"`
+		App            string                     `json:"app"`
+		Sql            string                     `json:"sql"`
+		Params         []any                      `json:"params"`
+		Statements     []datav1.SQLBatchStatement `json:"statements"`
+		EnablePostgres bool                       `json:"enable_postgres"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, gerror.Wrap(err, "解析 query_app_sql 参数失败")
+	}
+	wsSlug, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+	if err != nil {
+		return nil, err
+	}
+
+	ws, appRec, _, err := s.appSvc.ResolveAppForInternal(ctx, wsSlug, args.App, consts.WorkspaceRoleDev, consts.ScopeSQLWrite)
+	if err != nil {
+		return nil, err
+	}
+	if args.EnablePostgres && !appRec.EnablePostgres {
+		appRec, err = s.appSvc.EnsurePostgres(ctx, ws.Id, appRec)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(args.Statements) > 0 {
+		results, execErr := s.dataSvc.SQLBatchByApp(ctx, appRec, args.Statements)
+		if execErr != nil {
+			return nil, execErr
+		}
+		return &datav1.SQLBatchRes{Results: results}, nil
+	}
+	return s.dataSvc.SQLQueryByApp(ctx, appRec, args.Sql, args.Params)
 }

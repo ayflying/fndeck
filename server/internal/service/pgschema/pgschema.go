@@ -33,11 +33,26 @@ func New() *Service {
 	return &Service{}
 }
 
+// SchemaNameForApp 返回应用专属独立 Schema 规范名称。
+func SchemaNameForApp(workspaceId, appId int64) string {
+	return fmt.Sprintf("app_%d_%d", workspaceId, appId)
+}
+
+// RoleNameForApp 返回应用专属低权限 PostgreSQL 角色名称。
+func RoleNameForApp(workspaceId, appId int64) string {
+	return fmt.Sprintf("fnd_app_%d_%d", workspaceId, appId)
+}
+
+// IsSafeIdentifier 校验 PostgreSQL 标识符是否满足安全白名单字符集，杜绝 SQL 拼接注入。
+func IsSafeIdentifier(ident string) bool {
+	return safeIdentifierRe.MatchString(ident)
+}
+
 // Provision 为指定工作空间和应用创建独立隔离 Schema 与低权限角色，返回加密后的专属 DATABASE_URL。
 func (s *Service) Provision(ctx context.Context, workspaceId, appId int64) (*ProvisionResult, error) {
-	schemaName := fmt.Sprintf("app_%d_%d", workspaceId, appId)
-	roleName := fmt.Sprintf("fnd_app_%d_%d", workspaceId, appId)
-	if !safeIdentifierRe.MatchString(schemaName) || !safeIdentifierRe.MatchString(roleName) {
+	schemaName := SchemaNameForApp(workspaceId, appId)
+	roleName := RoleNameForApp(workspaceId, appId)
+	if !IsSafeIdentifier(schemaName) || !IsSafeIdentifier(roleName) {
 		return nil, gerror.New("生成的数据库标识符不合法")
 	}
 
@@ -62,8 +77,10 @@ func (s *Service) Provision(ctx context.Context, workspaceId, appId int64) (*Pro
 		return nil, gerror.Wrap(err, "创建应用专属数据库角色失败")
 	}
 
-	// 2. 创建独立 Schema 并授权，同时回收该角色在 public Schema 的建表与访问权限
+	// 2. 创建独立 Schema 并授权，回收该角色在 public Schema 的访问权限，
+	// 同时授予当前主库账号该角色成员资格，确保 HTTP SQL 代理在事务内可安全执行 SET LOCAL ROLE。
 	setupSQLs := []string{
+		fmt.Sprintf(`GRANT %s TO CURRENT_USER`, roleName),
 		fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS %s AUTHORIZATION %s`, schemaName, roleName),
 		fmt.Sprintf(`REVOKE ALL ON SCHEMA public FROM %s`, roleName),
 		fmt.Sprintf(`GRANT USAGE, CREATE ON SCHEMA %s TO %s`, schemaName, roleName),
@@ -96,8 +113,8 @@ func (s *Service) Drop(ctx context.Context, workspaceId, appId int64, schemaName
 	if schemaName == "" {
 		return nil
 	}
-	roleName := fmt.Sprintf("fnd_app_%d_%d", workspaceId, appId)
-	if !safeIdentifierRe.MatchString(schemaName) || !safeIdentifierRe.MatchString(roleName) {
+	roleName := RoleNameForApp(workspaceId, appId)
+	if !IsSafeIdentifier(schemaName) || !IsSafeIdentifier(roleName) {
 		return gerror.New("待回收的 Schema 或角色标识符不合法")
 	}
 	db := g.DB()

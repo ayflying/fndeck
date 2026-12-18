@@ -122,3 +122,35 @@ type CollectionDeleteReq struct {
 type CollectionDeleteRes struct {
 	Deleted bool `json:"deleted" dc:"是否删除成功"`
 }
+
+// SQLQueryReq 在应用专属 PostgreSQL Schema 内执行单条参数化 SQL。
+type SQLQueryReq struct {
+	g.Meta `path:"/sql" method:"post" tags:"内置数据层" summary:"执行单条云关系数据库参数化 SQL"`
+	Sql    string `json:"sql"    v:"required|max-length:32768" dc:"单条参数化 PostgreSQL SQL（占位符使用 $1, $2...）"`
+	Params []any  `json:"params"                               dc:"可选位置参数数组"`
+}
+
+// SQLQueryRes 单条 SQL 执行结果。
+type SQLQueryRes struct {
+	Columns      []string         `json:"columns"       dc:"返回列名列表（DDL/DML 无结果集时为空）"`
+	Rows         []map[string]any `json:"rows"          dc:"结果行列表（受最大返回行数保护）"`
+	RowsAffected int64            `json:"rows_affected" dc:"影响行数或返回行数"`
+	Truncated    bool             `json:"truncated"     dc:"结果集是否因超过上限而被截断"`
+}
+
+// SQLBatchStatement 事务批处理中的单条参数化语句。
+type SQLBatchStatement struct {
+	Sql    string `json:"sql"    v:"required|max-length:32768" dc:"单条参数化 SQL"`
+	Params []any  `json:"params"                               dc:"可选位置参数数组"`
+}
+
+// SQLBatchReq 在同一 PostgreSQL 事务内原子执行多条参数化 SQL（任一条失败整事务回滚）。
+type SQLBatchReq struct {
+	g.Meta     `path:"/sql/batch" method:"post" tags:"内置数据层" summary:"事务批量执行云关系数据库 SQL"`
+	Statements []SQLBatchStatement `json:"statements" v:"required|min-length:1|max-length:50" dc:"按顺序执行的语句列表（最多 50 条）"`
+}
+
+// SQLBatchRes 事务批处理响应。
+type SQLBatchRes struct {
+	Results []SQLQueryRes `json:"results" dc:"按语句顺序对应的执行结果列表"`
+}

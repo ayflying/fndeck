@@ -93,15 +93,16 @@ type DetailRes struct {
 	EnvKeys  []string      `json:"env_keys" dc:"已配置的环境变量键名列表"`
 }
 
-// UpdateReq 更新应用扩缩容、访问模式或一键迁移至新节点池。
+// UpdateReq 更新应用扩缩容、访问模式、补开独立 PG Schema 或一键迁移至新节点池。
 type UpdateReq struct {
-	g.Meta       `path:"/workspaces/{ws}/apps/{app}" method:"patch" tags:"应用管理" summary:"更新应用配置或迁移节点池"`
-	Ws           string       `in:"path" v:"required"               dc:"工作空间 slug"`
-	App          string       `in:"path" v:"required"               dc:"应用 slug"`
-	PoolSlug     string       `json:"pool_slug" v:"max-length:64"   dc:"可选：切换目标节点池实现一键迁移"`
-	AuthMode     string       `json:"auth_mode" v:"in:public,token," dc:"可选：切换访问控制模式"`
-	RateLimitQps *int         `json:"rate_limit_qps"                dc:"可选：更新网关 QPS 限流阈值"`
-	ScaleConfig  *ScaleConfig `json:"scale_config"                  dc:"可选：更新扩缩容与资源上限"`
+	g.Meta         `path:"/workspaces/{ws}/apps/{app}" method:"patch" tags:"应用管理" summary:"更新应用配置或迁移节点池"`
+	Ws             string       `in:"path" v:"required"               dc:"工作空间 slug"`
+	App            string       `in:"path" v:"required"               dc:"应用 slug"`
+	PoolSlug       string       `json:"pool_slug" v:"max-length:64"   dc:"可选：切换目标节点池实现一键迁移"`
+	AuthMode       string       `json:"auth_mode" v:"in:public,token," dc:"可选：切换访问控制模式"`
+	EnablePostgres *bool        `json:"enable_postgres"               dc:"可选：设为 true 对已有应用补开独立 PostgreSQL Schema"`
+	RateLimitQps   *int         `json:"rate_limit_qps"                dc:"可选：更新网关 QPS 限流阈值"`
+	ScaleConfig    *ScaleConfig `json:"scale_config"                  dc:"可选：更新扩缩容与资源上限"`
 }
 
 // UpdateRes 更新应用响应。

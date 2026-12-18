@@ -19,4 +19,6 @@ type IDataV1 interface {
 	CollectionList(ctx context.Context, req *v1.CollectionListReq) (res *v1.CollectionListRes, err error)
 	CollectionPatch(ctx context.Context, req *v1.CollectionPatchReq) (res *v1.CollectionPatchRes, err error)
 	CollectionDelete(ctx context.Context, req *v1.CollectionDeleteReq) (res *v1.CollectionDeleteRes, err error)
+	SQLQuery(ctx context.Context, req *v1.SQLQueryReq) (res *v1.SQLQueryRes, err error)
+	SQLBatch(ctx context.Context, req *v1.SQLBatchReq) (res *v1.SQLBatchRes, err error)
 }

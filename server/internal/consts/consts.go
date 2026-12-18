@@ -36,6 +36,8 @@ const (
 	ScopeEnvWrite   = "env:write"
 	ScopeKVRead     = "kv:read"
 	ScopeKVWrite    = "kv:write"
+	ScopeSQLRead    = "sql:read"
+	ScopeSQLWrite   = "sql:write"
 	ScopeNodesRead  = "nodes:read"
 	ScopeAdminWrite = "admin:write"
 )
