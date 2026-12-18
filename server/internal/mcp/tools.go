@@ -69,7 +69,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "deploy_code",
-			"description": "上传热加载源码文件与可选依赖清单，生成新版本并秒级上线",
+			"description": "上传热加载源码文件与可选依赖清单，生成新版本并秒级上线。直接兼容主流云函数标准写法（Node：Cloudflare Workers {fetch} / Vercel (req,res) / AWS Lambda handler / 腾讯云 SCF main_handler；Python：FastAPI / Flask app / AWS Lambda handler / 腾讯云 SCF main_handler / GCF main），无需私有框架封装。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app", "files"},

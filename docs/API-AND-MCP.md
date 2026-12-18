@@ -90,7 +90,7 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `create_app` | `name`, `mode`(`code`/`image`), `pool` | `runtime`(`node`/`python`), `auth_mode`(`public`/`token`), `enable_postgres`, `min_scale`, `max_scale` | `app_id`, `url`, `data_enabled`, `postgres_enabled` |
 | `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`） |
 | `delete_app` | `app` | `keep_data`(默认 `false`) | 删除结果确认 |
-| `deploy_code` | `app`, `files`(文件路径→内容映射) | `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs` |
+| `deploy_code` | `app`, `files`(文件路径→内容映射) | `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码直接兼容 Cloudflare Workers / Vercel / AWS Lambda / 阿里云 FC / 腾讯云 SCF / FastAPI / Flask 等主流标准） |
 | `deploy_image` | `app`, `image` | `port`(默认 `8080`), `command`, `note` | `release_id`, `status`, `url` |
 | `rollback_app` | `app` | `release_id`(不填则回退上一版) | `active_release_id`, `status` |
 | `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除) | 无 | 已生效的键名列表（不回显密文值） |

@@ -84,14 +84,21 @@ Agent 创建容器时强制写入：
 
 ## 5. 双轨通用运行时与依赖缓存机制
 
-### 5.1 统一业务入口约定（热加载轨道）
-为了让 AI 写的代码极其简洁、跨平台一致，约定所有热加载函数遵循极简 HTTP 入口契约：
-- **Node / Bun 运行时（`fndeck/runtime-node`）**：
-  - 入口文件默认 `index.js` 或 `index.ts`，导出标准处理函数 `export default async function handler(req, res)`（或 Fetch API 标准 `export default { fetch(req) }`）。
+### 5.1 主流云函数标准兼容约定（零私有签名，方便开发与迁移）
+`fndeck` 不强加私有函数接口规范，通用运行时在启动时自动识别并兼容以下行业已有云函数写法，开发者和 AI 可直接复用或无缝迁移既有函数代码：
+
+- **Node / JS / TS 运行时（`fndeck/runtime-node`）**：
+  1. **Cloudflare Workers / Vercel Edge / Web Fetch 标准**：`export default { async fetch(request, env, ctx) { return Response.json(...) } }`
+  2. **Vercel Functions / Express 风格**：`export default async function (req, res) { res.status(200).json(...) }`（自动增强 `req.query`、`req.body`、`res.status().json()`、`res.send()`）
+  3. **AWS Lambda / 阿里云 FC 标准**：`export const handler = async (event, context) => ({ statusCode: 200, headers: {}, body: '...' })`
+  4. **腾讯云 SCF / 微信云开发标准**：`export const main_handler / main = async (event, context) => ...`
   - 预装高频依赖：`zod`、`axios` / 原生 `fetch`、`dayjs`、`uuid` 等。
 - **Python 运行时（`fndeck/runtime-python`）**：
-  - 入口文件默认 `main.py`，导出标准 ASGI 应用 `app`（FastAPI/Starlette）或函数 `def handle(request)`（由通用运行时自动包装成 ASGI 服务）。
-  - 预装高频依赖：`fastapi`、`uvicorn`、`httpx`、`pydantic`、`openai` 等。
+  1. **标准 ASGI（FastAPI / Starlette / Litestar）**：导出 `app` 对象，零改动挂载
+  2. **标准 WSGI（Flask / Bottle / Django）**：导出 `app` 或 `application`，自动通过 `a2wsgi` 适配
+  3. **AWS Lambda / 阿里云 FC / 腾讯云 SCF 标准**：导出 `def handler(event, context)` 或 `def main_handler(event, context)`（自动封装标准 API Gateway Proxy Event v2 字典，支持返回 `{statusCode, headers, body}` 或直接返回 `dict`）
+  4. **Google Cloud Functions 风格**：导出 `def main(request)`
+  - 预装高频依赖：`fastapi`、`uvicorn`、`a2wsgi`、`flask`、`httpx`、`pydantic`、`openai` 等。
 
 ### 5.2 代码分发与依赖哈希缓存流程
 1. **代码包打包**：AI 通过 MCP/API 提交源码文件映射（JSON 或 tar.gz）后，Hub 计算内容 SHA-256 存入制品存储，生成内网可拉取的签名 URL。

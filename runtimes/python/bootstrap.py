@@ -1,26 +1,35 @@
 """fndeck Python 通用热加载运行时启动入口。
 
-支持：
-1. Docker 挂载目录 (/app/code) 与 K3s Knative 启动拉取 (FNDECK_ARTIFACT_URL)；
-2. 入口导出标准 ASGI app（FastAPI/Starlette）或极简函数 def handle(request)；
-3. 内置 /__health 就绪探针。
+拒绝私有函数签名，原生自动识别并兼容以下主流 Python 云函数与 Web 标准：
+1. ASGI 标准（FastAPI / Starlette / Litestar）：导出 `app`
+2. WSGI 标准（Flask / Bottle / Django）：导出 `app` 或 `application`（自动通过 a2wsgi 适配）
+3. AWS Lambda / 阿里云 FC / 腾讯云 SCF 标准：导出 `handler(event, context)` 或 `main_handler(event, context)`
+4. Google Cloud Functions 风格：导出 `main(request)`
 """
 
+import base64
 import hashlib
 import importlib.util
 import inspect
+import json
 import os
 import sys
 import tarfile
 import urllib.request
+import uuid
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, Request
+from a2wsgi import WSGIMiddleware
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 
 def prepare_code_dir() -> Path:
+    custom = os.environ.get("FNDECK_CODE_DIR", "").strip()
+    if custom and Path(custom).exists():
+        return Path(custom)
+
     mounted = Path("/app/code")
     if mounted.exists() and any(mounted.iterdir()):
         return mounted
@@ -48,6 +57,74 @@ def prepare_code_dir() -> Path:
     return target
 
 
+def _is_wsgi_app(obj) -> bool:
+    """判断是否为标准 WSGI 应用（如 Flask），排除协程 ASGI 可调用对象。"""
+    if not callable(obj):
+        return False
+    if hasattr(obj, "wsgi_app"):  # Flask 实例特征
+        return True
+    if inspect.iscoroutinefunction(obj) or inspect.iscoroutinefunction(getattr(obj, "__call__", None)):
+        return False
+    try:
+        sig = inspect.signature(obj)
+        return len(sig.parameters) == 2
+    except (ValueError, TypeError):
+        return False
+
+
+def _wrap_event_handler(event_fn):
+    wrapper = FastAPI()
+
+    @wrapper.get("/__health")
+    async def _health():
+        return {"ok": True, "adapter": "event"}
+
+    @wrapper.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+    async def _dispatch(request: Request, full_path: str):
+        raw_body = await request.body()
+        event = {
+            "version": "2.0",
+            "httpMethod": request.method,
+            "path": request.url.path,
+            "rawPath": request.url.path,
+            "rawQueryString": request.url.query,
+            "headers": dict(request.headers),
+            "queryStringParameters": dict(request.query_params),
+            "body": raw_body.decode("utf-8", errors="replace") if raw_body else "",
+            "isBase64Encoded": False,
+            "requestContext": {
+                "http": {
+                    "method": request.method,
+                    "path": request.url.path,
+                }
+            },
+        }
+        context = {
+            "request_id": str(uuid.uuid4()),
+            "function_name": os.environ.get("FNDECK_APP_ID", "fndeck-fn"),
+            "release_id": os.environ.get("FNDECK_RELEASE_ID", ""),
+        }
+        result = event_fn(event, context)
+        if inspect.isawaitable(result):
+            result = await result
+
+        if isinstance(result, dict) and "statusCode" in result:
+            status_code = int(result.get("statusCode", 200))
+            headers = result.get("headers") or {}
+            body = result.get("body", "")
+            if result.get("isBase64Encoded") and isinstance(body, str):
+                return Response(content=base64.b64decode(body), status_code=status_code, headers=headers)
+            if isinstance(body, (dict, list)):
+                return JSONResponse(content=body, status_code=status_code, headers=headers)
+            return Response(content=str(body), status_code=status_code, headers=headers)
+
+        if isinstance(result, (dict, list)):
+            return JSONResponse(content=result)
+        return Response(content=str(result if result is not None else ""))
+
+    return wrapper
+
+
 def load_asgi_app(code_dir: Path):
     sys.path.insert(0, str(code_dir))
     deps_dir = Path("/app/deps/site-packages")
@@ -65,37 +142,56 @@ def load_asgi_app(code_dir: Path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    if hasattr(module, "app"):
-        user_app = getattr(module, "app")
+    # 1. 标准 ASGI / WSGI 应用（FastAPI / Starlette / Flask）
+    web_app = getattr(module, "app", None) or getattr(module, "application", None)
+    if web_app is not None:
         wrapper = FastAPI()
+        if _is_wsgi_app(web_app):
+            @wrapper.get("/__health")
+            async def _health_wsgi():
+                return {"ok": True, "adapter": "wsgi"}
+
+            wrapper.mount("/", WSGIMiddleware(web_app))
+            return wrapper
 
         @wrapper.get("/__health")
-        async def _health():
-            return {"ok": True}
+        async def _health_asgi():
+            return {"ok": True, "adapter": "asgi"}
 
-        wrapper.mount("/", user_app)
+        wrapper.mount("/", web_app)
         return wrapper
 
-    if hasattr(module, "handle") and callable(getattr(module, "handle")):
-        handle_fn = getattr(module, "handle")
+    # 2. AWS Lambda / 阿里云 FC / 腾讯云 SCF Event Handler
+    for fn_name in ("handler", "main_handler"):
+        fn = getattr(module, fn_name, None)
+        if callable(fn):
+            return _wrap_event_handler(fn)
+
+    # 3. Google Cloud Functions 风格：def main(request)
+    main_fn = getattr(module, "main", None)
+    if callable(main_fn):
         wrapper = FastAPI()
 
         @wrapper.get("/__health")
-        async def _health():
-            return {"ok": True}
+        async def _health_gcf():
+            return {"ok": True, "adapter": "gcf"}
 
         @wrapper.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
-        async def _dispatch(request: Request, full_path: str):
-            res = handle_fn(request)
+        async def _dispatch_gcf(request: Request, full_path: str):
+            res = main_fn(request)
             if inspect.isawaitable(res):
                 res = await res
             if isinstance(res, (dict, list)):
                 return JSONResponse(content=res)
-            return res
+            if isinstance(res, Response):
+                return res
+            return Response(content=str(res if res is not None else ""))
 
         return wrapper
 
-    raise RuntimeError("入口文件必须导出 ASGI 对象 app 或函数 handle(request)")
+    raise RuntimeError(
+        "未识别到标准云函数导出：请导出 FastAPI/Flask 的 app、AWS Lambda/SCF 的 handler(event, context)/main_handler(event, context) 或 main(request)"
+    )
 
 
 if __name__ == "__main__":
