@@ -56,7 +56,18 @@ func BaseDomain() string {
 	return d
 }
 
-// Middleware 拦截匹配 <app>.<ws>.<base_domain> 的泛域名业务请求；非泛域名请求放行给 Hub 控制面路由。
+// HookBeforeServe 挂载在 GoFrame HookBeforeServe 阶段（优先于静态文件托管与普通路由），
+// 确保泛域名根路径 `/` 或任意静态同名路径均由应用网关接管，不被 Vue 控制台的 index.html 劫持。
+func (g *Gateway) HookBeforeServe(r *ghttp.Request) {
+	appSlug, wsSlug, matched := ParseSubdomainHost(r.Host, BaseDomain())
+	if !matched {
+		return
+	}
+	g.serveAppRequest(r, wsSlug, appSlug)
+	r.ExitAll()
+}
+
+// Middleware 兼容保留为标准中间件入口（非 Hook 场景可直接调用）。
 func (g *Gateway) Middleware(r *ghttp.Request) {
 	appSlug, wsSlug, matched := ParseSubdomainHost(r.Host, BaseDomain())
 	if !matched {

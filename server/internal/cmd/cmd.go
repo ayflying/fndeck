@@ -51,8 +51,9 @@ func RegisterRoutes(s *ghttp.Server) {
 		nodeSvc.OnAgentDisconnect,
 	)
 
-	// 最外层中间件：识别 <app>.<ws>.<base_domain> 泛域名请求并透传至对应节点，其余放行给控制面
-	s.BindMiddlewareDefault(gw.Middleware)
+	// 最外层前置 Hook（早于静态文件服务）：识别 <app>.<ws>.<base_domain> 泛域名请求并透传至对应节点，
+	// 防止泛域名根路径 `/` 或同名静态路径被 Vue 控制台的 index.html 拦截，其余放行给控制面与前端页。
+	s.BindHookHandler("/*", ghttp.HookBeforeServe, gw.HookBeforeServe)
 
 	// 健康检查接口（免鉴权），附带当前服务版本号与生效 KV 后端类型
 	s.BindHandler("GET:/health", func(r *ghttp.Request) {
