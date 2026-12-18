@@ -17,12 +17,12 @@ import (
 
 func main() {
 	var (
-		action         string
-		steps          int
-		forceVersion   int
-		migrationsDir  string
-		dsn            string
-		envFile        string
+		action        string
+		steps         int
+		forceVersion  int
+		migrationsDir string
+		dsn           string
+		envFile       string
 	)
 
 	flag.StringVar(&action, "action", "up", "迁移操作：up / down / version / force")
