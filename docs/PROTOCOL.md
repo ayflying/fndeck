@@ -1,0 +1,113 @@
+# fndeck 通信协议、双驱动与通用运行时规范
+
+> 文档状态：讨论定稿（未进入编码）  
+> 目标：定义 Hub 与 Agent 的加密隧道协议、`docker` 与 `k3s-knative` 两种底层驱动的行为契约，以及免构建热加载运行时规范。
+
+---
+
+## 1. Hub ↔ Agent 通信与流量隧道协议
+
+### 1.1 连接模型：单连接双复用（控制信令 + 业务流量）
+为了解决飞牛 NAS 等纯 Docker 设备处于家庭/内网、无公网 IP 的问题，**所有 Agent 统一采用主动出站长连接回连 Hub**。
+
+- **底层传输**：`WSS`（WebSocket over TLS，走前置 Nginx/Caddy 的 443 端口），路径例如 `/agent/connect`。
+- **连接认证**：连接握手时在请求头携带 `X-Agent-ID` 与 `X-Agent-Token`（首次注册通过超管签发的一次性 `Bootstrap Token` 换取持久凭据）。
+- **多路复用**：在单条 WebSocket 之上封装 **`yamux`**（Go 成熟的多路复用流协议），将单连接切分为两类逻辑流（Stream）：
+  1. **Control Stream（控制流，常驻 1 条）**：承载心跳上报（节点 CPU/内存/运行中容器清单）、下发部署/更新/回滚/停机指令、拉取日志流。
+  2. **Proxy Stream（流量代理流，按请求动态开启）**：当公网请求打到 Hub 泛域名网关且命中该节点上的应用时，Hub 在该节点对应的 `yamux` 会话上打开一条新流，直接透传 HTTP/1.1 或 WebSocket 业务流量到 Agent，由 Agent 转发至目标容器或 Knative 入口。
+
+### 1.2 心跳与断线自愈
+- **心跳周期**：Agent 每 `10s` 上报一次状态（节点健康、CPU/内存占用、活跃应用与副本数）；Hub 超过 `30s` 未收到心跳则标记节点为 `offline`，网关直接返回 `503 Node Offline`。
+- **指数退避重连**：Agent 断线后按 `1s → 2s → 4s → ... → 最大 30s` 自动重连；重连后同步本地实际运行状态与 Hub 期望状态做一次差量对账（Reconcile）。
+
+### 1.3 K3s 节点的流量转发优化（可选直连旁路）
+- 默认情况下，K3s Agent 同样支持经隧道代理流量（部署零网络配置，内网 K3s 也能直接公网暴露）。
+- 如果 K3s 集群本身具有稳定的公网或同机房内网入口（Kourier Ingress 地址），节点配置允许标记 `direct_ingress_url`，Hub 网关可优先走直连反向代理以减少一跳中转延迟，隧道仅保留控制与日志流。
+
+---
+
+## 2. 统一驱动接口契约（Driver Interface）
+
+无论底层是纯 Docker 还是 K3s + Knative，Agent 对 Hub 暴露的指令集完全一致：
+
+| 指令 | 语义说明 |
+| :--- | :--- |
+| `ApplyRelease` | 下发或更新某个应用的期望版本（含运行轨道、代码包地址或镜像、环境变量、资源上限、扩缩容策略） |
+| `DeleteApp` | 彻底停止并清理该应用的容器/Knative Service 及临时缓存 |
+| `ScalePolicy` | 更新最小/最大副本数或休眠超时（Docker 驱动仅生效 `0↔1` 或 `always-on`） |
+| `ProxyRequest` | 承接 Hub 隧道转发来的业务 HTTP/WebSocket 请求（触发冷启动唤醒后转发） |
+| `StreamLogs` | 按行数或实时流式返回该应用的标准输出/错误日志与装包日志 |
+| `InspectStatus` | 返回应用当前状态（`sleeping` / `starting` / `running` / `error`）、活跃实例数与最近错误 |
+
+---
+
+## 3. 驱动 A：`docker` 驱动设计（飞牛 NAS / 纯 Docker 主机）
+
+面向纯 Docker 节点，目标是**极简、低内存占用、不丢首包**：
+
+### 3.1 `0 ↔ 1` 按需唤醒状态机
+1. **休眠态（`sleeping`）**：无流量超过 `idle_timeout`（默认 `10 分钟`）后，Agent 调用 Docker API 停止容器（可保留已创建容器壳或直接清理，释放 100% 内存）。
+2. **首包挂起与防并发雪崩**：
+   - 当请求经隧道到达 Agent，发现目标应用处于 `sleeping`，Agent 使用 Go 的 `singleflight` 按 `app_id` 合并并发唤醒请求（即使同时进来 50 个请求，也只触发 1 次容器启动）。
+   - 请求在内存中短暂挂起，等待容器启动并通过内置 `/__health` 探针（默认最长等待 `15s`，超时返回 `504`）。
+3. **运行态（`running`）**：探针通过后，挂起队列中的全部请求无缝反向代理至容器内部监听端口（默认 `8080`），同时刷新该应用的“最后活跃时间”。
+4. **常驻模式（`always-on`）**：若应用配置 `min_scale = 1`（如飞牛上的定时轮询或常驻小工具），跳过空闲休眠逻辑，并在异常退出时按重启策略自动拉起。
+
+### 3.2 容器安全与资源隔离参数
+Agent 创建容器时强制写入：
+- 资源限额：`NanoCPUs`、`Memory`、`MemorySwap`（禁止无限吃 swap）、`PidsLimit`（防 Fork 炸弹，默认 `128`）。
+- 文件系统：`ReadonlyRootfs = true`（根文件系统只读），仅挂载受限大小的 `/tmp`（如 `64MB`）及只读代码包目录。
+- 网络与权限：使用专用隔离 Bridge 网络，`CapDrop = ["ALL"]`，禁止 `privileged`，并注入防访问宿主机敏感网段的网络策略。
+
+---
+
+## 4. 驱动 B：`k3s-knative` 驱动设计（主力弹性扩容池）
+
+面向 K3s 集群，Agent 以单 Pod 部署在集群独立命名空间（如 `fndeck-system`）中，通过 `client-go` 操控 **Knative Serving** 的自定义资源（CRD）。
+
+### 4.1 工作负载映射
+- 每个 `fndeck` 应用映射为一个独立命名空间或按 Workspace 隔离的命名空间内的 `serving.knative.dev/v1` `Service` 资源。
+- **核心扩缩容注解自动映射**：
+  - `autoscaling.knative.dev/min-scale`：默认 `0`（真缩容到零），可按需设为 `1` 防冷启动。
+  - `autoscaling.knative.dev/max-scale`：受空间配额与节点池上限限制（如默认最大 `5`）。
+  - `autoscaling.knative.dev/target`：单副本并发请求阈值（如 `20`），超出自动拉新副本。
+  - `autoscaling.knative.dev/scale-to-zero-pod-retention-period`：空闲缩容等待窗口（默认 `5m`）。
+
+### 4.2 零停机发布与一键回滚
+- 每次调用 `deploy_code` 或 `deploy_image`，生成新的代码包版本哈希并写入 `Knative Service` 环境变量 `FNDECK_RELEASE_ID`，触发 Knative 自动创建新 `Revision`。
+- 新 Revision 就绪后自动切流；调用 `rollback_app` 时直接将 Knative `traffic` 切回上一个历史 Revision，**秒级完成回滚**。
+
+### 4.3 多租户安全隔离
+- 每个 Workspace 对应独立的 Kubernetes `Namespace`，强制绑定 `ResourceQuota`（总 CPU/内存上限）、`LimitRange`（单 Pod 默认上限）和 `NetworkPolicy`（默认禁止跨命名空间互通、禁止访问集群内控制面与宿主机私网）。
+
+---
+
+## 5. 双轨通用运行时与依赖缓存机制
+
+### 5.1 统一业务入口约定（热加载轨道）
+为了让 AI 写的代码极其简洁、跨平台一致，约定所有热加载函数遵循极简 HTTP 入口契约：
+- **Node / Bun 运行时（`fndeck/runtime-node`）**：
+  - 入口文件默认 `index.js` 或 `index.ts`，导出标准处理函数 `export default async function handler(req, res)`（或 Fetch API 标准 `export default { fetch(req) }`）。
+  - 预装高频依赖：`zod`、`axios` / 原生 `fetch`、`dayjs`、`uuid` 等。
+- **Python 运行时（`fndeck/runtime-python`）**：
+  - 入口文件默认 `main.py`，导出标准 ASGI 应用 `app`（FastAPI/Starlette）或函数 `def handle(request)`（由通用运行时自动包装成 ASGI 服务）。
+  - 预装高频依赖：`fastapi`、`uvicorn`、`httpx`、`pydantic`、`openai` 等。
+
+### 5.2 代码分发与依赖哈希缓存流程
+1. **代码包打包**：AI 通过 MCP/API 提交源码文件映射（JSON 或 tar.gz）后，Hub 计算内容 SHA-256 存入制品存储，生成内网可拉取的签名 URL。
+2. **依赖清单分层缓存（解决慢启动痛点）**：
+   - 若提交包含额外的 `package.json` 或 `requirements.txt`：
+     - 计算规范化后的**依赖哈希 `deps_hash`**。
+     - 节点/集群侧按 `runtime + deps_hash` 维护共享只读依赖缓存目录（Docker 节点挂本地命名卷，K3s 节点挂共享缓存 PVC 或预构建依赖层）。
+     - **缓存命中**：容器启动直接挂载对应 `node_modules` / `site-packages`，**跳过装包，1～2 秒完成冷启动**。
+     - **缓存未命中**：在发布阶段由受限的临时装包容器（限时如 `120s`、受内存限制）完成依赖安装并写入只读缓存，装包日志同步回传给 AI；安装成功后才切流上线，避免在线请求被漫长装包阻塞。
+   - **重依赖降级引导**：若依赖包含 C/C++ 编译失败或需要系统级二进制（如 `ffmpeg`、`playwright`），错误信息明确提示 AI 改走“自定义镜像轨道”。
+
+### 5.3 自动注入的运行时环境变量
+容器启动时由驱动自动注入以下标准环境变量（应用无需硬编码配置）：
+- `PORT=8080`（统一监听端口）
+- `FNDECK_APP_ID` / `FNDECK_RELEASE_ID` / `FNDECK_WORKSPACE_ID`
+- `FNDECK_DATA_URL`（内置轻量数据 HTTP API 基地址）
+- `FNDECK_DATA_TOKEN`（仅对该应用命名空间有效的受限数据令牌）
+- `DATABASE_URL`（仅当应用显式开启进阶 PostgreSQL Schema 时注入）
+- 用户/AI 通过 `set_env` 配置的自定义业务密钥
