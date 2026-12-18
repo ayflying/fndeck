@@ -66,7 +66,7 @@ const mcpConfigSnippet = computed(() => {
     {
       mcpServers: {
         fndeck: {
-          url: `${location.origin}/mcp/`,
+          url: `${location.origin}/mcp`,
           headers: {
             Authorization: `Bearer ${createdPlainPAT.value}`,
           },

@@ -9,7 +9,7 @@ export function loginApi(account: string, password: string) {
   return requestApi<{
     access_token: string;
     user: UserInfo;
-    workspaces: WorkspaceItem[];
+    workspaces?: WorkspaceItem[];
   }>('/api/v1/auth/login', {
     method: 'POST',
     body: { account, password },
@@ -25,7 +25,7 @@ export function registerApi(payload: {
   return requestApi<{
     access_token: string;
     user: UserInfo;
-    workspaces: WorkspaceItem[];
+    workspaces?: WorkspaceItem[];
   }>('/api/v1/auth/register', {
     method: 'POST',
     body: payload,
@@ -35,6 +35,6 @@ export function registerApi(payload: {
 export function fetchMeApi() {
   return requestApi<{
     user: UserInfo;
-    workspaces: WorkspaceItem[];
+    workspaces?: WorkspaceItem[];
   }>('/api/v1/auth/me');
 }

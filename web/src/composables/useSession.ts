@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue';
 import type { HealthInfo, UserInfo, WorkspaceItem } from '@/types/api';
+import { listWorkspacesApi } from '@/api/access';
 import { fetchHealth, fetchMeApi, loginApi, registerApi } from '@/api/auth';
 import { getAuthToken, setAuthToken } from '@/api/http';
 
@@ -52,6 +53,15 @@ export function useSession() {
     }
   }
 
+  async function refreshWorkspaces() {
+    try {
+      const res = await listWorkspacesApi();
+      syncWorkspaceSelection(res.items || []);
+    } catch {
+      syncWorkspaceSelection([]);
+    }
+  }
+
   async function initSession() {
     await refreshHealth();
     if (!getAuthToken()) {
@@ -61,7 +71,11 @@ export function useSession() {
     try {
       const me = await fetchMeApi();
       user.value = me.user;
-      syncWorkspaceSelection(me.workspaces || []);
+      if (Array.isArray(me.workspaces) && me.workspaces.length > 0) {
+        syncWorkspaceSelection(me.workspaces);
+      } else {
+        await refreshWorkspaces();
+      }
     } catch {
       user.value = null;
       workspaces.value = [];
@@ -75,7 +89,11 @@ export function useSession() {
     const res = await loginApi(account, password);
     setAuthToken(res.access_token);
     user.value = res.user;
-    syncWorkspaceSelection(res.workspaces || []);
+    if (Array.isArray(res.workspaces) && res.workspaces.length > 0) {
+      syncWorkspaceSelection(res.workspaces);
+    } else {
+      await refreshWorkspaces();
+    }
     await refreshHealth();
   }
 
@@ -88,7 +106,11 @@ export function useSession() {
     const res = await registerApi(payload);
     setAuthToken(res.access_token);
     user.value = res.user;
-    syncWorkspaceSelection(res.workspaces || []);
+    if (Array.isArray(res.workspaces) && res.workspaces.length > 0) {
+      syncWorkspaceSelection(res.workspaces);
+    } else {
+      await refreshWorkspaces();
+    }
     await refreshHealth();
   }
 
@@ -109,6 +131,7 @@ export function useSession() {
     toggleTheme,
     setCurrentWorkspace,
     refreshHealth,
+    refreshWorkspaces,
     initSession,
     login,
     register,
