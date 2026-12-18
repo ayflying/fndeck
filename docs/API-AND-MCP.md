@@ -1,7 +1,7 @@
 # fndeck REST API、内置数据接口与 MCP 契约
 
-> 文档状态：讨论定稿（未进入编码）  
-> 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向迷你项目代码的内置轻量数据 API 契约。  
+> 文档状态：一期（M1~M3）已实现并验收，二期（M4 云关系数据库 HTTP SQL + Redis KV）契约补齐待确认  
+> 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向迷你项目代码的内置数据 API 契约。  
 > 实现约定：全部 REST 接口按 GoFrame v2 规范在 `server/api/*/v1/*.go` 定义请求/响应结构体（含 `g.Meta` 路由、HTTP 方法与 `v:` 校验规则），通过 `gf gen ctrl` 生成接口与控制器骨架，并使用 GoFrame 标准响应中间件统一包装返回。
 
 ---
@@ -44,7 +44,7 @@
 | `POST` | `/apps` | 创建迷你应用（指定名称、运行轨道 `code`/`image`、运行时 `node`/`python`、节点池、访问模式、是否开启 PG Schema） | `developer+` |
 | `GET` | `/apps` | 列出空间内应用、公网 URL、状态与当前副本数 | `viewer+` |
 | `GET` | `/apps/{app}` | 查看应用详情、版本历史、配额与存储连接状态 | `viewer+` |
-| `PATCH` | `/apps/{app}` | 修改扩缩容策略、访问控制或**切换目标节点池（一键迁移）** | `developer+` |
+| `PATCH` | `/apps/{app}` | 修改扩缩容策略、访问控制、**后期补开独立 PG Schema（`enable_postgres: true`）**或**切换目标节点池（一键迁移）** | `developer+` |
 | `DELETE` | `/apps/{app}` | 销毁应用（支持参数 `keep_data=true/false`） | `workspace_owner` |
 | `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单，触发热加载发版 | `developer+` |
 | `POST` | `/apps/{app}/releases/image` | 提交自定义镜像地址与启动参数发版（需开启对应权限） | `developer+` |
@@ -56,25 +56,33 @@
 
 ## 4. 内置轻量数据层契约（供迷你项目运行期调用）
 
-### 4.1 默认档：内置 KV 与轻量表 HTTP API
-容器内代码无需安装数据库驱动，直接使用 `FNDECK_DATA_URL` 与 `Authorization: Bearer $FNDECK_DATA_TOKEN` 即可持久化数据，天然支持 K3s 多副本并发：
+### 4.1 默认档：内置 KV（支持 Redis / PG 双后端）与轻量集合 HTTP API
+容器内代码无需安装数据库驱动，直接使用 `FNDECK_DATA_URL` 与 `Authorization: Bearer $FNDECK_DATA_TOKEN` 即可读写数据，天然支持 K3s 多副本并发：
 
-- **KV 键值操作（适合配置、缓存、计数器、排行榜草稿）**：
+- **KV 键值操作（适合缓存、配置、计数器；配置 `FNDECK_REDIS_URL` 后自动走 Redis/Cluster，否则降级 PG）**：
   - `GET /data/v1/kv/{key}` — 读取单个键
-  - `PUT /data/v1/kv/{key}` — 写入 JSON 值（支持可选 `ttl_seconds` 自动过期）
+  - `PUT /data/v1/kv/{key}` — 写入 JSON 值（支持可选 `ttl_seconds` 自动过期；受单值大小与键数配额保护）
   - `DELETE /data/v1/kv/{key}` — 删除键
-  - `GET /data/v1/kv?prefix=xxx&limit=50` — 按前缀列举
-- **轻量集合/表操作（适合留言板、存档、表单记录）**：
+  - `GET /data/v1/kv?prefix=xxx&limit=50` — 按前缀列举（Redis 后端采用增量 `SCAN` + Hash Tag，不阻塞主线程）
+- **轻量集合/表操作（适合留言板、存档、表单记录，底层 PG JSONB）**：
   - `POST /data/v1/collections/{col}/items` — 插入一条 JSON 文档（自动生成 `id`、`created_at`、`updated_at`）
   - `GET /data/v1/collections/{col}/items?limit=20&offset=0&order=desc` — 分页查询（支持简单字段等值筛选）
   - `PATCH /data/v1/collections/{col}/items/{id}` — 更新文档
   - `DELETE /data/v1/collections/{col}/items/{id}` — 删除文档
 
-### 4.2 进阶档：自动分配独立 PostgreSQL Schema
-- 当应用开启 `enable_postgres: true` 时，Hub 在托管 PostgreSQL 实例中自动执行：
-  1. 创建隔离 Schema：`app_<workspace_id>_<app_id>`。
-  2. 创建受限数据库账号并仅授予该 Schema 的读写建表权限（撤销 `PUBLIC` Schema 写入权限）。
-  3. 生成标准连接串注入容器环境变量 `DATABASE_URL`（并建议在连接串中限制单副本连接池参数）。
+### 4.2 进阶档：云关系数据库（独立 PostgreSQL Schema + HTTP SQL API）
+当应用开启 `enable_postgres: true`（支持创建时开启或通过 `PATCH /apps/{app}` 后期补开）时，Hub 自动分配独立 Schema（`app_<workspace_id>_<app_id>`）与低权限角色，同时提供**两种访问方式**：
+
+1. **推荐（跨公网节点零障碍、防扩容打爆连接池）：免驱动 HTTP SQL 接口**
+   - `POST /data/v1/sql` — 执行单条参数化 PostgreSQL SQL（支持 `CREATE TABLE`、`SELECT`、`INSERT/UPDATE/DELETE ... RETURNING` 等）：
+     - 请求体：`{"sql": "SELECT id, name FROM todos WHERE done = $1 ORDER BY id DESC LIMIT $2", "params": [false, 20]}`
+     - 响应体：`{"columns": ["id", "name"], "rows": [{"id": 1, "name": "买菜"}], "rows_affected": 1, "truncated": false}`
+   - `POST /data/v1/sql/batch` — 在**同一个 PostgreSQL 事务**内按顺序原子执行多条参数化 SQL（任一条失败整体回滚，适合建表迁移、扣库存/记账等强一致场景）：
+     - 请求体：`{"statements": [{"sql": "UPDATE accounts SET balance = balance - $1 WHERE id = $2", "params": [10, 1]}, {"sql": "INSERT INTO logs(msg) VALUES ($1)", "params": ["ok"]}]}`
+     - 响应体：`{"results": [{"rows_affected": 1}, {"rows_affected": 1}]}`
+   - **安全与限流护栏**：服务端共享连接池 + 事务内 `SET LOCAL ROLE` & `SET LOCAL search_path` 强制租户隔离；单条超时默认 `5s`；单次返回行数上限默认 `1000` 行；按 `app_id` 限制在途 SQL 并发度。
+2. **兼容传统 ORM（同内网/直连场景）：标准 `DATABASE_URL` 环境变量**
+   - Hub 仍自动向容器注入隔离后的标准 PostgreSQL `DATABASE_URL`，兼容 `pg` / `Prisma` / `Drizzle` / `psycopg` / `SQLAlchemy` 等原生驱动。
 
 ---
 
@@ -82,19 +90,20 @@
 
 Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PAT 鉴权；同时 CLI 提供 `fndeckctl mcp stdio` 桥接本地 Stdio 模式）。
 
-### 5.1 10 个核心工具定义
+### 5.1 11 个核心工具定义
 
 | 工具名 | 必填参数 | 可选参数 | 返回关键字段 |
 | :--- | :--- | :--- | :--- |
 | `list_nodes` | 无 | `workspace` | 有权使用的节点池列表、驱动类型、在线节点数、剩余配额 |
 | `create_app` | `name`, `mode`(`code`/`image`), `pool` | `runtime`(`node`/`python`), `auth_mode`(`public`/`token`), `enable_postgres`, `min_scale`, `max_scale` | `app_id`, `url`, `data_enabled`, `postgres_enabled` |
-| `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`） |
+| `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`） |
 | `delete_app` | `app` | `keep_data`(默认 `false`) | 删除结果确认 |
 | `deploy_code` | `app`, `files`(文件路径→内容映射) | `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码直接兼容 Cloudflare Workers / Vercel / AWS Lambda / 阿里云 FC / 腾讯云 SCF / FastAPI / Flask 等主流标准） |
 | `deploy_image` | `app`, `image` | `port`(默认 `8080`), `command`, `note` | `release_id`, `status`, `url` |
 | `rollback_app` | `app` | `release_id`(不填则回退上一版) | `active_release_id`, `status` |
 | `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除) | 无 | 已生效的键名列表（不回显密文值） |
-| `query_kv` | `app`, `action`(`list`/`get`/`set`/`delete`) | `key`, `prefix`, `value` | 对应 KV 结果（方便 AI 联调验证持久化是否生效） |
+| `query_kv` | `app`, `action`(`list`/`get`/`set`/`delete`) | `key`, `prefix`, `value` | 对应 KV 结果（自动适配 Redis/PG 后端，方便 AI 联调验证） |
+| `query_app_sql` | `app`, `sql` | `params`(参数数组), `statements`(多语句事务批处理), `enable_postgres`(未开启时可自动补开) | `columns`, `rows`, `rows_affected`, `truncated`（方便 AI 直接在应用独立 Schema 建表、跑迁移与查库验收） |
 | `get_logs` | `app` | `lines`(默认 `100`), `type`(`runtime`/`build`) | 按时间排序的日志文本（已自动脱敏环境变量值） |
 
 ### 5.2 AI 典型端到端调用流（“单机秒变联网”闭环）

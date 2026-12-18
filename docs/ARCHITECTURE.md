@@ -1,6 +1,6 @@
 # fndeck 系统架构总览
 
-> 文档状态：讨论定稿（未进入编码）  
+> 文档状态：一期（M1~M3）已实现并验收，二期（M4 数据层与扩容增强）设计定稿待确认  
 > 目标：为 AI 碎片化开发的迷你项目与小工具，提供一套可自托管、支持多用户隔离、统一纳管 K3s 与纯 Docker 设备的轻量云函数与弹性服务底座。
 
 ---
@@ -90,7 +90,7 @@
 | **Hub 中心控制面** | **Go + GoFrame v2（`gf`）** | 严格遵守 GoFrame 脚手架与分层规范，内置 HTTP Server、参数校验、ORM、配置与日志体系，开发维护一致高效 |
 | **Agent 节点代理** | Go（Docker Official SDK / Kubernetes `client-go`） | 轻量单二进制，支持 `linux/amd64` 与 `linux/arm64` 跨架构编译，可直接跑在纯 Docker/NAS 设备或 K3s Pod 中，不依赖本地数据库 |
 | **长连接复用隧道** | WebSocket over TLS + `yamux` 多路复用 | 穿透前置 Nginx/Caddy 零障碍，单条加密连接同时承载控制指令与多路并发 HTTP 流量 |
-| **主数据库与内置数据层** | **PostgreSQL（优先）** + `golang-migrate` 迁移 | 统一承载 Hub 元数据、内置轻量 KV/集合表存储，以及按需分配的应用独立 Schema；版本化 SQL 迁移保障平滑升级与回滚 |
+| **主数据库与内置数据层** | **PostgreSQL（主库/SQL/集合）+ Redis（可选/推荐 KV 与分布式协调）** + `golang-migrate` 迁移 | PG 承载 Hub 元数据、轻量集合与应用独立 Schema；KV 抽象可插拔驱动，接入 Redis（兼容 Valkey / Redis Cluster）卸载高并发缓存压力并支持横向扩容，未配置 Redis 时自动降级回 PG |
 | **K3s 弹性引擎** | K3s + Knative Serving + Kourier（轻量网关） | CNCF 成熟方案，提供标准并发驱动的 `0 → N` 扩缩容与请求队列唤醒 |
 | **前端页面（Web 状态页）** | **Vue 3（`<script setup>` + TypeScript + Vite）** | 一期实现极简只读状态页（节点在线、应用列表、实时日志），独立前端工程规范化维护，支持静态构建后由 Hub 或前置反代托管 |
 
@@ -113,6 +113,33 @@
    - 提供独立的迁移命令入口（例如 `cmd/migrate`，支持 `up`、`down`、`version`），启动或发版升级前可自动或显式执行迁移。
    - 所有表和核心业务字段必须在 SQL 迁移中写明中文 `COMMENT ON TABLE / COLUMN` 备注；每次表结构变更遵循固定顺序：**新增迁移 SQL → 对目标 PostgreSQL 执行迁移 → 运行 `gf gen dao` 同步代码**。
 3. **凭据与配置隔离**：`manifest/config/config.yaml` 仅保存非敏感基础配置，数据库连接串、加密主密钥等凭据一律通过环境变量或部署 `.env` 注入，严禁写入仓库或镜像。
+
+### 4.4 内置数据层分中间件架构与全链路扩容边界
+
+为了让迷你应用既能零门槛开发、又能在并发扩容时不互相拖垮，数据层按访问特征拆分中间件并统一抽象接口：
+
+| 数据能力 | 推荐承载中间件 | 扩容方式与当前边界 |
+| :--- | :--- | :--- |
+| **KV（高频键值 / 缓存）** | **Redis / Valkey**（配置 `FNDECK_REDIS_URL` 启用；未配置时自动降级回 PG `app_kv`） | 支持单机 → 主从哨兵 → **Redis Cluster 分片横向扩容**。Key 统一带 Hash Tag：`fnd:kv:{app:<app_id>}:<key>`，确保同应用数据落入同一槽位且不跨片报错；前缀列举采用增量 `SCAN`（禁止 `KEYS *`）；写入层限制单值体积（默认 256KB）与单应用键数配额。 |
+| **Collections（轻量文档）** | **PostgreSQL JSONB**（`app_collection_items`） | 随 PG 升级或读写分离扩展，适合免建表的轻量记录。 |
+| **云关系数据库（SQL）** | **PostgreSQL 独立 Schema + `/data/v1/sql` HTTP 代理** | **函数计算层可 0→N 自由扩容**而不打爆 PG 连接数：由 Hub 共享连接池统一执行，每次请求在事务内通过 `SET LOCAL ROLE` + `SET LOCAL search_path` + `SET LOCAL statement_timeout` 实现内核级租户强隔离与超时保护；同时内网节点仍保留 `DATABASE_URL` 兼容传统 ORM。数据库侧支持从单 PG 平滑演进为**多 PG 实例池 / 读写分离 / 外部弹性 PG（CloudNativePG、RDS、Neon）**，函数代码零改动。 |
+| **大文件 / 代码包（三期按需）** | **S3 兼容对象存储**（MinIO / RustFS / 七牛 / R2） | 独立水平扩容，同时可替代 Hub 本地卷存放热加载代码包，为 Hub 多副本解除磁盘单点。 |
+
+**平台全链路自动扩容边界（如实对齐）：**
+- **已支持 0→N 自动弹缩**：K3s 节点池上的全部业务云函数（基于 Knative Serving）。
+- **单机按需 0↔1 启停**：纯 Docker 节点池（受单机定位约束，`max_scale` 固定上限 1；流量增大可一键迁移至 K3s 池获得 0→N）。
+- **Hub 多副本水平扩容（三期规划 M5）**：当前单台 Go Hub 已可支撑数千并发；未来需要多副本 HPA 自动扩容时，复用上述 **Redis（Agent 路由表 + 分布式限流 + 分布式唤醒锁）+ S3 代码包存储** 即可彻底无状态化。
+
+### 4.5 统一单编排分级部署方案（一个 Compose 一键启停）
+
+尽管引入了 Redis 等中间件，但**部署不增加心智负担**——全部基础服务收口在**同一份 `docker-compose.yaml`** 中管理，按需通过环境变量与 Compose `profiles` 分级启用：
+
+| 部署档位 | 启动命令 | 包含容器 | 适用场景与说明 |
+| :--- | :--- | :--- | :--- |
+| **标准默认档（推荐）** | `docker compose up -d` | `hub` + `postgres` + `redis` | **一条命令全部拉起**，仅 3 个轻量容器（合计约 300MB 内存），共享内网、自动健康检查，开箱即享完整 Redis KV + PG 独立关系库 + `/data/v1/sql`。 |
+| **极简降级档** | 去掉 `redis` 且留空 `FNDECK_REDIS_URL` | `hub` + `postgres` | 极低配机器仅需 2 个容器，KV 自动透明降级回 PG `app_kv`，无需改任何代码。 |
+| **扩展对象存储档（可选）** | `docker compose --profile s3 up -d` | `hub` + `postgres` + `redis` + `minio/rustfs` | 需要本地自托管 S3 存储代码包或文件时按需开启；若直接使用七牛/OSS/R2 等云存储，只填 `.env` 环境变量，**无需多起容器**。 |
+| **外接托管/集群档** | 修改 `.env` 连接串 | 仅 `hub`（可多副本） | 将 `FNDECK_DB_DSN` / `FNDECK_REDIS_URL` 指向外部 CloudNativePG / RDS / Redis Cluster，编排与业务代码零改动平滑扩容。 |
 
 ---
 

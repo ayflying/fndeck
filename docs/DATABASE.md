@@ -1,7 +1,7 @@
 # fndeck 主数据库表结构设计（PostgreSQL）
 
-> 文档状态：讨论定稿（作为 `000001_init_schema.up.sql` 编写依据）  
-> 数据库：PostgreSQL 16+（优先）  
+> 文档状态：一期 11 张表已迁移落地，二期补充 Redis KV 降级约定与云关系数据库代理规范  
+> 数据库：PostgreSQL 16+（优先）+ Redis / Valkey（KV 推荐后端，未配置时降级回 PG）  
 > 迁移工具：`golang-migrate`（脚本目录：`server/manifest/migrations/`）
 
 ---
@@ -179,7 +179,9 @@
 
 ### 四、内置轻量数据层域（2 张）
 
-#### 10. `app_kv`（应用内置 KV 存储表）
+#### 10. `app_kv`（应用内置 KV 存储表 — 无 Redis 时的降级后端）
+> **运行时存储路由说明**：当 Hub 配置了 `FNDECK_REDIS_URL`（支持单机 / 哨兵 / Redis Cluster）时，`/data/v1/kv` 读写直接路由至 Redis（Key 命名：`fnd:kv:{app:<app_id>}:<key>`，自带 Hash Tag 兼容 Cluster 分片，TTL 交由 Redis 原生过期），不再写入本表；未配置 Redis 时自动透明降级读写 `app_kv`，确保 2 容器极简模式可用。
+
 | 字段 | 类型 | 约束 | 中文注释 |
 | :--- | :--- | :--- | :--- |
 | `app_id` | `BIGINT` | PK(复合), FK -> `apps.id` | 所属应用 ID（强隔离命名空间） |
@@ -213,3 +215,23 @@
    - 必要时测试回滚：`go run ./cmd/migrate -action down -steps 1`
 3. 迁移成功后，在 `server/` 目录执行 `gf gen dao`，同步更新 `internal/dao`、`internal/model/do`、`internal/model/entity`。
 4. 严禁手工修改 `dao` / `do` / `entity` 生成文件来绕过迁移脚本。
+
+---
+
+## 4. 云关系数据库（独立 PG Schema + HTTP SQL 代理）执行规范
+
+开启 `enable_postgres = true` 的应用（支持创建时开启，也支持通过 `PATCH /apps/{app}` 对已有应用补开）拥有独立隔离 Schema（`app_<workspace_id>_<app_id>`）与低权限专属角色（`fnd_app_<workspace_id>_<app_id>`，撤销 `public` 权限）。
+
+### 4.1 共享连接池 + 事务级角色强隔离
+为避免 K3s 函数 0→N 扩容时打爆 PostgreSQL 连接数，`/data/v1/sql` 与 `/data/v1/sql/batch` **不为每个应用单独创建连接池**，而是在 Hub 共享连接池上按以下固定事务步骤执行：
+1. 开启数据库事务（`BEGIN`）。
+2. 执行 `SET LOCAL ROLE fnd_app_<workspace_id>_<app_id>` 切换至该应用的低权限角色（事务结束自动复位，绝不污染连接池中后续其他租户的请求）。
+3. 执行 `SET LOCAL search_path = app_<workspace_id>_<app_id>` 锁死默认命名空间。
+4. 执行 `SET LOCAL statement_timeout = '5000ms'`（可按配置调整，默认 5 秒，上限 30 秒）防止慢查询拖死全局。
+5. 使用标准参数化占位符（`$1, $2, ...`）执行目标 SQL，严格禁止字符串拼接参数。
+6. 校验并截断单次返回行数（默认上限 `1000` 行，防大表 `SELECT *` 撑爆内存），最后提交事务。
+
+### 4.2 安全护栏与多 PG 实例扩展预留
+- **禁止跨租户与危险会话指令**：因已切换至无 `SUPERUSER / CREATEDB / CREATEROLE` 权限的专属角色且撤销 `public` 权限，应用即使手写 `SELECT * FROM users` 或跨 Schema 查询也会被 PostgreSQL 内核直接拒绝；同时入口层拒绝明显越权或重置角色的语句（如 `RESET ROLE` / `SET ROLE` / `COPY ... PROGRAM`）。
+- **单应用并发配额**：按 `app_id` 限制同时在途的 SQL 请求并发数（默认 10），防止单一异常应用耗尽共享连接池。
+- **未来多 PG 实例池扩展**：`apps.pg_dsn_cipher` 已按应用粒度记录加密连接串，后续接入多台 PG 实例或外部托管 PG（CloudNativePG / RDS / Neon）时，仅需按目标 DSN 维度维护连接池映射，无需改动应用表结构与函数业务代码。
