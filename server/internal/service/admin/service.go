@@ -9,6 +9,7 @@ import (
 
 	v1 "github.com/ayflying/fndeck/server/api/admin/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
@@ -65,6 +66,12 @@ func (s *Service) SaveOTLP(ctx context.Context, req *v1.SaveOTLPReq) (*v1.SaveOT
 	if err != nil {
 		return nil, err
 	}
+	audit.Record(ctx, "settings.otlp.save", "settings", "otlp", map[string]any{
+		"enabled":        req.Enabled,
+		"enable_logs":    req.EnableLogs,
+		"enable_metrics": req.EnableMetrics,
+		"endpoint":       req.Endpoint,
+	})
 	return &v1.SaveOTLPRes{Settings: *view}, nil
 }
 
@@ -90,6 +97,12 @@ func (s *Service) SaveS3(ctx context.Context, req *v1.SaveS3Req) (*v1.SaveS3Res,
 	if err != nil {
 		return nil, err
 	}
+	audit.Record(ctx, "settings.s3.save", "settings", "s3", map[string]any{
+		"enabled":  req.Enabled,
+		"endpoint": req.Endpoint,
+		"bucket":   req.Bucket,
+		"region":   req.Region,
+	})
 	return &v1.SaveS3Res{Settings: *view}, nil
 }
 
@@ -118,5 +131,10 @@ func (s *Service) SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (*v1.
 	if err != nil {
 		return nil, err
 	}
+	audit.Record(ctx, "settings.general.save", "settings", "general", map[string]any{
+		"allow_register": req.AllowRegister,
+		"site_title":     req.SiteTitle,
+		"default_domain": req.DefaultDomain,
+	})
 	return &v1.SaveGeneralRes{Settings: *view}, nil
 }

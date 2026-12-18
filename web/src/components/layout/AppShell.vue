@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   Activity,
   Box,
+  FileClock,
   KeyRound,
   LogOut,
   Moon,
@@ -40,6 +41,7 @@ const mainNav = [
 const adminNav = [
   { name: 'admin-users', path: '/admin/users', label: '用户管理', icon: Users },
   { name: 'admin-groups', path: '/admin/groups', label: '用户组管理', icon: Shield },
+  { name: 'admin-audit-logs', path: '/admin/audit-logs', label: '审计日志', icon: FileClock },
   { name: 'admin-settings', path: '/admin/settings', label: '系统管理', icon: Settings },
 ];
 

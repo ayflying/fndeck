@@ -70,3 +70,14 @@ type ListRes struct {
 	Pools []NodePoolItem `json:"pools" dc:"可用节点池列表"`
 	Nodes []NodeItem     `json:"nodes" dc:"在线与已接入节点列表"`
 }
+
+// DeleteNodeReq 超管移除离线或废弃计算节点。
+type DeleteNodeReq struct {
+	g.Meta `path:"/admin/nodes/{id}" method:"delete" tags:"节点管理" summary:"移除计算节点"`
+	Id     int64 `in:"path" v:"required|min:1" dc:"节点主键 ID"`
+}
+
+// DeleteNodeRes 移除计算节点响应。
+type DeleteNodeRes struct {
+	Deleted bool `json:"deleted"`
+}

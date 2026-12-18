@@ -326,6 +326,36 @@ type SaveGeneralRes struct {
 	Settings sysconfig.SanitizedSettingsView `json:"settings"`
 }
 
+// ==================== 平台审计日志（仅 super_admin） ====================
+
+// AuditLogItem 审计日志列表展示结构。
+type AuditLogItem struct {
+	Id            int64  `json:"id"`
+	ActorUserId   int64  `json:"actor_user_id"`
+	ActorUsername string `json:"actor_username"`
+	Action        string `json:"action"`
+	ResourceType  string `json:"resource_type"`
+	ResourceId    string `json:"resource_id"`
+	DetailJson    string `json:"detail_json"`
+	ClientIp      string `json:"client_ip"`
+	CreatedAt     string `json:"created_at"`
+}
+
+// ListAuditLogsReq 查询平台关键操作审计日志。
+type ListAuditLogsReq struct {
+	g.Meta       `path:"/admin/audit-logs" method:"get" tags:"审计日志" summary:"查询平台操作审计日志"`
+	Action       string `in:"query" json:"action"        dc:"按事件标识筛选（如 app.create）"`
+	ResourceType string `in:"query" json:"resource_type" dc:"按资源类型筛选（如 app/user/settings）"`
+	Actor        string `in:"query" json:"actor"         dc:"按操作人用户名筛选"`
+	Keyword      string `in:"query" json:"keyword"       dc:"按资源标识或详情模糊搜索"`
+	Limit        int    `in:"query" json:"limit"         v:"min:0|max:200" dc:"返回条数（默认 50，最大 200）"`
+}
+
+// ListAuditLogsRes 审计日志查询响应。
+type ListAuditLogsRes struct {
+	Items []AuditLogItem `json:"items"`
+}
+
 // ToOTLPConfig 将请求转换为遥测配置结构。
 func (r *SaveOTLPReq) ToOTLPConfig() telemetry.OTLPConfig {
 	return telemetry.OTLPConfig{

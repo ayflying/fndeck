@@ -23,6 +23,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/mcp"
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/cronsched"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
@@ -144,6 +145,8 @@ var (
 		Func: func(ctx context.Context, parser *gcmd.Parser) (err error) {
 			// 启动时从数据库热加载系统管理配置（OTLP、S3 与平台策略）
 			sysconfig.New().Bootstrap(ctx)
+			// 启动分布式 Cron 定时任务调度循环（多副本下通过 Redis 防重）
+			cronsched.Start(ctx)
 			s := g.Server()
 			RegisterRoutes(s)
 			s.Run()

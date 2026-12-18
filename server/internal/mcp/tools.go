@@ -173,6 +173,43 @@ func toolDefinitions() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "manage_domain",
+			"description": "管理应用绑定的自定义独立域名（支持 list / add / delete）",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app", "action"},
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"app":       map[string]any{"type": "string"},
+					"action":    map[string]any{"type": "string", "enum": []string{"list", "add", "delete"}},
+					"domain":    map[string]any{"type": "string", "description": "action=add 时必填，如 api.example.com"},
+					"note":      map[string]any{"type": "string"},
+					"domain_id": map[string]any{"type": "integer", "description": "action=delete 时必填"},
+				},
+			},
+		},
+		{
+			"name":        "manage_cron",
+			"description": "管理应用定时任务触发器（支持 list / create / update / delete / run，支持标准 5 段 Cron 表达式如 */5 * * * *）",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app", "action"},
+				"properties": map[string]any{
+					"workspace":    map[string]any{"type": "string"},
+					"app":          map[string]any{"type": "string"},
+					"action":       map[string]any{"type": "string", "enum": []string{"list", "create", "update", "delete", "run"}},
+					"cron_id":      map[string]any{"type": "integer", "description": "update/delete/run 时必填"},
+					"name":         map[string]any{"type": "string"},
+					"schedule":     map[string]any{"type": "string", "description": "标准 5 段 Cron，如 */5 * * * * 或 @hourly"},
+					"timezone":     map[string]any{"type": "string", "description": "默认 Asia/Shanghai"},
+					"http_method":  map[string]any{"type": "string", "enum": []string{"GET", "POST", "PUT", "DELETE"}},
+					"target_path":  map[string]any{"type": "string", "description": "触发相对路径，如 /cron/sync"},
+					"payload_json": map[string]any{"type": "string"},
+					"enabled":      map[string]any{"type": "boolean"},
+				},
+			},
+		},
 	}
 }
 
@@ -361,6 +398,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return s.appSvc.Logs(ctx, &appv1.LogsReq{Ws: ws, App: args.App, Lines: args.Lines, Type: args.Type})
 
+	case "manage_domain":
+		return s.handleManageDomain(ctx, rawArgs)
+
+	case "manage_cron":
+		return s.handleManageCron(ctx, rawArgs)
+
 	default:
 		return nil, gerror.NewCode(gcode.CodeInvalidParameter, "未知 MCP 工具："+name)
 	}
@@ -454,4 +497,98 @@ func (s *Server) handleQueryAppSQL(ctx context.Context, rawArgs json.RawMessage)
 		return &datav1.SQLBatchRes{Results: results}, nil
 	}
 	return s.dataSvc.SQLQueryByApp(ctx, appRec, args.Sql, args.Params)
+}
+
+func (s *Server) handleManageDomain(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Workspace string `json:"workspace"`
+		App       string `json:"app"`
+		Action    string `json:"action"`
+		Domain    string `json:"domain"`
+		Note      string `json:"note"`
+		DomainId  int64  `json:"domain_id"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, gerror.Wrap(err, "解析 manage_domain 参数失败")
+	}
+	ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	case "list":
+		return s.appSvc.ListDomains(ctx, &appv1.ListDomainsReq{Ws: ws, App: args.App})
+	case "add":
+		return s.appSvc.CreateDomain(ctx, &appv1.CreateDomainReq{Ws: ws, App: args.App, Domain: args.Domain, Note: args.Note})
+	case "delete":
+		return s.appSvc.DeleteDomain(ctx, &appv1.DeleteDomainReq{Ws: ws, App: args.App, DomainId: args.DomainId})
+	default:
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "manage_domain 仅支持 list / add / delete")
+	}
+}
+
+func (s *Server) handleManageCron(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Workspace   string  `json:"workspace"`
+		App         string  `json:"app"`
+		Action      string  `json:"action"`
+		CronId      int64   `json:"cron_id"`
+		Name        string  `json:"name"`
+		Schedule    string  `json:"schedule"`
+		Timezone    string  `json:"timezone"`
+		HttpMethod  string  `json:"http_method"`
+		TargetPath  string  `json:"target_path"`
+		PayloadJson string  `json:"payload_json"`
+		Enabled     *bool   `json:"enabled"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, gerror.Wrap(err, "解析 manage_cron 参数失败")
+	}
+	ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	case "list":
+		return s.appSvc.ListCrons(ctx, &appv1.ListCronsReq{Ws: ws, App: args.App})
+	case "create":
+		return s.appSvc.CreateCron(ctx, &appv1.CreateCronReq{
+			Ws:          ws,
+			App:         args.App,
+			Name:        args.Name,
+			Schedule:    args.Schedule,
+			Timezone:    args.Timezone,
+			HttpMethod:  args.HttpMethod,
+			TargetPath:  args.TargetPath,
+			PayloadJson: args.PayloadJson,
+			Enabled:     args.Enabled,
+		})
+	case "update":
+		upd := &appv1.UpdateCronReq{Ws: ws, App: args.App, CronId: args.CronId, Enabled: args.Enabled}
+		if args.Name != "" {
+			upd.Name = &args.Name
+		}
+		if args.Schedule != "" {
+			upd.Schedule = &args.Schedule
+		}
+		if args.Timezone != "" {
+			upd.Timezone = &args.Timezone
+		}
+		if args.HttpMethod != "" {
+			upd.HttpMethod = &args.HttpMethod
+		}
+		if args.TargetPath != "" {
+			upd.TargetPath = &args.TargetPath
+		}
+		if args.PayloadJson != "" {
+			upd.PayloadJson = &args.PayloadJson
+		}
+		return s.appSvc.UpdateCron(ctx, upd)
+	case "delete":
+		return s.appSvc.DeleteCron(ctx, &appv1.DeleteCronReq{Ws: ws, App: args.App, CronId: args.CronId})
+	case "run":
+		return s.appSvc.RunCron(ctx, &appv1.RunCronReq{Ws: ws, App: args.App, CronId: args.CronId})
+	default:
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "manage_cron 仅支持 list / create / update / delete / run")
+	}
 }

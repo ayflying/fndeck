@@ -10,6 +10,7 @@ import AccessView from '@/views/AccessView.vue';
 import UsersView from '@/views/UsersView.vue';
 import GroupsView from '@/views/GroupsView.vue';
 import SettingsView from '@/views/SettingsView.vue';
+import AuditLogsView from '@/views/AuditLogsView.vue';
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -46,6 +47,12 @@ const router = createRouter({
           path: 'admin/settings',
           name: 'admin-settings',
           component: SettingsView,
+          meta: { superAdmin: true },
+        },
+        {
+          path: 'admin/audit-logs',
+          name: 'admin-audit-logs',
+          component: AuditLogsView,
           meta: { superAdmin: true },
         },
       ],

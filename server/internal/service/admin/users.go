@@ -15,6 +15,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 )
 
@@ -126,6 +127,11 @@ func (s *Service) CreateUser(ctx context.Context, req *v1.CreateUserReq) (*v1.Cr
 	if groups == nil {
 		groups = []v1.GroupBrief{}
 	}
+	audit.Record(ctx, "user.create", "user", username, map[string]any{
+		"user_id":     userID,
+		"system_role": role,
+		"group_ids":   req.GroupIds,
+	})
 	return &v1.CreateUserRes{User: toAdminUserItem(created, groups)}, nil
 }
 
@@ -201,6 +207,12 @@ func (s *Service) UpdateUser(ctx context.Context, req *v1.UpdateUserReq) (*v1.Up
 	if groups == nil {
 		groups = []v1.GroupBrief{}
 	}
+	audit.Record(ctx, "user.update", "user", target.Username, map[string]any{
+		"user_id":        target.Id,
+		"system_role":    refreshed.SystemRole,
+		"status":         refreshed.Status,
+		"password_reset": req.Password != nil && strings.TrimSpace(*req.Password) != "",
+	})
 	return &v1.UpdateUserRes{User: toAdminUserItem(refreshed, groups)}, nil
 }
 
@@ -229,6 +241,9 @@ func (s *Service) DeleteUser(ctx context.Context, req *v1.DeleteUserReq) (*v1.De
 	if _, err = dao.Users.Ctx(ctx).Where(do.Users{Id: target.Id}).Delete(); err != nil {
 		return nil, gerror.Wrap(err, "删除用户失败")
 	}
+	audit.Record(ctx, "user.delete", "user", target.Username, map[string]any{
+		"user_id": target.Id,
+	})
 	return &v1.DeleteUserRes{Deleted: true}, nil
 }
 

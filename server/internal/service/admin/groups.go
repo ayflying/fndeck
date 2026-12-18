@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/gogf/gf/v2/errors/gcode"
@@ -12,6 +13,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/audit"
 )
 
 // ListGroups 查询平台全部用户组（含配额模板、授权节点池与组成员列表）。
@@ -70,6 +72,11 @@ func (s *Service) CreateGroup(ctx context.Context, req *v1.CreateGroupReq) (*v1.
 	var created *entity.UserGroups
 	_ = dao.UserGroups.Ctx(ctx).Where(do.UserGroups{Id: groupID}).Scan(&created)
 	members := loadGroupMembersMap(ctx)[groupID]
+	audit.Record(ctx, "group.create", "group", slug, map[string]any{
+		"group_id":         groupID,
+		"name":             strings.TrimSpace(req.Name),
+		"allowed_pool_ids": pools,
+	})
 	return &v1.CreateGroupRes{Group: toAdminGroupItem(created, members)}, nil
 }
 
@@ -118,6 +125,10 @@ func (s *Service) UpdateGroup(ctx context.Context, req *v1.UpdateGroupReq) (*v1.
 	var refreshed *entity.UserGroups
 	_ = dao.UserGroups.Ctx(ctx).Where(do.UserGroups{Id: target.Id}).Scan(&refreshed)
 	members := loadGroupMembersMap(ctx)[target.Id]
+	audit.Record(ctx, "group.update", "group", target.Slug, map[string]any{
+		"group_id": target.Id,
+		"name":     refreshed.Name,
+	})
 	return &v1.UpdateGroupRes{Group: toAdminGroupItem(refreshed, members)}, nil
 }
 
@@ -130,6 +141,9 @@ func (s *Service) DeleteGroup(ctx context.Context, req *v1.DeleteGroupReq) (*v1.
 	if _, err := dao.UserGroups.Ctx(ctx).Where(do.UserGroups{Id: req.Id}).Delete(); err != nil {
 		return nil, gerror.Wrap(err, "删除用户组失败")
 	}
+	audit.Record(ctx, "group.delete", "group", "group#"+strconv.FormatInt(req.Id, 10), map[string]any{
+		"group_id": req.Id,
+	})
 	return &v1.DeleteGroupRes{Deleted: true}, nil
 }
 

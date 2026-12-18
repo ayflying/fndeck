@@ -262,3 +262,170 @@ type AppSQLQueryReq struct {
 
 // AppSQLQueryRes 管理台 SQL 查询响应。
 type AppSQLQueryRes = datav1.SQLQueryRes
+
+// ==================== 自定义独立域名管理 ====================
+
+// AppDomainItem 自定义独立域名展示结构。
+type AppDomainItem struct {
+	Id          int64  `json:"id"`
+	Domain      string `json:"domain"`
+	Enabled     bool   `json:"enabled"`
+	VerifyToken string `json:"verify_token"`
+	VerifiedAt  string `json:"verified_at"`
+	Note        string `json:"note"`
+	CreatedAt   string `json:"created_at"`
+}
+
+// ListDomainsReq 查询应用绑定的全部自定义独立域名。
+type ListDomainsReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/domains" method:"get" tags:"应用域名" summary:"列出应用自定义域名"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+}
+
+// ListDomainsRes 应用自定义域名列表响应。
+type ListDomainsRes struct {
+	Items []AppDomainItem `json:"items"`
+}
+
+// CreateDomainReq 为应用绑定新的自定义独立域名。
+type CreateDomainReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/domains" method:"post" tags:"应用域名" summary:"绑定自定义独立域名"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+	Domain string `json:"domain" v:"required|length:4,253" dc:"完整域名（如 api.example.com）"`
+	Note   string `json:"note"   v:"max-length:255"       dc:"备注说明"`
+}
+
+// CreateDomainRes 绑定自定义域名响应。
+type CreateDomainRes struct {
+	Domain AppDomainItem `json:"domain"`
+}
+
+// UpdateDomainReq 启停或更新自定义域名备注。
+type UpdateDomainReq struct {
+	g.Meta   `path:"/workspaces/{ws}/apps/{app}/domains/{domainId}" method:"patch" tags:"应用域名" summary:"更新自定义域名状态"`
+	Ws       string  `in:"path" v:"required"       dc:"工作空间 slug"`
+	App      string  `in:"path" v:"required"       dc:"应用 slug"`
+	DomainId int64   `in:"path" v:"required|min:1" dc:"域名记录 ID"`
+	Enabled  *bool   `json:"enabled"               dc:"是否启用路由"`
+	Note     *string `json:"note" v:"max-length:255" dc:"备注说明"`
+}
+
+// UpdateDomainRes 更新自定义域名响应。
+type UpdateDomainRes struct {
+	Domain AppDomainItem `json:"domain"`
+}
+
+// DeleteDomainReq 解绑并删除自定义域名。
+type DeleteDomainReq struct {
+	g.Meta   `path:"/workspaces/{ws}/apps/{app}/domains/{domainId}" method:"delete" tags:"应用域名" summary:"解绑自定义域名"`
+	Ws       string `in:"path" v:"required"       dc:"工作空间 slug"`
+	App      string `in:"path" v:"required"       dc:"应用 slug"`
+	DomainId int64  `in:"path" v:"required|min:1" dc:"域名记录 ID"`
+}
+
+// DeleteDomainRes 解绑自定义域名响应。
+type DeleteDomainRes struct {
+	Deleted bool `json:"deleted"`
+}
+
+// ==================== 定时任务触发器（Cron） ====================
+
+// AppCronItem 应用定时任务触发器展示结构。
+type AppCronItem struct {
+	Id             int64  `json:"id"`
+	Name           string `json:"name"`
+	Schedule       string `json:"schedule"`
+	Timezone       string `json:"timezone"`
+	HttpMethod     string `json:"http_method"`
+	TargetPath     string `json:"target_path"`
+	PayloadJson    string `json:"payload_json"`
+	Enabled        bool   `json:"enabled"`
+	LastRunAt      string `json:"last_run_at"`
+	LastStatusCode int    `json:"last_status_code"`
+	LastDurationMs int    `json:"last_duration_ms"`
+	LastError      string `json:"last_error"`
+	CreatedAt      string `json:"created_at"`
+}
+
+// ListCronsReq 查询应用的定时任务列表。
+type ListCronsReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/crons" method:"get" tags:"定时任务" summary:"列出应用定时任务"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+}
+
+// ListCronsRes 应用定时任务列表响应。
+type ListCronsRes struct {
+	Items []AppCronItem `json:"items"`
+}
+
+// CreateCronReq 新建应用定时任务。
+type CreateCronReq struct {
+	g.Meta      `path:"/workspaces/{ws}/apps/{app}/crons" method:"post" tags:"定时任务" summary:"新建应用定时任务"`
+	Ws          string `in:"path" v:"required" dc:"工作空间 slug"`
+	App         string `in:"path" v:"required" dc:"应用 slug"`
+	Name        string `json:"name"         v:"required|length:1,64"                     dc:"任务名称"`
+	Schedule    string `json:"schedule"     v:"required|length:9,64"                     dc:"5 段 Cron 表达式（分 时 日 月 周）"`
+	Timezone    string `json:"timezone"     v:"max-length:64"                            dc:"调度时区（默认 Asia/Shanghai）"`
+	HttpMethod  string `json:"http_method"  v:"in:GET,POST,PUT,DELETE,"                  dc:"触发 HTTP 方法（默认 POST）"`
+	TargetPath  string `json:"target_path"  v:"max-length:255"                           dc:"触发路径（默认 /）"`
+	PayloadJson string `json:"payload_json" v:"max-length:16384"                         dc:"可选 JSON 请求体"`
+	Enabled     *bool  `json:"enabled"                                                   dc:"是否启用（默认 true）"`
+}
+
+// CreateCronRes 新建定时任务响应。
+type CreateCronRes struct {
+	Cron AppCronItem `json:"cron"`
+}
+
+// UpdateCronReq 更新应用定时任务。
+type UpdateCronReq struct {
+	g.Meta      `path:"/workspaces/{ws}/apps/{app}/crons/{cronId}" method:"patch" tags:"定时任务" summary:"更新应用定时任务"`
+	Ws          string  `in:"path" v:"required"       dc:"工作空间 slug"`
+	App         string  `in:"path" v:"required"       dc:"应用 slug"`
+	CronId      int64   `in:"path" v:"required|min:1" dc:"定时任务 ID"`
+	Name        *string `json:"name"         v:"length:1,64"`
+	Schedule    *string `json:"schedule"     v:"length:9,64"`
+	Timezone    *string `json:"timezone"     v:"max-length:64"`
+	HttpMethod  *string `json:"http_method"  v:"in:GET,POST,PUT,DELETE"`
+	TargetPath  *string `json:"target_path"  v:"max-length:255"`
+	PayloadJson *string `json:"payload_json" v:"max-length:16384"`
+	Enabled     *bool   `json:"enabled"`
+}
+
+// UpdateCronRes 更新定时任务响应。
+type UpdateCronRes struct {
+	Cron AppCronItem `json:"cron"`
+}
+
+// DeleteCronReq 删除应用定时任务。
+type DeleteCronReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/crons/{cronId}" method:"delete" tags:"定时任务" summary:"删除应用定时任务"`
+	Ws     string `in:"path" v:"required"       dc:"工作空间 slug"`
+	App    string `in:"path" v:"required"       dc:"应用 slug"`
+	CronId int64  `in:"path" v:"required|min:1" dc:"定时任务 ID"`
+}
+
+// DeleteCronRes 删除定时任务响应。
+type DeleteCronRes struct {
+	Deleted bool `json:"deleted"`
+}
+
+// RunCronReq 立即手动触发一次定时任务并返回执行结果。
+type RunCronReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/crons/{cronId}/run" method:"post" tags:"定时任务" summary:"立即触发一次定时任务"`
+	Ws     string `in:"path" v:"required"       dc:"工作空间 slug"`
+	App    string `in:"path" v:"required"       dc:"应用 slug"`
+	CronId int64  `in:"path" v:"required|min:1" dc:"定时任务 ID"`
+}
+
+// RunCronRes 手动触发定时任务响应。
+type RunCronRes struct {
+	StatusCode int         `json:"status_code"`
+	DurationMs int         `json:"duration_ms"`
+	Error      string      `json:"error"`
+	BodySample string      `json:"body_sample"`
+	Cron       AppCronItem `json:"cron"`
+}

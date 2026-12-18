@@ -51,6 +51,13 @@
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |
 | `PUT` | `/apps/{app}/env` | 批量新增/更新/删除加密环境变量（仅返回键名，不回显明文） | `developer+` |
 | `GET` | `/apps/{app}/logs` | 查询最近 N 行运行日志或装包日志（支持 `follow=true` SSE 流） | `viewer+` |
+| `GET/POST/PATCH/DELETE` | `/apps/{app}/domains[/{domainId}]` | 绑定、启停或解绑应用自定义独立域名（网关自动按 Host 精准转发） | `developer+` |
+| `GET/POST/PATCH/DELETE` | `/apps/{app}/crons[/{cronId}]` | 管理应用标准 5 段 Cron 定时任务触发器 | `developer+` |
+| `POST` | `/apps/{app}/crons/{cronId}/run` | 立即手动触发一次指定定时任务并返回状态码、耗时与响应预览 | `developer+` |
+| `GET/PUT/DELETE` | `/apps/{app}/kv[/{key}]` | 管理台调试读取、写入或删除应用内置 KV | `viewer+` / `developer+` |
+| `POST` | `/apps/{app}/sql` | 管理台在应用独立 PG Schema 中执行参数化 SQL | `developer+` |
+| `DELETE` | `/api/v1/admin/nodes/{id}` | 移除已下线或废弃的计算节点（仍绑定应用时拒绝并提示先迁移） | `super_admin` |
+| `GET` | `/api/v1/admin/audit-logs` | 查询平台关键操作脱敏审计日志（支持按动作/资源类型/操作人筛选） | `super_admin` |
 
 ---
 
@@ -90,7 +97,7 @@
 
 Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PAT 鉴权；同时 CLI 提供 `fndeckctl mcp stdio` 桥接本地 Stdio 模式）。
 
-### 5.1 11 个核心工具定义
+### 5.1 13 个核心工具定义
 
 | 工具名 | 必填参数 | 可选参数 | 返回关键字段 |
 | :--- | :--- | :--- | :--- |
@@ -105,6 +112,8 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `query_kv` | `app`, `action`(`list`/`get`/`set`/`delete`) | `key`, `prefix`, `value` | 对应 KV 结果（自动适配 Redis/PG 后端，方便 AI 联调验证） |
 | `query_app_sql` | `app`, `sql` | `params`(参数数组), `statements`(多语句事务批处理), `enable_postgres`(未开启时可自动补开) | `columns`, `rows`, `rows_affected`, `truncated`（方便 AI 直接在应用独立 Schema 建表、跑迁移与查库验收） |
 | `get_logs` | `app` | `lines`(默认 `100`), `type`(`runtime`/`build`) | 按时间排序的日志文本（已自动脱敏环境变量值） |
+| `manage_domain` | `app`, `action`(`list`/`add`/`delete`) | `domain`, `note`, `domain_id` | 自定义独立域名列表、绑定结果（含校验令牌）或解绑确认 |
+| `manage_cron` | `app`, `action`(`list`/`create`/`update`/`delete`/`run`) | `cron_id`, `name`, `schedule`, `timezone`, `http_method`, `target_path`, `payload_json`, `enabled` | 定时任务配置或立即手动触发的状态码、耗时与响应体预览 |
 
 ### 5.2 AI 典型端到端调用流（“单机秒变联网”闭环）
 1. AI 调用 `list_nodes` → 选中可用节点池（如 `public-k3s` 或 `private-nas`）。

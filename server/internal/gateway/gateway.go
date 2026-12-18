@@ -25,11 +25,18 @@ import (
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
-// Gateway 负责识别泛域名请求并将流量安全转发至对应节点（直连 Ingress 或加密隧道）。
+// Gateway 负责识别泛域名与自定义独立域名请求，并将流量安全转发至对应节点（直连 Ingress 或加密隧道）。
 type Gateway struct {
-	hub      *tunnel.Hub
-	mu       sync.Mutex
-	limiters map[int64]*appLimiter
+	hub           *tunnel.Hub
+	mu            sync.Mutex
+	limiters      map[int64]*appLimiter
+	domainMu      sync.RWMutex
+	domainCache   map[string]customDomainCacheEntry
+}
+
+type customDomainCacheEntry struct {
+	appID     int64
+	expiresAt time.Time
 }
 
 type appLimiter struct {
@@ -37,14 +44,15 @@ type appLimiter struct {
 	limiter *rate.Limiter
 }
 
-// New 创建泛域名入口网关实例。
+// New 创建泛域名与自定义域名入口网关实例。
 func New(hub *tunnel.Hub) *Gateway {
 	if hub == nil {
 		hub = tunnel.DefaultHub()
 	}
 	return &Gateway{
-		hub:      hub,
-		limiters: make(map[int64]*appLimiter),
+		hub:         hub,
+		limiters:    make(map[int64]*appLimiter),
+		domainCache: make(map[string]customDomainCacheEntry),
 	}
 }
 
@@ -58,25 +66,96 @@ func BaseDomain() string {
 }
 
 // HookBeforeServe 挂载在 GoFrame HookBeforeServe 阶段（优先于静态文件托管与普通路由），
-// 确保泛域名根路径 `/` 或任意静态同名路径均由应用网关接管，不被 Vue 控制台的 index.html 劫持。
+// 识别 <app>.<ws>.<base_domain> 泛域名或 app_domains 自定义独立域名并由应用网关接管，
+// 防止应用根路径 `/` 或任意静态同名路径被 Vue 控制台的 index.html 劫持。
 func (g *Gateway) HookBeforeServe(r *ghttp.Request) {
-	appSlug, wsSlug, matched := ParseSubdomainHost(r.Host, BaseDomain())
-	if !matched {
+	if appSlug, wsSlug, matched := ParseSubdomainHost(r.Host, BaseDomain()); matched {
+		g.serveAppRequest(r, wsSlug, appSlug)
+		r.ExitAll()
 		return
 	}
-	g.serveAppRequest(r, wsSlug, appSlug)
-	r.ExitAll()
+	if ws, appRec, customHost, matched := g.resolveCustomDomain(r.Context(), r.Host); matched {
+		r.Request.Header.Set("X-Fndeck-Custom-Domain", customHost)
+		g.serveResolvedApp(r, ws, appRec)
+		r.ExitAll()
+		return
+	}
 }
 
 // Middleware 兼容保留为标准中间件入口（非 Hook 场景可直接调用）。
 func (g *Gateway) Middleware(r *ghttp.Request) {
-	appSlug, wsSlug, matched := ParseSubdomainHost(r.Host, BaseDomain())
-	if !matched {
-		r.Middleware.Next()
+	if appSlug, wsSlug, matched := ParseSubdomainHost(r.Host, BaseDomain()); matched {
+		g.serveAppRequest(r, wsSlug, appSlug)
+		r.Exit()
 		return
 	}
-	g.serveAppRequest(r, wsSlug, appSlug)
-	r.Exit()
+	if ws, appRec, customHost, matched := g.resolveCustomDomain(r.Context(), r.Host); matched {
+		r.Request.Header.Set("X-Fndeck-Custom-Domain", customHost)
+		g.serveResolvedApp(r, ws, appRec)
+		r.Exit()
+		return
+	}
+	r.Middleware.Next()
+}
+
+// resolveCustomDomain 匹配 app_domains 表中已启用的自定义独立域名（带 3 秒短 TTL 内存缓存降低热路径查库压力）。
+func (g *Gateway) resolveCustomDomain(ctx context.Context, rawHost string) (*entity.Workspaces, *entity.Apps, string, bool) {
+	host := strings.ToLower(strings.TrimSpace(rawHost))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if host == "" || host == "localhost" || net.ParseIP(host) != nil {
+		return nil, nil, "", false
+	}
+	// 不拦截平台自身泛域名根
+	base := BaseDomain()
+	if host == base {
+		return nil, nil, "", false
+	}
+
+	var (
+		appID  int64
+		cached bool
+		now    = time.Now()
+	)
+	g.domainMu.RLock()
+	if ent, ok := g.domainCache[host]; ok && now.Before(ent.expiresAt) {
+		appID = ent.appID
+		cached = true
+	}
+	g.domainMu.RUnlock()
+
+	if !cached {
+		var dom *entity.AppDomains
+		err := dao.AppDomains.Ctx(ctx).Where(do.AppDomains{Domain: host, Enabled: true}).Scan(&dom)
+		if err == nil && dom != nil {
+			appID = dom.AppId
+		}
+		g.domainMu.Lock()
+		// 控制缓存体量上限，防止恶意随机 Host 撑爆内存
+		if len(g.domainCache) > 4096 {
+			g.domainCache = make(map[string]customDomainCacheEntry)
+		}
+		g.domainCache[host] = customDomainCacheEntry{
+			appID:     appID,
+			expiresAt: now.Add(3 * time.Second),
+		}
+		g.domainMu.Unlock()
+	}
+
+	if appID <= 0 {
+		return nil, nil, "", false
+	}
+
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&appRec); err != nil || appRec == nil {
+		return nil, nil, "", false
+	}
+	var ws *entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws); err != nil || ws == nil {
+		return nil, nil, "", false
+	}
+	return ws, appRec, host, true
 }
 
 // ParseSubdomainHost 从请求 Host 中解析 <app>.<ws>.<base_domain> 三段结构。
@@ -110,6 +189,11 @@ func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
 		writeGatewayErr(r, http.StatusNotFound, "目标应用不存在")
 		return
 	}
+	g.serveResolvedApp(r, ws, appRec)
+}
+
+func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appRec *entity.Apps) {
+	ctx := r.Context()
 
 	// 1. 网关入口 QPS 限流保护（仅对通过 HMAC 校验的跨副本转发跳过二次限流，防外部伪造 Header 绕过）
 	peerVerified := false

@@ -19,10 +19,12 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
+	"github.com/ayflying/fndeck/server/internal/service/policy"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -74,9 +76,31 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	if req.Mode == consts.AppModeCode && req.Runtime == "" {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码热加载轨道必须指定 runtime（node 或 python）")
 	}
-	// 自定义镜像安全红线：普通用户空间默认禁止自定义镜像，需平台超管或空间配额开启
-	if req.Mode == consts.AppModeImage && !authUser.IsSuperAdmin() && !workspaceAllowsCustomImage(ws.QuotaJson) {
-		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前工作空间未开通自定义容器镜像权限，请联系管理员")
+
+	var effPolicy *policy.EffectivePolicy
+	if !authUser.IsSuperAdmin() {
+		effPolicy, err = policy.ResolveUserPolicy(ctx, authUser.UserId)
+		if err != nil {
+			return nil, gerror.Wrap(err, "加载用户组配额策略失败")
+		}
+		// 校验空间应用数量上限
+		if effPolicy.MaxApps > 0 {
+			existingApps, cntErr := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: ws.Id}).Count()
+			if cntErr != nil {
+				return nil, gerror.Wrap(cntErr, "统计工作空间应用数失败")
+			}
+			if existingApps >= effPolicy.MaxApps {
+				return nil, gerror.NewCodef(gcode.CodeNotAuthorized, "当前工作空间应用数已达所属用户组上限（%d 个）", effPolicy.MaxApps)
+			}
+		}
+		// 自定义镜像安全红线：需工作空间配额或用户组显式授权
+		if req.Mode == consts.AppModeImage && !workspaceAllowsCustomImage(ws.QuotaJson) && !effPolicy.AllowCustomImage {
+			return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前账号或工作空间未开通自定义容器镜像权限，请联系管理员")
+		}
+		// 独立 PostgreSQL 权限校验
+		if req.EnablePostgres && !effPolicy.AllowPostgres {
+			return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前所属用户组未开通独立 PostgreSQL 数据库权限")
+		}
 	}
 
 	var pool *entity.NodePools
@@ -87,8 +111,12 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	if pool == nil {
 		return nil, gerror.NewCode(gcode.CodeNotFound, "目标节点池不存在")
 	}
-	if !svcNode.CanAccessPool(authUser, pool, ws.Id) {
-		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前工作空间无权调度至该节点池")
+	var allowedPools map[int64]bool
+	if effPolicy != nil {
+		allowedPools = effPolicy.AllowedPoolIDs
+	}
+	if !svcNode.CanAccessPoolWithGroup(authUser, pool, ws.Id, allowedPools) {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前账号或工作空间无权调度至该节点池")
 	}
 
 	slug := strings.ToLower(strings.TrimSpace(req.Slug))
@@ -124,6 +152,11 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	dataTokenHash := crypto.SHA256Hex(plainDataToken)
 
 	scaleCfg := normalizeScaleConfig(req.ScaleConfig, pool.DriverType)
+	if effPolicy != nil {
+		if err = validateScaleAgainstPolicy(req.ScaleConfig, &scaleCfg, effPolicy); err != nil {
+			return nil, err
+		}
+	}
 	scaleBytes, _ := json.Marshal(scaleCfg)
 
 	var assignedNodeId any
@@ -186,6 +219,13 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	_ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&created)
 	item := s.toAppItem(created, ws.Slug, pool.Slug, pool.DriverType)
 	item.PgSchemaName = pgSchemaName
+
+	audit.Record(ctx, "app.create", "app", ws.Slug+"/"+slug, map[string]any{
+		"pool_slug":       pool.Slug,
+		"mode":            req.Mode,
+		"runtime":         req.Runtime,
+		"enable_postgres": req.EnablePostgres,
+	})
 
 	return &v1.CreateRes{
 		App:         item,
@@ -272,7 +312,18 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		oldNodeUID       string
 	)
 
+	var effPolicy *policy.EffectivePolicy
+	if !authUser.IsSuperAdmin() {
+		effPolicy, err = policy.ResolveUserPolicy(ctx, authUser.UserId)
+		if err != nil {
+			return nil, gerror.Wrap(err, "加载用户组配额策略失败")
+		}
+	}
+
 	if req.EnablePostgres != nil && *req.EnablePostgres && !appRec.EnablePostgres {
+		if effPolicy != nil && !effPolicy.AllowPostgres {
+			return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前所属用户组未开通独立 PostgreSQL 数据库权限")
+		}
 		if _, err = s.EnsurePostgres(ctx, ws.Id, appRec); err != nil {
 			return nil, err
 		}
@@ -288,8 +339,12 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		if targetPool == nil {
 			return nil, gerror.NewCode(gcode.CodeNotFound, "迁移目标节点池不存在")
 		}
-		if !svcNode.CanAccessPool(authUser, targetPool, ws.Id) {
-			return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前工作空间无权迁移至该节点池")
+		var allowedPools map[int64]bool
+		if effPolicy != nil {
+			allowedPools = effPolicy.AllowedPoolIDs
+		}
+		if !svcNode.CanAccessPoolWithGroup(authUser, targetPool, ws.Id, allowedPools) {
+			return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前账号或工作空间无权迁移至该节点池")
 		}
 		if appRec.AssignedNodeId > 0 {
 			if oldNode := s.getNodeByID(ctx, appRec.AssignedNodeId); oldNode != nil {
@@ -331,6 +386,11 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		} else {
 			curScale = normalizeScaleConfig(&curScale, newPool.DriverType)
 		}
+		if effPolicy != nil {
+			if err = validateScaleAgainstPolicy(req.ScaleConfig, &curScale, effPolicy); err != nil {
+				return nil, err
+			}
+		}
 		b, _ := json.Marshal(curScale)
 		updateData.ScaleConfigJson = string(b)
 		hasUpdateFields = true
@@ -361,6 +421,14 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 			}, nil)
 		}
 	}
+
+	audit.Record(ctx, "app.update", "app", ws.Slug+"/"+refreshed.Slug, map[string]any{
+		"pool_slug":       newPool.Slug,
+		"migrating":       migrating,
+		"pg_enabled_now":  pgEnabledNow,
+		"auth_mode":       refreshed.AuthMode,
+		"rate_limit_qps":  refreshed.RateLimitQps,
+	})
 
 	return &v1.UpdateRes{
 		App:         s.toAppItem(refreshed, ws.Slug, newPool.Slug, newPool.DriverType),
@@ -398,6 +466,9 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 	if err != nil {
 		return nil, gerror.Wrap(err, "删除应用失败")
 	}
+	audit.Record(ctx, "app.delete", "app", ws.Slug+"/"+appRec.Slug, map[string]any{
+		"keep_data": req.KeepData,
+	})
 	return &v1.DeleteRes{Deleted: true}, nil
 }
 
@@ -445,6 +516,13 @@ func (s *Service) SetEnv(ctx context.Context, req *v1.SetEnvReq) (*v1.SetEnvRes,
 	if err != nil {
 		return nil, err
 	}
+	changedKeys := make([]string, 0, len(req.Vars))
+	for k := range req.Vars {
+		changedKeys = append(changedKeys, strings.TrimSpace(k))
+	}
+	audit.Record(ctx, "app.env.update", "app", req.Ws+"/"+appRec.Slug, map[string]any{
+		"changed_keys": changedKeys,
+	})
 	return &v1.SetEnvRes{EnvKeys: keys}, nil
 }
 
@@ -646,4 +724,35 @@ func parseScaleConfig(raw, driverType string) v1.ScaleConfig {
 		_ = json.Unmarshal([]byte(raw), &parsed)
 	}
 	return normalizeScaleConfig(&parsed, driverType)
+}
+
+// validateScaleAgainstPolicy 按用户组配额校验显式提交的扩缩容与资源上限；未显式填写则自动钳制到配额上限内。
+func validateScaleAgainstPolicy(requested *v1.ScaleConfig, normalized *v1.ScaleConfig, p *policy.EffectivePolicy) error {
+	if p == nil || normalized == nil {
+		return nil
+	}
+	if requested != nil {
+		if p.MaxReplicas > 0 && requested.MaxScale > p.MaxReplicas {
+			return gerror.NewCodef(gcode.CodeNotAuthorized, "请求最大副本数（%d）超过所属用户组配额上限（%d）", requested.MaxScale, p.MaxReplicas)
+		}
+		if p.MaxCPUCores > 0 && requested.CPUCores > p.MaxCPUCores {
+			return gerror.NewCodef(gcode.CodeNotAuthorized, "请求 CPU 核数（%.2f）超过所属用户组配额上限（%.2f）", requested.CPUCores, p.MaxCPUCores)
+		}
+		if p.MaxMemoryMB > 0 && requested.MemoryMB > p.MaxMemoryMB {
+			return gerror.NewCodef(gcode.CodeNotAuthorized, "请求内存上限（%d MB）超过所属用户组配额上限（%d MB）", requested.MemoryMB, p.MaxMemoryMB)
+		}
+	}
+	if p.MaxReplicas > 0 && normalized.MaxScale > p.MaxReplicas {
+		normalized.MaxScale = p.MaxReplicas
+		if normalized.MinScale > normalized.MaxScale {
+			normalized.MinScale = normalized.MaxScale
+		}
+	}
+	if p.MaxCPUCores > 0 && normalized.CPUCores > p.MaxCPUCores {
+		normalized.CPUCores = p.MaxCPUCores
+	}
+	if p.MaxMemoryMB > 0 && normalized.MemoryMB > p.MaxMemoryMB {
+		normalized.MemoryMB = p.MaxMemoryMB
+	}
+	return nil
 }

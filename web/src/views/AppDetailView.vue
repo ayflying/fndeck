@@ -14,6 +14,8 @@ import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import AppOverviewTab from '@/components/app/AppOverviewTab.vue';
 import AppReleasesTab from '@/components/app/AppReleasesTab.vue';
 import AppEnvTab from '@/components/app/AppEnvTab.vue';
+import AppDomainsTab from '@/components/app/AppDomainsTab.vue';
+import AppCronsTab from '@/components/app/AppCronsTab.vue';
 import AppLogsTab from '@/components/app/AppLogsTab.vue';
 import AppKVTab from '@/components/app/AppKVTab.vue';
 import AppSQLTab from '@/components/app/AppSQLTab.vue';
@@ -24,7 +26,7 @@ const { currentWorkspace } = useSession();
 const toast = useToast();
 
 const appSlug = computed(() => String(route.params.slug || ''));
-const activeTab = ref<'overview' | 'releases' | 'env' | 'logs' | 'kv' | 'sql'>('overview');
+const activeTab = ref<'overview' | 'releases' | 'env' | 'domains' | 'crons' | 'logs' | 'kv' | 'sql'>('overview');
 const detail = ref<AppDetailRes | null>(null);
 const pools = ref<NodePoolItem[]>([]);
 const otlpExternalUrlTpl = ref('');
@@ -38,6 +40,8 @@ const tabs = [
   { key: 'overview', label: '总览与配置' },
   { key: 'releases', label: '发版与版本' },
   { key: 'env', label: '环境变量' },
+  { key: 'domains', label: '自定义域名' },
+  { key: 'crons', label: '定时任务' },
   { key: 'logs', label: '日志与指标' },
   { key: 'kv', label: '数据 · KV' },
   { key: 'sql', label: '数据 · SQL' },
@@ -146,6 +150,16 @@ onMounted(() => void loadDetail());
         :app-slug="detail.app.slug"
         :env-keys="detail.env_keys"
         @updated="loadDetail"
+      />
+      <AppDomainsTab
+        v-else-if="activeTab === 'domains'"
+        :workspace="currentWorkspace"
+        :app="detail.app"
+      />
+      <AppCronsTab
+        v-else-if="activeTab === 'crons'"
+        :workspace="currentWorkspace"
+        :app="detail.app"
       />
       <AppLogsTab
         v-else-if="activeTab === 'logs'"

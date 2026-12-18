@@ -25,4 +25,13 @@ type IAppV1 interface {
 	AppKVPut(ctx context.Context, req *v1.AppKVPutReq) (res *v1.AppKVPutRes, err error)
 	AppKVDelete(ctx context.Context, req *v1.AppKVDeleteReq) (res *v1.AppKVDeleteRes, err error)
 	AppSQLQuery(ctx context.Context, req *v1.AppSQLQueryReq) (res *v1.AppSQLQueryRes, err error)
+	ListDomains(ctx context.Context, req *v1.ListDomainsReq) (res *v1.ListDomainsRes, err error)
+	CreateDomain(ctx context.Context, req *v1.CreateDomainReq) (res *v1.CreateDomainRes, err error)
+	UpdateDomain(ctx context.Context, req *v1.UpdateDomainReq) (res *v1.UpdateDomainRes, err error)
+	DeleteDomain(ctx context.Context, req *v1.DeleteDomainReq) (res *v1.DeleteDomainRes, err error)
+	ListCrons(ctx context.Context, req *v1.ListCronsReq) (res *v1.ListCronsRes, err error)
+	CreateCron(ctx context.Context, req *v1.CreateCronReq) (res *v1.CreateCronRes, err error)
+	UpdateCron(ctx context.Context, req *v1.UpdateCronReq) (res *v1.UpdateCronRes, err error)
+	DeleteCron(ctx context.Context, req *v1.DeleteCronReq) (res *v1.DeleteCronRes, err error)
+	RunCron(ctx context.Context, req *v1.RunCronReq) (res *v1.RunCronRes, err error)
 }

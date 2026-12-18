@@ -2,7 +2,7 @@ import type { NodeItem, NodePoolItem } from '@/types/api';
 import { requestApi } from './http';
 
 export function listNodesApi(workspaceSlug?: string) {
-  const qs = workspaceSlug ? `?workspace_slug=${encodeURIComponent(workspaceSlug)}` : '';
+  const qs = workspaceSlug ? `?workspace=${encodeURIComponent(workspaceSlug)}` : '';
   return requestApi<{ pools: NodePoolItem[]; nodes: NodeItem[] }>(`/api/v1/nodes${qs}`);
 }
 
@@ -22,17 +22,22 @@ export function upsertPoolApi(payload: {
 
 export function issueBootstrapTokenApi(payload: {
   pool_slug: string;
-  name: string;
-  arch?: string;
+  node_name: string;
   direct_ingress_url?: string;
 }) {
   return requestApi<{
     node_uid: string;
     agent_token: string;
     driver_type: string;
-    connect_url: string;
+    connect_path: string;
   }>('/api/v1/admin/nodes/bootstrap-token', {
     method: 'POST',
     body: payload,
+  });
+}
+
+export function deleteNodeApi(id: number) {
+  return requestApi<{ deleted: boolean }>(`/api/v1/admin/nodes/${id}`, {
+    method: 'DELETE',
   });
 }

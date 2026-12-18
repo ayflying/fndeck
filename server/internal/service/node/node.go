@@ -16,8 +16,10 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/policy"
 	"github.com/ayflying/fndeck/server/internal/service/workspace"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -95,6 +97,12 @@ func (s *Service) UpsertPool(ctx context.Context, req *v1.UpsertPoolReq) (*v1.Up
 		return nil, gerror.Wrap(err, "保存节点池配置失败")
 	}
 
+	audit.Record(ctx, "pool.upsert", "pool", slug, map[string]any{
+		"name":        name,
+		"driver_type": req.DriverType,
+		"visibility":  req.Visibility,
+	})
+
 	return &v1.UpsertPoolRes{
 		Pool: v1.NodePoolItem{
 			Id:                poolId,
@@ -148,6 +156,11 @@ func (s *Service) IssueBootstrapToken(ctx context.Context, req *v1.IssueBootstra
 		return nil, gerror.Wrap(err, "登记节点信息失败")
 	}
 
+	audit.Record(ctx, "node.bootstrap_token", "node", nodeUID, map[string]any{
+		"pool_slug": req.PoolSlug,
+		"node_name": strings.TrimSpace(req.NodeName),
+	})
+
 	return &v1.IssueBootstrapTokenRes{
 		NodeUid:     nodeUID,
 		AgentToken:  agentToken,
@@ -180,13 +193,20 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 		return nil, gerror.Wrap(err, "查询节点池列表失败")
 	}
 
+	var groupAllowedPools map[int64]bool
+	if !authUser.IsSuperAdmin() {
+		if effPolicy, pErr := policy.ResolveUserPolicy(ctx, authUser.UserId); pErr == nil && effPolicy != nil {
+			groupAllowedPools = effPolicy.AllowedPoolIDs
+		}
+	}
+
 	var (
 		visiblePools = make([]v1.NodePoolItem, 0)
 		poolSlugMap  = make(map[int64]string)
 		poolIdxMap   = make(map[int64]int)
 	)
 	for _, p := range allPools {
-		if !CanAccessPool(authUser, p, filterWorkspaceId) {
+		if !CanAccessPoolWithGroup(authUser, p, filterWorkspaceId, groupAllowedPools) {
 			continue
 		}
 		var allowed []int64
@@ -248,13 +268,22 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 	}, nil
 }
 
-// CanAccessPool 判断指定用户与工作空间是否有权使用该节点池。
-// 安全红线：普通用户绝不能调度到 admin_only 或未列入白名单的私有节点池。
+// CanAccessPool 判断指定用户与工作空间是否有权使用该节点池（兼容旧调用方）。
 func CanAccessPool(authUser *bizctx.AuthUser, pool *entity.NodePools, workspaceId int64) bool {
+	return CanAccessPoolWithGroup(authUser, pool, workspaceId, nil)
+}
+
+// CanAccessPoolWithGroup 综合节点池可见性、工作空间白名单与用户组显式授权池集合判定访问权限。
+// 安全红线：普通用户绝不能调度到未授权的 admin_only 或私有节点池。
+func CanAccessPoolWithGroup(authUser *bizctx.AuthUser, pool *entity.NodePools, workspaceId int64, groupAllowedPools map[int64]bool) bool {
 	if pool == nil || authUser == nil {
 		return false
 	}
 	if authUser.IsSuperAdmin() {
+		return true
+	}
+	// 平台超管在用户组中显式勾选授权该节点池时允许调度
+	if len(groupAllowedPools) > 0 && groupAllowedPools[pool.Id] {
 		return true
 	}
 	switch pool.Visibility {
@@ -275,6 +304,41 @@ func CanAccessPool(authUser *bizctx.AuthUser, pool *entity.NodePools, workspaceI
 	default:
 		return false
 	}
+}
+
+// DeleteNode 超管移除已废弃或离线计算节点（若仍有应用绑定该节点则拒绝并提示先迁移）。
+func (s *Service) DeleteNode(ctx context.Context, nodeID int64) error {
+	authUser, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return err
+	}
+	if !authUser.IsSuperAdmin() || !authUser.HasScope(consts.ScopeAdminWrite) {
+		return gerror.NewCode(gcode.CodeNotAuthorized, "仅平台超级管理员可移除节点")
+	}
+
+	var target *entity.Nodes
+	if err = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: nodeID}).Scan(&target); err != nil {
+		return gerror.Wrap(err, "查询节点失败")
+	}
+	if target == nil {
+		return gerror.NewCode(gcode.CodeNotFound, "节点不存在")
+	}
+	boundApps, err := dao.Apps.Ctx(ctx).Where(do.Apps{AssignedNodeId: target.Id}).Count()
+	if err != nil {
+		return gerror.Wrap(err, "校验节点绑定应用失败")
+	}
+	if boundApps > 0 {
+		return gerror.NewCodef(gcode.CodeBusinessValidationFailed, "该节点上仍绑定 %d 个应用，请先将应用迁移至其他节点池或删除后再移除节点", boundApps)
+	}
+	if _, err = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: target.Id}).Delete(); err != nil {
+		return gerror.Wrap(err, "删除节点失败")
+	}
+	audit.Record(ctx, "node.delete", "node", target.NodeUid, map[string]any{
+		"node_id":   target.Id,
+		"node_name": target.Name,
+		"pool_id":   target.PoolId,
+	})
+	return nil
 }
 
 // VerifyAgentCredentials 供隧道 Hub 握手回调使用，校验 Agent 身份与令牌哈希。

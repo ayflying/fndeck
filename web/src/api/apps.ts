@@ -1,8 +1,11 @@
 import type {
+  AppCronItem,
   AppDetailRes,
+  AppDomainItem,
   AppItem,
   KVItem,
   ReleaseItem,
+  RunCronRes,
   ScaleConfig,
   SQLQueryRes,
 } from '@/types/api';
@@ -146,5 +149,98 @@ export function queryAppSQLApi(ws: string, app: string, sql: string, params: unk
   return requestApi<SQLQueryRes>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/sql`,
     { method: 'POST', body: { sql, params } },
+  );
+}
+
+// 自定义独立域名
+export function listAppDomainsApi(ws: string, app: string) {
+  return requestApi<{ items: AppDomainItem[] }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/domains`,
+  );
+}
+
+export function createAppDomainApi(ws: string, app: string, domain: string, note = '') {
+  return requestApi<{ domain: AppDomainItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/domains`,
+    { method: 'POST', body: { domain, note } },
+  );
+}
+
+export function updateAppDomainApi(
+  ws: string,
+  app: string,
+  domainId: number,
+  payload: { enabled?: boolean; note?: string },
+) {
+  return requestApi<{ domain: AppDomainItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/domains/${domainId}`,
+    { method: 'PATCH', body: payload },
+  );
+}
+
+export function deleteAppDomainApi(ws: string, app: string, domainId: number) {
+  return requestApi<{ deleted: boolean }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/domains/${domainId}`,
+    { method: 'DELETE' },
+  );
+}
+
+// 定时任务触发器（Cron）
+export function listAppCronsApi(ws: string, app: string) {
+  return requestApi<{ items: AppCronItem[] }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/crons`,
+  );
+}
+
+export function createAppCronApi(
+  ws: string,
+  app: string,
+  payload: {
+    name: string;
+    schedule: string;
+    timezone?: string;
+    http_method?: string;
+    target_path?: string;
+    payload_json?: string;
+    enabled?: boolean;
+  },
+) {
+  return requestApi<{ cron: AppCronItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/crons`,
+    { method: 'POST', body: payload },
+  );
+}
+
+export function updateAppCronApi(
+  ws: string,
+  app: string,
+  cronId: number,
+  payload: {
+    name?: string;
+    schedule?: string;
+    timezone?: string;
+    http_method?: string;
+    target_path?: string;
+    payload_json?: string;
+    enabled?: boolean;
+  },
+) {
+  return requestApi<{ cron: AppCronItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/crons/${cronId}`,
+    { method: 'PATCH', body: payload },
+  );
+}
+
+export function deleteAppCronApi(ws: string, app: string, cronId: number) {
+  return requestApi<{ deleted: boolean }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/crons/${cronId}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function runAppCronApi(ws: string, app: string, cronId: number) {
+  return requestApi<RunCronRes>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/crons/${cronId}/run`,
+    { method: 'POST' },
   );
 }

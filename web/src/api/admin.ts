@@ -1,6 +1,7 @@
 import type {
   AdminGroupItem,
   AdminUserItem,
+  AuditLogItem,
   GeneralConfig,
   GroupQuota,
   OTLPConfig,
@@ -135,4 +136,22 @@ export function saveGeneralSettingsApi(payload: GeneralConfig) {
     method: 'PUT',
     body: payload,
   });
+}
+
+// 平台审计日志
+export function listAuditLogsApi(params?: {
+  action?: string;
+  resource_type?: string;
+  actor?: string;
+  keyword?: string;
+  limit?: number;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.action) qs.set('action', params.action);
+  if (params?.resource_type) qs.set('resource_type', params.resource_type);
+  if (params?.actor) qs.set('actor', params.actor);
+  if (params?.keyword) qs.set('keyword', params.keyword);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestApi<{ items: AuditLogItem[] }>(`/api/v1/admin/audit-logs${suffix}`);
 }

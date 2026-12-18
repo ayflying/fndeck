@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { Plus, RefreshCw, Terminal } from 'lucide-vue-next';
+import { Plus, RefreshCw, Terminal, Trash2 } from 'lucide-vue-next';
 import type { NodeItem, NodePoolItem } from '@/types/api';
-import { issueBootstrapTokenApi, listNodesApi, upsertPoolApi } from '@/api/nodes';
+import { deleteNodeApi, issueBootstrapTokenApi, listNodesApi, upsertPoolApi } from '@/api/nodes';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
+import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 
@@ -42,13 +43,18 @@ const issuedResult = ref<{
   node_uid: string;
   agent_token: string;
   driver_type: string;
-  connect_url: string;
+  connect_path: string;
 } | null>(null);
+
+// 删除节点确认弹框
+const deleteNodeTarget = ref<NodeItem | null>(null);
+const deletingNode = ref(false);
 
 const joinCommand = computed(() => {
   const r = issuedResult.value;
   if (!r) return '';
-  const wsUrl = r.connect_url || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/agent/connect`;
+  const path = r.connect_path || '/agent/connect';
+  const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`;
   if (r.driver_type === 'docker') {
     return [
       `docker run -d --name fndeck-agent-${r.node_uid.slice(-6)} --restart unless-stopped \\`,
@@ -136,8 +142,7 @@ async function issueJoinToken() {
   try {
     issuedResult.value = await issueBootstrapTokenApi({
       pool_slug: joinForm.pool_slug,
-      name: joinForm.name.trim(),
-      arch: joinForm.arch,
+      node_name: joinForm.name.trim(),
       direct_ingress_url: joinForm.direct_ingress_url.trim() || undefined,
     });
     toast.success('已签发节点接入令牌，请复制命令执行');
@@ -146,6 +151,21 @@ async function issueJoinToken() {
     toast.error(err instanceof Error ? err.message : '签发接入令牌失败');
   } finally {
     issuing.value = false;
+  }
+}
+
+async function confirmDeleteNode() {
+  if (!deleteNodeTarget.value) return;
+  deletingNode.value = true;
+  try {
+    await deleteNodeApi(deleteNodeTarget.value.id);
+    toast.success(`已移除节点 ${deleteNodeTarget.value.name}`);
+    deleteNodeTarget.value = null;
+    await loadData();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '移除节点失败');
+  } finally {
+    deletingNode.value = false;
   }
 }
 
@@ -220,6 +240,7 @@ onMounted(() => void loadData());
               <th>架构</th>
               <th>状态</th>
               <th>最近心跳</th>
+              <th v-if="isSuperAdmin">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -232,6 +253,16 @@ onMounted(() => void loadData());
               <td><StatusBadge :value="n.status" /></td>
               <td class="font-mono-num text-xs" style="color: var(--text-muted)">
                 {{ n.last_heartbeat_at ? n.last_heartbeat_at.slice(0, 19).replace('T', ' ') : '-' }}
+              </td>
+              <td v-if="isSuperAdmin">
+                <button
+                  type="button"
+                  class="deck-btn deck-btn-sm deck-btn-danger !px-2"
+                  title="移除节点"
+                  @click="deleteNodeTarget = n"
+                >
+                  <Trash2 class="w-3.5 h-3.5" />
+                </button>
               </td>
             </tr>
           </tbody>
@@ -324,5 +355,15 @@ onMounted(() => void loadData());
         </button>
       </template>
     </BaseModal>
+
+    <ConfirmModal
+      :open="!!deleteNodeTarget"
+      title="确认移除计算节点"
+      :message="`确定移除节点 ${deleteNodeTarget?.name || ''}（${deleteNodeTarget?.node_uid || ''}）吗？若节点仍绑定应用需先迁移或删除。`"
+      confirm-text="确认移除"
+      :loading="deletingNode"
+      @close="deleteNodeTarget = null"
+      @confirm="confirmDeleteNode"
+    />
   </div>
 </template>

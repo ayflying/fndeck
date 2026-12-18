@@ -278,3 +278,49 @@ export interface SystemSettingsView {
   s3_has_secret: boolean;
   general: GeneralConfig;
 }
+
+export interface AppDomainItem {
+  id: number;
+  domain: string;
+  enabled: boolean;
+  verify_token: string;
+  verified_at: string;
+  note: string;
+  created_at: string;
+}
+
+export interface AppCronItem {
+  id: number;
+  name: string;
+  schedule: string;
+  timezone: string;
+  http_method: string;
+  target_path: string;
+  payload_json: string;
+  enabled: boolean;
+  last_run_at: string;
+  last_status_code: number;
+  last_duration_ms: number;
+  last_error: string;
+  created_at: string;
+}
+
+export interface RunCronRes {
+  status_code: number;
+  duration_ms: number;
+  error: string;
+  body_sample: string;
+  cron: AppCronItem;
+}
+
+export interface AuditLogItem {
+  id: number;
+  actor_user_id: number;
+  actor_username: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  detail_json: string;
+  client_ip: string;
+  created_at: string;
+}

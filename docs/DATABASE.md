@@ -205,6 +205,25 @@
 
 ---
 
+### 五、平台治理、自定义域名、定时任务与审计域（`000002` + `000003`，共 6 张）
+
+#### 12. `system_settings`（系统动态配置表）
+- 承载 OTLP 日志/指标、S3 对象存储与平台基础策略（注册开关、站点名称、默认泛域名），`value_cipher` 全量采用 AES-256-GCM 加密存库并支持运行期热生效。
+
+#### 13. `user_groups` & 14. `user_group_members`（用户组与成员关联表）
+- 定义组级配额模板 `quota_json`（`max_apps`、`max_replicas`、`max_cpu_cores`、`max_memory_mb`、`allow_custom_image`、`allow_postgres`）与显式授权节点池数组 `allowed_pool_ids`；非超管用户创建/更新应用或查看节点池时由 `policy.ResolveUserPolicy` 强制聚合生效。
+
+#### 15. `app_domains`（应用自定义独立域名表）
+- 记录应用绑定的独立域名（规范化小写全局唯一 `WHERE deleted_at IS NULL`）、启用开关 `enabled` 与 DNS 校验令牌 `verify_token`；网关 `HookBeforeServe` 命中后走与泛域名一致的限流、鉴权、遥测与隧道转发链路。
+
+#### 16. `app_crons`（应用定时任务触发器表）
+- 记录标准 5 段 Cron 表达式、时区、触发 HTTP 方法/路径、可选 JSON 请求体、启停状态及最近执行时间/状态码/耗时/错误信息；Hub 后台调度器在集群模式下通过 Redis `SET NX` 按分钟槽位分布式防重触发。
+
+#### 17. `audit_logs`（平台操作审计日志表）
+- 只追加记录关键控制面操作（应用创建/改配/删除/环境变量变更、域名绑定、Cron 变更与手动触发、节点池与节点管理、用户/用户组及系统配置变更），所有含 `password`/`secret`/`token`/`dsn` 字段强制脱敏。
+
+---
+
 ## 3. 迁移升级与代码生成工作流
 
 每次修改主数据库结构时，严格执行以下固定步骤：
