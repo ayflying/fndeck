@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
+
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
 // AgentAuthFunc 用于校验接入 Agent 的节点标识与持久令牌。
@@ -140,7 +143,8 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 	discCb := h.disconnectCb
 	h.mu.Unlock()
 
-	// 上线后立即触发一次空心跳回调更新为 online 状态
+	// 上线后立即登记分布式归属并触发一次空心跳回调更新为 online 状态
+	h.registerPeerOwner(context.Background(), nodeUID)
 	if hbCb != nil {
 		hbCb(context.Background(), nodeUID, HeartbeatPayload{})
 	}
@@ -157,7 +161,8 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 	}
 	h.mu.Unlock()
 
-	if discCb != nil {
+	takenOver := h.unregisterPeerOwner(context.Background(), nodeUID)
+	if !takenOver && discCb != nil {
 		discCb(context.Background(), nodeUID)
 	}
 }
@@ -184,12 +189,14 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 			if env.Command == CmdHeartbeat {
 				var hb HeartbeatPayload
 				_ = json.Unmarshal(env.Payload, &hb)
+				h.registerPeerOwner(context.Background(), as.nodeUID)
 				if len(hb.AppReplicas) > 0 {
 					h.mu.Lock()
 					for appID, count := range hb.AppReplicas {
 						h.replicas[appID] = count
 					}
 					h.mu.Unlock()
+					h.syncPeerReplicas(context.Background(), hb.AppReplicas)
 				}
 				if hbCb != nil {
 					hbCb(context.Background(), as.nodeUID, hb)
@@ -203,23 +210,55 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 	}
 }
 
-// IsOnline 判断指定节点当前是否在线。
-func (h *Hub) IsOnline(nodeUID string) bool {
+// HasLocalSession 判断目标节点是否直连在本 Hub 实例的本地隧道表中。
+func (h *Hub) HasLocalSession(nodeUID string) bool {
 	h.mu.RLock()
 	as, ok := h.sessions[nodeUID]
 	h.mu.RUnlock()
 	return ok && !as.session.IsClosed()
 }
 
-// GetAppReplicas 返回最近心跳上报的应用副本数。
-func (h *Hub) GetAppReplicas(appID int64) int {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.replicas[appID]
+// IsOnline 判断指定节点当前是否在线（支持多副本跨 Hub 识别）。
+func (h *Hub) IsOnline(nodeUID string) bool {
+	if h.HasLocalSession(nodeUID) {
+		return true
+	}
+	return h.FindNodeOwnerPeer(context.Background(), nodeUID) != ""
 }
 
-// CallControl 向目标在线 Agent 发送一次控制指令并同步等待 JSON 回执。
+// GetAppReplicas 返回最近心跳上报的应用副本数（本地未命中时回落读取共享 Redis）。
+func (h *Hub) GetAppReplicas(appID int64) int {
+	h.mu.RLock()
+	val, ok := h.replicas[appID]
+	h.mu.RUnlock()
+	if ok {
+		return val
+	}
+	if rc := redisclient.Default(); rc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		raw, err := rc.Get(ctx, peerReplicasKey(appID)).Result()
+		cancel()
+		if err == nil {
+			if n, convErr := strconv.Atoi(raw); convErr == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// CallControl 向目标在线 Agent 发送一次控制指令并同步等待 JSON 回执（本地无连接时自动跨副本转发）。
 func (h *Hub) CallControl(ctx context.Context, nodeUID, command string, payload any, out any) error {
+	if h.HasLocalSession(nodeUID) {
+		return h.callLocalControl(ctx, nodeUID, command, payload, out)
+	}
+	if peerURL := h.FindNodeOwnerPeer(ctx, nodeUID); peerURL != "" {
+		return h.forwardControlToPeer(ctx, peerURL, nodeUID, command, payload, out)
+	}
+	return gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
+}
+
+func (h *Hub) callLocalControl(ctx context.Context, nodeUID, command string, payload any, out any) error {
 	h.mu.RLock()
 	as, ok := h.sessions[nodeUID]
 	h.mu.RUnlock()
@@ -239,9 +278,15 @@ func (h *Hub) CallControl(ctx context.Context, nodeUID, command string, payload 
 		_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
 	}
 
-	rawPayload, err := json.Marshal(payload)
-	if err != nil {
-		return gerror.Wrap(err, "序列化控制指令载荷失败")
+	var rawPayload json.RawMessage
+	switch v := payload.(type) {
+	case json.RawMessage:
+		rawPayload = v
+	default:
+		rawPayload, err = json.Marshal(payload)
+		if err != nil {
+			return gerror.Wrap(err, "序列化控制指令载荷失败")
+		}
 	}
 
 	if _, err = stream.Write([]byte{StreamTypeControl}); err != nil {
@@ -265,7 +310,9 @@ func (h *Hub) CallControl(ctx context.Context, nodeUID, command string, payload 
 		return gerror.New("Agent 执行失败：" + respEnv.Error)
 	}
 	if out != nil && len(respEnv.Payload) > 0 {
-		if err = json.Unmarshal(respEnv.Payload, out); err != nil {
+		if rawOut, ok := out.(*json.RawMessage); ok {
+			*rawOut = respEnv.Payload
+		} else if err = json.Unmarshal(respEnv.Payload, out); err != nil {
 			return gerror.Wrap(err, "解析 Agent 返回数据失败")
 		}
 	}

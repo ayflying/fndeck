@@ -6,12 +6,10 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 
 	"github.com/gogf/gf/v2/errors/gerror"
-	"github.com/gogf/gf/v2/frame/g"
 
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 )
@@ -61,7 +59,15 @@ func (s *Service) Provision(ctx context.Context, workspaceId, appId int64) (*Pro
 		return nil, err
 	}
 
-	db := g.DB()
+	adminDSN, err := SelectAdminDSNForApp(appId)
+	if err != nil {
+		return nil, err
+	}
+	sqlDB, err := openAdminPoolForDSN(adminDSN)
+	if err != nil {
+		return nil, gerror.Wrap(err, "获取目标 PostgreSQL 实例连接失败")
+	}
+
 	// 1. 创建专属登录角色（不具备 SUPERUSER / CREATEDB / CREATEROLE 权限）
 	createRoleSQL := fmt.Sprintf(
 		`DO $$ BEGIN
@@ -73,7 +79,7 @@ func (s *Service) Provision(ctx context.Context, workspaceId, appId int64) (*Pro
 		END $$;`,
 		roleName, roleName, rawPass, roleName, rawPass,
 	)
-	if _, err = db.Exec(ctx, createRoleSQL); err != nil {
+	if _, err = sqlDB.ExecContext(ctx, createRoleSQL); err != nil {
 		return nil, gerror.Wrap(err, "创建应用专属数据库角色失败")
 	}
 
@@ -87,12 +93,12 @@ func (s *Service) Provision(ctx context.Context, workspaceId, appId int64) (*Pro
 		fmt.Sprintf(`ALTER ROLE %s SET search_path TO %s`, roleName, schemaName),
 	}
 	for _, stmt := range setupSQLs {
-		if _, err = db.Exec(ctx, stmt); err != nil {
+		if _, err = sqlDB.ExecContext(ctx, stmt); err != nil {
 			return nil, gerror.Wrap(err, "初始化独立 PostgreSQL Schema 权限失败")
 		}
 	}
 
-	dsn, err := buildTenantDSN(roleName, rawPass, schemaName)
+	dsn, err := buildTenantDSN(adminDSN, roleName, rawPass, schemaName)
 	if err != nil {
 		return nil, err
 	}
@@ -108,8 +114,8 @@ func (s *Service) Provision(ctx context.Context, workspaceId, appId int64) (*Pro
 	}, nil
 }
 
-// Drop 清理已分配的独立 Schema 与专属角色（当删除应用且 keep_data=false 时调用）。
-func (s *Service) Drop(ctx context.Context, workspaceId, appId int64, schemaName string) error {
+// Drop 清理已分配的独立 Schema 与专属角色（当删除应用且 keep_data=false 时调用，支持多 PG 实例池）。
+func (s *Service) Drop(ctx context.Context, workspaceId, appId int64, schemaName string, pgDsnCipher ...string) error {
 	if schemaName == "" {
 		return nil
 	}
@@ -117,21 +123,28 @@ func (s *Service) Drop(ctx context.Context, workspaceId, appId int64, schemaName
 	if !IsSafeIdentifier(schemaName) || !IsSafeIdentifier(roleName) {
 		return gerror.New("待回收的 Schema 或角色标识符不合法")
 	}
-	db := g.DB()
-	if _, err := db.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName)); err != nil {
+	cipher := ""
+	if len(pgDsnCipher) > 0 {
+		cipher = pgDsnCipher[0]
+	}
+	sqlDB, _, err := ResolveExecPool(cipher, false)
+	if err != nil {
+		return err
+	}
+	if _, err = sqlDB.ExecContext(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName)); err != nil {
 		return gerror.Wrap(err, "删除应用独立 Schema 失败")
 	}
-	if _, err := db.Exec(ctx, fmt.Sprintf(`DROP ROLE IF EXISTS %s`, roleName)); err != nil {
+	if _, err = sqlDB.ExecContext(ctx, fmt.Sprintf(`DROP ROLE IF EXISTS %s`, roleName)); err != nil {
 		return gerror.Wrap(err, "删除应用专属数据库角色失败")
 	}
 	return nil
 }
 
-// buildTenantDSN 基于 FNDECK_DB_DSN 的主机/库名构造指向独立 Schema 的租户连接串。
-func buildTenantDSN(roleName, password, schemaName string) (string, error) {
-	baseDSN := strings.TrimSpace(os.Getenv("FNDECK_DB_DSN"))
+// buildTenantDSN 基于目标管理 DSN 的主机/库名构造指向独立 Schema 的租户连接串。
+func buildTenantDSN(baseDSN, roleName, password, schemaName string) (string, error) {
+	baseDSN = strings.TrimSpace(baseDSN)
 	if baseDSN == "" {
-		return "", gerror.New("未配置环境变量 FNDECK_DB_DSN，无法构造独立 Schema 连接串")
+		return "", gerror.New("未配置目标 PostgreSQL 连接串，无法构造独立 Schema 连接串")
 	}
 	u, err := url.Parse(baseDSN)
 	if err != nil {

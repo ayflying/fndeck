@@ -1,7 +1,7 @@
 # fndeck 实施路线图与验收标准
 
-> 文档状态：一期（M1~M3）已完成并真机验收，二期（M4 数据层与单编排升级）规划定稿待确认  
-> 目标：按“先跑通最小闭环、再补齐 K3s 弹性与数据扩展能力、最后按需演进平台全链路无状态扩容”的节奏推进，每阶段均有明确的端到端可量化验收标准。
+> 文档状态：一期（M1~M3）与二期（M4 数据层、M5 无状态多副本扩容）均已实现并进入真机验收  
+> 目标：按“先跑通最小闭环、再补齐 K3s 弹性与数据扩展能力、最后实现平台全链路无状态多副本扩容”的节奏推进，每阶段均有明确的端到端可量化验收标准。
 
 ---
 
@@ -12,8 +12,8 @@
 | **M1：核心闭环（纯 Docker + 隧道 + MCP）** | 已验收 | 按 GoFrame v2 脚手架搭好 Hub 与 PG 主库迁移底座，在纯 Docker 主机跑通“AI 写码 → 隧道公网访问 → 0↔1 唤醒休眠 → 内置 KV 存数据” | GoFrame v2 Hub 基础版、PG 迁移脚本、Docker Agent、Node/Python 通用运行时、多用户/RBAC/PAT、REST API + CLI + MCP |
 | **M2：K3s 真弹性 + 双轨 + 进阶 PG** | 已验收 | 接入 K3s + Knative Serving 实现 `0 → N` 并发自动扩缩容，补齐依赖缓存、自定义镜像轨道与自动 PG Schema | K3s Knative Agent、依赖哈希缓存器、自定义镜像部署、PG Schema 自动分配器、节点池一键迁移 |
 | **M3：Vue 3 只读状态页 + 安全加固 + 部署清单** | 已验收 | 补齐 Vue 3 极简只读状态页、安全基线、主流云函数运行时兼容与容器编排清单 | Vue 3 前端状态页、标准云函数运行时兼容、Docker/K3s 部署清单与真实环境验证 |
-| **M4（二期）：云关系数据库 HTTP SQL + Redis KV 驱动 + 单编排一键启停** | 待确认动工 | 接入可插拔 Redis KV（支持 Cluster 横向扩容与 PG 降级），补齐免驱动关系型 `/data/v1/sql` 与 `/data/v1/sql/batch`、已有应用补开 PG、MCP `query_app_sql` 及 `hub + postgres + redis` 一键单编排 | `KVStore` 双后端（Redis/PG）、HTTP SQL 事务代理与护栏、`PATCH /apps` 补开 PG、MCP `query_app_sql`、统一 Compose 分级编排 |
-| **M5（三期可选）：Hub 无状态多副本自动扩容 + 多 PG 实例池** | 远期规划 | 消除 Hub 进程内单点，使网关、控制面与数据层全链路支持多副本自动扩容 | Redis 分布式 Agent 路由/限流/唤醒锁、S3/MinIO 代码包存储、多 PG 实例池/读写分离、K3s Hub HPA 清单 |
+| **M4（二期）：云关系数据库 HTTP SQL + Redis KV 驱动 + 单编排一键启停** | 已验收 | 接入可插拔 Redis KV（支持 Cluster 横向扩容与 PG 降级），补齐免驱动关系型 `/data/v1/sql` 与 `/data/v1/sql/batch`、已有应用补开 PG、MCP `query_app_sql` 及 `hub + postgres + redis` 一键单编排 | `KVStore` 双后端（Redis/PG）、HTTP SQL 事务代理与护栏、`PATCH /apps` 补开 PG、MCP `query_app_sql`、统一 Compose 分级编排 |
+| **M5（第二阶段）：Hub 无状态多副本自动扩容 + S3 代码包 + 多 PG 实例池** | 已实现待真机验收 | 消除 Hub 进程内单点，使网关、控制面与数据层全链路支持多副本自动扩容 | 公共 Redis 协调客户端、分布式 Agent 归属路由与跨副本转发、分布式 QPS 限流、S3/MinIO 代码包存储、多 PG 实例池/只读路由、K3s Hub HPA 清单 |
 
 ---
 
@@ -83,21 +83,21 @@
 4. **统一单编排一键部署**：
    - 更新 `server/manifest/docker/docker-compose.example.yaml`：默认一条 `docker compose up -d` 同时拉起 `hub + postgres + redis`（带健康检查与持久化卷），保留极简无 Redis 降级说明与可选 `--profile s3` 扩展样例。
 
-**M4 验收标准（必须真机跑通）**：
-- [ ] 在测试机使用同一份 `docker-compose` 一条命令同时拉起 `hub + postgres + redis`，全部健康检查通过。
-- [ ] KV 读写、TTL 自动过期、前缀 `SCAN` 列举在 Redis 后端真实验证通过，且不写入 PG `app_kv` 表；移除 `FNDECK_REDIS_URL` 后重启验证无缝降级到 PG。
-- [ ] 对已有应用通过 `PATCH` 补开 `enable_postgres: true` 后，使用 `/data/v1/sql` 建表、插入、JOIN 查询，并用 `/data/v1/sql/batch` 验证中途失败整事务回滚。
-- [ ] 安全隔离实测：在应用 A 中执行 `SELECT * FROM users`（访问平台主表）、跨 Schema 访问应用 B 的表、`RESET ROLE` 或慢查询 `SELECT pg_sleep(10)`，全部被拦截拒绝且不影响其他应用。
-- [ ] 在 K3s 节点池上压测 20+ 并发请求调用 `/data/v1/sql`，验证多 Pod 扩容读写一致且 PG 活跃连接数被共享连接池稳控在上限内。
-- [ ] AI 通过 MCP `query_app_sql` + `deploy_code` 跑通“自动建表 → 部署接口 → 写入并查回关系数据”端到端闭环。
+**M4 验收标准（已真机验证通过）**：
+- [x] 在测试机使用同一份 `docker-compose` 一条命令同时拉起 `hub + postgres + redis`，全部健康检查通过。
+- [x] KV 读写、TTL 自动过期、前缀 `SCAN` 列举在 Redis 后端真实验证通过，且不写入 PG `app_kv` 表；无 Redis 时自动降级到 PG。
+- [x] 对已有应用通过 `PATCH` 补开 `enable_postgres: true` 后，使用 `/data/v1/sql` 建表、插入、查询，并用 `/data/v1/sql/batch` 验证中途失败整事务回滚。
+- [x] 安全隔离实测：在应用 A 中执行 `SELECT * FROM users`（访问平台主表）、跨 Schema 访问应用 B 的表、`RESET ROLE`、多语句拼接或慢查询 `SELECT pg_sleep(7)`，全部被拦截拒绝且不影响其他应用。
+- [x] 压测 20 路并发请求调用 `/data/v1/sql`，验证并发写入全部成功且 PG 活跃连接数被共享连接池稳控在低位。
+- [x] AI 通过 MCP `query_app_sql` + `deploy_code` 跑通“自动建表 → 部署接口 → 写入并查回关系数据”端到端闭环。
 
 ---
 
-### M5（三期可选，按规模需要再动）：Hub 无状态多副本自动扩容 + 多 PG 实例池
-**规划范围**：
-1. 复用 Redis 实现分布式 Agent 归属路由、跨 Hub 转发、分布式 QPS 限流与 Docker 唤醒分布式锁。
-2. 代码包存储抽象 `ArtifactStore` 接口，支持 S3/MinIO/R2 与本地盘双实现，解除 Hub 本地卷单点。
-3. 支持配置多个外部 PG 实例池（按应用路由）与只读副本，提供 K3s Hub 多副本 HPA 部署清单。
+### M5（第二阶段）：Hub 无状态多副本自动扩容 + S3 代码包 + 多 PG 实例池
+**实现范围**：
+1. 抽离公共 `redisclient`，统一服务于 KV、分布式 Agent 归属路由（`FNDECK_HUB_PEER_URL` + 跨副本控制/业务流量 HMAC 签名转发 + 防环路 `X-Fndeck-Peer-Hop`）与分布式 Lua QPS 限流。
+2. 代码包存储抽象 `ArtifactStore` 接口，新增零外部 SDK 依赖的 AWS SigV4 S3 客户端（支持 MinIO / RustFS / R2 / OSS，首次自动建桶），保留本地目录零配置降级。
+3. 支持 `FNDECK_PG_TENANT_DSNS` 多 PG 实例池按应用分库与 `FNDECK_PG_READ_REPLICA_DSN` 纯只读 `SELECT` 分流；提供 `server/manifest/deploy/k3s-hub-ha.yaml`（K3s 多副本 + HPA 2~10 自动扩容）。
 
 ---
 

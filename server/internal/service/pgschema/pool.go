@@ -1,0 +1,142 @@
+package pgschema
+
+import (
+	"database/sql"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/frame/g"
+	_ "github.com/lib/pq"
+
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
+)
+
+var (
+	poolMu     sync.RWMutex
+	extDBPools = make(map[string]*sql.DB) // key 为规范化 admin DSN
+)
+
+// TenantAdminDSNs 返回配置的租户 PG 管理连接串列表；未配置 FNDECK_PG_TENANT_DSNS 时回落为单库 FNDECK_DB_DSN。
+func TenantAdminDSNs() []string {
+	if raw := strings.TrimSpace(os.Getenv("FNDECK_PG_TENANT_DSNS")); raw != "" {
+		parts := strings.Split(raw, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if t := strings.TrimSpace(p); t != "" {
+				out = append(out, t)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if base := strings.TrimSpace(os.Getenv("FNDECK_DB_DSN")); base != "" {
+		return []string{base}
+	}
+	return nil
+}
+
+// SelectAdminDSNForApp 按应用 ID 确定性分配目标 PG 实例（支持多 PG 实例水平分散）。
+func SelectAdminDSNForApp(appID int64) (string, error) {
+	dsns := TenantAdminDSNs()
+	if len(dsns) == 0 {
+		return "", gerror.New("未配置环境变量 FNDECK_DB_DSN 或 FNDECK_PG_TENANT_DSNS")
+	}
+	idx := int(appID % int64(len(dsns)))
+	if idx < 0 {
+		idx = -idx
+	}
+	return dsns[idx], nil
+}
+
+// ResolveExecPool 解析应用实际所在的 PostgreSQL 共享连接池：
+// 1. 若配置了多实例池（FNDECK_PG_TENANT_DSNS），根据应用加密 DSN 的 host/db 定位所属 PG 实例管理连接池；
+// 2. 若当前是单库且允许只读分流（readOnly=true）且配置了 FNDECK_PG_READ_REPLICA_DSN，则路由至只读副本连接池；
+// 3. 默认直接复用 Hub 主库连接池 g.DB().Master()，不产生额外连接开销。
+func ResolveExecPool(pgDsnCipher string, readOnly bool) (db *sql.DB, isReadReplica bool, err error) {
+	if targetHostDB := extractHostAndDB(pgDsnCipher); targetHostDB != "" {
+		// 优先在多 PG 实例池中匹配目标实例管理连接串
+		if raw := strings.TrimSpace(os.Getenv("FNDECK_PG_TENANT_DSNS")); raw != "" {
+			for _, adminDSN := range TenantAdminDSNs() {
+				if hostAndDBOfDSN(adminDSN) == targetHostDB {
+					extDB, openErr := getOrOpenExtPG(adminDSN)
+					if openErr != nil {
+						return nil, false, openErr
+					}
+					return extDB, false, nil
+				}
+			}
+		}
+	}
+
+	if readOnly {
+		if replicaDSN := strings.TrimSpace(os.Getenv("FNDECK_PG_READ_REPLICA_DSN")); replicaDSN != "" {
+			repDB, openErr := getOrOpenExtPG(replicaDSN)
+			if openErr == nil {
+				return repDB, true, nil
+			}
+		}
+	}
+
+	masterDB, err := g.DB().Master()
+	if err != nil {
+		return nil, false, gerror.Wrap(err, "获取主库 PostgreSQL 共享连接池失败")
+	}
+	return masterDB, false, nil
+}
+
+// openAdminPoolForDSN 获取目标管理 DSN 对应的 *sql.DB（若与主库同源则直接复用 g.DB().Master()）。
+func openAdminPoolForDSN(adminDSN string) (*sql.DB, error) {
+	baseDSN := strings.TrimSpace(os.Getenv("FNDECK_DB_DSN"))
+	if baseDSN != "" && hostAndDBOfDSN(adminDSN) == hostAndDBOfDSN(baseDSN) {
+		return g.DB().Master()
+	}
+	return getOrOpenExtPG(adminDSN)
+}
+
+func getOrOpenExtPG(dsn string) (*sql.DB, error) {
+	poolMu.RLock()
+	if db, ok := extDBPools[dsn]; ok {
+		poolMu.RUnlock()
+		return db, nil
+	}
+	poolMu.RUnlock()
+
+	poolMu.Lock()
+	defer poolMu.Unlock()
+	if db, ok := extDBPools[dsn]; ok {
+		return db, nil
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		return nil, gerror.Wrap(err, "初始化扩展 PostgreSQL 连接池失败")
+	}
+	db.SetMaxOpenConns(32)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	extDBPools[dsn] = db
+	return db, nil
+}
+
+func extractHostAndDB(pgDsnCipher string) string {
+	if strings.TrimSpace(pgDsnCipher) == "" {
+		return ""
+	}
+	plain, err := crypto.DecryptSecret(pgDsnCipher)
+	if err != nil {
+		return ""
+	}
+	return hostAndDBOfDSN(plain)
+}
+
+func hostAndDBOfDSN(dsn string) string {
+	u, err := url.Parse(strings.TrimSpace(dsn))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Host) + "/" + strings.Trim(u.Path, "/")
+}

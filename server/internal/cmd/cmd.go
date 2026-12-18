@@ -55,17 +55,22 @@ func RegisterRoutes(s *ghttp.Server) {
 	// 防止泛域名根路径 `/` 或同名静态路径被 Vue 控制台的 index.html 拦截，其余放行给控制面与前端页。
 	s.BindHookHandler("/*", ghttp.HookBeforeServe, gw.HookBeforeServe)
 
-	// 健康检查接口（免鉴权），附带当前服务版本号与生效 KV 后端类型
+	// 健康检查接口（免鉴权），附带当前服务版本号、运行模式与存储后端状态
 	s.BindHandler("GET:/health", func(r *ghttp.Request) {
 		r.Response.WriteJson(g.Map{
-			"status":     "ok",
-			"version":    consts.CurrentVersion(),
-			"kv_backend": appdata.DefaultKVStore().Backend(),
+			"status":           "ok",
+			"version":          consts.CurrentVersion(),
+			"hub_mode":         tunnelHub.HubMode(),
+			"kv_backend":       appdata.DefaultKVStore().Backend(),
+			"artifact_backend": artifactSvc.Backend(),
 		})
 	})
 
 	// Agent 加密 WebSocket + yamux 长连接入口
 	s.BindHandler("GET:/agent/connect", tunnelHub.HandleAgentConnect)
+
+	// 多副本 Hub 内部跨节点控制指令转发入口（HMAC 签名校验）
+	s.BindHandler("POST:/internal/peer/control", tunnelHub.HandlePeerControl)
 
 	// Agent 短期签名代码包下载接口（仅校验 HMAC 签名与有效期）
 	s.BindHandler("GET:/internal/artifacts/download", func(r *ghttp.Request) {

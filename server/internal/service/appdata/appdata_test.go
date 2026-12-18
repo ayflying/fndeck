@@ -4,17 +4,19 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
 func TestBuildRedisUniversalOptionsFromEnv(t *testing.T) {
 	t.Setenv("FNDECK_REDIS_URL", "")
 	t.Setenv("FNDECK_REDIS_ADDRS", "")
-	if _, enabled, err := buildRedisUniversalOptionsFromEnv(); err != nil || enabled {
+	if _, enabled, err := redisclient.BuildUniversalOptionsFromEnv(); err != nil || enabled {
 		t.Fatalf("未配置 Redis 时应返回 disabled，got enabled=%v err=%v", enabled, err)
 	}
 
 	t.Setenv("FNDECK_REDIS_URL", "redis://:secret123@redis.local:6379/3")
-	opts, enabled, err := buildRedisUniversalOptionsFromEnv()
+	opts, enabled, err := redisclient.BuildUniversalOptionsFromEnv()
 	if err != nil || !enabled {
 		t.Fatalf("单机 URL 解析失败: enabled=%v err=%v", enabled, err)
 	}
@@ -23,7 +25,7 @@ func TestBuildRedisUniversalOptionsFromEnv(t *testing.T) {
 	}
 
 	t.Setenv("FNDECK_REDIS_URL", "redis://:clusterpw@n1:6379/2,n2:6379,n3:6380")
-	opts, enabled, err = buildRedisUniversalOptionsFromEnv()
+	opts, enabled, err = redisclient.BuildUniversalOptionsFromEnv()
 	if err != nil || !enabled {
 		t.Fatalf("Cluster URL 解析失败: enabled=%v err=%v", enabled, err)
 	}

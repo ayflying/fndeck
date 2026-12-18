@@ -51,6 +51,16 @@ services:
       FNDECK_JWT_SECRET: ${FNDECK_JWT_SECRET:?请在 .env 中配置 FNDECK_JWT_SECRET}
       FNDECK_BASE_DOMAIN: ${FNDECK_BASE_DOMAIN:-fn.example.com}
       FNDECK_HUB_INTERNAL_URL: ${FNDECK_HUB_INTERNAL_URL:-https://fn.example.com}
+      # 多副本 Hub 协作时填入本副本内网可达地址（如 http://hub-1:8000）；单副本留空即可
+      FNDECK_HUB_PEER_URL: ${FNDECK_HUB_PEER_URL:-}
+      # 可选 S3 兼容对象存储（配合 --profile s3 启动 minio 或直接填七牛/OSS/R2 凭据），留空则用本地卷
+      FNDECK_S3_ENDPOINT: ${FNDECK_S3_ENDPOINT:-}
+      FNDECK_S3_BUCKET: ${FNDECK_S3_BUCKET:-}
+      FNDECK_S3_ACCESS_KEY: ${FNDECK_S3_ACCESS_KEY:-}
+      FNDECK_S3_SECRET_KEY: ${FNDECK_S3_SECRET_KEY:-}
+      # 可选多 PG 实例池（逗号分隔）与只读副本，留空默认使用主库
+      FNDECK_PG_TENANT_DSNS: ${FNDECK_PG_TENANT_DSNS:-}
+      FNDECK_PG_READ_REPLICA_DSN: ${FNDECK_PG_READ_REPLICA_DSN:-}
       FNDECK_ARTIFACT_DIR: /data/artifacts
     volumes:
       - fndeck_artifacts:/data/artifacts

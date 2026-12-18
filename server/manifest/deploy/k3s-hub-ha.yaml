@@ -1,0 +1,104 @@
+# fndeck Hub K3s 多副本高可用 + HPA 自动扩容部署参考清单
+# 使用前请创建 Secret `fndeck-hub-secrets`（包含 FNDECK_DB_DSN、GF_DATABASE_DEFAULT_LINK、
+# FNDECK_REDIS_URL、FNDECK_S3_ACCESS_KEY、FNDECK_S3_SECRET_KEY、FNDECK_MASTER_KEY、FNDECK_JWT_SECRET）
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fndeck-hub
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fndeck-hub
+  namespace: fndeck-hub
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: fndeck-hub
+  template:
+    metadata:
+      labels:
+        app: fndeck-hub
+    spec:
+      containers:
+        - name: hub
+          image: ghcr.io/ayflying/fndeck-hub:0.3.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: fndeck-hub-secrets
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # 每个 Pod 自动向共享 Redis 登记自身内网可达地址，支撑跨副本隧道控制与业务流量转发
+            - name: FNDECK_HUB_PEER_URL
+              value: "http://$(POD_IP):8000"
+            - name: FNDECK_HUB_INTERNAL_URL
+              value: "http://fndeck-hub.fndeck-hub.svc.cluster.local:8000"
+            - name: FNDECK_BASE_DOMAIN
+              value: "fn.example.com"
+            - name: FNDECK_S3_ENDPOINT
+              value: "http://minio.fndeck-hub.svc.cluster.local:9000"
+            - name: FNDECK_S3_BUCKET
+              value: "fndeck-artifacts"
+            - name: FNDECK_S3_PATH_STYLE
+              value: "true"
+          command: ["/bin/sh", "-c", "/app/fndeck-migrate -action up && exec /app/fndeck-hub"]
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fndeck-hub
+  namespace: fndeck-hub
+spec:
+  selector:
+    app: fndeck-hub
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fndeck-hub
+  namespace: fndeck-hub
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: fndeck-hub
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

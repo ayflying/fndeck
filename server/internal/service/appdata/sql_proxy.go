@@ -15,7 +15,6 @@ import (
 
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
-	"github.com/gogf/gf/v2/frame/g"
 
 	v1 "github.com/ayflying/fndeck/server/api/data/v1"
 	"github.com/ayflying/fndeck/server/internal/dao"
@@ -44,6 +43,7 @@ var (
 		regexp.MustCompile(`(?i)\bDISCARD\s+ALL\b`),
 	}
 	returningClauseRe = regexp.MustCompile(`(?i)\bRETURNING\b`)
+	writeKeywordRe    = regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|LOCK|FOR\s+UPDATE|FOR\s+SHARE|NEXTVAl|SETVAL)\b`)
 
 	// 按应用 ID 隔离的 SQL 并发信号量，防止单一异常应用耗尽 Hub 共享数据库连接池。
 	appSQLSemMu   sync.Mutex
@@ -126,7 +126,9 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 	}
 	defer release()
 
-	sqlDB, err := g.DB().Master()
+	// 仅当为单条纯只读 SELECT 时允许路由至可选只读副本，写操作及批处理事务强制走主库
+	canUseReplica := len(stmts) == 1 && isPureReadOnlySelect(cleanedStmts[0])
+	sqlDB, isReadReplica, err := pgschema.ResolveExecPool(appRec.PgDsnCipher, canUseReplica)
 	if err != nil {
 		return nil, gerror.Wrap(err, "获取 PostgreSQL 共享连接池失败")
 	}
@@ -135,7 +137,11 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs+2000)*time.Millisecond)
 	defer cancel()
 
-	tx, err := sqlDB.BeginTx(execCtx, nil)
+	var txOpts *sql.TxOptions
+	if isReadReplica {
+		txOpts = &sql.TxOptions{ReadOnly: true}
+	}
+	tx, err := sqlDB.BeginTx(execCtx, txOpts)
 	if err != nil {
 		return nil, gerror.Wrap(err, "开启数据库事务失败")
 	}
@@ -299,6 +305,14 @@ func validateSingleSQLStatement(rawSQL string) (string, error) {
 		}
 	}
 	return stripped, nil
+}
+
+func isPureReadOnlySelect(strippedSQL string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(strippedSQL))
+	if !(strings.HasPrefix(upper, "SELECT ") || strings.HasPrefix(upper, "SELECT\n") || strings.HasPrefix(upper, "SELECT\t") || strings.HasPrefix(upper, "WITH ")) {
+		return false
+	}
+	return !writeKeywordRe.MatchString(strippedSQL)
 }
 
 func expectsResultRows(strippedSQL string) bool {

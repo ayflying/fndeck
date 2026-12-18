@@ -1,11 +1,12 @@
-// Package artifact 负责热加载代码包的本地持久化打包存储、依赖哈希计算与短期签名下载验证。
-// 一期使用 Hub 本地挂载卷（FNDECK_ARTIFACT_DIR），保证零额外对象存储组件即可落地。
+// Package artifact 负责热加载代码包的打包存储、依赖哈希计算与短期签名下载验证。
+// 支持本地持久化卷（单机默认）与 S3 兼容对象存储（MinIO/RustFS/R2/OSS，多副本 Hub 共享）双后端。
 package artifact
 
 import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -31,21 +32,17 @@ type BundleResult struct {
 
 // Service 提供代码包持久化与签名校验能力。
 type Service struct {
-	baseDir string
+	store Store
 }
 
-// New 创建代码包服务，默认目录读取环境变量 FNDECK_ARTIFACT_DIR。
+// New 创建代码包服务，自动按环境变量选择 S3 兼容对象存储或本地目录存储。
 func New() *Service {
-	dir := strings.TrimSpace(os.Getenv("FNDECK_ARTIFACT_DIR"))
-	if dir == "" {
-		dir = filepath.Join("data", "artifacts")
-	}
-	return &Service{baseDir: dir}
+	return &Service{store: DefaultStore()}
 }
 
-// BaseDir 返回代码包存储根目录。
-func (s *Service) BaseDir() string {
-	return s.baseDir
+// Backend 返回当前生效的代码包存储后端类型（s3 或 local）。
+func (s *Service) Backend() string {
+	return s.store.Backend()
 }
 
 // SaveCodeBundle 将 AI/开发者提交的源码文件映射与可选依赖清单打包为确定性 tar.gz 归档并落盘。
@@ -140,12 +137,8 @@ func (s *Service) SaveCodeBundle(
 	shaHex := hex.EncodeToString(sum[:])
 
 	relPath := filepath.ToSlash(filepath.Join(fmt.Sprintf("app-%d", appId), fmt.Sprintf("v%d-%s.tar.gz", versionNo, shaHex[:12])))
-	fullPath := filepath.Join(s.baseDir, filepath.FromSlash(relPath))
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		return nil, gerror.Wrap(err, "创建代码包存储目录失败")
-	}
-	if err := os.WriteFile(fullPath, archiveBytes, 0o644); err != nil {
-		return nil, gerror.Wrap(err, "写入代码包文件失败")
+	if err := s.store.Put(context.Background(), relPath, archiveBytes); err != nil {
+		return nil, err
 	}
 
 	return &BundleResult{
@@ -156,18 +149,13 @@ func (s *Service) SaveCodeBundle(
 	}, nil
 }
 
-// ReadBundle 按相对路径安全读取已落盘的代码包字节内容。
+// ReadBundle 按相对路径安全读取已落盘的代码包字节内容（自动适配本地目录或 S3 存储）。
 func (s *Service) ReadBundle(relPath string) ([]byte, error) {
 	clean, err := sanitizeRelPath(relPath)
 	if err != nil {
 		return nil, err
 	}
-	fullPath := filepath.Join(s.baseDir, filepath.FromSlash(clean))
-	data, err := os.ReadFile(fullPath)
-	if err != nil {
-		return nil, gerror.Wrap(err, "读取代码包文件失败")
-	}
-	return data, nil
+	return s.store.Get(context.Background(), clean)
 }
 
 // ComputeDepsHash 对依赖清单去除多余空行与首尾空格后计算 SHA-256，确保不同格式等价命中缓存。

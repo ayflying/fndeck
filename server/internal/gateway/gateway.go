@@ -110,8 +110,13 @@ func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
 		return
 	}
 
-	// 1. 网关入口 QPS 限流保护
-	if !g.allowQPS(appRec.Id, appRec.RateLimitQps) {
+	// 1. 网关入口 QPS 限流保护（仅对通过 HMAC 校验的跨副本转发跳过二次限流，防外部伪造 Header 绕过）
+	peerVerified := false
+	if strings.TrimSpace(r.Header.Get(tunnel.HeaderPeerHop)) != "" {
+		// 先放行至确定 targetNode 后校验签名，若未带有效签名仍按普通请求限流
+		peerVerified = strings.TrimSpace(r.Header.Get(tunnel.HeaderPeerSig)) != ""
+	}
+	if !peerVerified && !g.allowQPS(ctx, appRec.Id, appRec.RateLimitQps) {
 		writeGatewayErr(r, http.StatusTooManyRequests, "请求频率超过该应用限流阈值")
 		return
 	}
@@ -141,12 +146,27 @@ func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
 		return
 	}
 
-	// 3. 优先直连 K3s Ingress（减少一跳），否则通过加密 yamux 隧道透传至 Agent（支持无公网 IP 节点）
+	if peerVerified && !tunnel.VerifyPeerRequest(r.Request, targetNode.NodeUid) {
+		// 若签名无效，说明外部伪造了内部头，立即补做限流校验
+		peerVerified = false
+		if !g.allowQPS(ctx, appRec.Id, appRec.RateLimitQps) {
+			writeGatewayErr(r, http.StatusTooManyRequests, "请求频率超过该应用限流阈值")
+			return
+		}
+	}
+
+	// 3. 优先直连 K3s Ingress（减少一跳），否则走本地加密 yamux 隧道，或透明转发至持有该隧道的同集群 Hub 副本
 	if targetNode.DirectIngressUrl != "" {
 		g.proxyDirectIngress(r, targetNode.DirectIngressUrl, ws.Slug, appRec.Slug)
 		return
 	}
-	if !g.hub.IsOnline(targetNode.NodeUid) {
+	if !g.hub.HasLocalSession(targetNode.NodeUid) {
+		if !peerVerified {
+			if peerURL := g.hub.FindNodeOwnerPeer(ctx, targetNode.NodeUid); peerURL != "" {
+				g.proxyToPeerHub(r, peerURL, targetNode.NodeUid)
+				return
+			}
+		}
 		writeGatewayErr(r, http.StatusServiceUnavailable, "目标执行节点当前离线")
 		return
 	}
@@ -197,21 +217,31 @@ func (g *Gateway) proxyDirectIngress(r *ghttp.Request, ingressURL, wsSlug, appSl
 	proxy.ServeHTTP(r.Response.Writer, r.Request)
 }
 
-func (g *Gateway) allowQPS(appID int64, qps int) bool {
-	if qps <= 0 {
-		qps = 20
+func (g *Gateway) proxyToPeerHub(r *ghttp.Request, peerURL, nodeUID string) {
+	parsed, err := url.Parse(peerURL)
+	if err != nil {
+		writeGatewayErr(r, http.StatusBadGateway, "同集群 Hub 节点地址配置不合法")
+		return
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	al, ok := g.limiters[appID]
-	if !ok || al.qps != qps {
-		al = &appLimiter{
-			qps:     qps,
-			limiter: rate.NewLimiter(rate.Limit(qps), qps*2),
-		}
-		g.limiters[appID] = al
+	origHost := r.Host
+	proxy := httputil.NewSingleHostReverseProxy(parsed)
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		origDirector(req)
+		// 保留原始泛域名 Host，让目标 Hub 的 HookBeforeServe 直接路由至本地隧道
+		req.Host = origHost
+		ts, sig := tunnel.SignPeerRequest(req.Method, req.URL.Path, nodeUID)
+		req.Header.Set(tunnel.HeaderPeerHop, "1")
+		req.Header.Set(tunnel.HeaderPeerTs, ts)
+		req.Header.Set(tunnel.HeaderPeerSig, sig)
 	}
-	return al.limiter.Allow()
+	proxy.FlushInterval = -1
+	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+		rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+		rw.WriteHeader(http.StatusBadGateway)
+		_, _ = rw.Write([]byte(`{"code":502,"message":"跨副本 Hub 转发请求失败"}`))
+	}
+	proxy.ServeHTTP(r.Response.Writer, r.Request)
 }
 
 func writeGatewayErr(r *ghttp.Request, status int, msg string) {

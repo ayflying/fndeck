@@ -390,7 +390,7 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 		_, _ = dao.AppKv.Ctx(ctx).Where(do.AppKv{AppId: appRec.Id}).Delete()
 		_, _ = dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{AppId: appRec.Id}).Delete()
 		if appRec.EnablePostgres && appRec.PgSchemaName != "" {
-			_ = s.pgSchemaSvc.Drop(ctx, ws.Id, appRec.Id, appRec.PgSchemaName)
+			_ = s.pgSchemaSvc.Drop(ctx, ws.Id, appRec.Id, appRec.PgSchemaName, appRec.PgDsnCipher)
 		}
 	}
 

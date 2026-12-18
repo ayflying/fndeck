@@ -1,0 +1,265 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/net/ghttp"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
+)
+
+const (
+	peerOwnerTTL    = 45 * time.Second
+	peerReplicasTTL = 60 * time.Second
+
+	// HeaderPeerHop 用于限制跨 Hub 转发最多 1 跳，彻底杜绝路由环路。
+	HeaderPeerHop = "X-Fndeck-Peer-Hop"
+	HeaderPeerTs  = "X-Fndeck-Peer-Ts"
+	HeaderPeerSig = "X-Fndeck-Peer-Sig"
+)
+
+// releaseOwnerScript 仅在当前键仍指向本实例 PeerURL 时才删除，防止滚动发布期间误删新副本的归属记录。
+var releaseOwnerScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+type peerControlRequest struct {
+	NodeUID string          `json:"node_uid"`
+	Command string          `json:"command"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+type peerControlResponse struct {
+	Payload json.RawMessage `json:"payload,omitempty"`
+	Error   string          `json:"error,omitempty"`
+}
+
+// PeerURL 返回本 Hub 实例对同集群其他副本可达的内网地址（通过 FNDECK_HUB_PEER_URL 配置）。
+func (h *Hub) PeerURL() string {
+	return strings.TrimRight(strings.TrimSpace(os.Getenv("FNDECK_HUB_PEER_URL")), "/")
+}
+
+// ClusterMode 判断当前 Hub 是否运行在多副本集群协作模式（已启用 Redis 且配置了 FNDECK_HUB_PEER_URL）。
+func (h *Hub) ClusterMode() bool {
+	return h.PeerURL() != "" && redisclient.Default() != nil
+}
+
+// HubMode 返回当前 Hub 运行模式字符串（cluster 或 standalone），供 /health 观测。
+func (h *Hub) HubMode() string {
+	if h.ClusterMode() {
+		return "cluster"
+	}
+	return "standalone"
+}
+
+func peerOwnerKey(nodeUID string) string {
+	return "fnd:tunnel:owner:" + nodeUID
+}
+
+func peerReplicasKey(appID int64) string {
+	return fmt.Sprintf("fnd:tunnel:replicas:%d", appID)
+}
+
+// registerPeerOwner 在 Redis 中登记或续期本实例对目标 Agent 隧道的归属权。
+func (h *Hub) registerPeerOwner(ctx context.Context, nodeUID string) {
+	peerURL := h.PeerURL()
+	rc := redisclient.Default()
+	if peerURL == "" || rc == nil {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_ = rc.Set(rCtx, peerOwnerKey(nodeUID), peerURL, peerOwnerTTL).Err()
+}
+
+// unregisterPeerOwner 在 Agent 断线时安全释放本实例的归属权；返回 true 表示已被其他副本接管。
+func (h *Hub) unregisterPeerOwner(ctx context.Context, nodeUID string) (takenOver bool) {
+	peerURL := h.PeerURL()
+	rc := redisclient.Default()
+	if peerURL == "" || rc == nil {
+		return false
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	deleted, err := releaseOwnerScript.Run(rCtx, rc, []string{peerOwnerKey(nodeUID)}, peerURL).Int()
+	if err != nil {
+		return false
+	}
+	if deleted == 1 {
+		return false
+	}
+	// 未删掉说明当前归属已切换至其他副本（如滚动发布期间 Agent 重连到了新 Hub）
+	cur, getErr := rc.Get(rCtx, peerOwnerKey(nodeUID)).Result()
+	return getErr == nil && cur != "" && cur != peerURL
+}
+
+// syncPeerReplicas 将心跳上报的应用副本数同步到 Redis，保证多副本 Hub 状态视图一致。
+func (h *Hub) syncPeerReplicas(ctx context.Context, appReplicas map[int64]int) {
+	rc := redisclient.Default()
+	if rc == nil || len(appReplicas) == 0 {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	pipe := rc.Pipeline()
+	for appID, count := range appReplicas {
+		pipe.Set(rCtx, peerReplicasKey(appID), count, peerReplicasTTL)
+	}
+	_, _ = pipe.Exec(rCtx)
+}
+
+// FindNodeOwnerPeer 查询目标节点当前归属的远端 Hub 内网地址；若在本地或未找到则返回空字符串。
+func (h *Hub) FindNodeOwnerPeer(ctx context.Context, nodeUID string) string {
+	if h.HasLocalSession(nodeUID) {
+		return ""
+	}
+	rc := redisclient.Default()
+	if rc == nil {
+		return ""
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	owner, err := rc.Get(rCtx, peerOwnerKey(nodeUID)).Result()
+	if err != nil {
+		return ""
+	}
+	owner = strings.TrimRight(strings.TrimSpace(owner), "/")
+	if owner == "" || owner == h.PeerURL() {
+		return ""
+	}
+	return owner
+}
+
+// SignPeerRequest 生成 Hub 副本间内部调用的 HMAC-SHA256 签名头，防未授权内网调用与重放。
+func SignPeerRequest(method, path, scope string) (tsStr, sig string) {
+	tsStr = strconv.FormatInt(time.Now().Unix(), 10)
+	sig = computePeerHMAC(tsStr, method, path, scope)
+	return tsStr, sig
+}
+
+// VerifyPeerRequest 校验 Hub 副本间内部调用签名与 60 秒时间窗口。
+func VerifyPeerRequest(r *http.Request, scope string) bool {
+	tsStr := strings.TrimSpace(r.Header.Get(HeaderPeerTs))
+	sig := strings.TrimSpace(r.Header.Get(HeaderPeerSig))
+	if tsStr == "" || sig == "" {
+		return false
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return false
+	}
+	diff := time.Now().Unix() - ts
+	if diff < -60 || diff > 60 {
+		return false
+	}
+	expected := computePeerHMAC(tsStr, r.Method, r.URL.Path, scope)
+	return hmac.Equal([]byte(expected), []byte(sig))
+}
+
+func computePeerHMAC(tsStr, method, path, scope string) string {
+	secret := strings.TrimSpace(os.Getenv("FNDECK_MASTER_KEY"))
+	if secret == "" {
+		secret = strings.TrimSpace(os.Getenv("FNDECK_JWT_SECRET"))
+	}
+	if secret == "" {
+		secret = "fndeck-peer-dev-secret"
+	}
+	mac := hmac.New(sha256.New, []byte("peer:"+secret))
+	mac.Write([]byte(tsStr + "|" + strings.ToUpper(method) + "|" + path + "|" + scope))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// forwardControlToPeer 将控制指令安全转发给实际持有该 Agent 隧道的远端 Hub 副本。
+func (h *Hub) forwardControlToPeer(ctx context.Context, peerURL, nodeUID, command string, payload any, out any) error {
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return gerror.Wrap(err, "序列化跨副本控制指令载荷失败")
+	}
+	reqBody, err := json.Marshal(peerControlRequest{
+		NodeUID: nodeUID,
+		Command: command,
+		Payload: rawPayload,
+	})
+	if err != nil {
+		return gerror.Wrap(err, "编码跨副本控制请求失败")
+	}
+
+	const endpointPath = "/internal/peer/control"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, peerURL+endpointPath, bytes.NewReader(reqBody))
+	if err != nil {
+		return gerror.Wrap(err, "构造跨副本控制请求失败")
+	}
+	ts, sig := SignPeerRequest(http.MethodPost, endpointPath, nodeUID)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set(HeaderPeerHop, "1")
+	httpReq.Header.Set(HeaderPeerTs, ts)
+	httpReq.Header.Set(HeaderPeerSig, sig)
+
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return gerror.Wrapf(err, "跨副本转发控制指令至 %s 失败", peerURL)
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return gerror.Wrap(err, "读取跨副本控制响应失败")
+	}
+	var peerResp peerControlResponse
+	if err = json.Unmarshal(bodyBytes, &peerResp); err != nil {
+		return gerror.Newf("远端 Hub(%s) 返回非法响应（HTTP %d）", peerURL, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK || peerResp.Error != "" {
+		msg := peerResp.Error
+		if msg == "" {
+			msg = fmt.Sprintf("远端 Hub 返回 HTTP %d", resp.StatusCode)
+		}
+		return gerror.New(msg)
+	}
+	if out != nil && len(peerResp.Payload) > 0 {
+		if err = json.Unmarshal(peerResp.Payload, out); err != nil {
+			return gerror.Wrap(err, "解析跨副本控制返回数据失败")
+		}
+	}
+	return nil
+}
+
+// HandlePeerControl 处理来自同集群其他 Hub 副本的内部控制指令转发请求（仅执行本地隧道调用，禁止二次转发）。
+func (h *Hub) HandlePeerControl(r *ghttp.Request) {
+	var req peerControlRequest
+	if err := json.NewDecoder(io.LimitReader(r.Request.Body, 4*1024*1024)).Decode(&req); err != nil {
+		r.Response.WriteHeader(http.StatusBadRequest)
+		r.Response.WriteJson(peerControlResponse{Error: "无效的跨副本控制请求体"})
+		return
+	}
+	if !VerifyPeerRequest(r.Request, req.NodeUID) {
+		r.Response.WriteHeader(http.StatusForbidden)
+		r.Response.WriteJson(peerControlResponse{Error: "跨副本内部调用签名校验失败"})
+		return
+	}
+	var rawResult json.RawMessage
+	if err := h.callLocalControl(r.Context(), req.NodeUID, req.Command, req.Payload, &rawResult); err != nil {
+		r.Response.WriteHeader(http.StatusBadGateway)
+		r.Response.WriteJson(peerControlResponse{Error: err.Error()})
+		return
+	}
+	r.Response.WriteJson(peerControlResponse{Payload: rawResult})
+}
