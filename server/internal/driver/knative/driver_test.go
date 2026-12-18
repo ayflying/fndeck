@@ -44,4 +44,11 @@ func TestBuildKnativeServiceManifest(t *testing.T) {
 	if ann["fndeck.release-id"] != "12" {
 		t.Fatalf("缺少发布版本触发注解: %+v", ann)
 	}
+	containers := tplMap["spec"].(map[string]any)["containers"].([]map[string]any)
+	envs := containers[0]["env"].([]map[string]string)
+	for _, e := range envs {
+		if e["name"] == "PORT" {
+			t.Fatalf("Knative 保留变量 PORT 不应出现在容器 env 列表中")
+		}
+	}
 }

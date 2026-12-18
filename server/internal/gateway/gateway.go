@@ -114,7 +114,7 @@ func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
 				provided = strings.TrimSpace(authHdr[len("Bearer "):])
 			}
 		}
-		if provided == "" || crypto.SHA256Hex(provided) != appRec.AccessTokenHash {
+		if provided == "" || crypto.SHA256Hex(provided) != strings.TrimSpace(appRec.AccessTokenHash) {
 			writeGatewayErr(r, http.StatusUnauthorized, "该应用已开启访问保护，请提供有效访问令牌")
 			return
 		}

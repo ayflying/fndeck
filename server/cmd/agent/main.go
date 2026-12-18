@@ -40,7 +40,7 @@ func main() {
 	flag.StringVar(&workDir, "work-dir", envOr("FNDECK_WORK_DIR", "/var/lib/fndeck"), "Agent 本地代码包与依赖缓存目录")
 	flag.StringVar(&kubeAPI, "kube-api", os.Getenv("FNDECK_KUBE_API"), "可选：Kubernetes API Server 地址（集群内自动发现）")
 	flag.StringVar(&kubeToken, "kube-token", os.Getenv("FNDECK_KUBE_TOKEN"), "可选：Kubernetes Bearer Token")
-	flag.StringVar(&kourierAddr, "kourier-addr", envOr("FNDECK_KOURIER_ADDR", "kourier.kourier-system.svc.cluster.local:80"), "K3s 集群内 Knative 入口地址")
+	flag.StringVar(&kourierAddr, "kourier-addr", envOr("FNDECK_KOURIER_ADDR", "kourier-internal.kourier-system.svc.cluster.local:80"), "K3s 集群内 Knative 内部入口地址")
 	flag.BoolVar(&kubeInsec, "kube-insecure", false, "是否跳过 K8s API TLS 证书校验（仅测试用）")
 	flag.Parse()
 

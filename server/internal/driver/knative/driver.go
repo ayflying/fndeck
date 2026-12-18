@@ -7,6 +7,7 @@
 package knative
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -24,14 +25,13 @@ import (
 	"github.com/gogf/gf/v2/errors/gerror"
 
 	"github.com/ayflying/fndeck/server/internal/consts"
-	"github.com/ayflying/fndeck/server/internal/driver"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
 const (
 	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	serviceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-	defaultKourierAddr      = "kourier.kourier-system.svc.cluster.local:80"
+	defaultKourierAddr      = "kourier-internal.kourier-system.svc.cluster.local:80"
 )
 
 // Config 定义 K3s Knative 驱动初始化参数。
@@ -211,12 +211,35 @@ func (d *Driver) HandleGetLogs(ctx context.Context, req tunnel.GetLogsRequest) (
 }
 
 // HandleProxyStream 通过集群内 Kourier 入口转发隧道流量至目标 Knative Service（自动触发 0→N 唤醒与扩容）。
-func (d *Driver) HandleProxyStream(_ context.Context, _ tunnel.ProxyHeader, stream net.Conn, buffered io.Reader) error {
+// 关键点：Kourier 按 Host 头匹配 Knative Route，因此将外部泛域名 Host 改写为集群内标准 Service 域名
+// fn-<app>.fndeck-ws-<ws>.svc.cluster.local，实现外部域名与集群内部域名的彻底解耦。
+func (d *Driver) HandleProxyStream(_ context.Context, hdr tunnel.ProxyHeader, stream net.Conn, buffered io.Reader) error {
+	br := bufio.NewReader(buffered)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return gerror.Wrap(err, "解析隧道内 HTTP 请求失败")
+	}
+	defer req.Body.Close()
+
+	knativeHost := fmt.Sprintf("%s.%s.svc.cluster.local", knativeServiceName(hdr.AppSlug), workspaceNamespace(hdr.WorkspaceSlug))
+	req.Host = knativeHost
+	req.URL.Host = knativeHost
+
 	upstream, err := net.DialTimeout("tcp", d.kourierAddr, 10*time.Second)
 	if err != nil {
 		return gerror.Wrap(err, "连接集群内 Knative Kourier 入口失败")
 	}
-	return driver.RelayBidirectional(stream, buffered, upstream)
+	defer upstream.Close()
+
+	if err = req.Write(upstream); err != nil {
+		return gerror.Wrap(err, "向 Knative Kourier 转发请求失败")
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(upstream), req)
+	if err != nil {
+		return gerror.Wrap(err, "读取 Knative Kourier 响应失败")
+	}
+	defer resp.Body.Close()
+	return resp.Write(stream)
 }
 
 func (d *Driver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPayload {
@@ -228,10 +251,21 @@ func (d *Driver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPayload {
 	}
 }
 
+// knativeReservedEnv 列出 Knative Serving 准入校验禁止显式注入的保留环境变量。
+var knativeReservedEnv = map[string]struct{}{
+	"PORT":            {},
+	"K_SERVICE":       {},
+	"K_REVISION":      {},
+	"K_CONFIGURATION": {},
+}
+
 // BuildKnativeServiceManifest 构造符合 Knative Serving v1 规范的 Service 清单（独立函数便于单测核验）。
 func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef string) map[string]any {
 	envList := make([]map[string]string, 0, len(spec.EnvVars)+4)
 	for k, v := range spec.EnvVars {
+		if _, reserved := knativeReservedEnv[strings.ToUpper(strings.TrimSpace(k))]; reserved {
+			continue
+		}
 		envList = append(envList, map[string]string{"name": k, "value": v})
 	}
 	if spec.ArtifactURL != "" {
@@ -269,10 +303,11 @@ func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef st
 	}
 
 	container := map[string]any{
-		"name":  "user-container",
-		"image": imageRef,
-		"ports": []map[string]any{{"containerPort": port}},
-		"env":   envList,
+		"name":            "user-container",
+		"image":           imageRef,
+		"imagePullPolicy": "IfNotPresent",
+		"ports":           []map[string]any{{"containerPort": port}},
+		"env":             envList,
 		"resources": map[string]any{
 			"limits": map[string]string{
 				"cpu":    fmt.Sprintf("%dm", cpuMilli),
@@ -355,6 +390,29 @@ func (d *Driver) ensureWorkspaceIsolation(ctx context.Context, ns string) error 
 		},
 	}
 	_, _, _ = d.k8sRequest(ctx, http.MethodPost, fmt.Sprintf("%s/api/v1/namespaces/%s/resourcequotas", d.apiServer, ns), quotaManifest, "application/json")
+
+	// 为 Knative 自动注入的 queue-proxy 等未显式声明 limits 的容器补齐默认资源上限，避免触发 ResourceQuota 拒绝创建 Pod
+	limitRangeManifest := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "LimitRange",
+		"metadata":   map[string]any{"name": "fndeck-default-limits", "namespace": ns},
+		"spec": map[string]any{
+			"limits": []map[string]any{
+				{
+					"type": "Container",
+					"default": map[string]string{
+						"cpu":    "200m",
+						"memory": "128Mi",
+					},
+					"defaultRequest": map[string]string{
+						"cpu":    "25m",
+						"memory": "32Mi",
+					},
+				},
+			},
+		},
+	}
+	_, _, _ = d.k8sRequest(ctx, http.MethodPost, fmt.Sprintf("%s/api/v1/namespaces/%s/limitranges", d.apiServer, ns), limitRangeManifest, "application/json")
 
 	// 默认隔离策略：禁止跨租户命名空间访问，禁止访问云厂商元数据与常见内网管理段
 	netPolManifest := map[string]any{

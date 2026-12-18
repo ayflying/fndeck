@@ -142,8 +142,9 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 		}
 		buildLogs.WriteString("代码包下载并校验解压完成\n")
 
-		if spec.DepsHash != "" {
-			depsDir = filepath.Join(d.workDir, "deps-cache", fmt.Sprintf("%s-%s", spec.Runtime, spec.DepsHash[:16]))
+		depsHash := strings.TrimSpace(spec.DepsHash)
+		if depsHash != "" {
+			depsDir = filepath.Join(d.workDir, "deps-cache", fmt.Sprintf("%s-%s", spec.Runtime, depsHash[:min(16, len(depsHash))]))
 			marker := filepath.Join(depsDir, ".ready")
 			if _, statErr := os.Stat(marker); statErr == nil {
 				depsCacheHit = true
@@ -537,6 +538,9 @@ func (d *Driver) dockerJSON(ctx context.Context, method, path string, body any) 
 	return resp.StatusCode, raw, nil
 }
 
+// waitContainerReady 等待容器内进程真正开始处理 HTTP 请求。
+// 不能使用裸 TCP Dial 兜底：Linux 下 docker-proxy 会在进程未 listen 前先接受 TCP 握手并随后 RST，
+// 因此必须收到真实 HTTP 响应（如 /__health 返回 200，或自定义镜像返回任意有效 HTTP 响应）才视为就绪。
 func waitContainerReady(ctx context.Context, port int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 800 * time.Millisecond}
@@ -550,9 +554,6 @@ func waitContainerReady(ctx context.Context, port int, timeout time.Duration) er
 			if resp.StatusCode < 500 {
 				return nil
 			}
-		} else if conn, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 300*time.Millisecond); dialErr == nil {
-			_ = conn.Close()
-			return nil
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
