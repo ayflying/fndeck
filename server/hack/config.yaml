@@ -1,0 +1,14 @@
+# CLI 代码生成配置（仅用于本地开发环境，不要在此提交真实生产凭据）
+# 执行 gf gen dao 时建议通过命令行 -l 参数或本地覆盖连接目标测试库
+gfcli:
+  gen:
+    dao:
+      - link: "pgsql:fndeck:change_me@tcp(127.0.0.1:5432)/fndeck?sslmode=disable"
+        descriptionTag: true
+        noModelComment: false
+        jsonCase: "Snake"
+
+  docker:
+    build: "-a amd64 -s linux -p temp -ew"
+    tagPrefixes:
+      - fndeck

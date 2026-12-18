@@ -1,0 +1,24 @@
+# fndeck Hub 基础配置文件（仅保留非敏感基础配置，敏感凭据请通过 .env 或环境变量注入）
+# GoFrame 官方配置说明：https://goframe.org/docs/web/server-config-file-template
+
+server:
+  address:     ":8000"
+  openapiPath: "/api.json"
+  swaggerPath: "/swagger"
+
+logger:
+  level:  "all"
+  stdout: true
+
+# 主数据库配置（PostgreSQL 优先）
+# 实际连接串由环境变量 GF_DATABASE_DEFAULT_LINK 覆盖，例如：
+# pgsql:user:pass@tcp(127.0.0.1:5432)/fndeck?sslmode=disable
+database:
+  default:
+    type:                 "pgsql"
+    link:                 "pgsql:fndeck:change_me@tcp(127.0.0.1:5432)/fndeck?sslmode=disable"
+    createdAt:            "created_at"
+    updatedAt:            "updated_at"
+    deletedAt:            "deleted_at"
+    timeMaintainDisabled: false
+    debug:                false
