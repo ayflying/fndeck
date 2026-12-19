@@ -23,7 +23,7 @@ spec:
     spec:
       containers:
         - name: hub
-          image: ghcr.io/ayflying/fndeck-hub:0.3.0
+          image: ghcr.io/ayflying/fndeck-hub:latest
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

@@ -1,12 +1,14 @@
 # fndeck 轻量跨架构 Agent 构建清单（支持 docker 与 k3s-knative 双驱动）
-FROM golang:1.26-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 WORKDIR /src/server
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY VERSION /src/VERSION
 COPY server/ ./
 RUN APP_VERSION="$(tr -d '\r\n ' < /src/VERSION)" \
- && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-agent ./cmd/agent
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-agent ./cmd/agent
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata

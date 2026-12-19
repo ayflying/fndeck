@@ -1,20 +1,22 @@
-# fndeck Hub + Vue 3 只读状态页 多阶段构建清单
-FROM node:22-alpine AS web-builder
+# fndeck Hub + Vue 3 全屏管理台 多阶段跨架构构建清单
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml* ./
 RUN corepack enable && corepack prepare pnpm@10.33.0 --activate && pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm run build
 
-FROM golang:1.26-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 WORKDIR /src/server
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY VERSION /src/VERSION
 COPY server/ ./
 RUN APP_VERSION="$(tr -d '\r\n ' < /src/VERSION)" \
- && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-hub . \
- && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-migrate ./cmd/migrate
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-hub . \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-migrate ./cmd/migrate
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata

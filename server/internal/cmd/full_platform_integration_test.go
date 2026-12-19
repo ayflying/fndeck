@@ -263,8 +263,8 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	toolsResp := callMCP(t, baseURL, aiPAT, "tools/list", map[string]any{})
 	tools := toolsResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 11 {
-		t.Fatalf("MCP 工具数量应为 11，实际=%d", len(tools))
+	if len(tools) != 13 {
+		t.Fatalf("MCP 工具数量应为 13，实际=%d", len(tools))
 	}
 
 	// 通过 MCP create_app 创建开启独立 PG Schema 且 token 保护的应用
