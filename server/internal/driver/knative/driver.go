@@ -112,9 +112,9 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 	imageRef := spec.ImageRef
 	if spec.Mode == consts.AppModeCode {
 		if spec.Runtime == consts.RuntimeNode {
-			imageRef = envOrDefault("FNDECK_RUNTIME_NODE_IMAGE", "fndeck/runtime-node:latest")
+			imageRef = envOrDefault("FNDECK_RUNTIME_NODE_IMAGE", "ayflying/fndeck-runtime-node:latest")
 		} else {
-			imageRef = envOrDefault("FNDECK_RUNTIME_PYTHON_IMAGE", "fndeck/runtime-python:latest")
+			imageRef = envOrDefault("FNDECK_RUNTIME_PYTHON_IMAGE", "ayflying/fndeck-runtime-python:latest")
 		}
 	}
 

@@ -56,7 +56,7 @@ spec:
       serviceAccountName: fndeck-agent
       containers:
         - name: agent
-          image: ghcr.io/ayflying/fndeck-agent:latest
+          image: ayflying/fndeck-agent:latest
           env:
             - name: FNDECK_DRIVER
               value: "k3s-knative"

@@ -64,7 +64,7 @@ const joinCommand = computed(() => {
       `  -e FNDECK_AGENT_ID="${r.node_uid}" \\`,
       `  -e FNDECK_AGENT_TOKEN="${r.agent_token}" \\`,
       `  -e FNDECK_DRIVER="docker" \\`,
-      `  ghcr.io/ayflying/fndeck-agent:latest`,
+      `  ayflying/fndeck-agent:latest`,
     ].join('\n');
   }
   return [

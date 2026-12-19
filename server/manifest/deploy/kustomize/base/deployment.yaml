@@ -1,21 +1,21 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: template-single
+  name: fndeck-hub
   labels:
-    app: template-single
+    app: fndeck-hub
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: template-single
+      app: fndeck-hub
   template:
     metadata:
       labels:
-        app: template-single
+        app: fndeck-hub
     spec:
       containers:
-        - name : main
-          image: template-single
+        - name: hub
+          image: ayflying/fndeck-hub:latest
           imagePullPolicy: Always
 

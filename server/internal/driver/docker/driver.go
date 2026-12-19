@@ -32,8 +32,8 @@ import (
 
 const (
 	defaultNetworkName = "fndeck-apps"
-	defaultNodeImage   = "fndeck/runtime-node:latest"
-	defaultPythonImage = "fndeck/runtime-python:latest"
+	defaultNodeImage   = "ayflying/fndeck-runtime-node:latest"
+	defaultPythonImage = "ayflying/fndeck-runtime-python:latest"
 )
 
 type managedApp struct {

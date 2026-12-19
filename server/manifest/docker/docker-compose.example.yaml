@@ -33,7 +33,8 @@ services:
       retries: 10
 
   hub:
-    image: ghcr.io/ayflying/fndeck-hub:latest
+    # 镜像同时发布于 Docker Hub（ayflying/fndeck-hub）与 GHCR（ghcr.io/ayflying/fndeck-hub），可通过 FNDECK_IMAGE_TAG 锁定版本
+    image: ayflying/fndeck-hub:${FNDECK_IMAGE_TAG:-latest}
     restart: unless-stopped
     depends_on:
       postgres:
