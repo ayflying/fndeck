@@ -208,6 +208,9 @@ func (m *Meter) RecordDataUsage(ctx context.Context, appID, ru, wu int64) {
 }
 
 func (m *Meter) recordDelta(ctx context.Context, now time.Time, meta *AppOwnerMeta, delta UsageMetrics) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	hourKey := formatHourKey(now)
 	dayKey := formatDayKey(now)
 
@@ -343,6 +346,9 @@ func (m *Meter) recordDeltaRedis(ctx context.Context, rdb redis.UniversalClient,
 
 // SnapshotHourUsages 读取指定整点小时桶内全部有活动的各应用实时用量快照（供小时结算与实时预估使用）。
 func (m *Meter) SnapshotHourUsages(ctx context.Context, hourBucket time.Time) []*HourAppUsage {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	hourKey := formatHourKey(hourBucket)
 	if rdb := redisclient.Default(); rdb != nil {
 		return m.snapshotHourRedis(ctx, rdb, hourKey)
@@ -399,6 +405,9 @@ func (m *Meter) snapshotHourRedis(ctx context.Context, rdb redis.UniversalClient
 
 // GetTodayUsage 读取指定个人账号（appID=0）或单个应用的今日实时累计用量。
 func (m *Meter) GetTodayUsage(ctx context.Context, userID, appID int64) TodayUsageSnapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dayKey := formatDayKey(time.Now())
 	var snap TodayUsageSnapshot
 	if rdb := redisclient.Default(); rdb != nil {

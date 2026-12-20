@@ -1,10 +1,12 @@
 package billing
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
 func TestCalculateHourlyCostPrecisionAndMultiplier(t *testing.T) {
@@ -67,6 +69,13 @@ func TestCalcRUWUAndSQLClassification(t *testing.T) {
 }
 
 func TestMeterMemoryAccumulationAndDailyLimits(t *testing.T) {
+	// 强制隔离为无 Redis 内存降级模式，避免 CI 注入 FNDECK_REDIS_URL 时走远端分支
+	t.Setenv("FNDECK_REDIS_URL", "")
+	t.Setenv("FNDECK_REDIS_ADDRS", "")
+	redisclient.Reset()
+	t.Cleanup(redisclient.Reset)
+
+	ctx := context.Background()
 	m := NewMeter()
 	meta := &AppOwnerMeta{
 		AppID:       101,
@@ -85,11 +94,11 @@ func TestMeterMemoryAccumulationAndDailyLimits(t *testing.T) {
 	})
 	m.SetAppStorageBytes(101, 12*1024*1024)
 
-	snap := m.SnapshotHourUsages(nil, now)
+	snap := m.SnapshotHourUsages(ctx, now)
 	if len(snap) != 1 || snap[0].FnInvocations != 5 || snap[0].DBRU != 10 {
 		t.Fatalf("小时内存快照异常: %+v", snap)
 	}
-	today := m.GetTodayUsage(nil, 7, 101)
+	today := m.GetTodayUsage(ctx, 7, 101)
 	if today.FnInvocations != 5 || today.DBWU != 4 || today.DBStorageBytes != 12*1024*1024 {
 		t.Fatalf("今日用量汇总异常: %+v", today)
 	}
