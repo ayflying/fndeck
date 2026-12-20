@@ -2,9 +2,11 @@ package admin
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
 
 	v1 "github.com/ayflying/fndeck/server/api/admin/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
@@ -14,7 +16,6 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
-	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 )
 
@@ -25,93 +26,31 @@ func (s *Service) Dashboard(ctx context.Context, req *v1.DashboardReq) (*v1.Dash
 		return nil, err
 	}
 
-	var targetWS *entity.Workspaces
+	if !authUser.HasScope(consts.ScopeNodesRead) && !authUser.HasScope(consts.ScopeAppsRead) {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前访问令牌缺少节点查看权限")
+	}
+	var wsID int64
 	if wsSlug := strings.TrimSpace(req.Ws); wsSlug != "" {
 		ws, _, wsErr := s.wsSvc.RequireWorkspaceRole(ctx, wsSlug, consts.WorkspaceRoleViewer, "")
-		if wsErr == nil {
-			targetWS = ws
+		if wsErr != nil {
+			return nil, wsErr
 		}
+		wsID = ws.Id
+	} else if !authUser.AllowsWorkspace(0) {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前访问令牌需要指定绑定的工作空间")
 	}
 
 	// 1. 统计当前有权访问的节点池与节点在线/水位
-	var pools []*entity.NodePools
-	_ = dao.NodePools.Ctx(ctx).Scan(&pools)
-	var nodes []*entity.Nodes
-	_ = dao.Nodes.Ctx(ctx).Scan(&nodes)
-
-	nodesByPool := make(map[int64][]*entity.Nodes)
-	for _, n := range nodes {
-		nodesByPool[n.PoolId] = append(nodesByPool[n.PoolId], n)
-	}
-
-	var (
-		wsID          int64
-		poolSummaries = make([]v1.DashboardPoolSummary, 0, len(pools))
-		onlineTotal   int
-		nodeTotal     int
-		k3sOnline     int
-		dockerOnline  int
-	)
-	if targetWS != nil {
-		wsID = targetWS.Id
-	}
-	for _, p := range pools {
-		if !svcNode.CanAccessPool(authUser, p, wsID) {
-			continue
-		}
-		pNodes := nodesByPool[p.Id]
-		var (
-			pOnline int
-			cpuSum  float64
-			memSum  float64
-			mCnt    int
-		)
-		for _, n := range pNodes {
-			nodeTotal++
-			isOn := n.Status == consts.NodeStatusOnline && s.hub.IsOnline(n.NodeUid)
-			if isOn {
-				pOnline++
-				onlineTotal++
-				if p.DriverType == consts.DriverK3sKnative {
-					k3sOnline++
-				} else {
-					dockerOnline++
-				}
-			}
-			if n.MetricsJson != "" {
-				var m struct {
-					CPUPercent float64 `json:"cpu_percent"`
-					MemPercent float64 `json:"mem_percent"`
-				}
-				if json.Unmarshal([]byte(n.MetricsJson), &m) == nil && (m.CPUPercent > 0 || m.MemPercent > 0) {
-					cpuSum += m.CPUPercent
-					memSum += m.MemPercent
-					mCnt++
-				}
-			}
-		}
-		avgCPU, avgMem := 0.0, 0.0
-		if mCnt > 0 {
-			avgCPU = float64(int(cpuSum/float64(mCnt)*10+0.5)) / 10
-			avgMem = float64(int(memSum/float64(mCnt)*10+0.5)) / 10
-		}
-		poolSummaries = append(poolSummaries, v1.DashboardPoolSummary{
-			Id:          p.Id,
-			Slug:        p.Slug,
-			Name:        p.Name,
-			DriverType:  p.DriverType,
-			OnlineNodes: pOnline,
-			TotalNodes:  len(pNodes),
-			AvgCPUPct:   avgCPU,
-			AvgMemPct:   avgMem,
-		})
+	res := &v1.DashboardRes{AppStatuses: make(map[string]int)}
+	if err := s.dashboardResources(ctx, authUser, wsID, req, res); err != nil {
+		return nil, err
 	}
 
 	// 2. 统计应用与运行副本总数
 	var apps []*entity.Apps
 	appModel := dao.Apps.Ctx(ctx)
-	if targetWS != nil {
-		appModel = appModel.Where(do.Apps{WorkspaceId: targetWS.Id})
+	if wsID != 0 {
+		appModel = appModel.Where(do.Apps{WorkspaceId: wsID})
 	} else if !authUser.IsSuperAdmin() {
 		// 非超管仅统计自己所属空间的应用
 		var mems []*entity.WorkspaceMembers
@@ -126,12 +65,15 @@ func (s *Service) Dashboard(ctx context.Context, req *v1.DashboardReq) (*v1.Dash
 			appModel = appModel.Where("1=0")
 		}
 	}
-	_ = appModel.Scan(&apps)
+	if err := appModel.Scan(&apps); err != nil {
+		return nil, gerror.Wrap(err, "查询应用状态失败")
+	}
 
 	appMap := make(map[int64]*entity.Apps, len(apps))
 	appIDs := make([]int64, 0, len(apps))
 	var runningApps, totalReplicas int
 	for _, a := range apps {
+		res.AppStatuses[a.Status]++
 		appMap[a.Id] = a
 		appIDs = append(appIDs, a.Id)
 		if a.Status == consts.AppStatusRunning {
@@ -183,22 +125,16 @@ func (s *Service) Dashboard(ctx context.Context, req *v1.DashboardReq) (*v1.Dash
 	}
 	otlpCfg := telemetry.Default().CurrentConfig()
 
-	return &v1.DashboardRes{
-		Version:            consts.CurrentVersion(),
-		HubMode:            s.hub.HubMode(),
-		KVBackend:          appdata.DefaultKVStore().Backend(),
-		ArtifactBackend:    artifact.DefaultStore().Backend(),
-		OTLPEnabled:        telemetry.Default().Enabled(),
-		OTLPExternalURLTpl: otlpCfg.ExternalURLTpl,
-		OnlineNodes:        onlineTotal,
-		TotalNodes:         nodeTotal,
-		K3sOnlineNodes:     k3sOnline,
-		DockerOnlineNodes:  dockerOnline,
-		RunningApps:        runningApps,
-		TotalApps:          len(apps),
-		TotalReplicas:      totalReplicas,
-		Traffic:            telemetry.Default().Snapshot(minutes),
-		Pools:              poolSummaries,
-		RecentEvents:       events,
-	}, nil
+	res.Version = consts.CurrentVersion()
+	res.HubMode = s.hub.HubMode()
+	res.KVBackend = appdata.DefaultKVStore().Backend()
+	res.ArtifactBackend = artifact.DefaultStore().Backend()
+	res.OTLPEnabled = telemetry.Default().Enabled()
+	res.OTLPExternalURLTpl = otlpCfg.ExternalURLTpl
+	res.RunningApps = runningApps
+	res.TotalApps = len(apps)
+	res.TotalReplicas = totalReplicas
+	res.Traffic = telemetry.Default().Snapshot(minutes)
+	res.RecentEvents = events
+	return res, nil
 }

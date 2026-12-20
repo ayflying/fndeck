@@ -15,6 +15,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/driver"
 	dockerDriver "github.com/ayflying/fndeck/server/internal/driver/docker"
 	knativeDriver "github.com/ayflying/fndeck/server/internal/driver/knative"
+	"github.com/ayflying/fndeck/server/internal/hostmetrics"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
@@ -91,13 +92,31 @@ func main() {
 		HubWSURL:   hubWSURL,
 		NodeUID:    nodeUID,
 		AgentToken: agentToken,
-		Handler:    drv,
+		Handler:    &monitoredDriver{ControlHandler: drv, sampler: hostmetrics.New()},
 	}
 	if err = client.RunForever(ctx); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "Agent 异常退出：%v\n", err)
 		os.Exit(1)
 	}
 	fmt.Println("fndeck Agent 已优雅停止")
+}
+
+// 在 Agent 入口统一补充主机指标，不改变驱动原有的副本、架构及扩展信息。
+type monitoredDriver struct {
+	tunnel.ControlHandler
+	sampler *hostmetrics.Sampler
+}
+
+func (d *monitoredDriver) CollectHeartbeat(ctx context.Context) tunnel.HeartbeatPayload {
+	hb := d.ControlHandler.CollectHeartbeat(ctx)
+	metrics := d.sampler.Sample()
+	if len(metrics) != 0 {
+		for key, value := range hb.Metrics {
+			metrics[key] = value
+		}
+		hb.Metrics = metrics
+	}
+	return hb
 }
 
 func envOr(key, fallback string) string {

@@ -20,6 +20,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/policy"
+	"github.com/ayflying/fndeck/server/internal/service/resourcehistory"
 	"github.com/ayflying/fndeck/server/internal/service/workspace"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -356,9 +357,12 @@ func (s *Service) VerifyAgentCredentials(ctx context.Context, nodeUID, agentToke
 
 // OnAgentHeartbeat 同步更新节点的在线状态、架构、指标与心跳时间。
 func (s *Service) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb tunnel.HeartbeatPayload) {
+	now := gtime.Now()
 	data := do.Nodes{
 		Status:          consts.NodeStatusOnline,
-		LastHeartbeatAt: gtime.Now(),
+		LastHeartbeatAt: now,
+		// 无指标的心跳也要清空旧快照，避免旧值被误认为本次采样。
+		MetricsJson: "{}",
 	}
 	if hb.Arch != "" {
 		data.Arch = hb.Arch
@@ -368,7 +372,12 @@ func (s *Service) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb tunne
 			data.MetricsJson = string(raw)
 		}
 	}
-	_, _ = dao.Nodes.Ctx(ctx).Where(do.Nodes{NodeUid: nodeUID}).Data(data).Update()
+	result, err := dao.Nodes.Ctx(ctx).Where(do.Nodes{NodeUid: nodeUID}).Data(data).Update()
+	if err == nil && len(hb.Metrics) > 0 {
+		if n, err := result.RowsAffected(); err == nil && n > 0 {
+			resourcehistory.Record(nodeUID, now.Unix(), hb.Metrics)
+		}
+	}
 }
 
 // OnAgentDisconnect 在 Agent 断开长连接时将其标记为 offline。

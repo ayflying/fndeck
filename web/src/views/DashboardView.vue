@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { computed, defineAsyncComponent, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { ExternalLink, RefreshCw, Boxes, ArrowRight } from 'lucide-vue-next';
 import type { DashboardData } from '@/types/api';
 import { fetchDashboardApi } from '@/api/dashboard';
@@ -9,6 +9,13 @@ import StatusBadge from '@/components/ui/StatusBadge.vue';
 import MiniTrendChart from '@/components/ui/MiniTrendChart.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import DashboardSummary from '@/components/DashboardSummary.vue';
+
+const ResourcePanel = defineAsyncComponent(() => import('@/components/monitor/ResourcePanel.vue'));
+const DistributionPanel = defineAsyncComponent(() => import('@/components/monitor/DistributionPanel.vue'));
+const resourceUid = ref('');
+const resourceMinutes = ref(60);
+const activeUid = ref('');
+const activeMinutes = ref(60);
 
 const { currentWorkspace, refreshHealth } = useSession();
 const data = shallowRef<DashboardData | null>(null);
@@ -25,8 +32,10 @@ async function loadDashboard() {
   const id = ++sequence;
   loading.value = true;
   try {
-    const result = await fetchDashboardApi(currentWorkspace.value, minutes.value);
+    const result = await fetchDashboardApi(currentWorkspace.value, minutes.value, resourceUid.value, resourceMinutes.value);
     if (id !== sequence) return;
+    activeUid.value = resourceUid.value;
+    activeMinutes.value = resourceMinutes.value;
     data.value = result;
     updated.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
     failed.value = false;
@@ -37,8 +46,10 @@ async function loadDashboard() {
     if (id === sequence) loading.value = false;
   }
 }
-watch([currentWorkspace, minutes], () => {
-  data.value = null;
+watch(currentWorkspace, () => { resourceUid.value = ''; });
+watch([currentWorkspace, minutes, resourceUid, resourceMinutes], ([ws, span], [oldWs, oldSpan]) => {
+  // 仅切换资源时保持页面高度与上次成功的筛选条件，避免图表闪烁或数据错位。
+  if (ws !== oldWs || span !== oldSpan) data.value = null;
   failed.value = false;
   void loadDashboard();
 }, { immediate: true });
@@ -66,10 +77,13 @@ onUnmounted(() => {
     </PageHeader>
     <p v-if="failed" class="rounded-lg px-4 py-3 bg-(--danger-soft) text-(--danger)" role="alert">
       {{ data ? '刷新失败，以下为上次获取的数据。' : '无法加载运行数据，请点击刷新重试。' }}
+      <button v-if="resourceUid" type="button" class="underline cursor-pointer" @click="resourceUid = ''">返回全部服务器</button>
     </p>
     <div v-if="!data && !failed" class="deck-panel p-10 text-center" role="status">正在获取运行数据…</div>
     <template v-if="data">
       <DashboardSummary :data="data" :updated="updated" :range="range" :stale="failed" />
+      <ResourcePanel :data="data" :uid="activeUid" :minutes="activeMinutes"
+        @update:uid="resourceUid = $event" @update:minutes="resourceMinutes = $event" />
       <section class="panels">
         <div class="deck-panel p-5 min-w-0">
           <header>
@@ -93,13 +107,13 @@ onUnmounted(() => {
                 <div class="track"><div :style="{ width: `${100*p.online_nodes/p.total_nodes}%`, background: p.online_nodes === p.total_nodes ? 'var(--ok)' : 'var(--warn)' }" /></div>
                 <div class="flex justify-between gap-1 flex-wrap text-(--text-secondary)">
                   <span>在线率 {{ +(100*p.online_nodes/p.total_nodes).toFixed(1) }}%</span>
-                  <span v-if="p.online_nodes">平均 CPU {{ p.avg_cpu_pct }}% · 内存 {{ p.avg_mem_pct }}%</span>
                 </div>
               </template>
             </article>
           </div>
         </div>
       </section>
+      <DistributionPanel :data="data" :range="range" />
       <section class="panels">
         <div class="deck-panel overflow-hidden">
           <header class="px-5 pt-5"><h2>应用访问排行 <small>当前网关 · {{ range }}</small></h2><RouterLink to="/apps">全部应用 <ArrowRight class="size-4" /></RouterLink></header>

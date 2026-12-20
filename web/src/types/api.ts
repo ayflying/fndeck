@@ -169,7 +169,22 @@ export interface DashboardRecentEvent {
   app?: string;
 }
 
+export interface ResourcePoint {
+  time: number;
+  metrics: Partial<Record<string, number>>;
+}
+
+export interface ResourceNode extends ResourcePoint {
+  uid: string;
+  name: string;
+  pool: string;
+  online: boolean;
+}
+
 export interface DashboardData {
+  resources: ResourceNode[];
+  resource_series: ResourcePoint[];
+  app_statuses: Record<string, number>;
   version: string;
   hub_mode: string;
   kv_backend: string;

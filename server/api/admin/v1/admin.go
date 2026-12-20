@@ -12,9 +12,27 @@ import (
 
 // DashboardReq 获取首页实时运行仪表盘汇总数据。
 type DashboardReq struct {
-	g.Meta  `path:"/dashboard" method:"get" tags:"仪表盘" summary:"获取实时运行仪表盘汇总"`
-	Ws      string `in:"query" json:"ws"      dc:"可选工作空间 slug"`
-	Minutes int    `in:"query" json:"minutes" v:"min:0|max:60" dc:"趋势时间窗（15 或 60 分钟，默认 60）"`
+	g.Meta          `path:"/dashboard" method:"get" tags:"仪表盘" summary:"获取实时运行仪表盘汇总"`
+	Ws              string `in:"query" json:"ws"      dc:"可选工作空间 slug"`
+	Minutes         int    `in:"query" json:"minutes" v:"min:0|max:60" dc:"趋势时间窗（15 或 60 分钟，默认 60）"`
+	ResourceMinutes int    `in:"query" json:"resource_minutes" d:"60" v:"in:15,60,360,1440" dc:"资源历史时间窗，单位分钟"`
+	ResourceUID     string `in:"query" json:"resource_uid" v:"max-length:64" dc:"仅筛选资源历史，省略时聚合所有可见节点"`
+}
+
+// DashboardResource 为单台可见节点的最后一次心跳快照；离线或过期时指标为空。
+type DashboardResource struct {
+	UID     string             `json:"uid"`
+	Name    string             `json:"name"`
+	Pool    string             `json:"pool"`
+	Online  bool               `json:"online"`
+	Time    int64              `json:"time"`
+	Metrics map[string]float64 `json:"metrics"`
+}
+
+// DashboardResourcePoint 中未采集的指标不补零，时间戳为 Unix 秒。
+type DashboardResourcePoint struct {
+	Time    int64              `json:"time"`
+	Metrics map[string]float64 `json:"metrics"`
 }
 
 // DashboardPoolSummary 节点池资源与健康摘要。
@@ -42,22 +60,25 @@ type DashboardRecentEvent struct {
 
 // DashboardRes 首页仪表盘完整响应。
 type DashboardRes struct {
-	Version            string                       `json:"version"`
-	HubMode            string                       `json:"hub_mode"`
-	KVBackend          string                       `json:"kv_backend"`
-	ArtifactBackend    string                       `json:"artifact_backend"`
-	OTLPEnabled        bool                         `json:"otlp_enabled"`
-	OTLPExternalURLTpl string                       `json:"otlp_external_url_tpl"`
-	OnlineNodes        int                          `json:"online_nodes"`
-	TotalNodes         int                          `json:"total_nodes"`
-	K3sOnlineNodes     int                          `json:"k3s_online_nodes"`
-	DockerOnlineNodes  int                          `json:"docker_online_nodes"`
-	RunningApps        int                          `json:"running_apps"`
-	TotalApps          int                          `json:"total_apps"`
-	TotalReplicas      int                          `json:"total_replicas"`
-	Traffic            telemetry.DashboardSnapshot  `json:"traffic"`
-	Pools              []DashboardPoolSummary       `json:"pools"`
-	RecentEvents       []DashboardRecentEvent       `json:"recent_events"`
+	Version            string                      `json:"version"`
+	HubMode            string                      `json:"hub_mode"`
+	KVBackend          string                      `json:"kv_backend"`
+	ArtifactBackend    string                      `json:"artifact_backend"`
+	OTLPEnabled        bool                        `json:"otlp_enabled"`
+	OTLPExternalURLTpl string                      `json:"otlp_external_url_tpl"`
+	OnlineNodes        int                         `json:"online_nodes"`
+	TotalNodes         int                         `json:"total_nodes"`
+	K3sOnlineNodes     int                         `json:"k3s_online_nodes"`
+	DockerOnlineNodes  int                         `json:"docker_online_nodes"`
+	RunningApps        int                         `json:"running_apps"`
+	TotalApps          int                         `json:"total_apps"`
+	TotalReplicas      int                         `json:"total_replicas"`
+	Traffic            telemetry.DashboardSnapshot `json:"traffic"`
+	Pools              []DashboardPoolSummary      `json:"pools"`
+	RecentEvents       []DashboardRecentEvent      `json:"recent_events"`
+	Resources          []DashboardResource         `json:"resources"`
+	ResourceSeries     []DashboardResourcePoint    `json:"resource_series"`
+	AppStatuses        map[string]int              `json:"app_statuses"`
 }
 
 // ==================== 用户管理（仅 super_admin） ====================

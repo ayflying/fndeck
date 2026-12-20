@@ -21,6 +21,7 @@ import (
 	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
 
+	adminv1 "github.com/ayflying/fndeck/server/api/admin/v1"
 	appv1 "github.com/ayflying/fndeck/server/api/app/v1"
 	authv1 "github.com/ayflying/fndeck/server/api/auth/v1"
 	datav1 "github.com/ayflying/fndeck/server/api/data/v1"
@@ -249,6 +250,17 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	if !tunnel.DefaultHub().IsOnline(dockerCred.Data.NodeUid) || !tunnel.DefaultHub().IsOnline(k3sCred.Data.NodeUid) {
 		t.Fatalf("模拟 Agent 隧道未能成功连上 Hub")
+	}
+
+	// 经真实鉴权和路由校验资源查询，普通用户不能通过指定 UID 读取私有池。
+	resourceURL := "/api/v1/dashboard?resource_minutes=1440&resource_uid=" + dockerCred.Data.NodeUid
+	_, overview := doJSON[adminv1.DashboardRes](t, baseURL, http.MethodGet, resourceURL+"&ws=alice", aliceJWT, nil)
+	if overview.Code != 0 || len(overview.Data.ResourceSeries) != 180 || len(overview.Data.Resources) < 2 {
+		t.Fatalf("仪表盘资源查询失败，响应码 %d", overview.Code)
+	}
+	_, denied := doJSON[adminv1.DashboardRes](t, baseURL, http.MethodGet, resourceURL+"&ws=bob", bobJWT, nil)
+	if denied.Code == 0 {
+		t.Fatal("未获授权的节点历史不应可见")
 	}
 
 	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 11 工具闭环
