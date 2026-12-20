@@ -15,6 +15,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/alert"
+	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
@@ -108,8 +109,8 @@ func NewMeter() *Meter {
 	}
 }
 
-// InvalidateUserCache 在人工调账、解冻或修改每日上限后主动失效短期缓存，保证操作秒级生效。
-func (m *Meter) InvalidateUserCache(userID int64) {
+// InvalidateUserCacheLocal 仅清理本进程内的账户状态与每日上限缓存（供远端广播回调使用，避免广播回环）。
+func (m *Meter) InvalidateUserCacheLocal(userID int64) {
 	m.cacheMu.Lock()
 	delete(m.acctCache, userID)
 	prefix := fmt.Sprintf("%d:", userID)
@@ -119,6 +120,12 @@ func (m *Meter) InvalidateUserCache(userID int64) {
 		}
 	}
 	m.cacheMu.Unlock()
+}
+
+// InvalidateUserCache 在人工调账、解冻或修改每日上限后主动失效本机与全集群短期缓存，保证操作秒级生效。
+func (m *Meter) InvalidateUserCache(userID int64) {
+	m.InvalidateUserCacheLocal(userID)
+	clusterbus.Publish(context.Background(), clusterbus.TopicBillingInvalidateUser, strconv.FormatInt(userID, 10))
 }
 
 // SetAppStorageBytes 更新后台巡检采样到的应用存储占用字节数。

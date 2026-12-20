@@ -173,7 +173,6 @@ func (m *Manager) RecordGatewayRequest(wsSlug, appSlug, method, path string, sta
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	b := m.buckets[slot]
 	if b == nil || b.minuteUnix != minUnix {
@@ -222,12 +221,20 @@ func (m *Manager) RecordGatewayRequest(wsSlug, appSlug, method, path string, sta
 			latencyMs: latencyMs,
 		})
 	}
+	m.mu.Unlock()
+
+	// 同步写入共享 Redis 分钟桶（支持多副本 Hub 仪表盘全局指标一致，不持有进程锁）
+	recordGatewayRequestRedis(minUnix, wsSlug, appSlug, status, latencyMs)
 }
 
 // Snapshot 汇总最近 minutes 分钟（1~60）的实时流量趋势与活跃应用排行。
+// 多副本集群启用共享 Redis 时优先聚合全局 Redis 指标，未启用时自动回落至本地内存窗口。
 func (m *Manager) Snapshot(minutes int) DashboardSnapshot {
 	if minutes <= 0 || minutes > 60 {
 		minutes = 60
+	}
+	if snap, ok := snapshotFromRedis(minutes); ok {
+		return snap
 	}
 	nowMin := time.Now().Truncate(time.Minute)
 	startMin := nowMin.Add(-time.Duration(minutes-1) * time.Minute)

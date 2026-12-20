@@ -11,6 +11,7 @@ import (
 	"io"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/appstorage"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 )
 
 const (
@@ -78,11 +80,17 @@ func New() *Service {
 	return &Service{}
 }
 
-// InvalidateAppCache 发布、回滚或清空静态站点后立即失效网关内存缓存。
-func InvalidateAppCache(appID int64) {
+// InvalidateAppCacheLocal 仅失效本进程内的活跃静态站点索引缓存（供集群广播回调使用）。
+func InvalidateAppCacheLocal(appID int64) {
 	cacheMu.Lock()
 	delete(activeSite, appID)
 	cacheMu.Unlock()
+}
+
+// InvalidateAppCache 发布、回滚或清空静态站点后立即失效本机并广播至全部 Hub 副本。
+func InvalidateAppCache(appID int64) {
+	InvalidateAppCacheLocal(appID)
+	clusterbus.Publish(context.Background(), clusterbus.TopicStaticInvalidateApp, strconv.FormatInt(appID, 10))
 }
 
 // DeployFiles 通过“相对路径 → 文本或 base64: 前缀二进制”映射发布新静态版本（极度适合 AI / MCP 一键上线前端）。

@@ -18,6 +18,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
+	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 )
@@ -92,6 +93,30 @@ func (s *Service) Bootstrap(ctx context.Context) {
 	}
 }
 
+// ReloadKey 根据集群广播按需热重载单个配置分片（多副本下确保全部 Hub 实例内存配置实时一致）。
+func (s *Service) ReloadKey(ctx context.Context, key string) {
+	switch strings.TrimSpace(key) {
+	case KeyOTLP:
+		if otlpCfg, ok := s.loadOTLP(ctx); ok {
+			telemetry.Default().Configure(otlpCfg)
+		}
+	case KeyS3:
+		if s3Cfg, ok := s.loadS3(ctx); ok {
+			_ = artifact.ApplyDynamicS3Config(s3Cfg)
+		}
+	case KeyGeneral:
+		if genCfg, ok := s.loadGeneral(ctx); ok {
+			setGeneralCache(genCfg)
+		}
+	case KeyBilling:
+		if billCfg, ok := s.loadBilling(ctx); ok {
+			billing.ApplyConfig(billCfg)
+		}
+	default:
+		s.Bootstrap(ctx)
+	}
+}
+
 // GetAll 返回当前全部系统配置（脱敏后供超管界面编辑）。
 func (s *Service) GetAll(ctx context.Context) (*SanitizedSettingsView, error) {
 	otlpCfg, ok := s.loadOTLP(ctx)
@@ -145,6 +170,7 @@ func (s *Service) SaveOTLP(ctx context.Context, userID int64, incoming telemetry
 		return nil, err
 	}
 	telemetry.Default().Configure(merged)
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyOTLP)
 	return s.GetAll(ctx)
 }
 
@@ -163,6 +189,7 @@ func (s *Service) SaveS3(ctx context.Context, userID int64, incoming artifact.S3
 	if err := s.saveEncrypted(ctx, KeyS3, userID, merged); err != nil {
 		return nil, err
 	}
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyS3)
 	return s.GetAll(ctx)
 }
 
@@ -181,6 +208,7 @@ func (s *Service) SaveGeneral(ctx context.Context, userID int64, cfg GeneralConf
 		return nil, err
 	}
 	setGeneralCache(cfg)
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyGeneral)
 	return s.GetAll(ctx)
 }
 
@@ -199,6 +227,7 @@ func (s *Service) SaveBillingConfig(ctx context.Context, userID int64, incoming 
 		return billing.Config{}, err
 	}
 	billing.ApplyConfig(norm)
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyBilling)
 	return norm, nil
 }
 

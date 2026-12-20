@@ -122,13 +122,13 @@
 | :--- | :--- | :--- |
 | **KV（高频键值 / 缓存）** | **Redis / Valkey**（配置 `FNDECK_REDIS_URL` 启用；未配置时自动降级回 PG `app_kv`） | 支持单机 → 主从哨兵 → **Redis Cluster 分片横向扩容**。Key 统一带 Hash Tag：`fnd:kv:{app:<app_id>}:<key>`，确保同应用数据落入同一槽位且不跨片报错；前缀列举采用增量 `SCAN`（禁止 `KEYS *`）；写入层限制单值体积（默认 256KB）与单应用键数配额。 |
 | **Collections（轻量文档）** | **PostgreSQL JSONB**（`app_collection_items`） | 随 PG 升级或读写分离扩展，适合免建表的轻量记录。 |
-| **云关系数据库（SQL）** | **PostgreSQL 独立 Schema + `/data/v1/sql` HTTP 代理** | **函数计算层可 0→N 自由扩容**而不打爆 PG 连接数：由 Hub 共享连接池统一执行，每次请求在事务内通过 `SET LOCAL ROLE` + `SET LOCAL search_path` + `SET LOCAL statement_timeout` 实现内核级租户强隔离与超时保护；同时内网节点仍保留 `DATABASE_URL` 兼容传统 ORM。数据库侧支持从单 PG 平滑演进为**多 PG 实例池 / 读写分离 / 外部弹性 PG（CloudNativePG、RDS、Neon）**，函数代码零改动。 |
-| **大文件 / 代码包（三期按需）** | **S3 兼容对象存储**（MinIO / RustFS / 七牛 / R2） | 独立水平扩容，同时可替代 Hub 本地卷存放热加载代码包，为 Hub 多副本解除磁盘单点。 |
+| **云关系数据库（SQL）** | **PostgreSQL 独立 Schema + `/data/v1/sql` HTTP 代理** | **函数计算层可 0→N 自由扩容**而不打爆 PG 连接数：由 Hub 共享连接池统一执行，每次请求在事务内通过 `SET LOCAL ROLE` + `SET LOCAL search_path` + `SET LOCAL statement_timeout` 实现内核级租户强隔离与超时保护；同时内网节点仍保留 `DATABASE_URL` 兼容传统 ORM。数据库侧支持从单 PG 平滑演进为**多 PG 实例池 / 读写分离 / 外部托管 PostgreSQL 集群**，函数代码零改动。 |
+| **大文件 / 代码包（三期按需）** | **S3 兼容对象存储**（如自托管 MinIO / RustFS 或任意兼容 S3 协议的对象存储） | 独立水平扩容，同时可替代 Hub 本地卷存放热加载代码包，为 Hub 多副本解除磁盘单点。 |
 
 **平台全链路自动扩容边界（如实对齐）：**
 - **已支持 0→N 自动弹缩**：K3s 节点池上的全部业务云函数（基于 Knative Serving）。
 - **单机按需 0↔1 启停**：纯 Docker 节点池（受单机定位约束，`max_scale` 固定上限 1；流量增大可一键迁移至 K3s 池获得 0→N）。
-- **Hub 多副本水平扩容（三期规划 M5）**：当前单台 Go Hub 已可支撑数千并发；未来需要多副本 HPA 自动扩容时，复用上述 **Redis（Agent 路由表 + 分布式限流 + 分布式唤醒锁）+ S3 代码包存储** 即可彻底无状态化。
+- **Hub 多副本水平扩容（已落地）**：多副本部署时通过共享 Redis 承担 **Agent 归属路由、分布式 Lua QPS 限流、分布式任务/结算防重锁、网关 60 分钟流量指标全局聚合、以及 Pub/Sub 热配置与缓存失效跨副本广播**，配合共享 S3 兼容对象存储存放代码包、云存储文件与静态站点产物，彻底消除控制面与网关进程内单点状态。
 
 ### 4.5 统一单编排分级部署方案（一个 Compose 一键启停）
 
@@ -138,8 +138,8 @@
 | :--- | :--- | :--- | :--- |
 | **标准默认档（推荐）** | `docker compose up -d` | `hub` + `postgres` + `redis` | **一条命令全部拉起**，仅 3 个轻量容器（合计约 300MB 内存），共享内网、自动健康检查，开箱即享完整 Redis KV + PG 独立关系库 + `/data/v1/sql`。 |
 | **极简降级档** | 去掉 `redis` 且留空 `FNDECK_REDIS_URL` | `hub` + `postgres` | 极低配机器仅需 2 个容器，KV 自动透明降级回 PG `app_kv`，无需改任何代码。 |
-| **扩展对象存储档（可选）** | `docker compose --profile s3 up -d` | `hub` + `postgres` + `redis` + `minio/rustfs` | 需要本地自托管 S3 存储代码包或文件时按需开启；若直接使用七牛/OSS/R2 等云存储，只填 `.env` 环境变量，**无需多起容器**。 |
-| **外接托管/集群档** | 修改 `.env` 连接串 | 仅 `hub`（可多副本） | 将 `FNDECK_DB_DSN` / `FNDECK_REDIS_URL` 指向外部 CloudNativePG / RDS / Redis Cluster，编排与业务代码零改动平滑扩容。 |
+| **扩展对象存储档（可选）** | `docker compose --profile s3 up -d` | `hub` + `postgres` + `redis` + `minio/rustfs` | 需要本地自托管 S3 存储代码包或文件时按需开启；若直接使用外部 S3 兼容对象存储，只填 `.env` 环境变量，**无需多起容器**。 |
+| **外接托管/集群档** | 修改 `.env` 连接串 | 仅 `hub`（可多副本） | 将 `FNDECK_DB_DSN` / `FNDECK_REDIS_URL` 指向外部高可用 PostgreSQL 集群与 Redis Cluster，编排与业务代码零改动平滑扩容。 |
 
 ---
 

@@ -16,6 +16,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
+	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 )
 
@@ -111,6 +112,7 @@ func (s *Service) CreateDomain(ctx context.Context, req *v1.CreateDomainReq) (*v
 		"domain_id": id,
 		"domain":    domain,
 	})
+	clusterbus.Publish(ctx, clusterbus.TopicDomainInvalidate, domain)
 	return &v1.CreateDomainRes{Domain: toAppDomainItem(created)}, nil
 }
 
@@ -149,6 +151,7 @@ func (s *Service) UpdateDomain(ctx context.Context, req *v1.UpdateDomainReq) (*v
 		"domain":    target.Domain,
 		"enabled":   refreshed.Enabled,
 	})
+	clusterbus.Publish(ctx, clusterbus.TopicDomainInvalidate, target.Domain)
 	return &v1.UpdateDomainRes{Domain: toAppDomainItem(refreshed)}, nil
 }
 
@@ -169,6 +172,7 @@ func (s *Service) DeleteDomain(ctx context.Context, req *v1.DeleteDomainReq) (*v
 		"domain_id": target.Id,
 		"domain":    target.Domain,
 	})
+	clusterbus.Publish(ctx, clusterbus.TopicDomainInvalidate, target.Domain)
 	return &v1.DeleteDomainRes{Deleted: true}, nil
 }
 

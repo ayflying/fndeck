@@ -17,6 +17,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/alert"
+	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
@@ -189,21 +190,25 @@ func (s *Service) SampleAllAppStorage(ctx context.Context) map[int64]int64 {
 		}
 	}
 
-	// 3. 统计开启独立 PostgreSQL Schema 的应用磁盘体积（通过 pg_total_relation_size）
+	// 3. 统计开启独立 PostgreSQL Schema 的应用磁盘体积（通过 pgschema.ResolveExecPool 自动路由至多 PG 租户实例池或只读副本）
 	var pgApps []*entity.Apps
 	if err := dao.Apps.Ctx(ctx).Where(do.Apps{EnablePostgres: true}).Scan(&pgApps); err == nil {
 		for _, a := range pgApps {
 			if a.PgSchemaName == "" {
 				continue
 			}
-			val, qErr := g.DB().Ctx(ctx).GetValue(ctx,
-				"SELECT COALESCE(SUM(pg_total_relation_size(quote_ident(schemaname) || '.' || quote_ident(tablename))), 0) FROM pg_tables WHERE schemaname = ?",
+			execDB, _, poolErr := pgschema.ResolveExecPool(a.PgDsnCipher, true)
+			if poolErr != nil || execDB == nil {
+				continue
+			}
+			var sz int64
+			qErr := execDB.QueryRowContext(
+				ctx,
+				"SELECT COALESCE(SUM(pg_total_relation_size(quote_ident(schemaname) || '.' || quote_ident(tablename))), 0) FROM pg_tables WHERE schemaname = $1",
 				a.PgSchemaName,
-			)
-			if qErr == nil && val != nil {
-				if sz := val.Int64(); sz > 0 {
-					result[a.Id] += sz
-				}
+			).Scan(&sz)
+			if qErr == nil && sz > 0 {
+				result[a.Id] += sz
 			}
 		}
 	}

@@ -59,6 +59,18 @@ func New(hub *tunnel.Hub) *Gateway {
 	}
 }
 
+// InvalidateDomainCache 清理单个自定义域名（或留空清理全部）的本地路由缓存（供多副本集群广播调用）。
+func (g *Gateway) InvalidateDomainCache(domain string) {
+	host := strings.ToLower(strings.TrimSpace(domain))
+	g.domainMu.Lock()
+	if host == "" {
+		g.domainCache = make(map[string]customDomainCacheEntry)
+	} else {
+		delete(g.domainCache, host)
+	}
+	g.domainMu.Unlock()
+}
+
 // BaseDomain 读取当前泛域名后缀（如 fn.example.com）。
 func BaseDomain() string {
 	d := strings.ToLower(strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN")))

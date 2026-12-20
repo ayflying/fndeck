@@ -28,9 +28,11 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
+	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/cronsched"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
+	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -59,6 +61,9 @@ func RegisterRoutes(s *ghttp.Server) {
 		nodeSvc.OnAgentHeartbeat,
 		nodeSvc.OnAgentDisconnect,
 	)
+
+	// 注册多副本 Hub 集群广播回调（热配置与缓存失效跨副本秒级同步）
+	registerClusterHandlers(gw)
 
 	// 最外层前置 Hook（早于静态文件服务）：识别 <app>.<ws>.<base_domain> 泛域名请求并透传至对应节点，
 	// 防止泛域名根路径 `/` 或同名静态路径被 Vue 控制台的 index.html 拦截，其余放行给控制面与前端页。
@@ -147,6 +152,26 @@ func RegisterRoutes(s *ghttp.Server) {
 	}
 }
 
+func registerClusterHandlers(gw *gateway.Gateway) {
+	cfgSvc := sysconfig.New()
+	clusterbus.RegisterHandler(clusterbus.TopicSysConfigReload, func(ctx context.Context, key string) {
+		cfgSvc.ReloadKey(ctx, key)
+	})
+	clusterbus.RegisterHandler(clusterbus.TopicBillingInvalidateUser, func(_ context.Context, rawUserID string) {
+		if uid, err := strconv.ParseInt(strings.TrimSpace(rawUserID), 10, 64); err == nil && uid > 0 {
+			billing.DefaultMeter().InvalidateUserCacheLocal(uid)
+		}
+	})
+	clusterbus.RegisterHandler(clusterbus.TopicStaticInvalidateApp, func(_ context.Context, rawAppID string) {
+		if appID, err := strconv.ParseInt(strings.TrimSpace(rawAppID), 10, 64); err == nil && appID > 0 {
+			staticsite.InvalidateAppCacheLocal(appID)
+		}
+	})
+	clusterbus.RegisterHandler(clusterbus.TopicDomainInvalidate, func(_ context.Context, domain string) {
+		gw.InvalidateDomainCache(domain)
+	})
+}
+
 var (
 	Main = gcmd.Command{
 		Name:  "main",
@@ -155,6 +180,8 @@ var (
 		Func: func(ctx context.Context, parser *gcmd.Parser) (err error) {
 			// 启动时从数据库热加载系统管理配置（OTLP、S3 与平台策略）
 			sysconfig.New().Bootstrap(ctx)
+			// 启动多副本集群事件广播订阅（配置热重载与缓存秒级失效）
+			clusterbus.Start(ctx)
 			// 启动分布式 Cron 定时任务调度循环（多副本下通过 Redis 防重）
 			cronsched.Start(ctx)
 			// 启动个人账号按量计费调度引擎（常驻巡检 + 存储采样 + 小时出账）
