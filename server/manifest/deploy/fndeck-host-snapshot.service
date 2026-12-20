@@ -1,0 +1,21 @@
+[Unit]
+Description=fndeck LXC host resource snapshot
+Before=docker.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+RuntimeDirectory=fndeck-host-snapshot
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+Restart=always
+RestartSec=2
+WorkingDirectory=/run/fndeck-host-snapshot
+# LXCFS 按读取进程所属控制组生成统计，必须由外层进程读取；仅导出采集所需字段。
+ExecStart=/bin/sh -ec 'while :; do awk "/^cpu/" /proc/stat > stat.tmp; awk "/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SReclaimable|Shmem):/" /proc/meminfo > meminfo.tmp; cut -d " " -f1-3 /proc/loadavg > loadavg.tmp; for n in stat meminfo loadavg; do mv -f "$$n.tmp" "$$n"; done; sleep 2; done'
+
+[Install]
+WantedBy=multi-user.target

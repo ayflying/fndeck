@@ -13,6 +13,8 @@
 
 容器中的 Agent 必须核实可见范围。在 LXC 内运行 Docker 时，可逐个只读绑定 `/proc/stat:/host/proc/stat:ro`、`/proc/meminfo:/host/proc/meminfo:ro`、`/proc/loadavg:/host/proc/loadavg:ro`，优先采用外层服务器的统计。磁盘使用率按 `df` 口径，以已用量除以已用量与普通用户可用量之和，容量总数包含保留块。CPU、内存和负载来自 Linux 的 `/proc` 视图，在虚拟化环境中可能与物理机不同。磁盘统计单个文件系统，不对整个服务器的卷做求和。可只读绑定宿主根分区上的一个普通文件（例如 `-v /etc/os-release:/host/root-marker:ro`），设置 `FNDECK_DISK_PATH=/host/root-marker`；若找不到对应块设备，磁盘吞吐不显示。
 
+如果 LXCFS 根据读取进程的控制组返回数据，单文件挂载仍可能只显示代理容器自身的用量。对比 `free -m` 后如有此偏差，将 `server/manifest/deploy/fndeck-host-snapshot.service` 安装到外层服务器 `/etc/systemd/system/`，执行 `systemctl daemon-reload && systemctl enable --now fndeck-host-snapshot.service`，改用 `-v /run/fndeck-host-snapshot:/host/proc:ro` 替代上述三个单文件挂载。该服务每 2 秒原子更新统计，需保持运行并在停用时同步移除挂载。
+
 已使用宿主网络的 Agent 可设 `FNDECK_NET_DEV_PATH=/proc/net/dev`；桥接网络可单独只读挂载 `/proc/1/net/dev:/host/proc/net/dev:ro` 并将该变量设为容器内路径。用 `FNDECK_NET_INTERFACES=eth0` 指定实际出口，多网卡用逗号分隔。无需特权模式，勿将整个宿主根目录或 `/proc` 挂进容器。以上设置只适用于管理员部署的节点代理，不向业务应用开放。
 
 ### 1.1 连接模型：单连接双复用（控制信令 + 业务流量）
