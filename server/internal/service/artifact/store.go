@@ -18,11 +18,12 @@ const (
 	BackendS3 = "s3"
 )
 
-// Store 抽象代码包归档存储后端，解耦本地目录与对象存储。
+// Store 抽象代码包、应用云存储与静态站点对象的统一存储后端，解耦本地目录与对象存储。
 type Store interface {
 	Backend() string
 	Put(ctx context.Context, relPath string, data []byte) error
 	Get(ctx context.Context, relPath string) ([]byte, error)
+	Delete(ctx context.Context, relPath string) error
 }
 
 type localStore struct {
@@ -55,6 +56,14 @@ func (l *localStore) Get(_ context.Context, relPath string) ([]byte, error) {
 		return nil, gerror.Wrap(err, "读取代码包文件失败")
 	}
 	return data, nil
+}
+
+func (l *localStore) Delete(_ context.Context, relPath string) error {
+	fullPath := filepath.Join(l.baseDir, filepath.FromSlash(relPath))
+	if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
+		return gerror.Wrap(err, "删除本地存储文件失败")
+	}
+	return nil
 }
 
 var (

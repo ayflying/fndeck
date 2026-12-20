@@ -19,6 +19,8 @@ import AppCronsTab from '@/components/app/AppCronsTab.vue';
 import AppLogsTab from '@/components/app/AppLogsTab.vue';
 import AppKVTab from '@/components/app/AppKVTab.vue';
 import AppSQLTab from '@/components/app/AppSQLTab.vue';
+import AppFilesTab from '@/components/app/AppFilesTab.vue';
+import AppStaticTab from '@/components/app/AppStaticTab.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -26,7 +28,7 @@ const { currentWorkspace } = useSession();
 const toast = useToast();
 
 const appSlug = computed(() => String(route.params.slug || ''));
-const activeTab = ref<'overview' | 'releases' | 'env' | 'domains' | 'crons' | 'logs' | 'kv' | 'sql'>('overview');
+const activeTab = ref<'overview' | 'releases' | 'static' | 'files' | 'env' | 'domains' | 'crons' | 'logs' | 'kv' | 'sql'>('overview');
 const detail = ref<AppDetailRes | null>(null);
 const pools = ref<NodePoolItem[]>([]);
 const otlpExternalUrlTpl = ref('');
@@ -39,6 +41,8 @@ const deleting = ref(false);
 const tabs = [
   { key: 'overview', label: '总览与配置' },
   { key: 'releases', label: '发版与版本' },
+  { key: 'static', label: '静态托管' },
+  { key: 'files', label: '云存储' },
   { key: 'env', label: '环境变量' },
   { key: 'domains', label: '自定义域名' },
   { key: 'crons', label: '定时任务' },
@@ -143,6 +147,17 @@ onMounted(() => void loadDetail());
         :app="detail.app"
         :releases="detail.releases"
         @updated="loadDetail"
+      />
+      <AppStaticTab
+        v-else-if="activeTab === 'static'"
+        :workspace="currentWorkspace"
+        :app="detail.app"
+        @updated="loadDetail"
+      />
+      <AppFilesTab
+        v-else-if="activeTab === 'files'"
+        :workspace="currentWorkspace"
+        :app-slug="detail.app.slug"
       />
       <AppEnvTab
         v-else-if="activeTab === 'env'"

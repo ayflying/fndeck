@@ -30,7 +30,8 @@
 - [通信协议与驱动规范](docs/PROTOCOL.md) — Hub/Agent 加密隧道协议、Docker 与 K3s-Knative 双驱动机制、通用运行时与依赖缓存
 - [API 与 MCP 契约](docs/API-AND-MCP.md) — REST API、内置轻量数据 API、PG Schema 分配与核心 MCP 工具定义
 - [计费与商业化设计](docs/BILLING.md) — 个人账号按量计费、每日资源上限防刷（一期）与包月套餐/充值支付规划（二期）
-- [实施路线图与验收标准](docs/ROADMAP.md) — M1~M8 阶段拆分、端到端验收标准与前置环境清单
+- [云开发核心扩展规范](docs/CLOUD-DEV.md) — 应用级云存储、前端静态网页托管（含同域一体）与监控计费主动告警设计
+- [实施路线图与验收标准](docs/ROADMAP.md) — M1~M10 阶段拆分、端到端验收标准与前置环境清单
 - [项目开发规范](AGENTS.md) — GoFrame v2、PostgreSQL 迁移、Vue 3 与 Git 提交红线
 
 ## 开源协议

@@ -16,6 +16,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/alert"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
@@ -207,6 +208,24 @@ func (s *Service) SampleAllAppStorage(ctx context.Context) map[int64]int64 {
 		}
 	}
 
+	// 4. 统计应用云存储（app_files）与生效前端静态托管（app_static_sites）占用字节
+	var fileRows []sizeRow
+	if err := g.DB().Ctx(ctx).Raw(
+		"SELECT app_id, COALESCE(SUM(size_bytes), 0) AS bytes FROM app_files WHERE deleted_at IS NULL GROUP BY app_id",
+	).Scan(&fileRows); err == nil {
+		for _, r := range fileRows {
+			result[r.AppId] += r.Bytes
+		}
+	}
+	var staticRows []sizeRow
+	if err := g.DB().Ctx(ctx).Raw(
+		"SELECT app_id, COALESCE(SUM(total_bytes), 0) AS bytes FROM app_static_sites WHERE is_active = TRUE GROUP BY app_id",
+	).Scan(&staticRows); err == nil {
+		for _, r := range staticRows {
+			result[r.AppId] += r.Bytes
+		}
+	}
+
 	// 更新全局存储缓存（供实时上限校验与展示）
 	for appID, bytes := range result {
 		s.meter.SetAppStorageBytes(appID, bytes)
@@ -360,9 +379,24 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 		}
 		if becameOverdue {
 			res.OverdueUsers++
+			alert.DispatchAsync(alert.EventPayload{
+				UserID:     userID,
+				EventType:  alert.EventBillingOverdue,
+				Severity:   alert.SeverityCritical,
+				Title:      fmt.Sprintf("个人计费账户（#%d）已进入欠费状态", userID),
+				Content:    fmt.Sprintf("小时账单 %s 结算扣费 ¥%.4f 后，账户可用额度已不足，强制模式下服务已自动暂停并休眠常驻应用。", hourKey, float64(chargeMicro)/1e6),
+				ResourceID: fmt.Sprintf("user:%d:overdue", userID),
+			})
 			if cfg.EnforceMode == EnforceModeEnforce {
 				s.sleepUserAlwaysOnApps(ctx, userID)
 			}
+		}
+		if st := s.meter.getCachedAccountState(ctx, userID); st != nil {
+			go func(uid, avail int64) {
+				c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				alert.New().CheckAndDispatchLowBalance(c, uid, avail)
+			}(userID, st.available)
 		}
 	}
 

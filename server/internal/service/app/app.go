@@ -18,6 +18,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
+	"github.com/ayflying/fndeck/server/internal/service/appstorage"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
@@ -25,6 +26,7 @@ import (
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 	"github.com/ayflying/fndeck/server/internal/service/policy"
+	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -104,12 +106,34 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	}
 
 	var pool *entity.NodePools
-	err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: strings.TrimSpace(req.PoolSlug)}).Scan(&pool)
-	if err != nil {
-		return nil, gerror.Wrap(err, "查询目标节点池失败")
-	}
-	if pool == nil {
-		return nil, gerror.NewCode(gcode.CodeNotFound, "目标节点池不存在")
+	poolSlug := strings.TrimSpace(req.PoolSlug)
+	if poolSlug != "" {
+		err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: poolSlug}).Scan(&pool)
+		if err != nil {
+			return nil, gerror.Wrap(err, "查询目标节点池失败")
+		}
+		if pool == nil {
+			return nil, gerror.NewCode(gcode.CodeNotFound, "目标节点池不存在")
+		}
+	} else if req.Mode == consts.AppModeStatic {
+		// 纯静态应用无需计算节点，自动匹配首个可用节点池作为逻辑归属
+		var allPools []*entity.NodePools
+		_ = dao.NodePools.Ctx(ctx).OrderAsc(dao.NodePools.Columns().Id).Scan(&allPools)
+		var allowedPools map[int64]bool
+		if effPolicy != nil {
+			allowedPools = effPolicy.AllowedPoolIDs
+		}
+		for _, candidate := range allPools {
+			if svcNode.CanAccessPoolWithGroup(authUser, candidate, ws.Id, allowedPools) {
+				pool = candidate
+				break
+			}
+		}
+		if pool == nil {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "系统尚未初始化任何可用节点池，请先创建至少一个节点池")
+		}
+	} else {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "必须指定目标节点池 pool_slug")
 	}
 	var allowedPools map[int64]bool
 	if effPolicy != nil {
@@ -160,8 +184,10 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	scaleBytes, _ := json.Marshal(scaleCfg)
 
 	var assignedNodeId any
-	if selected, selErr := s.nodeSvc.SelectOnlineNode(ctx, pool.Id); selErr == nil && selected != nil {
-		assignedNodeId = selected.Id
+	if req.Mode != consts.AppModeStatic {
+		if selected, selErr := s.nodeSvc.SelectOnlineNode(ctx, pool.Id); selErr == nil && selected != nil {
+			assignedNodeId = selected.Id
+		}
 	}
 
 	appID, err := dao.Apps.Ctx(ctx).Data(do.Apps{
@@ -457,6 +483,8 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 		_ = appdata.DefaultKVStore().PurgeApp(ctx, appRec.Id)
 		_, _ = dao.AppKv.Ctx(ctx).Where(do.AppKv{AppId: appRec.Id}).Delete()
 		_, _ = dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{AppId: appRec.Id}).Delete()
+		_ = appstorage.New().PurgeAppFiles(ctx, appRec.Id)
+		_ = staticsite.New().ClearStaticSite(ctx, appRec.Id)
 		if appRec.EnablePostgres && appRec.PgSchemaName != "" {
 			_ = s.pgSchemaSvc.Drop(ctx, ws.Id, appRec.Id, appRec.PgSchemaName, appRec.PgDsnCipher)
 		}

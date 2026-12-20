@@ -1,0 +1,169 @@
+import { requestApi } from '@/api/http';
+import type {
+  AlertChannelItem,
+  AlertEventItem,
+  AppFileItem,
+  StaticSiteVersion,
+} from '@/types/cloud';
+
+// ==================== 应用级云存储 API ====================
+
+export function listAppFilesApi(ws: string, app: string, prefix = '') {
+  const qs = prefix.trim() ? `?prefix=${encodeURIComponent(prefix.trim())}` : '';
+  return requestApi<{ items: AppFileItem[]; total_count: number; total_bytes: number }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/files${qs}`,
+  );
+}
+
+export function uploadAppFileApi(
+  ws: string,
+  app: string,
+  payload: {
+    file_path: string;
+    content_base64?: string;
+    content_text?: string;
+    content_type?: string;
+    is_public?: boolean;
+  },
+) {
+  return requestApi<{ file: AppFileItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/files`,
+    { method: 'POST', body: payload },
+  );
+}
+
+export function updateAppFileVisibilityApi(
+  ws: string,
+  app: string,
+  filePath: string,
+  isPublic: boolean,
+) {
+  return requestApi<{ file: AppFileItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/files/visibility`,
+    { method: 'PATCH', body: { file_path: filePath, is_public: isPublic } },
+  );
+}
+
+export function signAppFileApi(ws: string, app: string, filePath: string, ttlSeconds = 3600) {
+  return requestApi<{ signed_url: string; expires_unix: number }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/files/sign`,
+    { method: 'POST', body: { file_path: filePath, ttl_seconds: ttlSeconds } },
+  );
+}
+
+export function deleteAppFileApi(ws: string, app: string, filePath: string) {
+  return requestApi<{ deleted: boolean }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/files?file_path=${encodeURIComponent(filePath)}`,
+    { method: 'DELETE' },
+  );
+}
+
+// ==================== 前端静态网页托管 API ====================
+
+export function listStaticVersionsApi(ws: string, app: string) {
+  return requestApi<{ versions: StaticSiteVersion[] }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/static`,
+  );
+}
+
+export function deployStaticFilesApi(
+  ws: string,
+  app: string,
+  payload: { files: Record<string, string>; spa_fallback: boolean; note?: string },
+) {
+  return requestApi<{ version: StaticSiteVersion }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/static/files`,
+    { method: 'POST', body: payload },
+  );
+}
+
+export function deployStaticZipApi(
+  ws: string,
+  app: string,
+  payload: { zip_base64: string; spa_fallback: boolean; note?: string },
+) {
+  return requestApi<{ version: StaticSiteVersion }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/static/zip`,
+    { method: 'POST', body: payload },
+  );
+}
+
+export function activateStaticVersionApi(
+  ws: string,
+  app: string,
+  versionId: number,
+  spaFallback?: boolean,
+) {
+  return requestApi<{ version: StaticSiteVersion }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/static/activate`,
+    { method: 'POST', body: { version_id: versionId, spa_fallback: spaFallback } },
+  );
+}
+
+export function clearStaticSiteApi(ws: string, app: string) {
+  return requestApi<{ cleared: boolean }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/static`,
+    { method: 'DELETE' },
+  );
+}
+
+// ==================== 告警通知 API ====================
+
+export function listAlertChannelsApi() {
+  return requestApi<{ items: AlertChannelItem[] }>('/api/v1/alerts/channels');
+}
+
+export function createAlertChannelApi(payload: {
+  name: string;
+  channel_type: string;
+  webhook_url: string;
+  headers?: Record<string, string>;
+  events: string[];
+  low_balance_micro: number;
+  cooldown_minutes: number;
+  enabled: boolean;
+  is_global?: boolean;
+}) {
+  return requestApi<{ channel: AlertChannelItem }>('/api/v1/alerts/channels', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function updateAlertChannelApi(
+  id: number,
+  payload: {
+    name: string;
+    channel_type: string;
+    webhook_url: string;
+    headers?: Record<string, string>;
+    events: string[];
+    low_balance_micro: number;
+    cooldown_minutes: number;
+    enabled: boolean;
+  },
+) {
+  return requestApi<{ channel: AlertChannelItem }>(`/api/v1/alerts/channels/${id}`, {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function deleteAlertChannelApi(id: number) {
+  return requestApi<{ deleted: boolean }>(`/api/v1/alerts/channels/${id}`, {
+    method: 'DELETE',
+  });
+}
+
+export function testAlertChannelApi(id: number) {
+  return requestApi<{ result: { delivered: boolean; http_status: number; error?: string } }>(
+    `/api/v1/alerts/channels/${id}/test`,
+    { method: 'POST' },
+  );
+}
+
+export function listAlertEventsApi(limit = 40, offset = 0) {
+  return requestApi<{ total: number; items: AlertEventItem[] }>(
+    `/api/v1/alerts/events?limit=${limit}&offset=${offset}`,
+  );
+}

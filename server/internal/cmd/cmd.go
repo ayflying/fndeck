@@ -13,15 +13,18 @@ import (
 
 	"github.com/ayflying/fndeck/server/internal/consts"
 	ctrlAdmin "github.com/ayflying/fndeck/server/internal/controller/admin"
+	ctrlAlert "github.com/ayflying/fndeck/server/internal/controller/alert"
 	ctrlApp "github.com/ayflying/fndeck/server/internal/controller/app"
 	ctrlAuth "github.com/ayflying/fndeck/server/internal/controller/auth"
 	ctrlBilling "github.com/ayflying/fndeck/server/internal/controller/billing"
+	ctrlCloud "github.com/ayflying/fndeck/server/internal/controller/cloud"
 	ctrlData "github.com/ayflying/fndeck/server/internal/controller/data"
 	ctrlNode "github.com/ayflying/fndeck/server/internal/controller/node"
 	ctrlToken "github.com/ayflying/fndeck/server/internal/controller/token"
 	ctrlWorkspace "github.com/ayflying/fndeck/server/internal/controller/workspace"
 	"github.com/ayflying/fndeck/server/internal/gateway"
 	"github.com/ayflying/fndeck/server/internal/mcp"
+	"github.com/ayflying/fndeck/server/internal/service/alert"
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
@@ -113,6 +116,8 @@ func RegisterRoutes(s *ghttp.Server) {
 		)
 		group.Bind(ctrlData.NewV1())
 	})
+	// 注册应用云存储公开/签名直链与 /data/v1/files 运行期接口
+	registerFileRoutes(s, middlewareSvc)
 
 	// 平台控制面 REST API
 	s.Group("/api/v1", func(group *ghttp.RouterGroup) {
@@ -128,6 +133,8 @@ func RegisterRoutes(s *ghttp.Server) {
 			ctrlApp.NewV1(),
 			ctrlAdmin.NewV1(),
 			ctrlBilling.NewV1(),
+			ctrlAlert.NewV1(),
+			ctrlCloud.NewV1(),
 		)
 	})
 
@@ -152,6 +159,8 @@ var (
 			cronsched.Start(ctx)
 			// 启动个人账号按量计费调度引擎（常驻巡检 + 存储采样 + 小时出账）
 			billing.Start(ctx)
+			// 启动异常错误率主动告警巡检
+			alert.StartMonitor(ctx)
 			s := g.Server()
 			RegisterRoutes(s)
 			s.Run()

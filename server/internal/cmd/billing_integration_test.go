@@ -56,7 +56,7 @@ func apiJSON(t *testing.T, method, url, bearer string, body any) (int, []byte) {
 
 func cleanupBillingAndCoreTables(t *testing.T, ctx context.Context) {
 	t.Helper()
-	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, app_domains, app_crons, apps, nodes, node_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
+	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE alert_events, alert_channels, app_static_sites, app_files, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, app_domains, app_crons, apps, nodes, node_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("清理计费集成测试表失败: %v", err)
 	}

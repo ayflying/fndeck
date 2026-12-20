@@ -4,6 +4,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/alert"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
@@ -380,12 +382,20 @@ func (s *Service) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb tunne
 	}
 }
 
-// OnAgentDisconnect 在 Agent 断开长连接时将其标记为 offline。
+// OnAgentDisconnect 在 Agent 断开长连接时将其标记为 offline，并异步派发节点掉线告警。
 func (s *Service) OnAgentDisconnect(ctx context.Context, nodeUID string) {
 	_, _ = dao.Nodes.Ctx(ctx).
 		Where(do.Nodes{NodeUid: nodeUID}).
 		Data(do.Nodes{Status: consts.NodeStatusOffline}).
 		Update()
+	alert.DispatchAsync(alert.EventPayload{
+		UserID:     0,
+		EventType:  alert.EventNodeOffline,
+		Severity:   alert.SeverityCritical,
+		Title:      fmt.Sprintf("计算节点 %s 已离线断开", nodeUID),
+		Content:    fmt.Sprintf("节点代理（node_uid=%s）与 Hub 加密长连接已断开，请检查目标宿主机网络或 Agent 容器状态。", nodeUID),
+		ResourceID: "node:" + nodeUID,
+	})
 }
 
 // SelectOnlineNode 在目标节点池中选择一个在线节点（优先选择当前隧道在线节点）。

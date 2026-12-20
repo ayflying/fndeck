@@ -19,6 +19,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/alert"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
@@ -275,6 +276,14 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 	res.BodySample = string(sampleBytes)
 	if resp.StatusCode >= 400 {
 		res.Error = fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode)
+		alert.DispatchAsync(alert.EventPayload{
+			UserID:     ws.OwnerUserId,
+			EventType:  alert.EventCronFailed,
+			Severity:   alert.SeverityWarning,
+			Title:      fmt.Sprintf("定时任务 %s/%s:%s 执行异常（HTTP %d）", ws.Slug, appRec.Slug, cronRec.Name, resp.StatusCode),
+			Content:    fmt.Sprintf("触发路径：%s %s，耗时 %dms，响应摘要：%s", method, targetPath, res.DurationMs, truncateText(res.BodySample, 200)),
+			ResourceID: fmt.Sprintf("cron:%d", cronRec.Id),
+		})
 	}
 	memMB, minScale := billing.ParseAppMemoryAndMinScale(appRec.ScaleConfigJson)
 	durSec := time.Since(started).Seconds()

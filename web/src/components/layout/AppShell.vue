@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Activity,
+  Bell,
   BookOpen,
   Box,
   Coins,
@@ -42,6 +43,7 @@ const mainNav = [
   { name: 'nodes', path: '/nodes', label: '节点与池', icon: Server },
   { name: 'access', path: '/access', label: '空间与令牌', icon: KeyRound },
   { name: 'billing', path: '/billing', label: '计费账单', icon: Wallet },
+  { name: 'alerts', path: '/alerts', label: '告警通知', icon: Bell },
 ];
 
 const adminNav = [

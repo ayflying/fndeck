@@ -23,6 +23,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -223,6 +224,42 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		}
 	}
 
+	// 2.2 前端静态网页托管优先匹配（纯静态应用 0 容器直出；混合应用非 /api/* 路径命中静态文件直接返回，未命中继续透传云函数）
+	if !peerVerified {
+		if reason := billing.DefaultMeter().CheckAllowed(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindFunction); reason != nil {
+			writeGatewayErr(r, reason.HTTPStatus, reason.Message)
+			return
+		}
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			if entry, data, hit := staticsite.New().ResolveForGateway(ctx, appRec.Id, appRec.Mode, r.URL.Path); hit {
+				staticStarted := time.Now()
+				r.Response.Header().Set("Content-Type", entry.ContentType)
+				r.Response.Header().Set("Cache-Control", "public, max-age=300")
+				r.Response.WriteHeader(http.StatusOK)
+				var written int64
+				if r.Method == http.MethodGet {
+					r.Response.Write(data)
+					written = int64(len(data))
+				}
+				telemetry.Default().RecordGatewayRequest(
+					ws.Slug, appRec.Slug, r.Method, r.URL.Path,
+					http.StatusOK, float64(time.Since(staticStarted).Microseconds())/1000.0,
+				)
+				billing.DefaultMeter().RecordFunctionUsage(ctx, &billing.AppOwnerMeta{
+					AppID:       appRec.Id,
+					WorkspaceID: ws.Id,
+					OwnerUserID: ws.OwnerUserId,
+					PoolID:      appRec.PoolId,
+				}, 1, 0, 0, written)
+				return
+			}
+		}
+		if appRec.Mode == consts.AppModeStatic {
+			writeGatewayErr(r, http.StatusNotFound, "静态站点尚未发布或目标页面不存在")
+			return
+		}
+	}
+
 	if appRec.AssignedNodeId <= 0 {
 		writeGatewayErr(r, http.StatusServiceUnavailable, "应用尚未分配可用执行节点")
 		return
@@ -242,13 +279,9 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		}
 	}
 
-	// 2.5 按量计费欠费拦截与每日资源上限防刷（仅在入口 Hub 执行，跨副本二次转发不重复校验和计费）
+	// 2.5 按量计费上下文（仅入口 Hub 计量，跨副本转发不重复计费）
 	var billMeta *billing.AppOwnerMeta
 	if !peerVerified {
-		if reason := billing.DefaultMeter().CheckAllowed(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindFunction); reason != nil {
-			writeGatewayErr(r, reason.HTTPStatus, reason.Message)
-			return
-		}
 		memMB, minScale := billing.ParseAppMemoryAndMinScale(appRec.ScaleConfigJson)
 		billMeta = &billing.AppOwnerMeta{
 			AppID:       appRec.Id,

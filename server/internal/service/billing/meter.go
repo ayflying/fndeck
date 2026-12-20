@@ -14,6 +14,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/alert"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
@@ -491,6 +492,14 @@ func (m *Meter) CheckAllowed(ctx context.Context, ownerUserID, appID int64, kind
 		if rule := m.getCachedDailyLimit(ctx, ownerUserID, appID); rule != nil && rule.Enabled {
 			usage := m.GetTodayUsage(ctx, ownerUserID, appID)
 			if reason := checkRuleAgainstUsage(rule, usage, kind, "应用"); reason != nil {
+				alert.DispatchAsync(alert.EventPayload{
+					UserID:     ownerUserID,
+					EventType:  alert.EventBillingLimitExceeded,
+					Severity:   alert.SeverityWarning,
+					Title:      fmt.Sprintf("应用 #%d 触发按量计费每日资源上限", appID),
+					Content:    reason.Message,
+					ResourceID: fmt.Sprintf("app:%d:%s", appID, reason.Code),
+				})
 				return reason
 			}
 		}
@@ -498,6 +507,14 @@ func (m *Meter) CheckAllowed(ctx context.Context, ownerUserID, appID int64, kind
 	if rule := m.getCachedDailyLimit(ctx, ownerUserID, 0); rule != nil && rule.Enabled {
 		usage := m.GetTodayUsage(ctx, ownerUserID, 0)
 		if reason := checkRuleAgainstUsage(rule, usage, kind, "个人账号"); reason != nil {
+			alert.DispatchAsync(alert.EventPayload{
+				UserID:     ownerUserID,
+				EventType:  alert.EventBillingLimitExceeded,
+				Severity:   alert.SeverityWarning,
+				Title:      "个人账号触发按量计费全局每日上限",
+				Content:    reason.Message,
+				ResourceID: fmt.Sprintf("user:%d:%s", ownerUserID, reason.Code),
+			})
 			return reason
 		}
 	}

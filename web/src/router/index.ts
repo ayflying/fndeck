@@ -13,6 +13,7 @@ import SettingsView from '@/views/SettingsView.vue';
 import AuditLogsView from '@/views/AuditLogsView.vue';
 import BillingView from '@/views/BillingView.vue';
 import AdminBillingView from '@/views/AdminBillingView.vue';
+import AlertsView from '@/views/AlertsView.vue';
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -34,6 +35,7 @@ const router = createRouter({
         { path: 'nodes', name: 'nodes', component: NodesView },
         { path: 'access', name: 'access', component: AccessView },
         { path: 'billing', name: 'billing', component: BillingView },
+        { path: 'alerts', name: 'alerts', component: AlertsView },
         {
           path: 'admin/billing',
           name: 'admin-billing',

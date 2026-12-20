@@ -1,0 +1,469 @@
+// Package staticsite 实现前端静态网页托管（版本化发布、zip 解压、一键回滚、同域与云函数混合路由与 SPA 回退）。
+package staticsite
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gogf/gf/v2/database/gdb"
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/appstorage"
+	"github.com/ayflying/fndeck/server/internal/service/artifact"
+)
+
+const (
+	// MaxStaticFileCount 单个静态版本允许的最大文件数（防压缩炸弹）。
+	MaxStaticFileCount = 2000
+	// MaxStaticTotalBytes 单个静态版本解压后允许的最大总字节数（100MB）。
+	MaxStaticTotalBytes = 100 * 1024 * 1024
+)
+
+// ManifestEntry 描述静态站点清单中单个文件的元信息。
+type ManifestEntry struct {
+	Path        string `json:"path"`
+	StorageKey  string `json:"storage_key"`
+	ContentType string `json:"content_type"`
+	SizeBytes   int64  `json:"size_bytes"`
+}
+
+// SiteVersionView 返回给控制台与 API 的静态站点版本视图。
+type SiteVersionView struct {
+	Id            int64           `json:"id"`
+	AppId         int64           `json:"app_id"`
+	VersionNo     int             `json:"version_no"`
+	FileCount     int             `json:"file_count"`
+	TotalBytes    int64           `json:"total_bytes"`
+	SpaFallback   bool            `json:"spa_fallback"`
+	IsActive      bool            `json:"is_active"`
+	Note          string          `json:"note"`
+	CreatedAt     string          `json:"created_at"`
+	Files         []ManifestEntry `json:"files,omitempty"`
+}
+
+// ActiveSiteSnapshot 为网关缓存的活跃静态版本索引（3 秒 TTL，避免高频静态请求打库）。
+type ActiveSiteSnapshot struct {
+	VersionID   int64
+	VersionNo   int
+	SpaFallback bool
+	Files       map[string]ManifestEntry // normalized path -> entry
+	ExpiresAt   time.Time
+}
+
+var (
+	cacheMu    sync.RWMutex
+	activeSite = make(map[int64]*ActiveSiteSnapshot)
+)
+
+// Service 提供静态站点发版、回滚、清空与网关解析能力。
+type Service struct{}
+
+// New 创建前端静态网页托管服务实例。
+func New() *Service {
+	return &Service{}
+}
+
+// InvalidateAppCache 发布、回滚或清空静态站点后立即失效网关内存缓存。
+func InvalidateAppCache(appID int64) {
+	cacheMu.Lock()
+	delete(activeSite, appID)
+	cacheMu.Unlock()
+}
+
+// DeployFiles 通过“相对路径 → 文本或 base64: 前缀二进制”映射发布新静态版本（极度适合 AI / MCP 一键上线前端）。
+func (s *Service) DeployFiles(ctx context.Context, appID, userID int64, files map[string]string, spaFallback bool, note string) (*SiteVersionView, error) {
+	if len(files) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "静态站点文件映射不能为空")
+	}
+	rawMap := make(map[string][]byte, len(files))
+	for rawPath, val := range files {
+		cleanPath, err := appstorage.NormalizeFilePath(rawPath)
+		if err != nil {
+			return nil, gerror.Wrapf(err, "静态文件路径 %q 不合法", rawPath)
+		}
+		var data []byte
+		if strings.HasPrefix(val, "base64:") {
+			decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(val, "base64:"))
+			if decErr != nil {
+				return nil, gerror.Wrapf(decErr, "解码静态文件 %q base64 内容失败", cleanPath)
+			}
+			data = decoded
+		} else {
+			data = []byte(val)
+		}
+		rawMap[cleanPath] = data
+	}
+	return s.commitStaticVersion(ctx, appID, userID, rawMap, spaFallback, note)
+}
+
+// DeployZip 解压前端构建产物 zip 压缩包并发布为新静态版本（自动剥离单层顶层目录如 dist/）。
+func (s *Service) DeployZip(ctx context.Context, appID, userID int64, zipBytes []byte, spaFallback bool, note string) (*SiteVersionView, error) {
+	if len(zipBytes) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "zip 压缩包不能为空")
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "无法解析 zip 压缩包："+err.Error())
+	}
+	if len(zr.File) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "zip 压缩包内无任何文件")
+	}
+
+	// 检测是否存在统一单一顶层目录（如 dist/index.html），若有则自动剥离方便用户直接打包 dist 文件夹
+	rawPaths := make([]string, 0, len(zr.File))
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || strings.HasPrefix(f.Name, "__MACOSX/") {
+			continue
+		}
+		rawPaths = append(rawPaths, strings.TrimLeft(strings.ReplaceAll(f.Name, "\\", "/"), "/"))
+	}
+	stripPrefix := detectCommonTopDir(rawPaths)
+
+	rawMap := make(map[string][]byte, len(rawPaths))
+	var totalBytes int64
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || strings.HasPrefix(f.Name, "__MACOSX/") {
+			continue
+		}
+		if len(rawMap) >= MaxStaticFileCount {
+			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "静态站点文件数超过上限（最多 %d 个）", MaxStaticFileCount)
+		}
+		rel := strings.TrimLeft(strings.ReplaceAll(f.Name, "\\", "/"), "/")
+		if stripPrefix != "" {
+			rel = strings.TrimPrefix(rel, stripPrefix)
+		}
+		cleanPath, pErr := appstorage.NormalizeFilePath(rel)
+		if pErr != nil {
+			return nil, pErr
+		}
+		rc, oErr := f.Open()
+		if oErr != nil {
+			return nil, gerror.Wrapf(oErr, "读取压缩包内文件 %q 失败", cleanPath)
+		}
+		data, rErr := io.ReadAll(io.LimitReader(rc, MaxStaticTotalBytes+1))
+		_ = rc.Close()
+		if rErr != nil {
+			return nil, gerror.Wrapf(rErr, "解压文件 %q 失败", cleanPath)
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > MaxStaticTotalBytes {
+			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "静态站点解压后总体积超过上限（最大 %d MB）", MaxStaticTotalBytes/(1024*1024))
+		}
+		rawMap[cleanPath] = data
+	}
+	if len(rawMap) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "压缩包中未包含有效静态文件")
+	}
+	return s.commitStaticVersion(ctx, appID, userID, rawMap, spaFallback, note)
+}
+
+func (s *Service) commitStaticVersion(ctx context.Context, appID, userID int64, rawMap map[string][]byte, spaFallback bool, note string) (*SiteVersionView, error) {
+	if len(rawMap) > MaxStaticFileCount {
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "静态站点文件数超过上限（最多 %d 个）", MaxStaticFileCount)
+	}
+	var totalBytes int64
+	for _, d := range rawMap {
+		totalBytes += int64(len(d))
+	}
+	if totalBytes > MaxStaticTotalBytes {
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "静态站点总体积超过上限（最大 %d MB）", MaxStaticTotalBytes/(1024*1024))
+	}
+
+	// 计算递增版本号
+	var latest *entity.AppStaticSites
+	_ = dao.AppStaticSites.Ctx(ctx).
+		Where(do.AppStaticSites{AppId: appID}).
+		OrderDesc(dao.AppStaticSites.Columns().VersionNo).
+		Limit(1).
+		Scan(&latest)
+	nextVer := 1
+	if latest != nil {
+		nextVer = latest.VersionNo + 1
+	}
+
+	prefix := fmt.Sprintf("static/app_%d/v%d", appID, nextVer)
+	manifest := make(map[string]ManifestEntry, len(rawMap))
+	store := artifact.DefaultStore()
+
+	keys := make([]string, 0, len(rawMap))
+	for k := range rawMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, relPath := range keys {
+		data := rawMap[relPath]
+		storageKey := prefix + "/" + relPath
+		if err := store.Put(ctx, storageKey, data); err != nil {
+			return nil, gerror.Wrapf(err, "写入静态文件 %q 失败", relPath)
+		}
+		manifest[relPath] = ManifestEntry{
+			Path:        relPath,
+			StorageKey:  storageKey,
+			ContentType: appstorage.DetectContentType(relPath, data),
+			SizeBytes:   int64(len(data)),
+		}
+	}
+
+	manifestBytes, _ := json.Marshal(manifest)
+	var newID int64
+	err := dao.AppStaticSites.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
+		// 取消旧版本生效标记
+		if _, err := dao.AppStaticSites.Ctx(ctx).TX(tx).
+			Where(do.AppStaticSites{AppId: appID, IsActive: true}).
+			Data(do.AppStaticSites{IsActive: false}).
+			Update(); err != nil {
+			return err
+		}
+		id, err := dao.AppStaticSites.Ctx(ctx).TX(tx).Data(do.AppStaticSites{
+			AppId:         appID,
+			VersionNo:     nextVer,
+			StoragePrefix: prefix,
+			FileCount:     len(manifest),
+			TotalBytes:    totalBytes,
+			SpaFallback:   spaFallback,
+			ManifestJson:  string(manifestBytes),
+			IsActive:      true,
+			Note:          strings.TrimSpace(note),
+			CreatedBy:     userID,
+		}).InsertAndGetId()
+		if err != nil {
+			return err
+		}
+		newID = id
+		// 若是纯静态模式应用，发布后状态自动置为 running
+		var appRec *entity.Apps
+		if err = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Scan(&appRec); err == nil && appRec != nil && appRec.Mode == consts.AppModeStatic {
+			_, _ = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Data(do.Apps{Status: consts.AppStatusRunning}).Update()
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, gerror.Wrap(err, "保存静态站点版本失败")
+	}
+
+	InvalidateAppCache(appID)
+	return s.GetVersionByID(ctx, newID, true)
+}
+
+// ListVersions 返回应用的所有静态版本列表（当前生效版本附带完整文件清单）。
+func (s *Service) ListVersions(ctx context.Context, appID int64) ([]SiteVersionView, error) {
+	var rows []*entity.AppStaticSites
+	if err := dao.AppStaticSites.Ctx(ctx).
+		Where(do.AppStaticSites{AppId: appID}).
+		OrderDesc(dao.AppStaticSites.Columns().VersionNo).
+		Limit(30).
+		Scan(&rows); err != nil {
+		return nil, gerror.Wrap(err, "查询静态托管版本失败")
+	}
+	out := make([]SiteVersionView, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, toVersionView(r, r.IsActive))
+	}
+	return out, nil
+}
+
+// GetVersionByID 查询单个静态版本详情。
+func (s *Service) GetVersionByID(ctx context.Context, id int64, includeFiles bool) (*SiteVersionView, error) {
+	var r *entity.AppStaticSites
+	if err := dao.AppStaticSites.Ctx(ctx).Where(do.AppStaticSites{Id: id}).Scan(&r); err != nil || r == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "静态版本不存在")
+	}
+	v := toVersionView(r, includeFiles)
+	return &v, nil
+}
+
+// ActivateVersion 切换/回滚到指定历史静态版本，或更新当前版本的 SPA 回退开关。
+func (s *Service) ActivateVersion(ctx context.Context, appID, versionID int64, spaFallback *bool) (*SiteVersionView, error) {
+	var target *entity.AppStaticSites
+	if err := dao.AppStaticSites.Ctx(ctx).Where(do.AppStaticSites{Id: versionID, AppId: appID}).Scan(&target); err != nil || target == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "目标静态版本不存在")
+	}
+	err := dao.AppStaticSites.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
+		if _, err := dao.AppStaticSites.Ctx(ctx).TX(tx).
+			Where(do.AppStaticSites{AppId: appID, IsActive: true}).
+			Data(do.AppStaticSites{IsActive: false}).
+			Update(); err != nil {
+			return err
+		}
+		upd := do.AppStaticSites{IsActive: true}
+		if spaFallback != nil {
+			upd.SpaFallback = *spaFallback
+		}
+		_, err := dao.AppStaticSites.Ctx(ctx).TX(tx).
+			Where(do.AppStaticSites{Id: target.Id}).
+			Data(upd).
+			Update()
+		return err
+	})
+	if err != nil {
+		return nil, gerror.Wrap(err, "切换静态版本失败")
+	}
+	InvalidateAppCache(appID)
+	return s.GetVersionByID(ctx, target.Id, true)
+}
+
+// ClearStaticSite 停用并清理应用的静态托管版本。
+func (s *Service) ClearStaticSite(ctx context.Context, appID int64) error {
+	var rows []*entity.AppStaticSites
+	if err := dao.AppStaticSites.Ctx(ctx).Where(do.AppStaticSites{AppId: appID}).Scan(&rows); err == nil {
+		store := artifact.DefaultStore()
+		for _, r := range rows {
+			for _, f := range parseManifest(r.ManifestJson) {
+				_ = store.Delete(ctx, f.StorageKey)
+			}
+		}
+	}
+	if _, err := dao.AppStaticSites.Ctx(ctx).Where(do.AppStaticSites{AppId: appID}).Delete(); err != nil {
+		return gerror.Wrap(err, "清理静态托管版本失败")
+	}
+	InvalidateAppCache(appID)
+	return nil
+}
+
+// ResolveForGateway 根据请求路径在网关层匹配生效的静态文件；若未命中则返回 (nil, nil, false)。
+// 路由约定：
+//   - 混合模式（appMode != static）：/api/* 永不拦截，直接留给后端云函数；非 /api/* 优先匹配静态文件，未命中再透传给云函数；
+//   - 纯静态模式（appMode == static）：所有路径按静态解析，支持目录自动补 index.html 与 SPA 回退 index.html。
+func (s *Service) ResolveForGateway(ctx context.Context, appID int64, appMode, reqPath string) (*ManifestEntry, []byte, bool) {
+	snap := s.loadActiveSnapshot(ctx, appID)
+	if snap == nil || len(snap.Files) == 0 {
+		return nil, nil, false
+	}
+
+	cleanReq := path.Clean("/" + strings.TrimSpace(reqPath))
+	// 混合模式下 /api 与 /api/* 永远直通云函数后端
+	if appMode != consts.AppModeStatic && (cleanReq == "/api" || strings.HasPrefix(cleanReq, "/api/")) {
+		return nil, nil, false
+	}
+
+	rel := strings.TrimLeft(cleanReq, "/")
+	candidates := make([]string, 0, 3)
+	if rel == "" {
+		candidates = append(candidates, "index.html")
+	} else {
+		candidates = append(candidates, rel)
+		candidates = append(candidates, strings.TrimRight(rel, "/")+"/index.html")
+	}
+	// SPA 路由回退：仅对无文件扩展名的页面路由（且开启 spa_fallback）回退至根目录 index.html
+	if snap.SpaFallback && !strings.Contains(path.Base(rel), ".") {
+		if appMode == consts.AppModeStatic {
+			candidates = append(candidates, "index.html")
+		}
+	}
+
+	for _, c := range candidates {
+		entry, ok := snap.Files[c]
+		if !ok {
+			continue
+		}
+		data, err := artifact.DefaultStore().Get(ctx, entry.StorageKey)
+		if err != nil {
+			continue
+		}
+		cp := entry
+		return &cp, data, true
+	}
+	return nil, nil, false
+}
+
+func (s *Service) loadActiveSnapshot(ctx context.Context, appID int64) *ActiveSiteSnapshot {
+	now := time.Now()
+	cacheMu.RLock()
+	if hit, ok := activeSite[appID]; ok && now.Before(hit.ExpiresAt) {
+		cacheMu.RUnlock()
+		return hit
+	}
+	cacheMu.RUnlock()
+
+	var rec *entity.AppStaticSites
+	_ = dao.AppStaticSites.Ctx(ctx).Where(do.AppStaticSites{
+		AppId:    appID,
+		IsActive: true,
+	}).Scan(&rec)
+
+	snap := &ActiveSiteSnapshot{
+		ExpiresAt: now.Add(3 * time.Second),
+	}
+	if rec != nil {
+		snap.VersionID = rec.Id
+		snap.VersionNo = rec.VersionNo
+		snap.SpaFallback = rec.SpaFallback
+		snap.Files = parseManifest(rec.ManifestJson)
+	}
+
+	cacheMu.Lock()
+	activeSite[appID] = snap
+	cacheMu.Unlock()
+	return snap
+}
+
+func detectCommonTopDir(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	var top string
+	for _, p := range paths {
+		idx := strings.IndexByte(p, '/')
+		if idx <= 0 {
+			return ""
+		}
+		dir := p[:idx+1]
+		if top == "" {
+			top = dir
+		} else if top != dir {
+			return ""
+		}
+	}
+	return top
+}
+
+func parseManifest(raw string) map[string]ManifestEntry {
+	out := make(map[string]ManifestEntry)
+	if strings.TrimSpace(raw) == "" {
+		return out
+	}
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+func toVersionView(r *entity.AppStaticSites, includeFiles bool) SiteVersionView {
+	v := SiteVersionView{
+		Id:          r.Id,
+		AppId:       r.AppId,
+		VersionNo:   r.VersionNo,
+		FileCount:   r.FileCount,
+		TotalBytes:  r.TotalBytes,
+		SpaFallback: r.SpaFallback,
+		IsActive:    r.IsActive,
+		Note:        r.Note,
+	}
+	if r.CreatedAt != nil {
+		v.CreatedAt = r.CreatedAt.Format("Y-m-d H:i:s")
+	}
+	if includeFiles {
+		m := parseManifest(r.ManifestJson)
+		files := make([]ManifestEntry, 0, len(m))
+		for _, e := range m {
+			files = append(files, e)
+		}
+		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+		v.Files = files
+	}
+	return v
+}

@@ -60,8 +60,8 @@ type CreateReq struct {
 	g.Meta         `path:"/workspaces/{ws}/apps" method:"post" tags:"应用管理" summary:"创建迷你应用"`
 	Ws             string       `in:"path" v:"required"                                                       dc:"工作空间 slug"`
 	Slug           string       `json:"slug"            v:"required|length:2,32|regex:^[a-z0-9][a-z0-9-]*[a-z0-9]$" dc:"应用短名"`
-	PoolSlug       string       `json:"pool_slug"       v:"required|max-length:64"                            dc:"目标节点池 slug"`
-	Mode           string       `json:"mode"            v:"required|in:code,image"                            dc:"运行轨道"`
+	PoolSlug       string       `json:"pool_slug"       v:"max-length:64"                                     dc:"目标节点池 slug（code/image 必填，static 可选）"`
+	Mode           string       `json:"mode"            v:"required|in:code,image,static"                     dc:"运行轨道（code / image / static）"`
 	Runtime        string       `json:"runtime"         v:"in:node,python,"                                   dc:"代码运行时（mode=code 必填）"`
 	AuthMode       string       `json:"auth_mode"       v:"in:public,token,"                                  dc:"公网访问控制"`
 	EnablePostgres bool         `json:"enable_postgres"                                                       dc:"是否分配独立 PostgreSQL Schema"`

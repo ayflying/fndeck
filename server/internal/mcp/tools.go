@@ -31,12 +31,12 @@ func toolDefinitions() []map[string]any {
 			"description": "在指定工作空间和节点池创建迷你应用，自动分配泛域名与内置轻量数据层",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"name", "mode", "pool"},
+				"required": []string{"name", "mode"},
 				"properties": map[string]any{
 					"workspace":       map[string]any{"type": "string", "description": "可选工作空间 slug（默认使用个人或 PAT 绑定空间）"},
 					"name":            map[string]any{"type": "string", "description": "应用短名（小写字母数字连字符）"},
-					"mode":            map[string]any{"type": "string", "enum": []string{"code", "image"}},
-					"pool":            map[string]any{"type": "string", "description": "目标节点池 slug"},
+					"mode":            map[string]any{"type": "string", "enum": []string{"code", "image", "static"}},
+					"pool":            map[string]any{"type": "string", "description": "目标节点池 slug（code/image 必填，static 可省略）"},
 					"runtime":         map[string]any{"type": "string", "enum": []string{"node", "python"}},
 					"auth_mode":       map[string]any{"type": "string", "enum": []string{"public", "token"}},
 					"enable_postgres": map[string]any{"type": "boolean"},
@@ -207,6 +207,41 @@ func toolDefinitions() []map[string]any {
 					"target_path":  map[string]any{"type": "string", "description": "触发相对路径，如 /cron/sync"},
 					"payload_json": map[string]any{"type": "string"},
 					"enabled":      map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			"name":        "manage_files",
+			"description": "管理应用级云存储文件（列举、上传文本或 base64 二进制、签发短期直链、删除）",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app", "action"},
+				"properties": map[string]any{
+					"workspace":      map[string]any{"type": "string"},
+					"app":            map[string]any{"type": "string"},
+					"action":         map[string]any{"type": "string", "enum": []string{"list", "upload", "sign", "delete"}},
+					"file_path":      map[string]any{"type": "string", "description": "应用内相对文件路径（如 images/a.png）"},
+					"prefix":         map[string]any{"type": "string"},
+					"content_text":   map[string]any{"type": "string"},
+					"content_base64": map[string]any{"type": "string"},
+					"content_type":   map[string]any{"type": "string"},
+					"is_public":      map[string]any{"type": "boolean"},
+					"ttl_seconds":    map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "deploy_static",
+			"description": "部署前端静态网页站点（支持纯静态应用及与云函数同域混合部署，非 /api/* 路径优先直出静态文件）",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app", "files"},
+				"properties": map[string]any{
+					"workspace":    map[string]any{"type": "string"},
+					"app":          map[string]any{"type": "string"},
+					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "相对路径到文本或 base64: 前缀二进制映射"},
+					"spa_fallback": map[string]any{"type": "boolean", "description": "未命中路径是否回退至 index.html（默认 true）"},
+					"note":         map[string]any{"type": "string"},
 				},
 			},
 		},
@@ -403,6 +438,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 
 	case "manage_cron":
 		return s.handleManageCron(ctx, rawArgs)
+
+	case "manage_files":
+		return s.handleManageFiles(ctx, rawArgs)
+
+	case "deploy_static":
+		return s.handleDeployStatic(ctx, rawArgs)
 
 	default:
 		return nil, gerror.NewCode(gcode.CodeInvalidParameter, "未知 MCP 工具："+name)

@@ -183,9 +183,21 @@ func (s *s3Store) Get(ctx context.Context, relPath string) ([]byte, error) {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, gerror.Newf("从 S3 读取代码包失败（HTTP %d）: %s", status, truncateStr(string(body), 300))
+		return nil, gerror.Newf("从 S3 读取对象失败（HTTP %d）: %s", status, truncateStr(string(body), 300))
 	}
 	return body, nil
+}
+
+func (s *s3Store) Delete(ctx context.Context, relPath string) error {
+	key := s.objectKey(relPath)
+	status, body, err := s.doSignedRequest(ctx, http.MethodDelete, key, nil, "")
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound || (status >= 200 && status < 300) {
+		return nil
+	}
+	return gerror.Newf("从 S3 删除对象失败（HTTP %d）: %s", status, truncateStr(string(body), 300))
 }
 
 func (s *s3Store) ensureBucket(ctx context.Context) error {

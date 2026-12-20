@@ -297,6 +297,7 @@ onMounted(() => {
             <select v-model="createForm.mode" class="deck-select">
               <option value="code">代码热加载 (code)</option>
               <option value="image">自定义镜像 (image)</option>
+              <option value="static">前端静态托管 (static)</option>
             </select>
           </FormField>
           <FormField v-if="createForm.mode === 'code'" label="代码运行时" required>
@@ -313,7 +314,7 @@ onMounted(() => {
           </FormField>
         </div>
 
-        <div class="grid grid-cols-2 gap-3.5">
+        <div v-if="createForm.mode !== 'static'" class="grid grid-cols-2 gap-3.5">
           <FormField label="最小实例数 (0 为缩容到零)">
             <input v-model.number="createForm.min_scale" type="number" min="0" max="5" class="deck-input font-mono-num" />
           </FormField>
@@ -322,7 +323,7 @@ onMounted(() => {
           </FormField>
         </div>
 
-        <label class="flex items-center gap-2 text-xs cursor-pointer pt-1">
+        <label v-if="createForm.mode !== 'static'" class="flex items-center gap-2 text-xs cursor-pointer pt-1">
           <input v-model="createForm.enable_postgres" type="checkbox" />
           <span>同时开通独立 PostgreSQL Schema（支持免驱动 /data/v1/sql 与 DATABASE_URL）</span>
         </label>

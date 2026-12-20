@@ -107,7 +107,7 @@
 
 Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PAT 鉴权；同时 CLI 提供 `fndeckctl mcp stdio` 桥接本地 Stdio 模式）。
 
-### 5.1 13 个核心工具定义
+### 5.1 15 个核心工具定义
 
 | 工具名 | 必填参数 | 可选参数 | 返回关键字段 |
 | :--- | :--- | :--- | :--- |
@@ -124,6 +124,8 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `get_logs` | `app` | `lines`(默认 `100`), `type`(`runtime`/`build`) | 按时间排序的日志文本（已自动脱敏环境变量值） |
 | `manage_domain` | `app`, `action`(`list`/`add`/`delete`) | `domain`, `note`, `domain_id` | 自定义独立域名列表、绑定结果（含校验令牌）或解绑确认 |
 | `manage_cron` | `app`, `action`(`list`/`create`/`update`/`delete`/`run`) | `cron_id`, `name`, `schedule`, `timezone`, `http_method`, `target_path`, `payload_json`, `enabled` | 定时任务配置或立即手动触发的状态码、耗时与响应体预览 |
+| `manage_files` | `app`, `action`(`list`/`upload`/`sign`/`delete`) | `file_path`, `prefix`, `content_text`, `content_base64`, `content_type`, `is_public`, `ttl_seconds` | 应用级云存储文件列表、上传元信息、短期签名直链或删除确认 |
+| `deploy_static` | `app`, `files`(相对路径→文本或 `base64:` 内容) | `spa_fallback`(默认 `true`), `note` | 前端静态网页托管版本号、文件总数与总字节数（支持纯静态或与云函数同域一体） |
 
 ### 5.2 AI 典型端到端调用流（“单机秒变联网”闭环）
 1. AI 调用 `list_nodes` → 选中可用节点池（如 `public-k3s` 或 `private-nas`）。
