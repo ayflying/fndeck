@@ -183,12 +183,12 @@ onMounted(() => void loadSettings());
       </template>
     </PageHeader>
 
-    <div class="w-full grid grid-cols-1 lg:grid-cols-12 gap-4">
-      <!-- 左侧配置分类导航 -->
-      <div class="deck-panel p-2 lg:col-span-3 flex flex-col gap-1 self-start">
+    <div class="w-full flex flex-col gap-4">
+      <nav aria-label="系统配置分类" class="deck-panel p-2 flex flex-wrap gap-1">
         <button
           type="button"
-          class="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          :aria-pressed="activeSection === 'otlp'"
           :style="
             activeSection === 'otlp'
               ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
@@ -202,7 +202,8 @@ onMounted(() => void loadSettings());
 
         <button
           type="button"
-          class="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          :aria-pressed="activeSection === 's3'"
           :style="
             activeSection === 's3'
               ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
@@ -216,7 +217,8 @@ onMounted(() => void loadSettings());
 
         <button
           type="button"
-          class="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          :aria-pressed="activeSection === 'general'"
           :style="
             activeSection === 'general'
               ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
@@ -226,10 +228,9 @@ onMounted(() => void loadSettings());
         >
           <span class="inline-flex items-center gap-2"><ShieldCheck class="w-4 h-4" /> 平台基础策略</span>
         </button>
-      </div>
+      </nav>
 
-      <!-- 右侧配置表单区 -->
-      <div class="lg:col-span-9">
+      <div>
         <!-- OTLP 日志与指标配置 -->
         <div v-if="activeSection === 'otlp'" class="deck-panel p-5 flex flex-col gap-4">
           <div class="flex items-center justify-between gap-3 border-b pb-3" style="border-color: var(--border-line)">
