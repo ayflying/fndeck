@@ -1,18 +1,21 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Activity,
+  BookOpen,
   Box,
   FileClock,
   KeyRound,
   LogOut,
+  Menu,
   Moon,
   Server,
   Settings,
   Shield,
   Sun,
   Users,
+  X,
 } from 'lucide-vue-next';
 import { useSession } from '@/composables/useSession';
 import ToastHost from '@/components/ui/ToastHost.vue';
@@ -45,6 +48,12 @@ const adminNav = [
   { name: 'admin-settings', path: '/admin/settings', label: '系统管理', icon: Settings },
 ];
 
+const menuOpen = ref(false);
+const groups = computed(() => [
+  { title: '工作空间', items: mainNav },
+  ...(isSuperAdmin.value ? [{ title: '平台管理', items: adminNav }] : []),
+]);
+
 const activeTopPath = computed(() => {
   if (route.path.startsWith('/apps')) return '/apps';
   return route.path;
@@ -62,78 +71,64 @@ function handleLogout() {
 </script>
 
 <template>
-  <div class="w-full min-h-screen flex" style="background: var(--bg-canvas)">
-    <!-- 左侧固定深海控制锚点（220px） -->
+  <div class="w-full min-h-screen flex flex-col lg:flex-row" @keydown.esc="menuOpen = false">
     <aside
-      class="w-[220px] shrink-0 flex flex-col justify-between sticky top-0 h-screen select-none border-r border-slate-800/80"
+      class="lg:w-56 shrink-0 flex flex-col justify-between lg:sticky top-0 lg:h-dvh select-none"
       style="background: var(--bg-sidebar); color: #e2e8f0"
     >
       <div class="flex flex-col min-h-0 overflow-y-auto">
-        <!-- 品牌标识（复刻 assets/logo.svg 三层甲板与闪电） -->
-        <RouterLink
-          to="/dashboard"
-          class="flex items-center gap-2.5 px-4 h-14 border-b border-slate-800/80 shrink-0"
-        >
-          <svg viewBox="0 0 64 64" class="w-7 h-7 shrink-0" fill="none">
-            <rect width="64" height="64" rx="14" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.4" stroke-width="2" />
-            <path d="M32 37L49 45L32 53L15 45Z" fill="#4F46E5" fill-opacity="0.75" />
-            <path d="M32 29L50 37L32 45L14 37Z" fill="#06B6D4" fill-opacity="0.85" />
-            <path d="M32 21L49 29L32 37L15 29Z" fill="#38BDF8" fill-opacity="0.25" stroke="#67E8F9" stroke-width="1.5" />
-            <path d="M34 11L25 24H31L29 34L39 20H32.5L34 11Z" fill="#FFFFFF" />
-          </svg>
-          <div class="leading-tight">
-            <div class="font-semibold text-[15px] tracking-tight text-white">fndeck</div>
-            <div class="text-[10px] text-slate-400">异构云函数控制甲板</div>
-          </div>
-        </RouterLink>
-
-        <!-- 主业务导航 -->
-        <nav class="p-2.5 flex flex-col gap-0.5">
+        <div class="flex items-center justify-between px-4 lg:px-5 h-14 lg:h-16 border-b border-white/10 shrink-0">
           <RouterLink
-            v-for="item in mainNav"
-            :key="item.path"
-            :to="item.path"
-            class="flex items-center gap-2.5 px-3 py-2 rounded-md text-[13px] font-medium transition-colors"
-            :style="
-              activeTopPath === item.path
-                ? { background: 'var(--bg-sidebar-active)', color: '#38bdf8' }
-                : { color: '#cbd5e1' }
-            "
+            to="/dashboard"
+            class="flex items-center gap-2.5"
+            @click="menuOpen = false"
           >
-            <component :is="item.icon" class="w-4 h-4 shrink-0" />
-            <span>{{ item.label }}</span>
+            <svg viewBox="0 0 64 64" class="size-9 shrink-0" fill="none" aria-hidden="true">
+              <rect width="64" height="64" rx="14" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.4" stroke-width="2" />
+              <path d="M32 37L49 45L32 53L15 45Z" fill="#4F46E5" fill-opacity="0.75" />
+              <path d="M32 29L50 37L32 45L14 37Z" fill="#06B6D4" fill-opacity="0.85" />
+              <path d="M32 21L49 29L32 37L15 29Z" fill="#38BDF8" fill-opacity="0.25" stroke="#67E8F9" stroke-width="1.5" />
+              <path d="M34 11L25 24H31L29 34L39 20H32.5L34 11Z" fill="#FFFFFF" />
+            </svg>
+            <div class="leading-tight">
+              <div class="font-bold text-lg tracking-tight text-white">fndeck</div>
+              <div class="text-[11px] text-slate-400">云函数控制台</div>
+            </div>
           </RouterLink>
-        </nav>
 
-        <!-- 平台管理分组（仅 super_admin 可见） -->
-        <div v-if="isSuperAdmin" class="px-2.5 pt-2 pb-4 border-t border-slate-800/80 mt-1">
-          <div class="px-3 py-1.5 text-[11px] font-medium text-slate-500">平台管理</div>
-          <div class="flex flex-col gap-0.5">
+          <button type="button" class="lg:hidden cursor-pointer p-2" :aria-expanded="menuOpen"
+            aria-controls="shell-nav" :aria-label="menuOpen ? '收起菜单' : '展开菜单'" @click="menuOpen = !menuOpen">
+            <X v-if="menuOpen" /><Menu v-else />
+          </button>
+        </div>
+
+        <div id="shell-nav" class="lg:block px-3 pb-4" :class="{ hidden: !menuOpen }">
+          <nav v-for="group in groups" :key="group.title" :aria-label="group.title"
+            class="grid grid-cols-2 lg:grid-cols-1 gap-1 pt-4 lg:pt-6">
+            <div class="col-span-full px-3 mb-1 text-[12px] font-medium text-slate-400">{{ group.title }}</div>
             <RouterLink
-              v-for="item in adminNav"
+              v-for="item in group.items"
               :key="item.path"
               :to="item.path"
-              class="flex items-center gap-2.5 px-3 py-2 rounded-md text-[13px] font-medium transition-colors"
-              :style="
-                activeTopPath === item.path
-                  ? { background: 'var(--bg-sidebar-active)', color: '#38bdf8' }
-                  : { color: '#cbd5e1' }
-              "
+              class="shell-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors"
+              :class="{ selected: activeTopPath === item.path }"
+              @click="menuOpen = false"
             >
-              <component :is="item.icon" class="w-4 h-4 shrink-0" />
+              <component :is="item.icon" class="size-[18px] shrink-0" />
               <span>{{ item.label }}</span>
             </RouterLink>
-          </div>
+          </nav>
         </div>
       </div>
 
       <!-- 底部当前用户信息与退出 -->
-      <div class="p-3 border-t border-slate-800/80 flex items-center justify-between gap-2 shrink-0">
-        <div class="min-w-0">
-          <div class="text-xs font-medium text-slate-100 truncate">
+      <div class="p-4 border-t border-white/10 lg:flex items-center gap-3 shrink-0" :class="menuOpen ? 'flex' : 'hidden'">
+        <span aria-hidden="true" class="size-9 grid place-items-center rounded-full bg-blue-400/20 text-blue-100 font-semibold">{{ (user?.display_name || user?.username || '').slice(0, 1) }}</span>
+        <div class="min-w-0 flex-1">
+          <div class="text-sm font-medium text-slate-100 truncate">
             {{ user?.display_name || user?.username }}
           </div>
-          <div class="text-[11px] text-slate-400 truncate">
+          <div class="text-[12px] text-slate-400 truncate">
             {{ isSuperAdmin ? '超级管理员' : '普通用户' }}
           </div>
         </div>
@@ -152,13 +147,14 @@ function handleLogout() {
     <div class="flex-1 min-w-0 flex flex-col">
       <!-- 顶部工作空间选择与系统遥测状态带 -->
       <header
-        class="h-14 shrink-0 px-5 flex items-center justify-between gap-4 border-b sticky top-0 z-20"
+        class="h-14 lg:h-16 shrink-0 px-3 sm:px-6 lg:px-7 flex items-center justify-between gap-2 border-b sticky top-0 z-20"
         style="background: var(--bg-surface); border-color: var(--border-line)"
       >
-        <div class="flex items-center gap-3 min-w-0">
-          <span class="text-xs shrink-0" style="color: var(--text-muted)">当前空间</span>
+        <label class="flex items-center gap-3 min-w-0">
+          <span class="hidden sm:inline text-xs shrink-0" style="color: var(--text-muted)">当前空间</span>
           <select
-            class="deck-select !w-auto min-w-[180px] !py-1.5"
+            class="deck-select max-w-xs sm:!w-auto !py-1.5 font-medium truncate"
+            aria-label="当前空间"
             :value="currentWorkspace"
             @change="handleWorkspaceChange"
           >
@@ -166,26 +162,19 @@ function handleLogout() {
               {{ ws.name }} ({{ ws.slug }})
             </option>
           </select>
-        </div>
+        </label>
 
-        <div class="flex items-center gap-2.5 flex-wrap justify-end">
+        <div class="flex items-center gap-2 shrink-0">
           <div
             v-if="health"
-            class="hidden md:flex items-center gap-2 px-2.5 py-1 rounded border text-[11px] font-mono-num"
-            style="background: var(--bg-subtle); border-color: var(--border-line); color: var(--text-secondary)"
+            class="hidden md:flex items-center gap-2 mr-2 text-xs"
+            :title="`运行模式：${health.hub_mode} · 缓存：${health.kv_backend} · 存储：${health.artifact_backend} · OTLP：${health.otlp_enabled ? '开启' : '关闭'}`"
           >
-            <span class="inline-flex items-center gap-1" style="color: var(--ok)">
-              <span class="w-1.5 h-1.5 rounded-full" style="background: var(--ok)" />
-              v{{ health.version }}
+            <span class="inline-flex items-center gap-2" :style="{ color: health.status === 'ok' ? 'var(--ok)' : 'var(--warn)' }">
+              <span class="size-2 rounded-full bg-current" />
+              {{ health.status === 'ok' ? '控制台在线' : '控制台状态异常' }}
             </span>
-            <span class="opacity-40">|</span>
-            <span>{{ health.hub_mode }}</span>
-            <span class="opacity-40">|</span>
-            <span>KV:{{ health.kv_backend }}</span>
-            <span class="opacity-40">|</span>
-            <span>S3:{{ health.artifact_backend }}</span>
-            <span class="opacity-40">|</span>
-            <span>OTLP:{{ health.otlp_enabled ? '开' : '关' }}</span>
+            <span style="color: var(--text-muted)">v{{ health.version }}</span>
           </div>
 
           <a
@@ -193,14 +182,15 @@ function handleLogout() {
             target="_blank"
             rel="noreferrer"
             class="deck-btn deck-btn-sm"
+            aria-label="API 文档"
           >
-            API 文档
+            <BookOpen class="size-4" /><span class="hidden sm:inline">API 文档</span>
           </a>
 
           <button
             type="button"
             class="deck-btn deck-btn-sm !px-2"
-            :title="darkMode ? '切换亮色工程画布' : '切换暗夜甲板'"
+            :title="darkMode ? '切换至浅色模式' : '切换至深色模式'"
             @click="toggleTheme"
           >
             <Sun v-if="darkMode" class="w-3.5 h-3.5" />
@@ -210,7 +200,7 @@ function handleLogout() {
       </header>
 
       <!-- 全屏内容区：直接占满剩余全部宽与高 -->
-      <main class="w-full flex-1 p-5">
+      <main class="w-full flex-1 p-3 sm:p-6 lg:px-7">
         <RouterView />
       </main>
     </div>
@@ -218,3 +208,15 @@ function handleLogout() {
     <ToastHost />
   </div>
 </template>
+
+<style scoped>
+.shell-link { color: #cbd5e1; }
+.shell-link:hover { color: white; background: var(--bg-sidebar-hover); }
+.shell-link.selected {
+  background: var(--bg-sidebar-active);
+  color: white;
+  box-shadow: inset 3px 0 #73b5ff;
+}
+.shell-link.selected :deep(svg) { color: #94c9ff; }
+aside :focus-visible { outline-color: #94c9ff; }
+</style>

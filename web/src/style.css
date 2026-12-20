@@ -1,50 +1,57 @@
 @import "tailwindcss";
 
-/* 精密控制甲板设计 Token：深海锚点侧边栏 × 明亮冷白工程画布（支持一键切换暗色模式） */
+@theme {
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.125rem;
+}
+
+/* 两套主题共享状态语义，交互色与警告、错误色分离。 */
 :root {
-  --bg-canvas: #f5f7fa;
+  color-scheme: light;
+  --bg-canvas: #f5f7fb;
   --bg-surface: #ffffff;
-  --bg-subtle: #f1f5f9;
-  --bg-sidebar: #0b1221;
+  --bg-subtle: #f2f5fa;
+  --bg-sidebar: #101c32;
   --bg-sidebar-hover: rgba(148, 163, 184, 0.12);
-  --bg-sidebar-active: rgba(56, 189, 248, 0.16);
+  --bg-sidebar-active: #203c66;
   --border-line: #e2e8f0;
   --border-strong: #cbd5e1;
   --text-primary: #0f172a;
   --text-secondary: #475569;
-  --text-muted: #64748b;
-  --accent: #0284c7;
-  --accent-hover: #0369a1;
-  --accent-soft: #e0f2fe;
-  --ok: #059669;
-  --ok-soft: #d1fae5;
-  --warn: #d97706;
-  --warn-soft: #fef3c7;
-  --danger: #dc2626;
-  --danger-soft: #fee2e2;
+  --text-muted: #586b84;
+  --accent: #205ed6;
+  --accent-hover: #184cb4;
+  --accent-soft: #eaf1ff;
+  --ok: #087454;
+  --ok-soft: #e1f7ed;
+  --warn: #995110;
+  --warn-soft: #fff2d9;
+  --danger: #bb3041;
+  --danger-soft: #ffeaed;
   --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 html.dark {
-  --bg-canvas: #0f172a;
-  --bg-surface: #162035;
-  --bg-subtle: #1c2942;
+  color-scheme: dark;
+  --bg-canvas: #0d1421;
+  --bg-surface: #151f30;
+  --bg-subtle: #1d2b40;
   --bg-sidebar: #080d1a;
   --bg-sidebar-hover: rgba(148, 163, 184, 0.1);
   --bg-sidebar-active: rgba(56, 189, 248, 0.18);
-  --border-line: #24324d;
-  --border-strong: #334668;
+  --border-line: #29384f;
+  --border-strong: #445774;
   --text-primary: #f1f5f9;
   --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
-  --accent: #38bdf8;
-  --accent-hover: #0ea5e9;
-  --accent-soft: rgba(56, 189, 248, 0.15);
+  --text-muted: #a1b2cc;
+  --accent: #8cbaff;
+  --accent-hover: #a8ccff;
+  --accent-soft: #203658;
   --ok: #34d399;
   --ok-soft: rgba(52, 211, 153, 0.16);
   --warn: #fbbf24;
   --warn-soft: rgba(251, 191, 36, 0.16);
-  --danger: #f87171;
+  --danger: #ff929c;
   --danger-soft: rgba(248, 113, 113, 0.16);
 }
 
@@ -65,6 +72,16 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+:where(button, a, select, input, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+input:is([type='checkbox'], [type='radio']) {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .font-mono-num {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
@@ -73,9 +90,11 @@ body,
 /* 统一面板容器：清晰 1px 工程结构线，不限制宽度 */
 .deck-panel {
   width: 100%;
+  min-width: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-line);
-  border-radius: 8px;
+  border-radius: 12px;
+  box-shadow: 0 2px 4px rgb(15 23 42 / 3%);
 }
 
 /* 统一按钮语义体系 */
@@ -84,9 +103,9 @@ body,
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 7px 14px;
-  border-radius: 6px;
-  font-size: 13px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 14px;
   font-weight: 500;
   line-height: 1.25;
   cursor: pointer;
@@ -98,6 +117,7 @@ body,
 }
 .deck-btn:hover:not(:disabled) {
   background: var(--bg-subtle);
+  border-color: var(--text-muted);
 }
 .deck-btn:disabled {
   opacity: 0.55;
@@ -123,10 +143,11 @@ html.dark .deck-btn-primary {
 }
 .deck-btn-danger:hover:not(:disabled) {
   background: var(--danger-soft);
+  border-color: var(--danger);
 }
 .deck-btn-sm {
-  padding: 4px 10px;
-  font-size: 12px;
+  padding: 6px 10px;
+  font-size: 13px;
 }
 
 /* 统一输入框 / 下拉 / 多行文本 */
@@ -134,20 +155,27 @@ html.dark .deck-btn-primary {
 .deck-select,
 .deck-textarea {
   width: 100%;
-  padding: 7px 10px;
-  border-radius: 6px;
+  min-width: 0;
+  padding: 7px 11px;
+  border-radius: 8px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: 14px;
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.deck-select { cursor: pointer; }
+:is(.deck-input, .deck-select, .deck-textarea):disabled {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  cursor: not-allowed;
 }
 .deck-input:focus,
 .deck-select:focus,
 .deck-textarea:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .deck-textarea {
   font-family: var(--mono);
@@ -158,25 +186,27 @@ html.dark .deck-btn-primary {
 /* 统一工程数据表格（全宽流式铺满） */
 .deck-table-wrap {
   width: 100%;
+  min-width: 0;
   overflow-x: auto;
 }
 .deck-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
 }
 .deck-table th {
   text-align: left;
-  padding: 10px 14px;
-  font-size: 12px;
+  padding: 11px 16px;
+  font-size: 13px;
   font-weight: 600;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border-line);
   white-space: nowrap;
 }
 .deck-table td {
-  padding: 11px 14px;
+  padding: 13px 16px;
   border-bottom: 1px solid var(--border-line);
   color: var(--text-primary);
   vertical-align: middle;
@@ -185,5 +215,18 @@ html.dark .deck-btn-primary {
   border-bottom: none;
 }
 .deck-table tbody tr:hover td {
-  background: var(--bg-subtle);
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface));
+}
+
+@media (max-width: 640px) {
+  .deck-table :is(th, td) { padding: 10px 12px; }
+  .deck-btn, .deck-input, .deck-select { min-height: 40px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0s !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }

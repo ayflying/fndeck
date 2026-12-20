@@ -9,7 +9,7 @@ defineProps<{
 </script>
 
 <template>
-  <div class="w-full flex flex-wrap items-center justify-between gap-3 mb-4">
+  <div class="w-full flex flex-wrap items-center justify-between gap-3 mb-1">
     <div class="flex items-center gap-3 min-w-0">
       <RouterLink
         v-if="backTo"
@@ -22,17 +22,17 @@ defineProps<{
       </RouterLink>
       <div class="min-w-0">
         <div class="flex items-center gap-2.5 flex-wrap">
-          <h1 class="text-lg font-semibold tracking-tight" style="color: var(--text-primary)">
+          <h1 class="text-xl sm:text-2xl font-semibold tracking-tight wrap-anywhere" style="color: var(--text-primary)">
             {{ title }}
           </h1>
           <slot name="badges" />
         </div>
-        <p v-if="subtitle" class="text-xs mt-0.5" style="color: var(--text-muted)">
+        <p v-if="subtitle" class="text-sm mt-1 leading-relaxed wrap-anywhere" style="color: var(--text-muted)">
           {{ subtitle }}
         </p>
       </div>
     </div>
-    <div class="flex items-center gap-2 flex-wrap">
+    <div v-if="$slots.actions" class="min-w-0 flex items-center gap-2 flex-wrap">
       <slot name="actions" />
     </div>
   </div>

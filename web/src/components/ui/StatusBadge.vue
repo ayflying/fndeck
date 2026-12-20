@@ -11,10 +11,10 @@ const tone = computed(() => {
   if (['online', 'running', 'active', 'ok', 'redis', 's3', 'cluster', 'enabled', '1'].includes(v)) {
     return { bg: 'var(--ok-soft)', color: 'var(--ok)' };
   }
-  if (['sleeping', 'pending', 'building_deps', 'draining', 'whitelist', 'created'].includes(v)) {
+  if (['sleeping', 'pending', 'building_deps', 'draining', 'deploying', 'whitelist', 'created'].includes(v)) {
     return { bg: 'var(--warn-soft)', color: 'var(--warn)' };
   }
-  if (['offline', 'error', 'failed', 'disabled', 'revoked', '0'].includes(v)) {
+  if (['offline', 'error', 'failed', 'revoked'].includes(v)) {
     return { bg: 'var(--danger-soft)', color: 'var(--danger)' };
   }
   if (['k3s-knative', 'super_admin', 'workspace_owner', 'public'].includes(v)) {
@@ -27,6 +27,8 @@ const displayText = computed(() => {
   if (props.label) return props.label;
   const map: Record<string, string> = {
     online: '在线',
+    enabled: '已启用',
+    disabled: '未启用',
     offline: '离线',
     draining: '排水中',
     running: '运行中',
@@ -54,7 +56,7 @@ const displayText = computed(() => {
 
 <template>
   <span
-    class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-medium leading-tight whitespace-nowrap"
+    class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium leading-tight whitespace-nowrap"
     :style="{ background: tone.bg, color: tone.color }"
   >
     <span class="w-1.5 h-1.5 rounded-full" :style="{ background: tone.color }" />
