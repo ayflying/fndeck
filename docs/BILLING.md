@@ -1,0 +1,251 @@
+# fndeck 计费与商业化设计规范（按量计费 + 包月套餐）
+
+> 文档状态：设计定稿待评审（仅文档规划，尚未进入编码）  
+> 实施策略：**一期（M8）落地个人账号按量计费 + 每日资源上限防刷（暂不接充值）**；**二期按需扩展包月套餐、超限按量与在线充值支付**。
+
+---
+
+## 1. 核心原则与结算边界
+
+1. **结算主体（个人账号结算）**：
+   - 所有资源消耗按应用归属的工作空间所有者 **`workspaces.owner_user_id`** 归集至对应个人账号。
+   - 个人空间自然由本人结算；团队协作空间内成员部署与运行的应用，统一汇总至空间所有者个人账单，职责边界唯一清晰。
+2. **金额精度（微元整数存储）**：
+   - 数据库、账本与计费引擎统一使用 **`BIGINT` 微元（`1 元 = 1,000,000 微元`）** 表示金额，杜绝 `0.000110592 元/GBs` 等小额单价在浮点运算中出现精度漂移。
+   - 界面展示按需格式化（单价保留 6~9 位小数，账单汇总保留 2~4 位小数）。
+3. **单价热配置与零成本兼容**：
+   - 所有计费项单价通过 `system_settings`（加密/热加载动态配置）实时生效；**任意计费项单价设为 `0` 即代表当前免费**，无需修改代码。
+   - 支持按**节点池**配置费率倍率 `billing_multiplier`（例如：免费体验池 `0.0`、标准池 `1.0`、高配弹性池或未来 GPU 池 `2.0`）。
+4. **“先计费、后充值”的平滑演进**：
+   - 一期不接入第三方支付渠道，通过**不可变资金流水账本（`billing_ledger`）+ 超管手工加款/发放体验金/调账 + 信用额度**跑通完整计量、出账与扣费闭环。
+   - 二期接入第三方在线支付渠道或兑换码时，仅需向同一张 `billing_ledger` 写入“充值入账”流水，零结构重构。
+
+---
+
+## 2. 一期落地：按量计费项与计量公式（云函数 + 常驻保活 + 内置数据层）
+
+无请求、无常驻实例且无存储占用时，费用为 `0`。一期完整覆盖 **云函数（4 项）+ 内置数据层（3 项）**，共 7 项按量指标：
+
+### 2.1 云函数计算域（4 项）
+
+| 计费细项 | 指标键名 | 计量单位 | 计算公式与采集口径 | 默认参考单价（可配置） |
+| :--- | :--- | :--- | :--- | :--- |
+| **资源使用量** | `fn_gbs` | `GB·秒 (GBs)` | `应用配置内存(GB) × 请求实际执行时长(秒)`，精确到毫秒；执行时长从网关转发开始至**响应流完全关闭**结束（完整覆盖 SSE 流式输出） | `0.000110592 元 / GBs`（`110.592` 微元，按实际总用量核算后取整） |
+| **调用次数** | `fn_invocations` | `次`（展示/定价按万次） | 网关成功转发至应用的 HTTP/WebSocket 请求 + Cron 定时触发次数；被网关 `401/429/402` 拦截的请求不计费 | `0.0133 元 / 万次` |
+| **出网流量** | `fn_egress_bytes` | `字节`（定价按 GB） | 网关写回客户端的响应体字节数（1 GB = `1024³` 字节）；隧道转发与 K3s 直连 Ingress 统一计数，跨 Hub 副本转发按 `X-Fndeck-Peer-Hop` 严格去重 | `0.80 元 / GB` |
+| **常驻保活量** | `fn_idle_gbs` | `GB·秒 (GBs)` | 仅针对开启 `min_scale ≥ 1` 的在线常驻应用：后台每分钟巡检累加 `min_scale × 配置内存(GB) × 60 秒`；按需休眠模式（`min_scale = 0`）恒为 `0` | `0.000011 元 / GBs`（约活跃价 1/10，可调） |
+
+> **可选保底规则（默认关闭）**：定价配置中预留 `min_hourly_gbs` 参数（**默认值 `0`，不收最低保底**）。若未来平台需抑制低频碎片化冷启动成本，超管可手动设置单应用单小时有调用时的最低保底 GBs（如 `90`）。
+
+### 2.2 内置数据层域（3 项）
+
+覆盖 `fndeck` 内置的 **KV（Redis / PG）**、**轻量集合（Collections）** 与 **进阶独立 PostgreSQL Schema**：
+
+| 计费细项 | 指标键名 | 计量单位 | 计算公式与采集口径 | 默认参考单价（可配置） |
+| :--- | :--- | :--- | :--- | :--- |
+| **存储容量** | `db_storage_gb_day` | `GB·天` | 每小时采样各应用实际存储占用（PG Schema 通过 `pg_total_relation_size` 精准统计；KV 与 Collections 按键值/JSONB 字节汇总），按小时折算 `GB·小时 / 24` 计费 | `0.07 元 / GB·天` |
+| **读操作使用量** | `db_ru` | `RU`（定价按万 RU） | 每次经 `/data/v1/kv`（GET/LIST）、`/data/v1/collections`（GET）、`/data/v1/sql`（只读/查询返回）读取时：`RU = ceil(响应数据量 KB / 4)`，不足 4KB 计 1 RU | `0.015 元 / 万 RU` |
+| **写操作使用量** | `db_wu` | `WU`（定价按万 WU） | 每次经 `/data/v1/kv`（PUT/DELETE）、`/data/v1/collections`（POST/PATCH/DELETE）、`/data/v1/sql`（写语句/批处理）写入时：`WU = ceil(写入数据量 KB / 1)`，不足 1KB 计 1 WU | `0.05 元 / 万 WU` |
+
+> **工程计量边界如实说明**：
+> - 管理台调试（如管理员排查数据）默认不计入或标记为管理操作，避免误扣用户费用。
+> - 开启进阶独立 PostgreSQL Schema 后，经 Hub 代理接口 `/data/v1/sql` 与 `/data/v1/sql/batch` 的访问可精准统计 RU / WU；若应用通过内网 `DATABASE_URL` 直连 PostgreSQL 绕过 Hub，则仅计 **存储容量（`db_storage_gb_day`）**，不虚构直连 RU/WU。
+> - 容器内部主动发起的第三方外网出站流量在混合 Docker/K3s 环境下不强行劫持统计，出网流量严格以 Hub 网关响应出流量为准，口径透明可对账。
+
+---
+
+## 3. 一期落地：按量计费「每日资源上限」防刷机制
+
+为防止按量计费因死循环或外部恶意刷接口导致不可控扣费，支持每日资源上限管控机制：
+
+### 3.1 支持配置的上限维度
+支持在 **个人账号级（全局保底）** 与 **单应用级（精细控制）** 分别设置上限（`0` 表示不限制，两者同时存在时取更严格者生效）：
+
+| 维度分类 | 可配上限项 | 重置周期 | 触发阈值后的独立停用范围 |
+| :--- | :--- | :--- | :--- |
+| **云函数** | 每日最大资源使用量（`max_daily_gbs`） | 每日 00:00（配置时区）自动重置 | 拦截该应用/账号的新增函数调用（返回 `429`） |
+| **云函数** | 每日最大调用次数（`max_daily_invocations`） | 每日 00:00 自动重置 | 拦截该应用/账号的新增函数调用（返回 `429`） |
+| **云函数** | 每日最大出网流量（`max_daily_egress_mb`） | 每日 00:00 自动重置 | 拦截该应用/账号的新增函数调用（返回 `429`） |
+| **内置数据层** | 每日最大读操作量（`max_daily_ru`） | 每日 00:00 自动重置 | 仅拦截数据层读操作（返回 `429`），不影响写入与其他资源 |
+| **内置数据层** | 每日最大写操作量（`max_daily_wu`） | 每日 00:00 自动重置 | 仅拦截数据层写操作（返回 `429`），不影响只读查询 |
+| **内置数据层** | 最大累计存储容量（`max_storage_mb`） | 累计总量（不按日清零） | 拦截数据层写入（返回 `429`），清理数据释放空间后自动恢复 |
+
+### 3.2 检测延迟与执行说明
+- 网关与数据代理在请求结束后实时异步递增当日 Redis 计数器（无 Redis 时走内存计数器 + 定时落库），管控延迟控制在 **秒级至 1 分钟内**（远优于传统云厂商 20 分钟～6 小时延迟）。
+- 并发高突发场景下，在达到阈值至拦截生效之间的在途请求仍按实际消耗正常计费。
+- 超限返回统一结构化提示：`HTTP 429 Too Many Requests`（附清晰错误码，如 `DAILY_LIMIT_EXCEEDED: fn_invocations`），方便开发者和监控告警快速定位。
+
+---
+
+## 4. 计量采集、每小时结算与欠费策略
+
+### 4.1 采集与出账全链路
+```text
+[网关代理 / K3s直连 / Cron / 数据层代理]
+        │  异步上报（不阻塞请求，微秒级开销）
+        ▼
+[计量缓冲层：Redis 小时分桶 + 日分桶（无 Redis 降级进程内存缓冲）]
+        │
+        ├── 实时支撑：每日资源上限拦截 & 控制台“当前小时实时预估”
+        │
+        ▼  每小时整点后 1 分钟（Redis 分布式锁防多副本重复出账）
+[小时结算任务（Billing Settler）]
+        ├── 1. 拉取上一小时分应用用量 + 存储容量采样值 + 常驻保活量
+        ├── 2. 匹配节点池倍率与当前生效单价，计算各分项费用（微元）
+        ├── 3. 事务落库：写入 billing_usage_hourly（幂等唯一键防重）
+        ├── 4. 写入 billing_ledger（扣费流水）并原子扣减 user_billing_accounts
+        └── 5. 检查欠费状态：必要时更新账号冻结标记并触发常驻应用休眠
+```
+
+### 4.2 欠费处理策略（可动态切换）
+系统提供全局配置 `billing.enforce_mode`，支持两种模式热切换：
+
+| 模式 | 行为说明 | 适用阶段 |
+| :--- | :--- | :--- |
+| **`record_only`（纯记账模式，一期默认）** | 完整计量、每小时出账、扣减余额（允许扣为负数）、展示全部账单与流水，但**不因余额不足拦截业务请求**；“每日资源上限”仍可独立生效防刷。 | 无充值阶段的内部试跑、真实成本摸底与定价校准 |
+| **`enforce`（强制欠费拦截模式）** | 当个人账号 `balance_micro + free_credit_micro + credit_limit_micro ≤ 0` 时：账号标记为 `overdue`（欠费）；网关直接返回 `402 Payment Required`；后台自动把该账号名下 `min_scale ≥ 1` 的常驻应用降级休眠（`min_scale=0`），**保留数据与配置不自动删除**；加款/充值使可用额度 `> 0` 后秒级自动恢复访问。 | 正式对外商业化运营 |
+
+> **扣款优先顺序**：`free_credit_micro`（赠送体验金/优惠额度） → `balance_micro`（正式余额，可透支至 `-credit_limit_micro`）。
+
+---
+
+## 5. 数据库表结构设计（PostgreSQL，规划迁移 `000004`）
+
+严格遵循 GoFrame v2 规范（`snake_case`、自动时间字段 `created_at`/`updated_at`/`deleted_at`、中文 `COMMENT`、由 `gf gen dao` 生成代码）。
+
+### 5.1 一期核心表（4 张）
+
+#### 1. `user_billing_accounts`（用户个人计费账户表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 主键 ID |
+| `user_id` | `BIGINT` | NOT NULL, FK -> `users.id` | 关联个人用户 ID（全局唯一） |
+| `balance_micro` | `BIGINT` | NOT NULL DEFAULT 0 | 正式可用余额（微元，1元=1,000,000微元，可为负表示欠费） |
+| `free_credit_micro` | `BIGINT` | NOT NULL DEFAULT 0 | 赠送体验金/免费额度（微元，优先抵扣） |
+| `credit_limit_micro` | `BIGINT` | NOT NULL DEFAULT 0 | 允许透支信用额度（微元） |
+| `total_consumed_micro` | `BIGINT` | NOT NULL DEFAULT 0 | 历史累计消费总额（微元） |
+| `status` | `VARCHAR(32)` | NOT NULL DEFAULT 'active' | 账户状态：`active`（正常）/ `overdue`（欠费停服）/ `frozen`（人工冻结） |
+| `overdue_since` | `TIMESTAMPTZ` | NULL | 首次进入欠费状态的时间（用于宽限期计算） |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新时间 |
+
+- **索引**：`UNIQUE(user_id)`、`INDEX(status)`。
+
+#### 2. `billing_daily_limits`（按量计费每日资源上限表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 主键 ID |
+| `user_id` | `BIGINT` | NOT NULL, FK -> `users.id` | 所属个人用户 ID |
+| `app_id` | `BIGINT` | NOT NULL DEFAULT 0 | 目标应用 ID（`0` 表示个人账号级全局上限） |
+| `max_daily_gbs` | `DOUBLE PRECISION` | NOT NULL DEFAULT 0 | 云函数每日最大资源使用量（GBs，0 表示不限） |
+| `max_daily_invocations` | `BIGINT` | NOT NULL DEFAULT 0 | 云函数每日最大调用次数（0 表示不限） |
+| `max_daily_egress_mb` | `BIGINT` | NOT NULL DEFAULT 0 | 云函数每日最大出网流量（MB，0 表示不限） |
+| `max_daily_ru` | `BIGINT` | NOT NULL DEFAULT 0 | 数据库每日最大读操作量（RU，0 表示不限） |
+| `max_daily_wu` | `BIGINT` | NOT NULL DEFAULT 0 | 数据库每日最大写操作量（WU，0 表示不限） |
+| `max_storage_mb` | `BIGINT` | NOT NULL DEFAULT 0 | 数据库最大累计存储容量（MB，0 表示不限） |
+| `enabled` | `BOOLEAN` | NOT NULL DEFAULT TRUE | 是否启用上限拦截 |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新时间 |
+
+- **索引**：`UNIQUE(user_id, app_id)`。
+
+#### 3. `billing_usage_hourly`（小时级用量与账单明细表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 主键 ID |
+| `hour_bucket` | `TIMESTAMPTZ` | NOT NULL | 整点小时槽位（如 `2026-12-20 15:00:00+08`） |
+| `user_id` | `BIGINT` | NOT NULL | 结算个人用户 ID（`workspace.owner_user_id`） |
+| `workspace_id` | `BIGINT` | NOT NULL | 所属工作空间 ID |
+| `app_id` | `BIGINT` | NOT NULL | 应用 ID |
+| `pool_id` | `BIGINT` | NOT NULL DEFAULT 0 | 节点池 ID（记录结算时所在池） |
+| `pool_multiplier` | `DOUBLE PRECISION` | NOT NULL DEFAULT 1.0 | 结算时节点池费率倍率快照 |
+| `fn_invocations` | `BIGINT` | NOT NULL DEFAULT 0 | 云函数调用次数 |
+| `fn_gbs` | `DOUBLE PRECISION` | NOT NULL DEFAULT 0 | 云函数活跃资源使用量（GBs） |
+| `fn_idle_gbs` | `DOUBLE PRECISION` | NOT NULL DEFAULT 0 | 云函数常驻保活使用量（GBs） |
+| `fn_egress_bytes` | `BIGINT` | NOT NULL DEFAULT 0 | 云函数出网流量（字节） |
+| `db_storage_bytes` | `BIGINT` | NOT NULL DEFAULT 0 | 本小时采样的数据层存储占用均值（字节） |
+| `db_ru` | `BIGINT` | NOT NULL DEFAULT 0 | 数据层读操作量（RU） |
+| `db_wu` | `BIGINT` | NOT NULL DEFAULT 0 | 数据层写操作量（WU） |
+| `cost_fn_micro` | `BIGINT` | NOT NULL DEFAULT 0 | 云函数部分应付费用（微元） |
+| `cost_db_micro` | `BIGINT` | NOT NULL DEFAULT 0 | 数据层部分应付费用（微元） |
+| `cost_total_micro` | `BIGINT` | NOT NULL DEFAULT 0 | 本小时总应付费用（微元） |
+| `pricing_snapshot_json` | `JSONB` | NOT NULL DEFAULT '{}' | 结算时生效单价快照（便于历史对账） |
+| `settled_at` | `TIMESTAMPTZ` | NOT NULL | 出账结算时间 |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新时间 |
+
+- **索引**：`UNIQUE(hour_bucket, app_id)`（保证幂等防重出账）、`INDEX(user_id, hour_bucket DESC)`、`INDEX(workspace_id, hour_bucket DESC)`。
+
+#### 4. `billing_ledger`（不可变资金与调账流水表）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 主键 ID |
+| `user_id` | `BIGINT` | NOT NULL | 个人用户 ID |
+| `entry_type` | `VARCHAR(32)` | NOT NULL | 流水类型：`usage_charge`（按量扣费）/ `admin_adjust`（人工调账）/ `grant_credit`（发放体验金）/ `recharge`（二期充值）/ `plan_purchase`（二期购套餐）/ `plan_refund`（二期退费） |
+| `amount_micro` | `BIGINT` | NOT NULL | 变动金额（微元，正数为入账，负数为扣费） |
+| `free_credit_delta_micro` | `BIGINT` | NOT NULL DEFAULT 0 | 体验金变动额（微元） |
+| `balance_after_micro` | `BIGINT` | NOT NULL | 变动后正式余额快照（微元） |
+| `free_credit_after_micro` | `BIGINT` | NOT NULL DEFAULT 0 | 变动后体验金快照（微元） |
+| `ref_key` | `VARCHAR(128)` | NOT NULL | 幂等业务关联键（如 `hourly:2026122015:u12`、订单号） |
+| `operator_user_id` | `BIGINT` | NOT NULL DEFAULT 0 | 操作人用户 ID（系统自动出账为 `0`） |
+| `remark` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 中文摘要说明 |
+| `created_at` | `TIMESTAMPTZ` | 标准字段 | 入账时间（只追加、禁止修改删除） |
+
+- **索引**：`UNIQUE(ref_key)`（防重复入账/扣费）、`INDEX(user_id, id DESC)`。
+
+### 5.2 二期预留表（暂不创建，待启用包月套餐与充值时新增）
+- `billing_plans`：包月/包年套餐模板（套餐编码、月价、包含的各项月度/每日资源额度、关联用户组/节点池策略）。
+- `user_subscriptions`：用户当前生效套餐、起止时间、周期内已用抵扣额度、是否开启“超限转按量”、自动续费标记。
+- `billing_orders`：充值与购买订单表（订单号、支付渠道、第三方交易号、金额、状态、回调原文与幂等状态）。
+
+---
+
+## 6. 一期 REST API 与控制台交互规划
+
+### 6.1 个人计费与账单接口（所有已登录用户，仅查本人）
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/billing/account` | 查看本人余额、体验金、信用额度、账号状态、本月已出账 + 当前小时实时预估费用 |
+| `GET` | `/api/v1/billing/usage` | 按时间范围与粒度（`hour` / `day` / `month`）查询汇总趋势与按应用拆解的用量/费用明细 |
+| `GET` | `/api/v1/billing/ledger` | 分页查询本人资金与扣费流水 |
+| `GET` | `/api/v1/billing/limits` | 查询本人全局及各应用的每日资源上限与今日已用进度 |
+| `PUT` | `/api/v1/billing/limits` | 新增或更新本人账号级/指定应用的每日资源上限（实时生效） |
+
+### 6.2 平台超管计费管理接口（`super_admin`）
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `GET` / `PUT` | `/api/v1/admin/billing/config` | 读取/热保存计费总开关、欠费拦截模式（`record_only`/`enforce`）、各项默认单价、新用户初始体验金、节点池费率倍率 |
+| `GET` | `/api/v1/admin/billing/overview` | 全平台按日/按月消费总览、Top 消费用户与应用、当前欠费用户数 |
+| `GET` | `/api/v1/admin/billing/accounts` | 列出所有用户计费账户（余额、消费额、状态） |
+| `POST` | `/api/v1/admin/billing/accounts/{userId}/adjust` | 给指定用户人工加款/扣款/发放体验金/调整信用额度（强记 `billing_ledger` 与审计日志） |
+| `POST` | `/api/v1/admin/billing/settle-now` | 手动触发一次指定小时或上一小时结算（方便运维排查与验证） |
+
+---
+
+## 7. 二期远期规划：包月套餐、超限按量与充值体系（设计留档，暂不实施）
+
+当平台从内部/小规模试跑演进至公开商业化时，直接在一期按量底座上叠加以下能力：
+
+### 7.1 分层包月套餐模型（阶梯配额设计）
+
+| 套餐档位 | 建议月价（参考） | 云函数 GBs/月 | 调用次数/月 | 出网流量/月 | 数据库容量 | 读操作 RU/天 | 写操作 WU/天 | 附加权益 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **免费版（Free）** | `0 元` | `1,000` | `1.5 万` | `1 GB` | `0.5 GB` | `0.05 万` | `0.03 万` | 仅限 `min_scale=0`、基础公共节点池 |
+| **基础版（Starter）** | `9 元` | `1 万` | `15 万` | `2 GB` | `2 GB` | `5 万` | `3 万` | 支持独立 PG Schema、自定义域名 |
+| **标准版（Pro）** | `29 元` | `20 万` | `300 万` | `20 GB` | `5 GB` | `25 万` | `15 万` | 解锁高弹性 K3s 池、支持少量常驻实例 |
+| **团队/专业版（Team）** | `99 元` | `60 万` | `800 万` | `60 GB` | `15 GB` | `80 万` | `50 万` | 高并发配额、多成员协作、更多 Cron |
+| **企业版（Enterprise）** | `299 元+` | `200 万+` | `3000 万+` | `200 GB+` | `50 GB+` | `200 万+` | `150 万+` | 专属节点池、自定义镜像白名单、优先 SLA |
+
+*(注：以上数值与价格均为后台 `billing_plans` 可配置初始模板，并非写死代码。)*
+
+### 7.2 套餐与按量计费的协同规则
+1. **抵扣顺序**：每小时结算时，若用户持有生效套餐，先从套餐当月/当日剩余额度中免费抵扣；未超额部分应付费用为 `0`。
+2. **超限策略（由用户开关控制）**：
+   - **开启「超限转按量」**：超出套餐的部分自动按一期按量单价计费，从个人账户余额扣除，服务永不中断。
+   - **关闭「超限转按量」**：单项资源超套餐额度后自动触发对应停用/限流，防止意外花钱，下个周期自动恢复或升配恢复。
+3. **变配与退费规则**：
+   - **升配**：支持随时升级至更高档位，按剩余有效天数折算补差价；默认不支持周期内降配（次周期生效）。
+   - **包月转按量**：支持随时将剩余套餐按剩余天数折算退还至个人 `balance_micro`，无缝切换纯按量付费。
+   - **到期与欠费宽限期**：套餐到期或按量欠费停服后，**保留全部应用配置与数据 7 天**；宽限期内续费/充值自动恢复，逾期再进入待释放队列（绝不静默秒删）。
+4. **充值与支付渠道抽象**：
+   - 统一抽象 `PaymentProvider` 接口：支持 **兑换码/卡密**（零审核快速收款）、**主流第三方在线支付渠道**及**国际银行卡支付渠道**按需插件化接入。
+   - 支付成功回调通过 `billing_orders` 幂等锁写入 `billing_ledger`（`entry_type = recharge`）并原子增加 `balance_micro`，若账户此前处于 `overdue` 且余额恢复正数，立即自动解除停服。
+5. **未来新资源计费扩展位**：
+   - 若后续上线 **应用云存储（对象存储桶）**、**前端静态网页托管**、**异步队列** 或 **GPU 按秒算力池**，仅需在 `billing_usage_hourly` 与单价配置中追加对应指标字段，复用全部账本、每日上限与套餐抵扣逻辑。

@@ -28,8 +28,9 @@
 - [系统架构总览](docs/ARCHITECTURE.md) — 总体拓扑、核心边界、技术栈、多用户 RBAC 模型与安全护栏
 - [主库表结构设计](docs/DATABASE.md) — PostgreSQL 首版 11 张核心表定义、索引、加密约定与迁移工作流
 - [通信协议与驱动规范](docs/PROTOCOL.md) — Hub/Agent 加密隧道协议、Docker 与 K3s-Knative 双驱动机制、通用运行时与依赖缓存
-- [API 与 MCP 契约](docs/API-AND-MCP.md) — REST API、内置轻量数据 API、PG Schema 分配与 10 个核心 MCP 工具定义
-- [一期实施与验收计划](docs/ROADMAP.md) — M1/M2/M3 阶段拆分、端到端验收标准与前置环境清单
+- [API 与 MCP 契约](docs/API-AND-MCP.md) — REST API、内置轻量数据 API、PG Schema 分配与核心 MCP 工具定义
+- [计费与商业化设计](docs/BILLING.md) — 个人账号按量计费、每日资源上限防刷（一期）与包月套餐/充值支付规划（二期）
+- [实施路线图与验收标准](docs/ROADMAP.md) — M1~M8 阶段拆分、端到端验收标准与前置环境清单
 - [项目开发规范](AGENTS.md) — GoFrame v2、PostgreSQL 迁移、Vue 3 与 Git 提交红线
 
 ## 开源协议
