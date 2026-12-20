@@ -17,6 +17,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 )
@@ -25,6 +26,7 @@ const (
 	KeyOTLP    = "otlp"
 	KeyS3      = "s3"
 	KeyGeneral = "general"
+	KeyBilling = "billing"
 
 	maskedPlaceholder = "********"
 )
@@ -83,6 +85,10 @@ func (s *Service) Bootstrap(ctx context.Context) {
 	}
 	if genCfg, ok := s.loadGeneral(ctx); ok {
 		setGeneralCache(genCfg)
+	}
+	if billCfg, ok := s.loadBilling(ctx); ok {
+		billing.ApplyConfig(billCfg)
+		g.Log().Infof(ctx, "已从系统管理加载按量计费配置（enabled=%v, enforce_mode=%s）", billCfg.Enabled, billCfg.EnforceMode)
 	}
 }
 
@@ -176,6 +182,30 @@ func (s *Service) SaveGeneral(ctx context.Context, userID int64, cfg GeneralConf
 	}
 	setGeneralCache(cfg)
 	return s.GetAll(ctx)
+}
+
+// GetBillingConfig 读取当前按量计费配置（未持久化时返回默认推荐配置）。
+func (s *Service) GetBillingConfig(ctx context.Context) billing.Config {
+	if cfg, ok := s.loadBilling(ctx); ok {
+		return billing.NormalizeConfig(cfg)
+	}
+	return billing.CurrentConfig()
+}
+
+// SaveBillingConfig 保存并热生效按量计费单价、欠费模式与节点池倍率配置。
+func (s *Service) SaveBillingConfig(ctx context.Context, userID int64, incoming billing.Config) (billing.Config, error) {
+	norm := billing.NormalizeConfig(incoming)
+	if err := s.saveEncrypted(ctx, KeyBilling, userID, norm); err != nil {
+		return billing.Config{}, err
+	}
+	billing.ApplyConfig(norm)
+	return norm, nil
+}
+
+func (s *Service) loadBilling(ctx context.Context) (billing.Config, bool) {
+	var cfg billing.Config
+	ok := s.loadEncrypted(ctx, KeyBilling, &cfg)
+	return cfg, ok
 }
 
 func (s *Service) mergeOTLPSecrets(ctx context.Context, incoming telemetry.OTLPConfig) telemetry.OTLPConfig {

@@ -1,0 +1,197 @@
+// 按量计费与账务领域 TypeScript 类型定义与统一格式化工具
+
+export interface BillingConfig {
+  enabled: boolean;
+  enforce_mode: 'record_only' | 'enforce';
+  initial_free_credit_micro: number;
+  min_hourly_gbs: number;
+  fn_gbs_price_yuan: number;
+  fn_idle_gbs_price_yuan: number;
+  fn_invoc_price_per_10k_yuan: number;
+  fn_egress_price_per_gb_yuan: number;
+  db_storage_price_gb_day: number;
+  db_ru_price_per_10k_yuan: number;
+  db_wu_price_per_10k_yuan: number;
+  pool_multipliers: Record<string, number>;
+}
+
+export interface BillingAccountSummary {
+  user_id: number;
+  username: string;
+  display_name: string;
+  balance_micro: number;
+  free_credit_micro: number;
+  credit_limit_micro: number;
+  available_micro: number;
+  total_consumed_micro: number;
+  month_consumed_micro: number;
+  current_hour_est_micro: number;
+  status: 'active' | 'overdue' | 'frozen' | string;
+  overdue_since: string;
+  enforce_mode: string;
+  billing_enabled: boolean;
+  current_month_settled_cnt: number;
+}
+
+export interface TodayUsageSnapshot {
+  fn_invocations: number;
+  fn_gbs: number;
+  fn_egress_bytes: number;
+  db_ru: number;
+  db_wu: number;
+  db_storage_bytes: number;
+}
+
+export interface BillingLimitItem {
+  id: number;
+  user_id: number;
+  app_id: number;
+  app_label: string;
+  max_daily_gbs: number;
+  max_daily_invocations: number;
+  max_daily_egress_mb: number;
+  max_daily_ru: number;
+  max_daily_wu: number;
+  max_storage_mb: number;
+  enabled: boolean;
+  today: TodayUsageSnapshot;
+  updated_at: string;
+}
+
+export interface BillingUsageSeriesPoint {
+  bucket: string;
+  fn_invocations: number;
+  fn_gbs: number;
+  fn_idle_gbs: number;
+  fn_egress_bytes: number;
+  db_storage_bytes: number;
+  db_ru: number;
+  db_wu: number;
+  cost_fn_micro: number;
+  cost_db_micro: number;
+  cost_total_micro: number;
+}
+
+export interface BillingUsageAppBreakdown {
+  app_id: number;
+  app_label: string;
+  fn_invocations: number;
+  fn_gbs: number;
+  fn_idle_gbs: number;
+  fn_egress_bytes: number;
+  db_storage_bytes: number;
+  db_ru: number;
+  db_wu: number;
+  cost_fn_micro: number;
+  cost_db_micro: number;
+  cost_total_micro: number;
+}
+
+export interface BillingUsageReport {
+  granularity: string;
+  start_date: string;
+  end_date: string;
+  total_cost_micro: number;
+  cost_fn_micro: number;
+  cost_db_micro: number;
+  total_invocations: number;
+  total_gbs: number;
+  total_idle_gbs: number;
+  total_egress_bytes: number;
+  total_ru: number;
+  total_wu: number;
+  series: BillingUsageSeriesPoint[];
+  apps: BillingUsageAppBreakdown[];
+}
+
+export interface BillingLedgerItem {
+  id: number;
+  user_id: number;
+  entry_type: string;
+  amount_micro: number;
+  free_credit_delta_micro: number;
+  balance_after_micro: number;
+  free_credit_after_micro: number;
+  ref_key: string;
+  operator_user_id: number;
+  remark: string;
+  created_at: string;
+}
+
+export interface BillingTopUserCost {
+  user_id: number;
+  username: string;
+  cost_total_micro: number;
+  fn_invocations: number;
+}
+
+export interface BillingAdminOverview {
+  days: number;
+  total_cost_micro: number;
+  cost_fn_micro: number;
+  cost_db_micro: number;
+  total_invocations: number;
+  active_account_count: number;
+  overdue_account_count: number;
+  daily_series: BillingUsageSeriesPoint[];
+  top_users: BillingTopUserCost[];
+  top_apps: BillingUsageAppBreakdown[];
+}
+
+export interface BillingSettleResult {
+  hour_bucket: string;
+  settled_apps: number;
+  settled_users: number;
+  total_cost_micro: number;
+  overdue_users: number;
+  skipped_already: boolean;
+}
+
+export const MICRO_PER_YUAN = 1_000_000;
+
+export function formatMicroYuan(micro: number, decimals = 4): string {
+  const val = (micro || 0) / MICRO_PER_YUAN;
+  return `¥${val.toFixed(decimals)}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(3)} GB`;
+}
+
+export function ledgerTypeLabel(t: string): string {
+  switch (t) {
+    case 'usage_charge':
+      return '按量结算扣费';
+    case 'admin_adjust':
+      return '人工调账';
+    case 'grant_credit':
+      return '发放体验金';
+    case 'credit_limit':
+      return '调整信用额度';
+    case 'recharge':
+      return '余额充值';
+    case 'plan_purchase':
+      return '购买套餐';
+    case 'plan_refund':
+      return '套餐退费';
+    default:
+      return t;
+  }
+}
+
+export function accountStatusText(status: string): string {
+  switch (status) {
+    case 'active':
+      return '正常';
+    case 'overdue':
+      return '欠费停服';
+    case 'frozen':
+      return '已冻结';
+    default:
+      return status;
+  }
+}

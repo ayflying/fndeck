@@ -2,6 +2,7 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -240,15 +242,49 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		}
 	}
 
+	// 2.5 按量计费欠费拦截与每日资源上限防刷（仅在入口 Hub 执行，跨副本二次转发不重复校验和计费）
+	var billMeta *billing.AppOwnerMeta
+	if !peerVerified {
+		if reason := billing.DefaultMeter().CheckAllowed(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindFunction); reason != nil {
+			writeGatewayErr(r, reason.HTTPStatus, reason.Message)
+			return
+		}
+		memMB, minScale := billing.ParseAppMemoryAndMinScale(appRec.ScaleConfigJson)
+		billMeta = &billing.AppOwnerMeta{
+			AppID:       appRec.Id,
+			WorkspaceID: ws.Id,
+			OwnerUserID: ws.OwnerUserId,
+			PoolID:      appRec.PoolId,
+			MemoryMB:    memMB,
+			MinScale:    minScale,
+		}
+	}
+
 	// 3. 优先直连 K3s Ingress（减少一跳），否则走本地加密 yamux 隧道，或透明转发至持有该隧道的同集群 Hub 副本
+	startedAt := time.Now()
+	cw := &countingResponseWriter{ResponseWriter: r.Response.Writer}
+	recordBilling := func() {
+		if billMeta == nil {
+			return
+		}
+		durSec := time.Since(startedAt).Seconds()
+		if durSec < 0.001 {
+			durSec = 0.001
+		}
+		gbs := (float64(billMeta.MemoryMB) / 1024.0) * durSec
+		billing.DefaultMeter().RecordFunctionUsage(ctx, billMeta, 1, gbs, 0, cw.bytesWritten)
+	}
+
 	if targetNode.DirectIngressUrl != "" {
-		g.proxyDirectIngress(r, targetNode.DirectIngressUrl, ws.Slug, appRec.Slug)
+		g.proxyDirectIngress(r, cw, targetNode.DirectIngressUrl, ws.Slug, appRec.Slug, startedAt)
+		recordBilling()
 		return
 	}
 	if !g.hub.HasLocalSession(targetNode.NodeUid) {
 		if !peerVerified {
 			if peerURL := g.hub.FindNodeOwnerPeer(ctx, targetNode.NodeUid); peerURL != "" {
-				g.proxyToPeerHub(r, peerURL, targetNode.NodeUid)
+				g.proxyToPeerHub(r, cw, peerURL, targetNode.NodeUid)
+				recordBilling()
 				return
 			}
 		}
@@ -268,7 +304,6 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		ResponseHeaderTimeout: 30 * time.Second,
 		DisableKeepAlives:     true, // 单代理流对应单次请求/WebSocket 会话，避免复用流错配目标应用
 	}
-	startedAt := time.Now()
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
 			req.URL.Scheme = "http"
@@ -295,10 +330,11 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 			_, _ = rw.Write([]byte(`{"code":502,"message":"上游应用实例唤醒或响应失败"}`))
 		},
 	}
-	proxy.ServeHTTP(r.Response.Writer, r.Request)
+	proxy.ServeHTTP(cw, r.Request)
+	recordBilling()
 }
 
-func (g *Gateway) proxyDirectIngress(r *ghttp.Request, ingressURL, wsSlug, appSlug string) {
+func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw http.ResponseWriter, ingressURL, wsSlug, appSlug string, startedAt time.Time) {
 	parsed, err := url.Parse(ingressURL)
 	if err != nil {
 		writeGatewayErr(r, http.StatusBadGateway, "节点直连入口配置不合法")
@@ -311,10 +347,17 @@ func (g *Gateway) proxyDirectIngress(r *ghttp.Request, ingressURL, wsSlug, appSl
 		req.Host = appSlug + "." + wsSlug + "." + BaseDomain()
 	}
 	proxy.FlushInterval = -1
-	proxy.ServeHTTP(r.Response.Writer, r.Request)
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		telemetry.Default().RecordGatewayRequest(
+			wsSlug, appSlug, r.Method, r.URL.Path,
+			resp.StatusCode, float64(time.Since(startedAt).Microseconds())/1000.0,
+		)
+		return nil
+	}
+	proxy.ServeHTTP(rw, r.Request)
 }
 
-func (g *Gateway) proxyToPeerHub(r *ghttp.Request, peerURL, nodeUID string) {
+func (g *Gateway) proxyToPeerHub(r *ghttp.Request, rw http.ResponseWriter, peerURL, nodeUID string) {
 	parsed, err := url.Parse(peerURL)
 	if err != nil {
 		writeGatewayErr(r, http.StatusBadGateway, "同集群 Hub 节点地址配置不合法")
@@ -333,12 +376,37 @@ func (g *Gateway) proxyToPeerHub(r *ghttp.Request, peerURL, nodeUID string) {
 		req.Header.Set(tunnel.HeaderPeerSig, sig)
 	}
 	proxy.FlushInterval = -1
-	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
-		rw.Header().Set("Content-Type", "application/json; charset=utf-8")
-		rw.WriteHeader(http.StatusBadGateway)
-		_, _ = rw.Write([]byte(`{"code":502,"message":"跨副本 Hub 转发请求失败"}`))
+	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, proxyErr error) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"code":502,"message":"跨副本 Hub 转发请求失败"}`))
 	}
-	proxy.ServeHTTP(r.Response.Writer, r.Request)
+	proxy.ServeHTTP(rw, r.Request)
+}
+
+// countingResponseWriter 统计网关实际写回客户端的响应体字节数，同时完整透传 Flusher 与 Hijacker 接口以兼容 SSE 和 WebSocket。
+type countingResponseWriter struct {
+	http.ResponseWriter
+	bytesWritten int64
+}
+
+func (c *countingResponseWriter) Write(p []byte) (int, error) {
+	n, err := c.ResponseWriter.Write(p)
+	c.bytesWritten += int64(n)
+	return n, err
+}
+
+func (c *countingResponseWriter) Flush() {
+	if f, ok := c.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (c *countingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := c.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
 }
 
 func writeGatewayErr(r *ghttp.Request, status int, msg string) {

@@ -11,6 +11,8 @@ import UsersView from '@/views/UsersView.vue';
 import GroupsView from '@/views/GroupsView.vue';
 import SettingsView from '@/views/SettingsView.vue';
 import AuditLogsView from '@/views/AuditLogsView.vue';
+import BillingView from '@/views/BillingView.vue';
+import AdminBillingView from '@/views/AdminBillingView.vue';
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -31,6 +33,13 @@ const router = createRouter({
         { path: 'apps/:slug', name: 'app-detail', component: AppDetailView },
         { path: 'nodes', name: 'nodes', component: NodesView },
         { path: 'access', name: 'access', component: AccessView },
+        { path: 'billing', name: 'billing', component: BillingView },
+        {
+          path: 'admin/billing',
+          name: 'admin-billing',
+          component: AdminBillingView,
+          meta: { superAdmin: true },
+        },
         {
           path: 'admin/users',
           name: 'admin-users',

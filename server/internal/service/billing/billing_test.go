@@ -1,0 +1,114 @@
+package billing
+
+import (
+	"testing"
+	"time"
+
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+)
+
+func TestCalculateHourlyCostPrecisionAndMultiplier(t *testing.T) {
+	cfg := DefaultConfig()
+	usage := UsageMetrics{
+		FnInvocations:  10000,               // 1 万次 -> 0.0133 元 = 13300 微元
+		FnGBs:          1000,                // 1000 GBs -> 0.110592 元 = 110592 微元
+		FnIdleGBs:      100,                 // 100 GBs -> 0.0011 元 = 1100 微元
+		FnEgressBytes:  1024 * 1024 * 1024,  // 1 GB -> 0.80 元 = 800000 微元
+		DBStorageBytes: 24 * 1024 * 1024 * 1024, // 24 GB * 1小时 = 1 GB·天 -> 0.07 元 = 70000 微元
+		DBRU:           10000,               // 1 万 RU -> 0.015 元 = 15000 微元
+		DBWU:           10000,               // 1 万 WU -> 0.05 元 = 50000 微元
+	}
+
+	cost := CalculateHourlyCost(usage, cfg, 1.0)
+	wantFn := int64(13300 + 110592 + 1100 + 800000) // 924992
+	wantDB := int64(70000 + 15000 + 50000)          // 135000
+	if cost.CostFnMicro != wantFn {
+		t.Fatalf("云函数微元费用不符: got=%d want=%d", cost.CostFnMicro, wantFn)
+	}
+	if cost.CostDBMicro != wantDB {
+		t.Fatalf("数据层微元费用不符: got=%d want=%d", cost.CostDBMicro, wantDB)
+	}
+	if cost.CostTotalMicro != wantFn+wantDB {
+		t.Fatalf("总费用不符: got=%d want=%d", cost.CostTotalMicro, wantFn+wantDB)
+	}
+
+	// 免费节点池倍率 0.0 仅免除云函数部分，数据层按统一单价计费
+	freePoolCost := CalculateHourlyCost(usage, cfg, 0.0)
+	if freePoolCost.CostFnMicro != 0 || freePoolCost.CostDBMicro != wantDB {
+		t.Fatalf("免费节点池倍率计算异常: %+v", freePoolCost)
+	}
+
+	// 可选每小时最低保底 GBs（默认 0 不生效，开启 90 后低用量按 90 GBs 计收）
+	cfg.MinHourlyGBs = 90
+	tinyUsage := UsageMetrics{FnInvocations: 1, FnGBs: 0.25}
+	minCost := CalculateHourlyCost(tinyUsage, cfg, 1.0)
+	if minCost.CostFnMicro < 9950 {
+		t.Fatalf("开启 min_hourly_gbs=90 后费用应接近 0.01 元（~9954微元），got=%d", minCost.CostFnMicro)
+	}
+}
+
+func TestCalcRUWUAndSQLClassification(t *testing.T) {
+	if got := CalcReadUnits(0); got != 1 {
+		t.Fatalf("0 字节读至少计 1 RU，got=%d", got)
+	}
+	if got := CalcReadUnits(7800); got != 2 { // 7.6KB -> ceil(7.6/4)=2
+		t.Fatalf("7800 字节读应计 2 RU，got=%d", got)
+	}
+	if got := CalcWriteUnits(1843); got != 2 { // 1.8KB -> ceil(1.8/1)=2
+		t.Fatalf("1843 字节写应计 2 WU，got=%d", got)
+	}
+
+	if !IsReadOnlySQL([]byte(`{"sql":"  -- comment\n SELECT id FROM todos"}`)) {
+		t.Fatal("带注释的 SELECT 应识别为只读 SQL")
+	}
+	if IsReadOnlySQL([]byte(`{"sql":"INSERT INTO todos(name) VALUES ($1)"}`)) {
+		t.Fatal("INSERT 不应识别为只读 SQL")
+	}
+}
+
+func TestMeterMemoryAccumulationAndDailyLimits(t *testing.T) {
+	m := NewMeter()
+	meta := &AppOwnerMeta{
+		AppID:       101,
+		WorkspaceID: 10,
+		OwnerUserID: 7,
+		PoolID:      2,
+		MemoryMB:    256,
+	}
+	now := time.Now()
+	m.recordDeltaMemory(formatHourKey(now), formatDayKey(now), meta, UsageMetrics{
+		FnInvocations: 5,
+		FnGBs:         2.5,
+		FnEgressBytes: 2 * 1024 * 1024,
+		DBRU:          10,
+		DBWU:          4,
+	})
+	m.SetAppStorageBytes(101, 12*1024*1024)
+
+	snap := m.SnapshotHourUsages(nil, now)
+	if len(snap) != 1 || snap[0].FnInvocations != 5 || snap[0].DBRU != 10 {
+		t.Fatalf("小时内存快照异常: %+v", snap)
+	}
+	today := m.GetTodayUsage(nil, 7, 101)
+	if today.FnInvocations != 5 || today.DBWU != 4 || today.DBStorageBytes != 12*1024*1024 {
+		t.Fatalf("今日用量汇总异常: %+v", today)
+	}
+
+	// 验证独立维度熔断：超 RU 仅拦截读操作，不拦截写操作和云函数
+	rule := &entity.BillingDailyLimits{
+		Enabled:             true,
+		MaxDailyInvocations: 10,
+		MaxDailyRu:          10,
+		MaxDailyWu:          10,
+		MaxStorageMb:        10,
+	}
+	if r := CheckDailyRule(rule, today, CheckKindFunction); r != nil {
+		t.Fatalf("未超调用上限不应拦截云函数: %+v", r)
+	}
+	if r := CheckDailyRule(rule, today, CheckKindDataRead); r == nil || r.Code != "DAILY_LIMIT_EXCEEDED:db_ru" {
+		t.Fatalf("达到 RU 上限应拦截数据读操作: %+v", r)
+	}
+	if r := CheckDailyRule(rule, today, CheckKindDataWrite); r == nil || r.Code != "STORAGE_LIMIT_EXCEEDED:db_storage" {
+		t.Fatalf("超出存储容量上限应拦截数据写操作: %+v", r)
+	}
+}

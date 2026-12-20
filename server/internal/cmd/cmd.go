@@ -15,6 +15,7 @@ import (
 	ctrlAdmin "github.com/ayflying/fndeck/server/internal/controller/admin"
 	ctrlApp "github.com/ayflying/fndeck/server/internal/controller/app"
 	ctrlAuth "github.com/ayflying/fndeck/server/internal/controller/auth"
+	ctrlBilling "github.com/ayflying/fndeck/server/internal/controller/billing"
 	ctrlData "github.com/ayflying/fndeck/server/internal/controller/data"
 	ctrlNode "github.com/ayflying/fndeck/server/internal/controller/node"
 	ctrlToken "github.com/ayflying/fndeck/server/internal/controller/token"
@@ -23,6 +24,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/mcp"
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/cronsched"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
@@ -125,6 +127,7 @@ func RegisterRoutes(s *ghttp.Server) {
 			ctrlNode.NewV1(),
 			ctrlApp.NewV1(),
 			ctrlAdmin.NewV1(),
+			ctrlBilling.NewV1(),
 		)
 	})
 
@@ -147,6 +150,8 @@ var (
 			sysconfig.New().Bootstrap(ctx)
 			// 启动分布式 Cron 定时任务调度循环（多副本下通过 Redis 防重）
 			cronsched.Start(ctx)
+			// 启动个人账号按量计费调度引擎（常驻巡检 + 存储采样 + 小时出账）
+			billing.Start(ctx)
 			s := g.Server()
 			RegisterRoutes(s)
 			s.Run()

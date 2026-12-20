@@ -5,6 +5,7 @@ import {
   Activity,
   BookOpen,
   Box,
+  Coins,
   FileClock,
   KeyRound,
   LogOut,
@@ -15,6 +16,7 @@ import {
   Shield,
   Sun,
   Users,
+  Wallet,
   X,
 } from 'lucide-vue-next';
 import { useSession } from '@/composables/useSession';
@@ -39,9 +41,11 @@ const mainNav = [
   { name: 'apps', path: '/apps', label: '应用管理', icon: Box },
   { name: 'nodes', path: '/nodes', label: '节点与池', icon: Server },
   { name: 'access', path: '/access', label: '空间与令牌', icon: KeyRound },
+  { name: 'billing', path: '/billing', label: '计费账单', icon: Wallet },
 ];
 
 const adminNav = [
+  { name: 'admin-billing', path: '/admin/billing', label: '计费管理', icon: Coins },
   { name: 'admin-users', path: '/admin/users', label: '用户管理', icon: Users },
   { name: 'admin-groups', path: '/admin/groups', label: '用户组管理', icon: Shield },
   { name: 'admin-audit-logs', path: '/admin/audit-logs', label: '审计日志', icon: FileClock },

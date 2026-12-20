@@ -1,0 +1,30 @@
+package billing
+
+import (
+	"context"
+
+	v1 "github.com/ayflying/fndeck/server/api/billing/v1"
+	svcBilling "github.com/ayflying/fndeck/server/internal/service/billing"
+	"github.com/ayflying/fndeck/server/internal/service/bizctx"
+)
+
+func (c *ControllerV1) SaveLimit(ctx context.Context, req *v1.SaveLimitReq) (res *v1.SaveLimitRes, err error) {
+	u, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	item, err := c.svc.SaveLimit(ctx, u.UserId, svcBilling.SaveLimitInput{
+		AppID:               req.AppId,
+		MaxDailyGBs:         req.MaxDailyGbs,
+		MaxDailyInvocations: req.MaxDailyInvocations,
+		MaxDailyEgressMB:    req.MaxDailyEgressMb,
+		MaxDailyRU:          req.MaxDailyRu,
+		MaxDailyWU:          req.MaxDailyWu,
+		MaxStorageMB:        req.MaxStorageMb,
+		Enabled:             req.Enabled,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &v1.SaveLimitRes{Limit: *item}, nil
+}

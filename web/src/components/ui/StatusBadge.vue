@@ -14,7 +14,7 @@ const tone = computed(() => {
   if (['sleeping', 'pending', 'building_deps', 'draining', 'deploying', 'whitelist', 'created'].includes(v)) {
     return { bg: 'var(--warn-soft)', color: 'var(--warn)' };
   }
-  if (['offline', 'error', 'failed', 'revoked'].includes(v)) {
+  if (['offline', 'error', 'failed', 'revoked', 'overdue', 'frozen'].includes(v)) {
     return { bg: 'var(--danger-soft)', color: 'var(--danger)' };
   }
   if (['k3s-knative', 'super_admin', 'workspace_owner', 'public'].includes(v)) {

@@ -19,6 +19,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -149,6 +150,13 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 		persistCronResult(ctx, cronRec.Id, res)
 		return res
 	}
+	// Cron 触发同样受按量计费欠费与每日资源上限约束，防止失控高频定时任务持续刷费
+	if reason := billing.DefaultMeter().CheckAllowed(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindFunction); reason != nil {
+		res.StatusCode = reason.HTTPStatus
+		res.Error = reason.Message
+		persistCronResult(ctx, cronRec.Id, res)
+		return res
+	}
 	var targetNode *entity.Nodes
 	if err := dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: appRec.AssignedNodeId}).Scan(&targetNode); err != nil || targetNode == nil {
 		res.Error = "目标执行节点不存在"
@@ -261,11 +269,26 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 	defer resp.Body.Close()
 
 	sampleBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	extraBytes, _ := io.Copy(io.Discard, resp.Body)
+	respTotalBytes := int64(len(sampleBytes)) + extraBytes
 	res.StatusCode = resp.StatusCode
 	res.BodySample = string(sampleBytes)
 	if resp.StatusCode >= 400 {
 		res.Error = fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode)
 	}
+	memMB, minScale := billing.ParseAppMemoryAndMinScale(appRec.ScaleConfigJson)
+	durSec := time.Since(started).Seconds()
+	if durSec < 0.001 {
+		durSec = 0.001
+	}
+	billing.DefaultMeter().RecordFunctionUsage(ctx, &billing.AppOwnerMeta{
+		AppID:       appRec.Id,
+		WorkspaceID: ws.Id,
+		OwnerUserID: ws.OwnerUserId,
+		PoolID:      appRec.PoolId,
+		MemoryMB:    memMB,
+		MinScale:    minScale,
+	}, 1, (float64(memMB)/1024.0)*durSec, 0, respTotalBytes)
 	telemetry.Default().RecordGatewayRequest(ws.Slug, appRec.Slug, method, targetPath, resp.StatusCode, float64(res.DurationMs))
 	persistCronResult(ctx, cronRec.Id, res)
 	return res
