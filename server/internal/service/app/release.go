@@ -385,15 +385,32 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 // 可能是仅存在于 Hub 容器网络内的 "http://hub:8000"。只接受显式公网地址，
 // 或由泛域名生成的 HTTPS 地址，避免把不可达主机名下发给节点。
 func artifactDownloadBaseURL() string {
-	for _, key := range []string{"FNDECK_HUB_PUBLIC_URL", "FNDECK_PUBLIC_URL", "FNDECK_HUB_INTERNAL_URL"} {
+	for _, key := range []string{"FNDECK_HUB_PUBLIC_URL", "FNDECK_PUBLIC_URL"} {
 		if base := safeHubURL(os.Getenv(key)); base != "" {
 			return base
 		}
+	}
+	// 测试环境可能只提供本机监听地址；生产环境的内部地址若为 hub
+	// 等容器别名则必须拒绝，避免再次下发 Agent 无法解析的 URL。
+	if base := safeHubInternalURL(os.Getenv("FNDECK_HUB_INTERNAL_URL")); base != "" {
+		return base
 	}
 	if domain := strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN")); domain != "" {
 		return "https://" + strings.TrimRight(domain, "/")
 	}
 	return "http://127.0.0.1:8000"
+}
+
+func safeHubInternalURL(raw string) string {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" || strings.EqualFold(u.Hostname(), "hub") {
+		return ""
+	}
+	return raw
 }
 
 func safeHubURL(raw string) string {

@@ -187,6 +187,9 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	wsBaseURL := fmt.Sprintf("ws://127.0.0.1:%d/agent/connect", port)
+	// 隔离宿主机/CI 的公网 Hub 配置，集成测试必须使用本次随机监听端口。
+	t.Setenv("FNDECK_HUB_PUBLIC_URL", "")
+	t.Setenv("FNDECK_PUBLIC_URL", "")
 	t.Setenv("FNDECK_HUB_INTERNAL_URL", baseURL)
 
 	// 1. 注册超管 alice 与普通用户 bob
