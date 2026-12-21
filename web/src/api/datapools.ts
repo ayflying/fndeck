@@ -214,6 +214,7 @@ export function updateManagedDataNodeApi(
   payload: {
     target_addr?: string;
     mode?: string;
+    host?: string;
     port?: number;
     sentinel_port?: number;
     master_name?: string;

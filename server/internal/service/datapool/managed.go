@@ -627,10 +627,11 @@ func updateManagedPGNode(ctx context.Context, target *entity.DataNodes, plainDSN
 		if strings.TrimSpace(req.Image) != "" {
 			m.Image = strings.TrimSpace(req.Image)
 		}
-		if req.Port > 0 && (targetAddr != "" || len(extra.ManagedMembers) == 1 || m.Role == "writer") {
+		if (strings.TrimSpace(req.Host) != "" || req.Port > 0) && (targetAddr != "" || len(extra.ManagedMembers) == 1 || m.Role == "writer") {
 			if targetAddr != "" || m.Role == "writer" {
-				m.Port = req.Port
-				m.Addr = net.JoinHostPort(m.Host, strconv.Itoa(m.Port))
+				if _, _, epErr := applyManagedMemberEndpointUpdate(m, req.Host, req.Port); epErr != nil {
+					return "", epErr
+				}
 			}
 		}
 
@@ -645,6 +646,8 @@ func updateManagedPGNode(ctx context.Context, target *entity.DataNodes, plainDSN
 		}
 		rebuilt++
 		if m.Role == "writer" {
+			pg.Host = m.Host
+			pg.Port = m.Port
 			nextWriteDSN = fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, m.Host, m.Port, pg.DBName, pg.SSLMode)
 		} else if m.Role == "reader" {
 			nextReadDSN = fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, m.Host, m.Port, pg.DBName, pg.SSLMode)
@@ -720,9 +723,13 @@ func updateManagedRedisNode(ctx context.Context, target *entity.DataNodes, plain
 			if strings.TrimSpace(req.Image) != "" {
 				m.Image = strings.TrimSpace(req.Image)
 			}
-			if req.Port > 0 && (targetAddr != "" || len(extra.ManagedMembers) == 1) {
-				m.Port = req.Port
-				m.Addr = net.JoinHostPort(m.Host, strconv.Itoa(m.Port))
+			hostChanged, portChanged := false, false
+			if (strings.TrimSpace(req.Host) != "" || req.Port > 0) && (targetAddr != "" || len(extra.ManagedMembers) == 1) {
+				var epErr error
+				hostChanged, portChanged, epErr = applyManagedMemberEndpointUpdate(m, req.Host, req.Port)
+				if epErr != nil {
+					return "", epErr
+				}
 			}
 			if nextMode == consts.DataModeCluster && m.Port > 55535 {
 				return "", gerror.NewCode(gcode.CodeValidationFailed, "切换为 Redis Cluster 模式时端口需 <= 55535（需映射 +10000 总线端口）")
@@ -746,7 +753,11 @@ func updateManagedRedisNode(ctx context.Context, target *entity.DataNodes, plain
 			}
 
 			if nextMode == consts.DataModeSentinel {
+				sentinelPortChanged := false
 				if req.SentinelPort > 0 {
+					if req.SentinelPort != m.SentinelPort {
+						sentinelPortChanged = true
+					}
 					m.SentinelPort = req.SentinelPort
 				}
 				if m.SentinelPort <= 0 {
@@ -754,6 +765,10 @@ func updateManagedRedisNode(ctx context.Context, target *entity.DataNodes, plain
 				}
 				if m.SentinelContainer == "" {
 					m.SentinelContainer = m.ContainerName + "-sentinel"
+				}
+				// IP 或端口变更时重置哨兵配置卷（不含业务数据），确保 sentinel.conf 重新写入最新 announce-ip / monitor
+				if (hostChanged || portChanged || sentinelPortChanged) && m.SentinelContainer != "" {
+					_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.SentinelContainer, sentinelVolumeName(m.SentinelContainer), true)
 				}
 				m.SentinelAddr = net.JoinHostPort(m.Host, strconv.Itoa(m.SentinelPort))
 				pHost, pPort := m.Host, m.Port
@@ -808,6 +823,31 @@ func updateManagedRedisNode(ctx context.Context, target *entity.DataNodes, plain
 }
 
 // ---------- 容器规格构造器与 Agent 隧道调用 ----------
+
+// applyManagedMemberEndpointUpdate 统一校验并更新托管成员的对外可达 IP 与映射端口，同步刷新 Addr。
+func applyManagedMemberEndpointUpdate(m *v1.ManagedMemberMeta, newHost string, newPort int) (hostChanged, portChanged bool, err error) {
+	if m == nil {
+		return false, false, nil
+	}
+	if strings.TrimSpace(newHost) != "" {
+		cleanHost, hErr := sanitizeMemberHost(newHost)
+		if hErr != nil {
+			return false, false, hErr
+		}
+		if cleanHost != m.Host {
+			m.Host = cleanHost
+			hostChanged = true
+		}
+	}
+	if newPort > 0 && newPort != m.Port {
+		m.Port = newPort
+		portChanged = true
+	}
+	if hostChanged || portChanged {
+		m.Addr = net.JoinHostPort(m.Host, strconv.Itoa(m.Port))
+	}
+	return hostChanged, portChanged, nil
+}
 
 func buildManagedPGPrimarySpec(m v1.ManagedMemberMeta, pwd string) tunnel.DataContainerSpec {
 	maxConn := m.MaxConnections

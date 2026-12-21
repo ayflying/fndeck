@@ -374,6 +374,7 @@ type UpdateManagedNodeReq struct {
 	Id              int64  `in:"path"                v:"required|min:1"                                  dc:"数据节点/集群 ID"`
 	TargetAddr      string `json:"target_addr"       v:"max-length:128"                                  dc:"可选：仅修改指定成员（留空修改主/全部托管成员）"`
 	Mode            string `json:"mode"              v:"in:,standalone,primary_replica,sentinel,cluster" dc:"可选：切换部署模式（如 standalone ↔ sentinel ↔ cluster）"`
+	Host            string `json:"host"              v:"max-length:128"                                  dc:"可选：修改宿主机对外可达 IP（仅单成员修改时生效）"`
 	Port            int    `json:"port"              v:"min:0|max:65535"                                 dc:"可选：修改数据映射端口（仅单成员修改时生效）"`
 	SentinelPort    int    `json:"sentinel_port"     v:"min:0|max:65535"                                 dc:"可选：修改或启用哨兵端口（默认 26380）"`
 	MasterName      string `json:"master_name"       v:"max-length:64"                                   dc:"可选：哨兵 Master 名称"`

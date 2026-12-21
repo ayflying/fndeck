@@ -154,3 +154,25 @@ func TestPendingManagedMemberSummariesAndRemovalGuard(t *testing.T) {
 		t.Fatalf("已写入 ReadDsnCipher 的托管从库不应再判定为 pending")
 	}
 }
+
+func TestApplyManagedMemberEndpointUpdate(t *testing.T) {
+	m := v1.ManagedMemberMeta{
+		Host: "10.7.107.102",
+		Port: 5435,
+		Addr: "10.7.107.102:5435",
+	}
+	hostChanged, portChanged, err := applyManagedMemberEndpointUpdate(&m, "192.168.50.140", 5435)
+	if err != nil {
+		t.Fatalf("合法内网 IP 修改不应报错: %v", err)
+	}
+	if !hostChanged || portChanged {
+		t.Fatalf("期望仅 host 变更，实际 hostChanged=%v portChanged=%v", hostChanged, portChanged)
+	}
+	if m.Host != "192.168.50.140" || m.Addr != "192.168.50.140:5435" {
+		t.Fatalf("成员地址未同步更新: %+v", m)
+	}
+
+	if _, _, err = applyManagedMemberEndpointUpdate(&m, "192.168.50.140; rm -rf /", 0); err == nil {
+		t.Fatalf("非法主机名必须拦截报错")
+	}
+}

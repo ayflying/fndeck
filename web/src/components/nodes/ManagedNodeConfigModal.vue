@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { SlidersHorizontal } from 'lucide-vue-next';
-import type { DataNodeItem, ManagedMemberMeta } from '@/types/api';
+import type { DataNodeItem, ManagedMemberMeta, NodeItem } from '@/types/api';
 import { updateManagedDataNodeApi } from '@/api/datapools';
+import { listNodesApi } from '@/api/nodes';
 import { useToast } from '@/composables/useToast';
+import { buildNodeHostIPOptions } from '@/utils/nodeIps';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 
@@ -12,6 +14,8 @@ const props = defineProps<{
   node: DataNodeItem | null;
   /** 可选：预设仅修改指定成员地址 */
   initialTargetAddr?: string;
+  /** 可选：外部已加载的算力节点列表（未传时打开自动拉取，用于候选 IP 快捷点选） */
+  computeNodes?: NodeItem[];
 }>();
 
 const emit = defineEmits<{
@@ -21,10 +25,12 @@ const emit = defineEmits<{
 
 const toast = useToast();
 const saving = ref(false);
+const fetchedNodes = ref<NodeItem[]>([]);
 
 const form = reactive({
   target_addr: '',
   mode: 'standalone',
+  host: '',
   port: 6380,
   sentinel_port: 26380,
   master_name: 'mymaster',
@@ -47,6 +53,16 @@ const activeMemberMeta = computed<ManagedMemberMeta | null>(() => {
   }
   return list[0];
 });
+
+const allComputeNodes = computed<NodeItem[]>(() =>
+  props.computeNodes && props.computeNodes.length > 0 ? props.computeNodes : fetchedNodes.value,
+);
+const activeAgentNode = computed<NodeItem | null>(() => {
+  const uid = activeMemberMeta.value?.agent_node_uid;
+  if (!uid) return null;
+  return allComputeNodes.value.find((n) => n.node_uid === uid) || null;
+});
+const hostIPOptions = computed(() => buildNodeHostIPOptions(activeAgentNode.value));
 
 const modeOptions = computed(() => {
   if (engineType.value === 'pg') {
@@ -71,6 +87,7 @@ function syncFromMember(meta: ManagedMemberMeta | null) {
   form.mode = props.node.mode || 'standalone';
   form.master_name = props.node.master_name || 'mymaster';
   if (meta) {
+    form.host = meta.host || '';
     form.port = meta.port || (engineType.value === 'pg' ? 5435 : 6380);
     form.sentinel_port = meta.sentinel_port || 26380;
     form.image = meta.image || (engineType.value === 'pg' ? 'postgres:16-alpine' : 'redis:7-alpine');
@@ -80,6 +97,7 @@ function syncFromMember(meta: ManagedMemberMeta | null) {
     form.max_memory_policy = meta.max_memory_policy || 'allkeys-lru';
     form.append_only = meta.append_only ?? true;
   } else {
+    form.host = '';
     form.port = engineType.value === 'pg' ? 5435 : 6380;
     form.sentinel_port = 26380;
     form.image = engineType.value === 'pg' ? 'postgres:16-alpine' : 'redis:7-alpine';
@@ -93,10 +111,18 @@ function syncFromMember(meta: ManagedMemberMeta | null) {
 
 watch(
   () => [props.open, props.node?.id, props.initialTargetAddr] as const,
-  ([isOpen]) => {
+  async ([isOpen]) => {
     if (!isOpen || !props.node) return;
     form.target_addr = props.initialTargetAddr || (managedMembers.value.length === 1 ? managedMembers.value[0].addr : '');
     syncFromMember(activeMemberMeta.value);
+    if ((!props.computeNodes || props.computeNodes.length === 0) && fetchedNodes.value.length === 0) {
+      try {
+        const res = await listNodesApi();
+        fetchedNodes.value = res.nodes || [];
+      } catch {
+        // 忽略算力节点列表拉取失败，仍支持手填 IP
+      }
+    }
   },
   { immediate: true },
 );
@@ -116,6 +142,7 @@ async function handleSave() {
     const res = await updateManagedDataNodeApi(props.node.id, {
       target_addr: form.target_addr || undefined,
       mode: canChangeMode.value ? form.mode : undefined,
+      host: isSingleMemberScope.value ? form.host.trim() || undefined : undefined,
       port: isSingleMemberScope.value ? Number(form.port) || undefined : undefined,
       sentinel_port:
         engineType.value === 'redis' && form.mode === 'sentinel'
@@ -184,8 +211,8 @@ async function handleSave() {
         <span class="font-mono-num">数据卷：{{ activeMemberMeta.volume_name }}</span>
       </div>
 
-      <!-- 部署模式切换 -->
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <!-- 部署模式与连接地址 -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <FormField
           label="部署形态 / 运行模式"
           :hint="
@@ -197,6 +224,38 @@ async function handleSave() {
           <select v-model="form.mode" class="deck-select" :disabled="!canChangeMode">
             <option v-for="opt in modeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
           </select>
+        </FormField>
+
+        <FormField label="容器镜像">
+          <input v-model="form.image" class="deck-input font-mono-num" />
+        </FormField>
+
+        <FormField
+          label="宿主机对外可达 IP"
+          :hint="isSingleMemberScope ? '改 IP 会同步更新连接串（Redis 集群/哨兵同步更新宣告地址）' : '修改单个成员时可调整 IP'"
+        >
+          <input
+            v-model="form.host"
+            class="deck-input font-mono-num"
+            placeholder="例如 10.7.107.102 或 192.168.50.140"
+            :disabled="!isSingleMemberScope"
+          />
+          <div v-if="isSingleMemberScope && hostIPOptions.length > 0" class="flex flex-wrap gap-1.5 mt-1.5">
+            <button
+              v-for="opt in hostIPOptions"
+              :key="opt.ip"
+              type="button"
+              class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
+              :style="
+                form.host.trim() === opt.ip
+                  ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
+                  : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
+              "
+              @click="form.host = opt.ip"
+            >
+              {{ opt.ip }} ({{ opt.tag }})
+            </button>
+          </div>
         </FormField>
 
         <FormField
@@ -211,10 +270,6 @@ async function handleSave() {
             class="deck-input font-mono-num"
             :disabled="!isSingleMemberScope"
           />
-        </FormField>
-
-        <FormField label="容器镜像">
-          <input v-model="form.image" class="deck-input font-mono-num" />
         </FormField>
       </div>
 

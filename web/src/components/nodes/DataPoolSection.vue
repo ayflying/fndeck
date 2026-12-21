@@ -1104,6 +1104,7 @@ async function confirmDeleteNode() {
       :open="!!managedConfigNode"
       :node="managedConfigNode"
       :initial-target-addr="managedConfigTargetAddr"
+      :compute-nodes="computeNodes"
       @close="managedConfigNode = null"
       @updated="emit('refresh')"
     />
