@@ -107,11 +107,27 @@ function openMemberModal(nodeId?: number) {
   memberModalOpen.value = true;
 }
 
-function nextDefaultNodeName() {
-  const prefix = props.engineType === 'pg' ? 'pg-data-' : 'redis-kv-';
-  const nextNum = props.nodes.length + 1;
-  return `${prefix}${String(nextNum).padStart(2, '0')}`;
+function formatPgAutoNodeName(dbName: string) {
+  const cleaned =
+    (dbName || 'fndeck_apps')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^[_-]+|[_-]+$/g, '') || 'fndeck_apps';
+  return `fndeck-${cleaned}`;
 }
+
+function nextDefaultNodeName() {
+  if (props.engineType === 'pg') {
+    return formatPgAutoNodeName(composeForm.dbName || 'fndeck_apps');
+  }
+  const nextNum = props.nodes.length + 1;
+  return `redis-kv-${String(nextNum).padStart(2, '0')}`;
+}
+
+// 记录 PG 自动生成的节点名，便于修改数据库名时同步更新节点名（若用户手改了则不覆盖）
+const lastAutoPgName = ref('');
 
 // 连接串默认明文显示，方便核对和微调；同时避免 type="password" 触发浏览器或密码管理器误弹窗遮挡
 const showDsn = ref(true);
@@ -214,7 +230,15 @@ async function savePool() {
 function openCreateNodeModal(showCompose = false) {
   editingNode.value = null;
   nodeForm.pool_slug = props.pools[0]?.slug || '';
+  composeForm.host = location.hostname || '192.168.50.243';
+  composeForm.port = props.engineType === 'pg' ? 5435 : 6380;
+  composeForm.sentinelPort = 26380;
+  composeForm.dbName = 'fndeck_apps';
+  composeForm.maxMemoryMb = 512;
+  composeForm.password = generateSafePassword(22);
+
   nodeForm.name = nextDefaultNodeName();
+  lastAutoPgName.value = props.engineType === 'pg' ? nodeForm.name : '';
   nodeForm.mode = 'standalone';
   nodeForm.dsn = '';
   nodeForm.read_dsn = '';
@@ -222,12 +246,6 @@ function openCreateNodeModal(showCompose = false) {
   nodeForm.master_name = '';
   nodeForm.status = '';
 
-  composeForm.host = location.hostname || '192.168.50.243';
-  composeForm.port = props.engineType === 'pg' ? 5435 : 6380;
-  composeForm.sentinelPort = 26380;
-  composeForm.dbName = 'fndeck_apps';
-  composeForm.maxMemoryMb = 512;
-  composeForm.password = generateSafePassword(22);
   generatedCompose.value = null;
   showDsn.value = true;
   showReadDsn.value = true;
@@ -280,7 +298,20 @@ function regenerateCompose(newPassword = false) {
   nodeForm.dsn = res.dsn;
 }
 
-// 切换部署形态或修改编排参数时，若编排助手处于展开状态则自动实时刷新编排与连接串
+// PG 修改数据库名时，若节点名未手动改成其他值则同步跟随为 fndeck-<数据库名>
+watch(
+  () => composeForm.dbName,
+  (nextDb) => {
+    if (props.engineType !== 'pg' || !nodeOpen.value || editingNode.value) return;
+    const autoName = formatPgAutoNodeName(nextDb);
+    if (!nodeForm.name.trim() || nodeForm.name === lastAutoPgName.value) {
+      nodeForm.name = autoName;
+      lastAutoPgName.value = autoName;
+    }
+  },
+);
+
+// 切换部署形态或修改编排参数时，若编排助手处于展开状态则自动实时刷新编排与连接串（无需手动点刷新）
 watch(
   () => [
     nodeForm.mode,
@@ -668,7 +699,7 @@ async function confirmDeleteNode() {
             </select>
           </FormField>
           <FormField label="节点名称" required>
-            <input v-model="nodeForm.name" class="deck-input" :placeholder="engineType === 'pg' ? 'pg-243-01' : 'redis-243-01'" />
+            <input v-model="nodeForm.name" class="deck-input" :placeholder="engineType === 'pg' ? 'fndeck-fndeck_apps' : 'redis-kv-01'" />
           </FormField>
           <FormField label="部署形态">
             <select v-model="nodeForm.mode" class="deck-select">

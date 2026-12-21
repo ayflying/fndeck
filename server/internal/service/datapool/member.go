@@ -29,8 +29,9 @@ import (
 )
 
 var (
-	memberHostRe = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
-	memberSlugRe = regexp.MustCompile(`[^a-z0-9-]+`)
+	memberHostRe  = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
+	memberSlugRe  = regexp.MustCompile(`[^a-z0-9_-]+`)
+	pgDBSlugClean = regexp.MustCompile(`[^a-z0-9_-]+`)
 )
 
 // MemberCompose 基于已有 PG 主库或 Redis 集群自动复用密码与主节点配置，
@@ -198,8 +199,12 @@ func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string,
 	if port <= 0 {
 		port = 5436
 	}
-	svcName := safeMemberServiceName(memberName, target.Name+"-replica")
-	volName := "fndeck_" + strings.ReplaceAll(svcName, "-", "_") + "_data"
+	defaultSvc := "fndeck-" + safePGDBSlug(pg.DBName) + "-replica"
+	svcName := safeMemberServiceName(memberName, defaultSvc)
+	if !strings.HasPrefix(svcName, "fndeck-") {
+		svcName = "fndeck-" + svcName
+	}
+	volName := strings.ReplaceAll(svcName, "-", "_") + "_data"
 
 	// 首次启动且数据目录为空时自动用 pg_basebackup 拉取主库全量快照并生成 standby.signal / primary_conninfo，
 	// 后续重启直接进入 hot_standby 只读流复制，零手工命令。
@@ -207,7 +212,7 @@ func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string,
 		"services:",
 		fmt.Sprintf("  %s:", svcName),
 		"    image: postgres:16-alpine",
-		fmt.Sprintf("    container_name: fndeck-%s", svcName),
+		fmt.Sprintf("    container_name: %s", svcName),
 		"    restart: unless-stopped",
 		"    ports:",
 		fmt.Sprintf("      - \"%d:5432\"", port),
@@ -946,9 +951,19 @@ func safeMemberServiceName(preferred, fallback string) string {
 		s = strings.ToLower(strings.TrimSpace(fallback))
 	}
 	s = memberSlugRe.ReplaceAllString(s, "-")
-	s = strings.Trim(s, "-")
+	s = strings.Trim(s, "-_")
 	if s == "" {
 		return "data-member"
+	}
+	return s
+}
+
+func safePGDBSlug(dbName string) string {
+	s := strings.ToLower(strings.TrimSpace(dbName))
+	s = pgDBSlugClean.ReplaceAllString(s, "_")
+	s = strings.Trim(s, "_-")
+	if s == "" {
+		return "fndeck_apps"
 	}
 	return s
 }

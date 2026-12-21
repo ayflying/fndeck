@@ -38,6 +38,8 @@ func TestParsePGConnectionDSNAndReplicaCompose(t *testing.T) {
 		t.Fatalf("生成 PG 从库编排失败: %v", err)
 	}
 	for _, want := range []string{
+		`fndeck-fndeck_apps-replica:`,
+		`container_name: fndeck-fndeck_apps-replica`,
 		`PRIMARY_HOST: "10.7.122.184"`,
 		`PRIMARY_PORT: "5435"`,
 		`PGPASSWORD: "Secret123"`,

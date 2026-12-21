@@ -47,14 +47,22 @@ export function buildDataNodeCompose(opts: {
   if (opts.engineType === 'pg') {
     const port = opts.port > 0 ? opts.port : 5435;
     const dbName = (opts.dbName || 'fndeck_apps').trim() || 'fndeck_apps';
+    // 容器与服务名直接跟随数据库名（格式 fndeck-<数据库名>，如 fndeck-fndeck_apps）
+    const safeDbSlug =
+      dbName
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '_')
+        .replace(/_+/g, '_')
+        .replace(/^[_-]+|[_-]+$/g, '') || 'fndeck_apps';
+    const pgSvcName = `fndeck-${safeDbSlug}`;
     const user = 'fndeck_apps';
-    const volName = `fndeck_${safeName.replace(/-/g, '_')}_data`;
+    const volName = `fndeck_${safeDbSlug.replace(/-/g, '_')}_data`;
     // 默认开启流复制与 replication 放行，哪怕初始为单机模式，后续点「+ 加从库」也无需重建主库
     const composeYaml = [
       `services:`,
-      `  ${safeName}:`,
+      `  ${pgSvcName}:`,
       `    image: postgres:16-alpine`,
-      `    container_name: fndeck-${safeName}`,
+      `    container_name: ${pgSvcName}`,
       `    restart: unless-stopped`,
       `    ports:`,
       `      - "${port}:5432"`,
@@ -90,8 +98,8 @@ export function buildDataNodeCompose(opts: {
       composeYaml,
       dsn,
       password: pwd,
-      label: 'PostgreSQL 主库编排（已预开流复制，随时可加只读从库）',
-      hint: '复制编排到主库服务器启动，测试连通并保存后，可随时在列表中点「+ 加从库」免密生成只读副本编排。',
+      label: `PostgreSQL 主库编排 · ${pgSvcName}（已预开流复制，随时可加只读从库）`,
+      hint: '修改上方 IP、端口或数据库名后，编排与下方连接串均会自动实时更新；部署后测试连通并保存即可。',
     };
   }
 

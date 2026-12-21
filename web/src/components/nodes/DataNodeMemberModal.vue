@@ -65,20 +65,42 @@ watch(
   { immediate: true },
 );
 
+let autoRefreshTimer: number | null = null;
+
 watch(
-  () => form.targetNodeId,
+  () => [
+    form.targetNodeId,
+    form.host,
+    form.port,
+    form.sentinel_port,
+    form.role,
+    form.max_memory_mb,
+    form.member_name,
+  ],
   () => {
-    composeRes.value = null;
+    if (!props.open) return;
+    if (autoRefreshTimer) {
+      window.clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+    // 填了有效 IP 后自动防抖刷新编排，避免出现端口/IP 改了但编排还是旧值的情况
+    if (!form.targetNodeId || !form.host.trim()) {
+      composeRes.value = null;
+      return;
+    }
+    autoRefreshTimer = window.setTimeout(() => {
+      void handleGenerateCompose(true);
+    }, 350);
   },
 );
 
-async function handleGenerateCompose() {
+async function handleGenerateCompose(silent = false) {
   if (!form.targetNodeId) {
-    toast.error('请先选择要加入的目标集群');
+    if (!silent) toast.error('请先选择要加入的目标集群');
     return;
   }
   if (!form.host.trim()) {
-    toast.error('请先填写新成员所在服务器的局域网或公网 IP');
+    if (!silent) toast.error('请先填写新成员所在服务器的局域网或公网 IP');
     return;
   }
   generating.value = true;
@@ -91,15 +113,13 @@ async function handleGenerateCompose() {
       max_memory_mb: props.engineType === 'redis' ? Number(form.max_memory_mb) || 512 : undefined,
       member_name: form.member_name.trim() || undefined,
     });
-    if (composeRes.value.effective_port > 0) {
-      form.port = composeRes.value.effective_port;
+    if (!silent) {
+      toast.success('已自动复用原集群配置并生成成员编排');
     }
-    if (composeRes.value.effective_sentinel_port > 0) {
-      form.sentinel_port = composeRes.value.effective_sentinel_port;
-    }
-    toast.success('已自动复用原集群配置并生成成员编排');
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '生成成员编排失败');
+    if (!silent) {
+      toast.error(err instanceof Error ? err.message : '生成成员编排失败');
+    }
   } finally {
     generating.value = false;
   }
@@ -208,7 +228,7 @@ async function handleJoinMember() {
           type="button"
           class="deck-btn shrink-0"
           :disabled="generating || !form.targetNodeId"
-          @click="handleGenerateCompose"
+          @click="handleGenerateCompose(false)"
         >
           <RefreshCw v-if="generating" class="w-3.5 h-3.5 animate-spin" />
           <FileCode2 v-else class="w-3.5 h-3.5" />
