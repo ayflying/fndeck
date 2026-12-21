@@ -288,15 +288,17 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 	if spec.Mode == consts.AppModeCode {
 		imageRef = resolveCodeRuntimeImage(spec.Runtime)
 		codeDir = filepath.Join(d.workDir, "apps", fmt.Sprintf("app-%d-v%d", spec.AppID, spec.VersionNo))
-		// 默认沿用 HTTP 下载，只有旧地址不可达或返回异常时才回退到
-		// Hub↔Agent 已建立的 WebSocket/yamux 直传，兼容现有节点并避免无谓传输大包。
-		err := driver.DownloadAndExtractBundle(ctx, spec.ArtifactURL, spec.ArtifactSHA256, codeDir)
-		if err != nil && len(spec.ArtifactData) > 0 {
-			fallbackErr := driver.ExtractBundleBytes(spec.ArtifactData, spec.ArtifactSHA256, codeDir)
-			if fallbackErr == nil {
-				err = nil
-				buildLogs.WriteString("HTTP 代码包下载失败，已回退 WebSocket/yamux 直传\n")
+		// Hub 已通过同一条 yamux 控制流携带代码包时优先解包直传数据。
+		// 不能先等待 HTTP 下载超时：该等待会耗尽控制流上下文，导致后续
+		// Docker 创建也被取消，表现为“读取 Agent 控制回执失败”。
+		var err error
+		if len(spec.ArtifactData) > 0 {
+			err = driver.ExtractBundleBytes(spec.ArtifactData, spec.ArtifactSHA256, codeDir)
+			if err == nil {
+				buildLogs.WriteString("已使用 WebSocket/yamux 直传代码包\n")
 			}
+		} else {
+			err = driver.DownloadAndExtractBundle(ctx, spec.ArtifactURL, spec.ArtifactSHA256, codeDir)
 		}
 		if err != nil {
 			return nil, err
