@@ -19,6 +19,21 @@ const emit = defineEmits<{
   (e: 'close'): void;
 }>();
 
+// 仅当按下与抬起均发生在遮罩本身时才关闭弹框，防止框内拖选文字或滑动鼠标越过边界时误关弹框
+let pointerDownOnBackdrop = false;
+
+function handleBackdropPointerDown(ev: PointerEvent) {
+  pointerDownOnBackdrop = ev.target === ev.currentTarget;
+}
+
+function handleBackdropClick(ev: MouseEvent) {
+  const shouldClose = pointerDownOnBackdrop && ev.target === ev.currentTarget;
+  pointerDownOnBackdrop = false;
+  if (shouldClose) {
+    emit('close');
+  }
+}
+
 const widthClassMap: Record<string, string> = {
   sm: 'w-[420px]',
   md: 'w-[560px]',
@@ -41,7 +56,8 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown));
     <div
       v-if="open"
       class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-[2px]"
-      @click.self="emit('close')"
+      @pointerdown="handleBackdropPointerDown"
+      @click.self="handleBackdropClick"
     >
       <div
         :class="[
