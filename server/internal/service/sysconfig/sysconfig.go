@@ -39,6 +39,7 @@ type GeneralConfig struct {
 	AllowRegister bool   `json:"allow_register"`
 	SiteTitle     string `json:"site_title"`
 	DefaultDomain string `json:"default_domain"`
+	EnableHTTPS   bool   `json:"enable_https"`
 }
 
 // SanitizedSettingsView 返回给管理 Web 的脱敏配置快照（不回显密文，标明已配置的密钥字段）。
@@ -53,10 +54,12 @@ type SanitizedSettingsView struct {
 }
 
 var (
-	generalMu  sync.RWMutex
-	generalCfg = GeneralConfig{
+	generalMu     sync.RWMutex
+	generalLoaded bool
+	generalCfg    = GeneralConfig{
 		AllowRegister: true,
 		SiteTitle:     "fndeck",
+		EnableHTTPS:   true,
 	}
 )
 
@@ -111,6 +114,30 @@ func DefaultDomain() string {
 		return envDom
 	}
 	return "fn.local.test"
+}
+
+// PublicScheme 返回应用默认访问协议（"https" 或 "http"）。
+// 优先采用平台基础策略中的 HTTPS 开关；未在后台保存过时回落环境变量 FNDECK_PUBLIC_SCHEME（默认 https）。
+func PublicScheme() string {
+	generalMu.RLock()
+	loaded := generalLoaded
+	httpsEnabled := generalCfg.EnableHTTPS
+	generalMu.RUnlock()
+	if loaded {
+		if httpsEnabled {
+			return "https"
+		}
+		return "http"
+	}
+	if defaultEnableHTTPSFromEnv() {
+		return "https"
+	}
+	return "http"
+}
+
+func defaultEnableHTTPSFromEnv() bool {
+	s := strings.ToLower(strings.TrimSpace(os.Getenv("FNDECK_PUBLIC_SCHEME")))
+	return s != "http"
 }
 
 // Bootstrap 在 Hub 启动时从数据库加载已保存的 OTLP、S3 与平台基础配置并热应用。
@@ -386,7 +413,12 @@ func (s *Service) loadS3(ctx context.Context) (artifact.S3Config, bool) {
 }
 
 func (s *Service) loadGeneral(ctx context.Context) (GeneralConfig, bool) {
-	var cfg GeneralConfig
+	// 预填环境变量推断的默认 HTTPS 开关，兼容旧版本 JSON 中尚未写入 enable_https 字段的存量记录
+	cfg := GeneralConfig{
+		AllowRegister: true,
+		SiteTitle:     "fndeck",
+		EnableHTTPS:   defaultEnableHTTPSFromEnv(),
+	}
 	ok := s.loadEncrypted(ctx, KeyGeneral, &cfg)
 	return cfg, ok
 }
@@ -472,6 +504,7 @@ func defaultGeneralFromEnv() GeneralConfig {
 		AllowRegister: AllowRegister(),
 		SiteTitle:     "fndeck",
 		DefaultDomain: dom,
+		EnableHTTPS:   defaultEnableHTTPSFromEnv(),
 	}
 }
 
@@ -479,5 +512,6 @@ func setGeneralCache(cfg GeneralConfig) {
 	cfg.DefaultDomain = NormalizeBaseDomain(cfg.DefaultDomain)
 	generalMu.Lock()
 	generalCfg = cfg
+	generalLoaded = true
 	generalMu.Unlock()
 }

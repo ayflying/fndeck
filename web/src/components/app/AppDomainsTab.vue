@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue';
-import { Globe, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
+import { onMounted, ref, watch } from 'vue';
+import { ExternalLink, Globe, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-vue-next';
 import type { AppDomainItem, AppItem } from '@/types/api';
 import {
   createAppDomainApi,
@@ -12,9 +12,8 @@ import { useToast } from '@/composables/useToast';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
-import BaseModal from '@/components/ui/BaseModal.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
-import FormField from '@/components/ui/FormField.vue';
+import DomainTLSModal from './DomainTLSModal.vue';
 
 const props = defineProps<{
   workspace: string;
@@ -25,10 +24,11 @@ const toast = useToast();
 const domains = ref<AppDomainItem[]>([]);
 const loading = ref(false);
 
-// 绑定新域名小弹框
-const createOpen = ref(false);
+// 绑定或编辑 HTTPS/证书弹框
+const modalOpen = ref(false);
+const modalMode = ref<'create' | 'edit'>('create');
+const editingDomain = ref<AppDomainItem | null>(null);
 const saving = ref(false);
-const form = reactive({ domain: '', note: '' });
 
 // 删除确认弹框
 const deleteTarget = ref<AppDomainItem | null>(null);
@@ -46,17 +46,51 @@ async function loadDomains() {
   }
 }
 
-async function handleCreate() {
+function openCreateModal() {
+  modalMode.value = 'create';
+  editingDomain.value = null;
+  modalOpen.value = true;
+}
+
+function openEditModal(item: AppDomainItem) {
+  modalMode.value = 'edit';
+  editingDomain.value = item;
+  modalOpen.value = true;
+}
+
+async function handleModalSubmit(payload: {
+  domain: string;
+  note: string;
+  enable_https: boolean;
+  tls_cert_pem: string;
+  tls_key_pem: string;
+  clear_tls_cert: boolean;
+}) {
   saving.value = true;
   try {
-    await createAppDomainApi(props.workspace, props.app.slug, form.domain.trim(), form.note.trim());
-    toast.success('自定义域名绑定成功');
-    createOpen.value = false;
-    form.domain = '';
-    form.note = '';
+    if (modalMode.value === 'create') {
+      await createAppDomainApi(props.workspace, props.app.slug, {
+        domain: payload.domain,
+        note: payload.note,
+        enable_https: payload.enable_https,
+        tls_cert_pem: payload.tls_cert_pem || undefined,
+        tls_key_pem: payload.tls_key_pem || undefined,
+      });
+      toast.success('自定义域名绑定成功');
+    } else if (editingDomain.value) {
+      await updateAppDomainApi(props.workspace, props.app.slug, editingDomain.value.id, {
+        note: payload.note,
+        enable_https: payload.enable_https,
+        tls_cert_pem: payload.tls_cert_pem || undefined,
+        tls_key_pem: payload.tls_key_pem || undefined,
+        clear_tls_cert: payload.clear_tls_cert || undefined,
+      });
+      toast.success(`域名 ${editingDomain.value.domain} 的协议与证书配置已保存`);
+    }
+    modalOpen.value = false;
     await loadDomains();
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '绑定域名失败');
+    toast.error(err instanceof Error ? err.message : '保存自定义域名配置失败');
   } finally {
     saving.value = false;
   }
@@ -109,7 +143,7 @@ onMounted(() => void loadDomains());
           <span>默认泛域名入口与 DNS 指向</span>
         </div>
         <p class="text-xs" style="color: var(--text-muted)">
-          将您的自定义域名 CNAME 解析至平台入口主机（或直接 CNAME 至下方默认泛域名），并在前置 Nginx / Caddy 配置对应证书后即可直达本应用。
+          将自定义域名 CNAME 解析至平台入口主机（或下方默认泛域名）；可按域名独立开启 HTTPS 并上传 PEM 证书，或交由前置反向代理托管证书。
         </p>
       </div>
       <div class="flex items-center gap-2 flex-wrap">
@@ -118,7 +152,7 @@ onMounted(() => void loadDomains());
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
         </button>
-        <button type="button" class="deck-btn deck-btn-primary" @click="createOpen = true">
+        <button type="button" class="deck-btn deck-btn-primary" @click="openCreateModal">
           <Plus class="w-3.5 h-3.5" />
           绑定自定义域名
         </button>
@@ -130,9 +164,9 @@ onMounted(() => void loadDomains());
       <EmptyState
         v-if="!loading && domains.length === 0"
         title="暂未绑定自定义独立域名"
-        description="除默认泛域名外，可为迷你项目绑定专属独立域名（如 api.mygame.com）"
+        description="除默认泛域名外，可为迷你项目绑定专属独立域名（如 api.mygame.com），并按需开启 HTTPS 与上传证书"
       >
-        <button type="button" class="deck-btn deck-btn-primary" @click="createOpen = true">
+        <button type="button" class="deck-btn deck-btn-primary" @click="openCreateModal">
           <Plus class="w-3.5 h-3.5" />
           立即绑定域名
         </button>
@@ -143,17 +177,59 @@ onMounted(() => void loadDomains());
           <thead>
             <tr>
               <th>自定义域名</th>
+              <th>协议与证书</th>
               <th>路由状态</th>
               <th>归属校验令牌 (TXT)</th>
               <th>备注</th>
-              <th>绑定时间</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="d in domains" :key="d.id">
               <td class="font-mono-num font-semibold">
-                <CopyBlock :content="d.domain" inline />
+                <div class="flex items-center gap-1.5">
+                  <a
+                    :href="d.url || `${d.enable_https ? 'https' : 'http'}://${d.domain}`"
+                    target="_blank"
+                    rel="noreferrer"
+                    class="inline-flex items-center gap-1 hover:underline"
+                    style="color: var(--accent)"
+                  >
+                    <span>{{ d.url || `${d.enable_https ? 'https' : 'http'}://${d.domain}` }}</span>
+                    <ExternalLink class="w-3 h-3" />
+                  </a>
+                </div>
+              </td>
+              <td>
+                <div class="flex flex-col gap-0.5">
+                  <div class="flex items-center gap-1.5">
+                    <StatusBadge
+                      :value="d.enable_https ? 'enabled' : 'disabled'"
+                      :label="d.enable_https ? 'HTTPS' : 'HTTP'"
+                    />
+                    <span
+                      v-if="d.enable_https && d.has_tls_cert"
+                      class="text-xs font-medium"
+                      style="color: var(--ok)"
+                    >
+                      已配证书
+                    </span>
+                    <span
+                      v-else-if="d.enable_https"
+                      class="text-xs"
+                      style="color: var(--text-muted)"
+                    >
+                      外部反代证书
+                    </span>
+                  </div>
+                  <span
+                    v-if="d.has_tls_cert && d.tls_cert_not_after"
+                    class="text-[11px] font-mono-num"
+                    style="color: var(--text-muted)"
+                  >
+                    到期：{{ d.tls_cert_not_after.slice(0, 10) }}
+                  </span>
+                </div>
               </td>
               <td>
                 <StatusBadge :value="d.enabled ? 'enabled' : 'disabled'" :label="d.enabled ? '已启用' : '已停用'" />
@@ -162,11 +238,17 @@ onMounted(() => void loadDomains());
                 <CopyBlock :content="d.verify_token" inline />
               </td>
               <td class="text-xs" style="color: var(--text-secondary)">{{ d.note || '-' }}</td>
-              <td class="font-mono-num text-xs" style="color: var(--text-muted)">
-                {{ d.created_at ? d.created_at.slice(0, 19).replace('T', ' ') : '-' }}
-              </td>
               <td>
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="deck-btn deck-btn-sm"
+                    title="配置 HTTPS 协议与证书"
+                    @click="openEditModal(d)"
+                  >
+                    <ShieldCheck class="w-3.5 h-3.5" />
+                    <span>HTTPS/证书</span>
+                  </button>
                   <button type="button" class="deck-btn deck-btn-sm" @click="toggleEnabled(d)">
                     {{ d.enabled ? '停用' : '启用' }}
                   </button>
@@ -186,34 +268,19 @@ onMounted(() => void loadDomains());
       </div>
     </div>
 
-    <!-- 绑定域名小弹框 -->
-    <BaseModal
-      :open="createOpen"
-      title="绑定自定义独立域名"
-      subtitle="保存后网关立即按 Host 精准路由至当前应用（仍保留 QPS 限流与访问控制策略）"
-      width="sm"
-      @close="createOpen = false"
-    >
-      <div class="flex flex-col gap-3.5">
-        <FormField label="完整域名" required hint="无需带 http:// 或端口，例如 api.mygame.com">
-          <input v-model="form.domain" class="deck-input font-mono-num" placeholder="api.example.com" />
-        </FormField>
-        <FormField label="备注说明">
-          <input v-model="form.note" class="deck-input" placeholder="如：生产正式 API 域名" />
-        </FormField>
-      </div>
-      <template #footer>
-        <button type="button" class="deck-btn" @click="createOpen = false">取消</button>
-        <button type="button" class="deck-btn deck-btn-primary" :disabled="saving" @click="handleCreate">
-          {{ saving ? '绑定中...' : '确认绑定' }}
-        </button>
-      </template>
-    </BaseModal>
+    <DomainTLSModal
+      :open="modalOpen"
+      :mode="modalMode"
+      :domain="editingDomain"
+      :saving="saving"
+      @close="modalOpen = false"
+      @submit="handleModalSubmit"
+    />
 
     <ConfirmModal
       :open="!!deleteTarget"
       title="确认解绑自定义域名"
-      :message="`确定解绑域名 ${deleteTarget?.domain || ''} 吗？解绑后该域名将不再转发至当前应用。`"
+      :message="`确定解绑域名 ${deleteTarget?.domain || ''} 吗？解绑后该域名将不再转发至当前应用，已上传的证书也会同步清除。`"
       confirm-text="确认解绑"
       :loading="deleting"
       @close="deleteTarget = null"

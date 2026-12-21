@@ -284,6 +284,7 @@ export interface GeneralConfig {
   allow_register: boolean;
   site_title: string;
   default_domain: string;
+  enable_https: boolean;
 }
 
 export interface CasdoorConfig {
@@ -319,7 +320,13 @@ export interface SystemSettingsView {
 export interface AppDomainItem {
   id: number;
   domain: string;
+  url: string;
   enabled: boolean;
+  enable_https: boolean;
+  has_tls_cert: boolean;
+  tls_cert_subject: string;
+  tls_cert_not_after: string;
+  tls_cert_dns_names: string[];
   verify_token: string;
   verified_at: string;
   note: string;

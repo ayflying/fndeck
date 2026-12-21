@@ -341,6 +341,7 @@ type SaveGeneralReq struct {
 	AllowRegister bool   `json:"allow_register"`
 	SiteTitle     string `json:"site_title"`
 	DefaultDomain string `json:"default_domain"`
+	EnableHTTPS   *bool  `json:"enable_https"`
 }
 
 // SaveGeneralRes 保存基础策略响应。

@@ -77,11 +77,11 @@ func BaseDomain() string {
 }
 
 // HookBeforeServe 挂载在 GoFrame HookBeforeServe 阶段（优先于静态文件托管与普通路由），
-// 识别 <app>.<ws>.<base_domain> 泛域名或 app_domains 自定义独立域名并由应用网关接管，
+// 识别 <app>-<ws>.<base_domain> 单级泛域名（兼容旧版 <app>.<ws>.<base_domain>）或 app_domains 自定义独立域名并由应用网关接管，
 // 防止应用根路径 `/` 或任意静态同名路径被 Vue 控制台的 index.html 劫持。
 func (g *Gateway) HookBeforeServe(r *ghttp.Request) {
-	if appSlug, wsSlug, matched := ParseSubdomainHost(r.Host, BaseDomain()); matched {
-		g.serveAppRequest(r, wsSlug, appSlug)
+	if prefix, matched := ExtractSubdomainPrefix(r.Host, BaseDomain()); matched && len(SplitSubdomainCandidates(prefix)) > 0 {
+		g.serveSubdomainPrefix(r, prefix)
 		r.ExitAll()
 		return
 	}
@@ -95,8 +95,8 @@ func (g *Gateway) HookBeforeServe(r *ghttp.Request) {
 
 // Middleware 兼容保留为标准中间件入口（非 Hook 场景可直接调用）。
 func (g *Gateway) Middleware(r *ghttp.Request) {
-	if appSlug, wsSlug, matched := ParseSubdomainHost(r.Host, BaseDomain()); matched {
-		g.serveAppRequest(r, wsSlug, appSlug)
+	if prefix, matched := ExtractSubdomainPrefix(r.Host, BaseDomain()); matched && len(SplitSubdomainCandidates(prefix)) > 0 {
+		g.serveSubdomainPrefix(r, prefix)
 		r.Exit()
 		return
 	}
@@ -167,24 +167,6 @@ func (g *Gateway) resolveCustomDomain(ctx context.Context, rawHost string) (*ent
 		return nil, nil, "", false
 	}
 	return ws, appRec, host, true
-}
-
-// ParseSubdomainHost 从请求 Host 中解析 <app>.<ws>.<base_domain> 三段结构。
-func ParseSubdomainHost(rawHost, baseDomain string) (appSlug, wsSlug string, ok bool) {
-	host := strings.ToLower(strings.TrimSpace(rawHost))
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	suffix := "." + strings.ToLower(strings.TrimSpace(baseDomain))
-	if !strings.HasSuffix(host, suffix) {
-		return "", "", false
-	}
-	prefix := strings.TrimSuffix(host, suffix)
-	parts := strings.Split(prefix, ".")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", false
-	}
-	return parts[0], parts[1], true
 }
 
 func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
@@ -385,7 +367,7 @@ func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw http.ResponseWriter, i
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		origDirector(req)
-		req.Host = appSlug + "." + wsSlug + "." + BaseDomain()
+		req.Host = appSlug + "-" + wsSlug + "." + BaseDomain()
 	}
 	proxy.FlushInterval = -1
 	proxy.ModifyResponse = func(resp *http.Response) error {

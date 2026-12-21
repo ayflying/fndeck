@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"os"
 	"strconv"
@@ -30,6 +31,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/cronsched"
+	"github.com/ayflying/fndeck/server/internal/service/domaintls"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
@@ -172,6 +174,7 @@ func registerClusterHandlers(gw *gateway.Gateway) {
 	})
 	clusterbus.RegisterHandler(clusterbus.TopicDomainInvalidate, func(_ context.Context, domain string) {
 		gw.InvalidateDomainCache(domain)
+		domaintls.InvalidateHost(domain)
 	})
 }
 
@@ -193,6 +196,15 @@ var (
 			alert.StartMonitor(ctx)
 			s := g.Server()
 			RegisterRoutes(s)
+			// 可选启用原生 SNI HTTPS 监听（配置 FNDECK_HTTPS_ADDR 如 :8443 时直接按自定义域名上传的证书完成 TLS 握手）
+			if httpsAddr := strings.TrimSpace(os.Getenv("FNDECK_HTTPS_ADDR")); httpsAddr != "" {
+				s.SetHTTPSAddr(httpsAddr)
+				s.EnableHTTPS("", "", &tls.Config{
+					MinVersion:     tls.VersionTLS12,
+					GetCertificate: domaintls.GetCertificate,
+				})
+				g.Log().Infof(ctx, "已开启 Hub 原生 SNI HTTPS 监听: %s（支持自定义域名热加载证书）", httpsAddr)
+			}
 			s.Run()
 			return nil
 		},

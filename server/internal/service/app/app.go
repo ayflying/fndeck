@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -52,14 +51,10 @@ func New() *Service {
 	}
 }
 
-// BuildAppURL 构造应用的标准泛域名访问地址（实时读取系统管理的默认泛域名后缀）。
+// BuildAppURL 构造应用的标准单级泛域名访问地址（如 https://ceshi-ayflying.fn.yunloli.cn）。
+// 实时读取系统管理的默认泛域名后缀与 HTTPS 开关，适配单张 *.base_domain 泛域名通配符证书。
 func BuildAppURL(wsSlug, appSlug string) string {
-	baseDomain := sysconfig.DefaultDomain()
-	scheme := strings.TrimSpace(os.Getenv("FNDECK_PUBLIC_SCHEME"))
-	if scheme == "" {
-		scheme = "https"
-	}
-	return fmt.Sprintf("%s://%s.%s.%s", scheme, appSlug, wsSlug, baseDomain)
+	return fmt.Sprintf("%s://%s-%s.%s", sysconfig.PublicScheme(), appSlug, wsSlug, sysconfig.DefaultDomain())
 }
 
 // Create 创建迷你应用（校验 RBAC、节点池可见性、镜像权限红线，并按需自动分配独立 PG Schema）。
@@ -148,6 +143,12 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	}
 	if dupCount > 0 {
 		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "工作空间内已存在同名应用")
+	}
+	// 单级横杠域名防撞校验：避免其他空间出现相同的 <app>-<ws> 组合导致跨空间域名冲突
+	if conflict, err := hasCrossWorkspaceSubdomainConflict(ctx, ws.Id, ws.Slug, slug); err != nil {
+		return nil, gerror.Wrap(err, "校验默认子域名冲突失败")
+	} else if conflict {
+		return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "默认域名 %s-%s.%s 与其他空间已有应用冲突，请更换应用标识", slug, ws.Slug, sysconfig.DefaultDomain())
 	}
 
 	authMode := req.AuthMode

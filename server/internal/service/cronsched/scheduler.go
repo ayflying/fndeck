@@ -200,7 +200,7 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 		reqURL = strings.TrimRight(targetNode.DirectIngressUrl, "/") + targetPath
 		req, err = http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 		if err == nil {
-			req.Host = appRec.Slug + "." + ws.Slug + "." + baseDomain()
+			req.Host = appRec.Slug + "-" + ws.Slug + "." + baseDomain()
 		}
 		client = &http.Client{Timeout: 30 * time.Second}
 
@@ -233,7 +233,7 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 		reqURL = strings.TrimRight(peerURL, "/") + targetPath
 		req, err = http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 		if err == nil {
-			req.Host = appRec.Slug + "." + ws.Slug + "." + baseDomain()
+			req.Host = appRec.Slug + "-" + ws.Slug + "." + baseDomain()
 			ts, sig := tunnel.SignPeerRequest(method, targetPath, targetNode.NodeUid)
 			req.Header.Set(tunnel.HeaderPeerHop, "1")
 			req.Header.Set(tunnel.HeaderPeerTs, ts)

@@ -159,10 +159,20 @@ export function listAppDomainsApi(ws: string, app: string) {
   );
 }
 
-export function createAppDomainApi(ws: string, app: string, domain: string, note = '') {
+export function createAppDomainApi(
+  ws: string,
+  app: string,
+  payload: {
+    domain: string;
+    note?: string;
+    enable_https?: boolean;
+    tls_cert_pem?: string;
+    tls_key_pem?: string;
+  },
+) {
   return requestApi<{ domain: AppDomainItem }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/domains`,
-    { method: 'POST', body: { domain, note } },
+    { method: 'POST', body: payload },
   );
 }
 
@@ -170,7 +180,14 @@ export function updateAppDomainApi(
   ws: string,
   app: string,
   domainId: number,
-  payload: { enabled?: boolean; note?: string },
+  payload: {
+    enabled?: boolean;
+    note?: string;
+    enable_https?: boolean;
+    tls_cert_pem?: string;
+    tls_key_pem?: string;
+    clear_tls_cert?: boolean;
+  },
 ) {
   return requestApi<{ domain: AppDomainItem }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/domains/${domainId}`,

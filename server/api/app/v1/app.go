@@ -265,15 +265,21 @@ type AppSQLQueryRes = datav1.SQLQueryRes
 
 // ==================== 自定义独立域名管理 ====================
 
-// AppDomainItem 自定义独立域名展示结构。
+// AppDomainItem 自定义独立域名展示结构（永不回显私钥明文，仅展示证书状态与摘要）。
 type AppDomainItem struct {
-	Id          int64  `json:"id"`
-	Domain      string `json:"domain"`
-	Enabled     bool   `json:"enabled"`
-	VerifyToken string `json:"verify_token"`
-	VerifiedAt  string `json:"verified_at"`
-	Note        string `json:"note"`
-	CreatedAt   string `json:"created_at"`
+	Id              int64    `json:"id"`
+	Domain          string   `json:"domain"`
+	Url             string   `json:"url"`
+	Enabled         bool     `json:"enabled"`
+	EnableHttps     bool     `json:"enable_https"`
+	HasTlsCert      bool     `json:"has_tls_cert"`
+	TlsCertSubject  string   `json:"tls_cert_subject"`
+	TlsCertNotAfter string   `json:"tls_cert_not_after"`
+	TlsCertDnsNames []string `json:"tls_cert_dns_names"`
+	VerifyToken     string   `json:"verify_token"`
+	VerifiedAt      string   `json:"verified_at"`
+	Note            string   `json:"note"`
+	CreatedAt       string   `json:"created_at"`
 }
 
 // ListDomainsReq 查询应用绑定的全部自定义独立域名。
@@ -290,11 +296,14 @@ type ListDomainsRes struct {
 
 // CreateDomainReq 为应用绑定新的自定义独立域名。
 type CreateDomainReq struct {
-	g.Meta `path:"/workspaces/{ws}/apps/{app}/domains" method:"post" tags:"应用域名" summary:"绑定自定义独立域名"`
-	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
-	App    string `in:"path" v:"required" dc:"应用 slug"`
-	Domain string `json:"domain" v:"required|length:4,253" dc:"完整域名（如 api.example.com）"`
-	Note   string `json:"note"   v:"max-length:255"       dc:"备注说明"`
+	g.Meta      `path:"/workspaces/{ws}/apps/{app}/domains" method:"post" tags:"应用域名" summary:"绑定自定义独立域名"`
+	Ws          string `in:"path" v:"required" dc:"工作空间 slug"`
+	App         string `in:"path" v:"required" dc:"应用 slug"`
+	Domain      string `json:"domain"       v:"required|length:4,253" dc:"完整域名（如 api.example.com）"`
+	Note        string `json:"note"         v:"max-length:255"       dc:"备注说明"`
+	EnableHttps *bool  `json:"enable_https"                          dc:"是否启用 HTTPS 访问（默认跟随平台协议策略）"`
+	TlsCertPem  string `json:"tls_cert_pem" v:"max-length:65536"     dc:"可选：TLS 证书公钥 PEM（支持完整证书链）"`
+	TlsKeyPem   string `json:"tls_key_pem"  v:"max-length:65536"     dc:"可选：TLS 证书私钥 PEM（加密存库，绝不回显）"`
 }
 
 // CreateDomainRes 绑定自定义域名响应。
@@ -302,14 +311,18 @@ type CreateDomainRes struct {
 	Domain AppDomainItem `json:"domain"`
 }
 
-// UpdateDomainReq 启停或更新自定义域名备注。
+// UpdateDomainReq 启停或更新自定义域名备注、HTTPS 开关与 TLS 证书。
 type UpdateDomainReq struct {
-	g.Meta   `path:"/workspaces/{ws}/apps/{app}/domains/{domainId}" method:"patch" tags:"应用域名" summary:"更新自定义域名状态"`
-	Ws       string  `in:"path" v:"required"       dc:"工作空间 slug"`
-	App      string  `in:"path" v:"required"       dc:"应用 slug"`
-	DomainId int64   `in:"path" v:"required|min:1" dc:"域名记录 ID"`
-	Enabled  *bool   `json:"enabled"               dc:"是否启用路由"`
-	Note     *string `json:"note" v:"max-length:255" dc:"备注说明"`
+	g.Meta       `path:"/workspaces/{ws}/apps/{app}/domains/{domainId}" method:"patch" tags:"应用域名" summary:"更新自定义域名配置"`
+	Ws           string  `in:"path" v:"required"         dc:"工作空间 slug"`
+	App          string  `in:"path" v:"required"         dc:"应用 slug"`
+	DomainId     int64   `in:"path" v:"required|min:1"   dc:"域名记录 ID"`
+	Enabled      *bool   `json:"enabled"                 dc:"是否启用路由"`
+	Note         *string `json:"note" v:"max-length:255" dc:"备注说明"`
+	EnableHttps  *bool   `json:"enable_https"            dc:"是否启用 HTTPS 访问"`
+	TlsCertPem   *string `json:"tls_cert_pem" v:"max-length:65536" dc:"可选：更新 TLS 证书公钥 PEM"`
+	TlsKeyPem    *string `json:"tls_key_pem"  v:"max-length:65536" dc:"可选：更新 TLS 证书私钥 PEM"`
+	ClearTlsCert bool    `json:"clear_tls_cert"          dc:"为 true 时清除已保存的自定义证书"`
 }
 
 // UpdateDomainRes 更新自定义域名响应。

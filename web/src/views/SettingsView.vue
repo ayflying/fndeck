@@ -63,6 +63,7 @@ const generalForm = reactive({
   allow_register: true,
   site_title: 'fndeck',
   default_domain: 'fn.local.test',
+  enable_https: true,
 });
 
 const casdoorForm = reactive<CasdoorConfig>({
@@ -496,15 +497,24 @@ onMounted(() => void loadSettings());
             <FormField label="平台名称">
               <input v-model="generalForm.site_title" class="deck-input" />
             </FormField>
-            <FormField label="默认泛域名后缀" hint="保存后即时生效，所有应用默认地址与泛域名路由将自动切换（无需重启）">
+            <FormField
+              label="默认泛域名后缀"
+              hint="保存后即时生效，应用默认访问格式为 <应用>-<空间>.<基础域名>（单级泛域名，适配单张通配符证书）"
+            >
               <input v-model="generalForm.default_domain" class="deck-input font-mono-num" placeholder="如 fn.example.com" />
             </FormField>
           </div>
 
-          <label class="flex items-center gap-2 text-xs cursor-pointer">
-            <input v-model="generalForm.allow_register" type="checkbox" />
-            <span>允许新用户在前台自助注册账号（关闭后仅超级管理员可在「用户管理」创建账号）</span>
-          </label>
+          <div class="flex flex-col gap-2.5">
+            <label class="flex items-center gap-2 text-xs cursor-pointer">
+              <input v-model="generalForm.enable_https" type="checkbox" />
+              <span>默认启用 HTTPS 访问（勾选后应用默认地址使用 <code class="font-mono-num">https://</code>，取消则使用 <code class="font-mono-num">http://</code>）</span>
+            </label>
+            <label class="flex items-center gap-2 text-xs cursor-pointer">
+              <input v-model="generalForm.allow_register" type="checkbox" />
+              <span>允许新用户在前台自助注册账号（关闭后仅超级管理员可在「用户管理」创建账号）</span>
+            </label>
+          </div>
 
           <div
             v-if="health"

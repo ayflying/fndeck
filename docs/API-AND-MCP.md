@@ -69,7 +69,7 @@
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |
 | `PUT` | `/apps/{app}/env` | 批量新增/更新/删除加密环境变量（仅返回键名，不回显明文） | `developer+` |
 | `GET` | `/apps/{app}/logs` | 查询最近 N 行运行日志或装包日志（支持 `follow=true` SSE 流） | `viewer+` |
-| `GET/POST/PATCH/DELETE` | `/apps/{app}/domains[/{domainId}]` | 绑定、启停或解绑应用自定义独立域名（网关自动按 Host 精准转发） | `developer+` |
+| `GET/POST/PATCH/DELETE` | `/apps/{app}/domains[/{domainId}]` | 绑定、启停或解绑应用自定义独立域名，支持按域名开关 HTTPS 并上传/加密保存 TLS 证书（支持原生 SNI 热加载，永不回显私钥明文） | `developer+` |
 | `GET/POST/PATCH/DELETE` | `/apps/{app}/crons[/{cronId}]` | 管理应用标准 5 段 Cron 定时任务触发器 | `developer+` |
 | `POST` | `/apps/{app}/crons/{cronId}/run` | 立即手动触发一次指定定时任务并返回状态码、耗时与响应预览 | `developer+` |
 | `GET/PUT/DELETE` | `/apps/{app}/kv[/{key}]` | 管理台调试读取、写入或删除应用内置 KV | `viewer+` / `developer+` |

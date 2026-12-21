@@ -123,10 +123,15 @@ func (s *Service) SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (*v1.
 	if err != nil {
 		return nil, err
 	}
+	enableHTTPS := sysconfig.PublicScheme() == "https"
+	if req.EnableHTTPS != nil {
+		enableHTTPS = *req.EnableHTTPS
+	}
 	view, err := s.cfgSvc.SaveGeneral(ctx, actor.UserId, sysconfig.GeneralConfig{
 		AllowRegister: req.AllowRegister,
 		SiteTitle:     req.SiteTitle,
 		DefaultDomain: req.DefaultDomain,
+		EnableHTTPS:   enableHTTPS,
 	})
 	if err != nil {
 		return nil, err
@@ -135,6 +140,7 @@ func (s *Service) SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (*v1.
 		"allow_register": req.AllowRegister,
 		"site_title":     req.SiteTitle,
 		"default_domain": req.DefaultDomain,
+		"enable_https":   enableHTTPS,
 	})
 	return &v1.SaveGeneralRes{Settings: *view}, nil
 }
