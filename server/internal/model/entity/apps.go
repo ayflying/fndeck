@@ -30,4 +30,6 @@ type Apps struct {
 	CreatedAt       *gtime.Time `json:"created_at"        orm:"created_at"        description:"创建时间"`                                                    // 创建时间
 	UpdatedAt       *gtime.Time `json:"updated_at"        orm:"updated_at"        description:"更新时间"`                                                    // 更新时间
 	DeletedAt       *gtime.Time `json:"deleted_at"        orm:"deleted_at"        description:"软删除时间"`                                                   // 软删除时间
+	PgNodeId        int64       `json:"pg_node_id"        orm:"pg_node_id"        description:"应用独立 Schema 所在的 PG 数据节点 ID（0 表示沿用主库或环境变量池）"`              // 应用独立 Schema 所在的 PG 数据节点 ID（0 表示沿用主库或环境变量池）
+	RedisNodeId     int64       `json:"redis_node_id"     orm:"redis_node_id"     description:"应用 KV 缓存所在的 Redis 数据节点 ID（0 表示沿用默认或系统 Redis）"`            // 应用 KV 缓存所在的 Redis 数据节点 ID（0 表示沿用默认或系统 Redis）
 }

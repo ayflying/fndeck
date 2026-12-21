@@ -128,7 +128,7 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 
 	// 仅当为单条纯只读 SELECT 时允许路由至可选只读副本，写操作及批处理事务强制走主库
 	canUseReplica := len(stmts) == 1 && isPureReadOnlySelect(cleanedStmts[0])
-	sqlDB, isReadReplica, err := pgschema.ResolveExecPool(appRec.PgDsnCipher, canUseReplica)
+	sqlDB, isReadReplica, err := pgschema.ResolveExecPoolWithNodeID(ctx, appRec.PgNodeId, appRec.PgDsnCipher, canUseReplica)
 	if err != nil {
 		return nil, gerror.Wrap(err, "获取 PostgreSQL 共享连接池失败")
 	}

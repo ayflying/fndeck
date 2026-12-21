@@ -77,23 +77,27 @@ func (s *Service) UpsertPool(ctx context.Context, req *v1.UpsertPoolReq) (*v1.Up
 	var poolId int64
 	if existing == nil {
 		poolId, err = dao.NodePools.Ctx(ctx).Data(do.NodePools{
-			Slug:              slug,
-			Name:              name,
-			DriverType:        req.DriverType,
-			Visibility:        req.Visibility,
-			AllowedWorkspaces: string(allowedBytes),
-			DefaultLimitsJson: defaultLimits,
+			Slug:               slug,
+			Name:               name,
+			DriverType:         req.DriverType,
+			Visibility:         req.Visibility,
+			AllowedWorkspaces:  string(allowedBytes),
+			DefaultLimitsJson:  defaultLimits,
+			DefaultPgPoolId:    req.DefaultPgPoolId,
+			DefaultRedisPoolId: req.DefaultRedisPoolId,
 		}).InsertAndGetId()
 	} else {
 		poolId = existing.Id
 		_, err = dao.NodePools.Ctx(ctx).
 			Where(do.NodePools{Id: existing.Id}).
 			Data(do.NodePools{
-				Name:              name,
-				DriverType:        req.DriverType,
-				Visibility:        req.Visibility,
-				AllowedWorkspaces: string(allowedBytes),
-				DefaultLimitsJson: defaultLimits,
+				Name:               name,
+				DriverType:         req.DriverType,
+				Visibility:         req.Visibility,
+				AllowedWorkspaces:  string(allowedBytes),
+				DefaultLimitsJson:  defaultLimits,
+				DefaultPgPoolId:    req.DefaultPgPoolId,
+				DefaultRedisPoolId: req.DefaultRedisPoolId,
 			}).Update()
 	}
 	if err != nil {
@@ -108,12 +112,14 @@ func (s *Service) UpsertPool(ctx context.Context, req *v1.UpsertPoolReq) (*v1.Up
 
 	return &v1.UpsertPoolRes{
 		Pool: v1.NodePoolItem{
-			Id:                poolId,
-			Slug:              slug,
-			Name:              name,
-			DriverType:        req.DriverType,
-			Visibility:        req.Visibility,
-			AllowedWorkspaces: allowedWs,
+			Id:                 poolId,
+			Slug:               slug,
+			Name:               name,
+			DriverType:         req.DriverType,
+			Visibility:         req.Visibility,
+			AllowedWorkspaces:  allowedWs,
+			DefaultPgPoolId:    req.DefaultPgPoolId,
+			DefaultRedisPoolId: req.DefaultRedisPoolId,
 		},
 	}, nil
 }
@@ -223,12 +229,14 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 		poolIdxMap[p.Id] = len(visiblePools)
 		poolSlugMap[p.Id] = p.Slug
 		visiblePools = append(visiblePools, v1.NodePoolItem{
-			Id:                p.Id,
-			Slug:              p.Slug,
-			Name:              p.Name,
-			DriverType:        p.DriverType,
-			Visibility:        p.Visibility,
-			AllowedWorkspaces: allowed,
+			Id:                 p.Id,
+			Slug:               p.Slug,
+			Name:               p.Name,
+			DriverType:         p.DriverType,
+			Visibility:         p.Visibility,
+			AllowedWorkspaces:  allowed,
+			DefaultPgPoolId:    p.DefaultPgPoolId,
+			DefaultRedisPoolId: p.DefaultRedisPoolId,
 		})
 	}
 

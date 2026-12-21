@@ -40,8 +40,40 @@ export interface NodePoolItem {
   driver_type: 'k3s-knative' | 'docker' | string;
   visibility: 'public' | 'whitelist' | 'admin_only' | string;
   allowed_workspaces: number[];
+  default_pg_pool_id?: number;
+  default_redis_pool_id?: number;
   online_nodes: number;
   total_nodes: number;
+}
+
+export interface DataPoolItem {
+  id: number;
+  slug: string;
+  name: string;
+  engine_type: 'pg' | 'redis';
+  visibility: 'public' | 'whitelist' | 'admin_only' | string;
+  allowed_workspaces: number[];
+  is_default: boolean;
+  note: string;
+  online_nodes: number;
+  total_nodes: number;
+  bound_apps: number;
+}
+
+export interface DataNodeItem {
+  id: number;
+  pool_id: number;
+  pool_slug: string;
+  name: string;
+  engine_type: 'pg' | 'redis';
+  mode: 'standalone' | 'primary_replica' | 'sentinel' | 'cluster' | string;
+  endpoint_preview: string;
+  has_read_replica: boolean;
+  master_name: string;
+  status: 'online' | 'offline' | 'draining' | string;
+  bound_apps: number;
+  last_check_at: string;
+  last_error: string;
 }
 
 export interface NodeItem {

@@ -17,6 +17,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/alert"
+	"github.com/ayflying/fndeck/server/internal/service/datapool"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
@@ -149,11 +150,20 @@ func (s *Service) SampleAllAppStorage(ctx context.Context) map[int64]int64 {
 		}
 	}
 
-	// 2. 统计 KV 占用（若使用 Redis 则轻量估算，否则直接聚合 PG app_kv 表）
-	if rdb := redisclient.Default(); rdb != nil {
+	// 2. 统计 KV 占用（优先按应用所属独立 Redis 数据池采样，未配数据池时回落系统 Redis 或 PG app_kv）
+	sysRDB := redisclient.Default()
+	hasTenantRedis := len(datapool.ListAllRedisClients(ctx)) > 0
+	if sysRDB != nil || hasTenantRedis {
 		var allApps []*entity.Apps
 		if err := dao.Apps.Ctx(ctx).Scan(&allApps); err == nil {
 			for _, a := range allApps {
+				rdb := datapool.ResolveRedisClientForApp(ctx, a.Id)
+				if rdb == nil {
+					rdb = sysRDB
+				}
+				if rdb == nil {
+					continue
+				}
 				prefix := fmt.Sprintf("fnd:kv:{app:%d}:*", a.Id)
 				var cursor uint64
 				var totalBytes int64
@@ -197,7 +207,7 @@ func (s *Service) SampleAllAppStorage(ctx context.Context) map[int64]int64 {
 			if a.PgSchemaName == "" {
 				continue
 			}
-			execDB, _, poolErr := pgschema.ResolveExecPool(a.PgDsnCipher, true)
+			execDB, _, poolErr := pgschema.ResolveExecPoolWithNodeID(ctx, a.PgNodeId, a.PgDsnCipher, true)
 			if poolErr != nil || execDB == nil {
 				continue
 			}

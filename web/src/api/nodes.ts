@@ -21,6 +21,8 @@ export function upsertPoolApi(payload: {
   visibility: string;
   allowed_workspaces?: number[];
   default_limits_json?: string;
+  default_pg_pool_id?: number;
+  default_redis_pool_id?: number;
 }) {
   return requestApi<{ pool: NodePoolItem }>('/api/v1/admin/node-pools', {
     method: 'POST',

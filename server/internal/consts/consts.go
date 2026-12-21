@@ -54,6 +54,14 @@ const (
 	NodeStatusOnline   = "online"
 	NodeStatusOffline  = "offline"
 	NodeStatusDraining = "draining"
+
+	DataEnginePG    = "pg"
+	DataEngineRedis = "redis"
+
+	DataModeStandalone     = "standalone"
+	DataModePrimaryReplica = "primary_replica"
+	DataModeSentinel       = "sentinel"
+	DataModeCluster        = "cluster"
 )
 
 // 应用运行轨道、运行时、访问控制与状态常量

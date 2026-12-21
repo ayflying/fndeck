@@ -41,6 +41,8 @@ type AppsColumns struct {
 	CreatedAt       string // 创建时间
 	UpdatedAt       string // 更新时间
 	DeletedAt       string // 软删除时间
+	PgNodeId        string // 应用独立 Schema 所在的 PG 数据节点 ID（0 表示沿用主库或环境变量池）
+	RedisNodeId     string // 应用 KV 缓存所在的 Redis 数据节点 ID（0 表示沿用默认或系统 Redis）
 }
 
 // appsColumns holds the columns for the table apps.
@@ -65,6 +67,8 @@ var appsColumns = AppsColumns{
 	CreatedAt:       "created_at",
 	UpdatedAt:       "updated_at",
 	DeletedAt:       "deleted_at",
+	PgNodeId:        "pg_node_id",
+	RedisNodeId:     "redis_node_id",
 }
 
 // NewAppsDao creates and returns a new DAO object for table data access.

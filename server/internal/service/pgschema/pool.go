@@ -1,6 +1,7 @@
 package pgschema
 
 import (
+	"context"
 	"database/sql"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/datapool"
 )
 
 var (
@@ -51,6 +53,26 @@ func SelectAdminDSNForApp(appID int64) (string, error) {
 		idx = -idx
 	}
 	return dsns[idx], nil
+}
+
+// ResolveExecPoolWithNodeID 优先按应用绑定的 PG 数据节点（支持主从读写分离）解析执行池，
+// 未绑定数据池节点时回落到 ResolveExecPool（多实例环境变量池 / 只读从库 / Hub 主库）。
+func ResolveExecPoolWithNodeID(ctx context.Context, pgNodeID int64, pgDsnCipher string, readOnly bool) (db *sql.DB, isReadReplica bool, err error) {
+	if pgNodeID > 0 {
+		if writeDSN, readDSN, ok := datapool.ResolvePGNodeDSNs(ctx, pgNodeID); ok {
+			if readOnly && readDSN != "" {
+				if repDB, repErr := getOrOpenExtPG(readDSN); repErr == nil {
+					return repDB, true, nil
+				}
+			}
+			extDB, openErr := openAdminPoolForDSN(writeDSN)
+			if openErr != nil {
+				return nil, false, openErr
+			}
+			return extDB, false, nil
+		}
+	}
+	return ResolveExecPool(pgDsnCipher, readOnly)
 }
 
 // ResolveExecPool 解析应用实际所在的 PostgreSQL 共享连接池：

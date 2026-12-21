@@ -48,6 +48,15 @@ func IsSafeIdentifier(ident string) bool {
 
 // Provision 为指定工作空间和应用创建独立隔离 Schema 与低权限角色，返回加密后的专属 DATABASE_URL。
 func (s *Service) Provision(ctx context.Context, workspaceId, appId int64) (*ProvisionResult, error) {
+	adminDSN, err := SelectAdminDSNForApp(appId)
+	if err != nil {
+		return nil, err
+	}
+	return s.ProvisionOnDSN(ctx, workspaceId, appId, adminDSN)
+}
+
+// ProvisionOnDSN 在指定目标 PG 实例的管理连接串上创建应用专属独立 Schema 与低权限角色。
+func (s *Service) ProvisionOnDSN(ctx context.Context, workspaceId, appId int64, adminDSN string) (*ProvisionResult, error) {
 	schemaName := SchemaNameForApp(workspaceId, appId)
 	roleName := RoleNameForApp(workspaceId, appId)
 	if !IsSafeIdentifier(schemaName) || !IsSafeIdentifier(roleName) {
@@ -59,10 +68,6 @@ func (s *Service) Provision(ctx context.Context, workspaceId, appId int64) (*Pro
 		return nil, err
 	}
 
-	adminDSN, err := SelectAdminDSNForApp(appId)
-	if err != nil {
-		return nil, err
-	}
 	sqlDB, err := openAdminPoolForDSN(adminDSN)
 	if err != nil {
 		return nil, gerror.Wrap(err, "获取目标 PostgreSQL 实例连接失败")
@@ -116,6 +121,15 @@ func (s *Service) Provision(ctx context.Context, workspaceId, appId int64) (*Pro
 
 // Drop 清理已分配的独立 Schema 与专属角色（当删除应用且 keep_data=false 时调用，支持多 PG 实例池）。
 func (s *Service) Drop(ctx context.Context, workspaceId, appId int64, schemaName string, pgDsnCipher ...string) error {
+	cipher := ""
+	if len(pgDsnCipher) > 0 {
+		cipher = pgDsnCipher[0]
+	}
+	return s.DropWithNodeID(ctx, workspaceId, appId, schemaName, 0, cipher)
+}
+
+// DropWithNodeID 按绑定的 PG 数据节点 ID（优先）或加密 DSN 清理目标实例中的独立 Schema 与角色。
+func (s *Service) DropWithNodeID(ctx context.Context, workspaceId, appId int64, schemaName string, pgNodeID int64, pgDsnCipher string) error {
 	if schemaName == "" {
 		return nil
 	}
@@ -123,11 +137,7 @@ func (s *Service) Drop(ctx context.Context, workspaceId, appId int64, schemaName
 	if !IsSafeIdentifier(schemaName) || !IsSafeIdentifier(roleName) {
 		return gerror.New("待回收的 Schema 或角色标识符不合法")
 	}
-	cipher := ""
-	if len(pgDsnCipher) > 0 {
-		cipher = pgDsnCipher[0]
-	}
-	sqlDB, _, err := ResolveExecPool(cipher, false)
+	sqlDB, _, err := ResolveExecPoolWithNodeID(ctx, pgNodeID, pgDsnCipher, false)
 	if err != nil {
 		return err
 	}

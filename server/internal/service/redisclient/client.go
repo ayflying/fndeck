@@ -79,6 +79,69 @@ func Reset() {
 	initialized = false
 }
 
+// ParseUniversalOptions 将单机、哨兵（传 masterName）或逗号分隔的 Redis Cluster 连接串解析为 UniversalOptions。
+func ParseUniversalOptions(rawURL, masterName string) (*redis.UniversalOptions, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil, gerror.New("Redis 连接串不能为空")
+	}
+	opts := &redis.UniversalOptions{
+		MasterName: strings.TrimSpace(masterName),
+		PoolSize:   48,
+	}
+	parts := splitNonEmpty(rawURL, ",")
+	addrs := make([]string, 0, len(parts))
+	for i, part := range parts {
+		if strings.Contains(part, "://") {
+			u, err := url.Parse(part)
+			if err != nil {
+				return nil, gerror.Wrapf(err, "解析 Redis 连接串第 %d 项失败", i+1)
+			}
+			host := u.Host
+			if host == "" {
+				return nil, gerror.New("Redis 连接串缺少主机地址")
+			}
+			if !strings.Contains(host, ":") {
+				host += ":6379"
+			}
+			addrs = append(addrs, host)
+			if i == 0 {
+				if u.User != nil {
+					if user := u.User.Username(); user != "" {
+						opts.Username = user
+					}
+					if pwd, ok := u.User.Password(); ok {
+						opts.Password = pwd
+					}
+				}
+				if p := strings.Trim(u.Path, "/"); p != "" {
+					if dbNum, err := strconv.Atoi(p); err == nil && dbNum >= 0 {
+						opts.DB = dbNum
+					}
+				}
+				if strings.EqualFold(u.Scheme, "rediss") {
+					opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+				}
+			}
+		} else {
+			addr := part
+			if !strings.Contains(addr, ":") {
+				addr += ":6379"
+			}
+			addrs = append(addrs, addr)
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, gerror.New("Redis 节点地址不能为空")
+	}
+	opts.Addrs = addrs
+	// Redis Cluster 模式不支持自定义 DB 编号，自动归零避免初始化报错
+	if len(opts.Addrs) > 1 && opts.MasterName == "" {
+		opts.DB = 0
+	}
+	return opts, nil
+}
+
 // BuildUniversalOptionsFromEnv 解析单机、哨兵与 Cluster 多种环境变量形态：
 // 1. FNDECK_REDIS_URL：支持 redis://[:pass@]host:6379/0、rediss://... 或逗号分隔多节点 Cluster
 // 2. FNDECK_REDIS_ADDRS：逗号分隔节点地址（搭配 FNDECK_REDIS_PASSWORD / FNDECK_REDIS_DB / FNDECK_REDIS_MASTER_NAME）
@@ -89,69 +152,33 @@ func BuildUniversalOptionsFromEnv() (*redis.UniversalOptions, bool, error) {
 		return nil, false, nil
 	}
 
-	opts := &redis.UniversalOptions{
-		Password:   os.Getenv("FNDECK_REDIS_PASSWORD"),
-		MasterName: strings.TrimSpace(os.Getenv("FNDECK_REDIS_MASTER_NAME")),
-		PoolSize:   48,
+	masterName := strings.TrimSpace(os.Getenv("FNDECK_REDIS_MASTER_NAME"))
+	var opts *redis.UniversalOptions
+	if rawURL != "" {
+		parsed, err := ParseUniversalOptions(rawURL, masterName)
+		if err != nil {
+			return nil, false, err
+		}
+		opts = parsed
+		if opts.Password == "" {
+			opts.Password = os.Getenv("FNDECK_REDIS_PASSWORD")
+		}
+	} else {
+		opts = &redis.UniversalOptions{
+			Addrs:      splitNonEmpty(rawAddrs, ","),
+			Password:   os.Getenv("FNDECK_REDIS_PASSWORD"),
+			MasterName: masterName,
+			PoolSize:   48,
+		}
 	}
-	if dbRaw := strings.TrimSpace(os.Getenv("FNDECK_REDIS_DB")); dbRaw != "" {
+	if dbRaw := strings.TrimSpace(os.Getenv("FNDECK_REDIS_DB")); dbRaw != "" && opts.DB == 0 {
 		if dbNum, err := strconv.Atoi(dbRaw); err == nil && dbNum >= 0 {
 			opts.DB = dbNum
 		}
 	}
-
-	if rawURL != "" {
-		parts := splitNonEmpty(rawURL, ",")
-		addrs := make([]string, 0, len(parts))
-		for i, part := range parts {
-			if strings.Contains(part, "://") {
-				u, err := url.Parse(part)
-				if err != nil {
-					return nil, false, gerror.Wrapf(err, "解析 FNDECK_REDIS_URL 第 %d 项失败", i+1)
-				}
-				host := u.Host
-				if host == "" {
-					return nil, false, gerror.New("FNDECK_REDIS_URL 缺少主机地址")
-				}
-				if !strings.Contains(host, ":") {
-					host += ":6379"
-				}
-				addrs = append(addrs, host)
-				if i == 0 {
-					if u.User != nil {
-						if user := u.User.Username(); user != "" {
-							opts.Username = user
-						}
-						if pwd, ok := u.User.Password(); ok {
-							opts.Password = pwd
-						}
-					}
-					if p := strings.Trim(u.Path, "/"); p != "" {
-						if dbNum, err := strconv.Atoi(p); err == nil && dbNum >= 0 {
-							opts.DB = dbNum
-						}
-					}
-					if strings.EqualFold(u.Scheme, "rediss") {
-						opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-					}
-				}
-			} else {
-				addr := part
-				if !strings.Contains(addr, ":") {
-					addr += ":6379"
-				}
-				addrs = append(addrs, addr)
-			}
-		}
-		opts.Addrs = addrs
-	} else {
-		opts.Addrs = splitNonEmpty(rawAddrs, ",")
-	}
-
 	if len(opts.Addrs) == 0 {
 		return nil, false, gerror.New("Redis 节点地址不能为空")
 	}
-	// Redis Cluster 模式不支持自定义 DB 编号，自动归零避免初始化报错
 	if len(opts.Addrs) > 1 && opts.MasterName == "" {
 		opts.DB = 0
 	}

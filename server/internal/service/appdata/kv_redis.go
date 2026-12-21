@@ -13,6 +13,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	v1 "github.com/ayflying/fndeck/server/api/data/v1"
+	"github.com/ayflying/fndeck/server/internal/service/datapool"
 )
 
 // redisKVEnvelope 在 Redis 中存储原始 JSON 值与最近更新时间，TTL 由 Redis 原生维护。
@@ -32,6 +33,15 @@ func newRedisKVStore(client redis.UniversalClient) KVStore {
 	return &redisKVStore{client: client}
 }
 
+// clientFor 优先路由至应用绑定的独立 Redis 数据节点（或平台默认 Redis 数据池），
+// 实现用户 KV 与 Hub 系统 Redis 的彻底物理隔离；未配置数据池时兼容回落系统 Redis。
+func (r *redisKVStore) clientFor(ctx context.Context, appID int64) redis.UniversalClient {
+	if rc := datapool.ResolveRedisClientForApp(ctx, appID); rc != nil {
+		return rc
+	}
+	return r.client
+}
+
 func (r *redisKVStore) Backend() string {
 	return KVBackendRedis
 }
@@ -45,8 +55,9 @@ func redisKVKey(appID int64, key string) string {
 }
 
 func (r *redisKVStore) Get(ctx context.Context, appID int64, key string) (*v1.KVItem, error) {
+	rc := r.clientFor(ctx, appID)
 	fullKey := redisKVKey(appID, key)
-	pipe := r.client.Pipeline()
+	pipe := rc.Pipeline()
 	getCmd := pipe.Get(ctx, fullKey)
 	ttlCmd := pipe.PTTL(ctx, fullKey)
 	_, err := pipe.Exec(ctx)
@@ -68,10 +79,11 @@ func (r *redisKVStore) Put(ctx context.Context, appID int64, key string, val jso
 	if err := validateKVPayload(val); err != nil {
 		return nil, err
 	}
+	rc := r.clientFor(ctx, appID)
 	fullKey := redisKVKey(appID, key)
 
 	// 仅在写入新键时做应用级键数配额检查，覆盖已有键不额外增加数量
-	exists, exErr := r.client.Exists(ctx, fullKey).Result()
+	exists, exErr := rc.Exists(ctx, fullKey).Result()
 	if exErr != nil {
 		return nil, gerror.Wrap(exErr, "校验 Redis KV 键存在性失败")
 	}
@@ -97,7 +109,7 @@ func (r *redisKVStore) Put(ctx context.Context, appID int64, key string, val jso
 		expiration = time.Duration(ttlSec) * time.Second
 		expStr = now.Add(expiration).Format(time.RFC3339)
 	}
-	if err = r.client.Set(ctx, fullKey, envBytes, expiration).Err(); err != nil {
+	if err = rc.Set(ctx, fullKey, envBytes, expiration).Err(); err != nil {
 		return nil, gerror.Wrap(err, "写入 Redis KV 失败")
 	}
 
@@ -110,7 +122,7 @@ func (r *redisKVStore) Put(ctx context.Context, appID int64, key string, val jso
 }
 
 func (r *redisKVStore) Delete(ctx context.Context, appID int64, key string) error {
-	if err := r.client.Del(ctx, redisKVKey(appID, key)).Err(); err != nil {
+	if err := r.clientFor(ctx, appID).Del(ctx, redisKVKey(appID, key)).Err(); err != nil {
 		return gerror.Wrap(err, "删除 Redis KV 失败")
 	}
 	return nil
@@ -120,6 +132,7 @@ func (r *redisKVStore) List(ctx context.Context, appID int64, prefix string, lim
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
+	rc := r.clientFor(ctx, appID)
 	nsPrefix := redisKVPrefix(appID)
 	pattern := nsPrefix + escapeRedisGlob(prefix) + "*"
 
@@ -128,7 +141,7 @@ func (r *redisKVStore) List(ctx context.Context, appID int64, prefix string, lim
 	var cursor uint64
 	const maxScanRounds = 200
 	for round := 0; round < maxScanRounds; round++ {
-		keys, nextCursor, err := r.client.Scan(ctx, cursor, pattern, 100).Result()
+		keys, nextCursor, err := rc.Scan(ctx, cursor, pattern, 100).Result()
 		if err != nil {
 			return nil, gerror.Wrap(err, "扫描 Redis KV 失败")
 		}
@@ -147,7 +160,7 @@ func (r *redisKVStore) List(ctx context.Context, appID int64, prefix string, lim
 		matchedKeys = matchedKeys[:limit]
 	}
 
-	pipe := r.client.Pipeline()
+	pipe := rc.Pipeline()
 	getCmds := make([]*redis.StringCmd, len(matchedKeys))
 	ttlCmds := make([]*redis.DurationCmd, len(matchedKeys))
 	for i, k := range matchedKeys {
@@ -172,15 +185,16 @@ func (r *redisKVStore) List(ctx context.Context, appID int64, prefix string, lim
 }
 
 func (r *redisKVStore) PurgeApp(ctx context.Context, appID int64) error {
+	rc := r.clientFor(ctx, appID)
 	pattern := redisKVPrefix(appID) + "*"
 	var cursor uint64
 	for {
-		keys, nextCursor, err := r.client.Scan(ctx, cursor, pattern, 200).Result()
+		keys, nextCursor, err := rc.Scan(ctx, cursor, pattern, 200).Result()
 		if err != nil {
 			return gerror.Wrap(err, "清理应用 Redis KV 失败")
 		}
 		if len(keys) > 0 {
-			if err = r.client.Unlink(ctx, keys...).Err(); err != nil {
+			if err = rc.Unlink(ctx, keys...).Err(); err != nil {
 				return gerror.Wrap(err, "批量移除应用 Redis KV 失败")
 			}
 		}
@@ -193,13 +207,14 @@ func (r *redisKVStore) PurgeApp(ctx context.Context, appID int64) error {
 }
 
 func (r *redisKVStore) countAppKeys(ctx context.Context, appID int64, stopAt int) (int, error) {
+	rc := r.clientFor(ctx, appID)
 	pattern := redisKVPrefix(appID) + "*"
 	var (
 		cursor uint64
 		total  int
 	)
 	for {
-		keys, nextCursor, err := r.client.Scan(ctx, cursor, pattern, 200).Result()
+		keys, nextCursor, err := rc.Scan(ctx, cursor, pattern, 200).Result()
 		if err != nil {
 			return total, err
 		}

@@ -1,7 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { KeyRound, Pencil, Plus, RefreshCw, RotateCcw, Terminal, Trash2 } from 'lucide-vue-next';
-import type { NodeItem, NodePoolItem } from '@/types/api';
+import {
+  Cpu,
+  Database,
+  KeyRound,
+  Layers,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Terminal,
+  Trash2,
+} from 'lucide-vue-next';
+import type { DataNodeItem, DataPoolItem, NodeItem, NodePoolItem } from '@/types/api';
 import {
   deleteNodeApi,
   getNodeBootstrapTokenApi,
@@ -11,6 +22,7 @@ import {
   upsertPoolApi,
   type BootstrapTokenResult,
 } from '@/api/nodes';
+import { listDataPoolsApi } from '@/api/datapools';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import { buildNodeJoinManifest } from '@/utils/nodeManifest';
@@ -21,15 +33,25 @@ import BaseModal from '@/components/ui/BaseModal.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
+import DataPoolSection from '@/components/nodes/DataPoolSection.vue';
 
 const { currentWorkspace, isSuperAdmin } = useSession();
 const toast = useToast();
 
+const activeTab = ref<'compute' | 'pg' | 'redis'>('compute');
+
 const pools = ref<NodePoolItem[]>([]);
 const nodes = ref<NodeItem[]>([]);
+const dataPools = ref<DataPoolItem[]>([]);
+const dataNodes = ref<DataNodeItem[]>([]);
 const loading = ref(false);
 
-// 新建/编辑节点池弹框
+const pgPools = computed(() => dataPools.value.filter((p) => p.engine_type === 'pg'));
+const pgNodes = computed(() => dataNodes.value.filter((n) => n.engine_type === 'pg'));
+const redisPools = computed(() => dataPools.value.filter((p) => p.engine_type === 'redis'));
+const redisNodes = computed(() => dataNodes.value.filter((n) => n.engine_type === 'redis'));
+
+// 新建/编辑计算节点池弹框
 const poolOpen = ref(false);
 const savingPool = ref(false);
 const poolForm = reactive({
@@ -37,6 +59,8 @@ const poolForm = reactive({
   name: '',
   driver_type: 'k3s-knative',
   visibility: 'public',
+  default_pg_pool_id: 0,
+  default_redis_pool_id: 0,
 });
 
 // 签发 / 再次查看接入编排弹框
@@ -52,7 +76,7 @@ const joinForm = reactive({
 });
 const issuedResult = ref<BootstrapTokenResult | null>(null);
 
-// 编辑已有节点配置弹框
+// 编辑已有计算节点配置弹框
 const editNodeOpen = ref(false);
 const savingNode = ref(false);
 const editingNode = ref<NodeItem | null>(null);
@@ -63,13 +87,18 @@ const editNodeForm = reactive({
   direct_ingress_url: '',
 });
 
-// 删除节点确认弹框
+// 删除计算节点确认弹框
 const deleteNodeTarget = ref<NodeItem | null>(null);
 const deletingNode = ref(false);
 
 /** 节点尚未首次成功接入（无历史心跳且不在线），允许再次查看连接令牌与编排 */
 function isPendingNode(n: NodeItem) {
   return !n.last_heartbeat_at && n.status !== 'online';
+}
+
+function findDataPoolName(id?: number) {
+  if (!id) return '跟随平台默认';
+  return dataPools.value.find((p) => p.id === id)?.name || `#${id}`;
 }
 
 const joinModalTitle = computed(() => {
@@ -90,14 +119,19 @@ const joinManifestView = computed(() => {
 async function loadData() {
   loading.value = true;
   try {
-    const res = await listNodesApi(currentWorkspace.value);
-    pools.value = res.pools || [];
-    nodes.value = res.nodes || [];
+    const [nodeRes, dataRes] = await Promise.all([
+      listNodesApi(currentWorkspace.value),
+      listDataPoolsApi({ workspace: currentWorkspace.value }),
+    ]);
+    pools.value = nodeRes.pools || [];
+    nodes.value = nodeRes.nodes || [];
+    dataPools.value = dataRes.pools || [];
+    dataNodes.value = dataRes.nodes || [];
     if (!joinForm.pool_slug && pools.value.length > 0) {
       joinForm.pool_slug = pools.value[0].slug;
     }
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '加载节点数据失败');
+    toast.error(err instanceof Error ? err.message : '加载节点与数据池信息失败');
   } finally {
     loading.value = false;
   }
@@ -109,11 +143,15 @@ function openPoolModal(p?: NodePoolItem) {
     poolForm.name = p.name;
     poolForm.driver_type = p.driver_type;
     poolForm.visibility = p.visibility;
+    poolForm.default_pg_pool_id = p.default_pg_pool_id || 0;
+    poolForm.default_redis_pool_id = p.default_redis_pool_id || 0;
   } else {
     poolForm.slug = '';
     poolForm.name = '';
     poolForm.driver_type = 'k3s-knative';
     poolForm.visibility = 'public';
+    poolForm.default_pg_pool_id = 0;
+    poolForm.default_redis_pool_id = 0;
   }
   poolOpen.value = true;
 }
@@ -126,6 +164,8 @@ async function savePool() {
       name: poolForm.name.trim(),
       driver_type: poolForm.driver_type,
       visibility: poolForm.visibility,
+      default_pg_pool_id: Number(poolForm.default_pg_pool_id) || 0,
+      default_redis_pool_id: Number(poolForm.default_redis_pool_id) || 0,
     });
     toast.success('节点池已保存');
     poolOpen.value = false;
@@ -244,121 +284,205 @@ onMounted(() => void loadData());
   <div class="w-full flex flex-col gap-4">
     <PageHeader
       title="节点与资源池"
-      :subtitle="`共 ${pools.length} 个节点池 · ${nodes.length} 台纳管节点`"
+      :subtitle="`算力 ${nodes.length} 台 · PG 数据节点 ${pgNodes.length} 台 · Redis 数据节点 ${redisNodes.length} 台`"
     >
       <template #actions>
         <button type="button" class="deck-btn" :disabled="loading" @click="loadData">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
         </button>
-        <template v-if="isSuperAdmin">
+        <template v-if="isSuperAdmin && activeTab === 'compute'">
           <button type="button" class="deck-btn" @click="openPoolModal()">
             <Plus class="w-3.5 h-3.5" />
-            新建节点池
+            新建计算池
           </button>
           <button type="button" class="deck-btn deck-btn-primary" @click="openJoinModal">
             <Terminal class="w-3.5 h-3.5" />
-            接入新节点
+            接入算力节点
           </button>
         </template>
       </template>
     </PageHeader>
 
-    <!-- 节点池卡片行（全屏网格） -->
-    <section class="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
-      <div v-for="p in pools" :key="p.id" class="deck-panel p-4 flex flex-col gap-2">
-        <div class="flex items-start justify-between gap-2">
-          <div class="min-w-0">
-            <div class="font-semibold text-sm truncate">{{ p.name }}</div>
-            <div class="text-xs font-mono-num" style="color: var(--text-muted)">{{ p.slug }}</div>
+    <!-- 顶部资源分类导航 -->
+    <nav aria-label="节点资源分类" class="deck-panel p-2 flex flex-wrap gap-1">
+      <button
+        type="button"
+        class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+        :aria-pressed="activeTab === 'compute'"
+        :style="
+          activeTab === 'compute'
+            ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+            : { color: 'var(--text-secondary)' }
+        "
+        @click="activeTab = 'compute'"
+      >
+        <Cpu class="w-4 h-4" />
+        <span>算力节点</span>
+        <span class="font-mono-num opacity-75">({{ nodes.length }})</span>
+      </button>
+
+      <button
+        type="button"
+        class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+        :aria-pressed="activeTab === 'pg'"
+        :style="
+          activeTab === 'pg'
+            ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+            : { color: 'var(--text-secondary)' }
+        "
+        @click="activeTab = 'pg'"
+      >
+        <Database class="w-4 h-4" />
+        <span>PG 数据池</span>
+        <span class="font-mono-num opacity-75">({{ pgNodes.length }})</span>
+      </button>
+
+      <button
+        type="button"
+        class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+        :aria-pressed="activeTab === 'redis'"
+        :style="
+          activeTab === 'redis'
+            ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+            : { color: 'var(--text-secondary)' }
+        "
+        @click="activeTab = 'redis'"
+      >
+        <Layers class="w-4 h-4" />
+        <span>Redis 数据池</span>
+        <span class="font-mono-num opacity-75">({{ redisNodes.length }})</span>
+      </button>
+    </nav>
+
+    <!-- 算力节点视图 -->
+    <template v-if="activeTab === 'compute'">
+      <!-- 计算池卡片行（全屏网格） -->
+      <section class="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+        <div v-for="p in pools" :key="p.id" class="deck-panel p-4 flex flex-col gap-2">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="font-semibold text-sm truncate">{{ p.name }}</div>
+              <div class="text-xs font-mono-num" style="color: var(--text-muted)">{{ p.slug }}</div>
+            </div>
+            <StatusBadge :value="p.driver_type" />
           </div>
-          <StatusBadge :value="p.driver_type" />
+          <div
+            v-if="p.default_pg_pool_id || p.default_redis_pool_id"
+            class="text-[11px] flex flex-col gap-0.5"
+            style="color: var(--text-muted)"
+          >
+            <span v-if="p.default_pg_pool_id">默认 PG 池：{{ findDataPoolName(p.default_pg_pool_id) }}</span>
+            <span v-if="p.default_redis_pool_id">默认 Redis 池：{{ findDataPoolName(p.default_redis_pool_id) }}</span>
+          </div>
+          <div class="flex items-center justify-between text-xs pt-2 border-t" style="border-color: var(--border-line)">
+            <StatusBadge :value="p.visibility" />
+            <span class="font-mono-num" style="color: var(--text-secondary)">
+              在线 <b>{{ p.online_nodes }}</b> / {{ p.total_nodes }}
+            </span>
+          </div>
+          <div v-if="isSuperAdmin" class="flex justify-end pt-1">
+            <button type="button" class="deck-btn deck-btn-sm" @click="openPoolModal(p)">编辑池</button>
+          </div>
         </div>
-        <div class="flex items-center justify-between text-xs pt-2 border-t" style="border-color: var(--border-line)">
-          <StatusBadge :value="p.visibility" />
-          <span class="font-mono-num" style="color: var(--text-secondary)">
-            在线 <b>{{ p.online_nodes }}</b> / {{ p.total_nodes }}
-          </span>
-        </div>
-        <div v-if="isSuperAdmin" class="flex justify-end pt-1">
-          <button type="button" class="deck-btn deck-btn-sm" @click="openPoolModal(p)">编辑池</button>
-        </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- 节点列表 -->
-    <div class="deck-panel overflow-hidden">
-      <div class="px-4 py-3 border-b" style="border-color: var(--border-line)">
-        <h2 class="text-sm font-semibold">已接入计算节点</h2>
+      <!-- 算力节点列表 -->
+      <div class="deck-panel overflow-hidden">
+        <div class="px-4 py-3 border-b" style="border-color: var(--border-line)">
+          <h2 class="text-sm font-semibold">已接入计算节点</h2>
+        </div>
+        <EmptyState
+          v-if="!loading && nodes.length === 0"
+          title="暂未接入任何计算节点"
+          description="超管可点击右上角「接入算力节点」签发令牌并复制编排配置部署 Agent"
+        />
+        <div v-else class="deck-table-wrap">
+          <table class="deck-table">
+            <thead>
+              <tr>
+                <th>节点名称</th>
+                <th>节点 UID</th>
+                <th>所属节点池</th>
+                <th>驱动类型</th>
+                <th>架构</th>
+                <th>状态</th>
+                <th>最近心跳</th>
+                <th v-if="isSuperAdmin">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="n in nodes" :key="n.id">
+                <td class="font-medium">{{ n.name }}</td>
+                <td class="font-mono-num text-xs" style="color: var(--text-muted)">{{ n.node_uid }}</td>
+                <td class="font-mono-num text-xs">{{ n.pool_slug }}</td>
+                <td><StatusBadge :value="n.driver_type" /></td>
+                <td class="font-mono-num text-xs">{{ n.arch || '-' }}</td>
+                <td><StatusBadge :value="n.status" /></td>
+                <td class="font-mono-num text-xs" style="color: var(--text-muted)">
+                  {{ n.last_heartbeat_at ? n.last_heartbeat_at.slice(0, 19).replace('T', ' ') : '-' }}
+                </td>
+                <td v-if="isSuperAdmin">
+                  <div class="inline-flex items-center gap-1.5">
+                    <button
+                      v-if="isPendingNode(n)"
+                      type="button"
+                      class="deck-btn deck-btn-sm !px-2"
+                      title="查看接入编排与令牌（首次连接前可再次查看）"
+                      @click="openNodeTokenModal(n)"
+                    >
+                      <KeyRound class="w-3.5 h-3.5" />
+                      <span>接入编排</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="deck-btn deck-btn-sm !px-2"
+                      title="编辑节点配置"
+                      @click="openEditNodeModal(n)"
+                    >
+                      <Pencil class="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      class="deck-btn deck-btn-sm deck-btn-danger !px-2"
+                      title="移除节点"
+                      @click="deleteNodeTarget = n"
+                    >
+                      <Trash2 class="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <EmptyState
-        v-if="!loading && nodes.length === 0"
-        title="暂未接入任何计算节点"
-        description="超管可点击右上角「接入新节点」签发令牌并复制编排配置部署 Agent"
-      />
-      <div v-else class="deck-table-wrap">
-        <table class="deck-table">
-          <thead>
-            <tr>
-              <th>节点名称</th>
-              <th>节点 UID</th>
-              <th>所属节点池</th>
-              <th>驱动类型</th>
-              <th>架构</th>
-              <th>状态</th>
-              <th>最近心跳</th>
-              <th v-if="isSuperAdmin">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="n in nodes" :key="n.id">
-              <td class="font-medium">{{ n.name }}</td>
-              <td class="font-mono-num text-xs" style="color: var(--text-muted)">{{ n.node_uid }}</td>
-              <td class="font-mono-num text-xs">{{ n.pool_slug }}</td>
-              <td><StatusBadge :value="n.driver_type" /></td>
-              <td class="font-mono-num text-xs">{{ n.arch || '-' }}</td>
-              <td><StatusBadge :value="n.status" /></td>
-              <td class="font-mono-num text-xs" style="color: var(--text-muted)">
-                {{ n.last_heartbeat_at ? n.last_heartbeat_at.slice(0, 19).replace('T', ' ') : '-' }}
-              </td>
-              <td v-if="isSuperAdmin">
-                <div class="inline-flex items-center gap-1.5">
-                  <button
-                    v-if="isPendingNode(n)"
-                    type="button"
-                    class="deck-btn deck-btn-sm !px-2"
-                    title="查看接入编排与令牌（首次连接前可再次查看）"
-                    @click="openNodeTokenModal(n)"
-                  >
-                    <KeyRound class="w-3.5 h-3.5" />
-                    <span>接入编排</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="deck-btn deck-btn-sm !px-2"
-                    title="编辑节点配置"
-                    @click="openEditNodeModal(n)"
-                  >
-                    <Pencil class="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    class="deck-btn deck-btn-sm deck-btn-danger !px-2"
-                    title="移除节点"
-                    @click="deleteNodeTarget = n"
-                  >
-                    <Trash2 class="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+    </template>
 
-    <!-- 新建/编辑节点池弹框 -->
-    <BaseModal :open="poolOpen" title="创建 / 编辑节点池" width="sm" @close="poolOpen = false">
+    <!-- PG 数据池视图 -->
+    <DataPoolSection
+      v-else-if="activeTab === 'pg'"
+      engine-type="pg"
+      :pools="pgPools"
+      :nodes="pgNodes"
+      :loading="loading"
+      :is-super-admin="isSuperAdmin"
+      @refresh="loadData"
+    />
+
+    <!-- Redis 数据池视图 -->
+    <DataPoolSection
+      v-else
+      engine-type="redis"
+      :pools="redisPools"
+      :nodes="redisNodes"
+      :loading="loading"
+      :is-super-admin="isSuperAdmin"
+      @refresh="loadData"
+    />
+
+    <!-- 新建/编辑计算节点池弹框 -->
+    <BaseModal :open="poolOpen" title="创建 / 编辑计算节点池" width="sm" @close="poolOpen = false">
       <div class="flex flex-col gap-3.5">
         <FormField label="节点池标识 (slug)" required>
           <input v-model="poolForm.slug" class="deck-input font-mono-num" placeholder="k3s-pool" />
@@ -379,6 +503,22 @@ onMounted(() => void loadData());
             <option value="admin_only">仅平台超管可见 (admin_only)</option>
           </select>
         </FormField>
+        <FormField label="默认亲和 PG 数据池" hint="此计算池内新建应用开 PG 时优先就近落入所选 PG 池">
+          <select v-model.number="poolForm.default_pg_pool_id" class="deck-select">
+            <option :value="0">跟随平台默认 PG 池</option>
+            <option v-for="dp in pgPools" :key="dp.id" :value="dp.id">
+              {{ dp.name }} ({{ dp.slug }})
+            </option>
+          </select>
+        </FormField>
+        <FormField label="默认亲和 Redis 数据池" hint="此计算池内新建应用的 KV 缓存优先落入所选 Redis 池">
+          <select v-model.number="poolForm.default_redis_pool_id" class="deck-select">
+            <option :value="0">跟随平台默认 Redis 池</option>
+            <option v-for="dp in redisPools" :key="dp.id" :value="dp.id">
+              {{ dp.name }} ({{ dp.slug }})
+            </option>
+          </select>
+        </FormField>
       </div>
       <template #footer>
         <button type="button" class="deck-btn" @click="poolOpen = false">取消</button>
@@ -388,7 +528,7 @@ onMounted(() => void loadData());
       </template>
     </BaseModal>
 
-    <!-- 接入新节点 / 查看待接入节点编排弹框 -->
+    <!-- 接入新计算节点 / 查看待接入节点编排弹框 -->
     <BaseModal
       :open="joinOpen"
       :title="joinModalTitle"

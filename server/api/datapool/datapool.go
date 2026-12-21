@@ -1,0 +1,21 @@
+// =================================================================================
+// Code generated and maintained by GoFrame CLI tool. DO NOT EDIT.
+// =================================================================================
+
+package datapool
+
+import (
+	"context"
+
+	"github.com/ayflying/fndeck/server/api/datapool/v1"
+)
+
+type IDatapoolV1 interface {
+	List(ctx context.Context, req *v1.ListReq) (res *v1.ListRes, err error)
+	UpsertPool(ctx context.Context, req *v1.UpsertPoolReq) (res *v1.UpsertPoolRes, err error)
+	DeletePool(ctx context.Context, req *v1.DeletePoolReq) (res *v1.DeletePoolRes, err error)
+	CreateNode(ctx context.Context, req *v1.CreateNodeReq) (res *v1.CreateNodeRes, err error)
+	UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (res *v1.UpdateNodeRes, err error)
+	DeleteNode(ctx context.Context, req *v1.DeleteNodeReq) (res *v1.DeleteNodeRes, err error)
+	TestNode(ctx context.Context, req *v1.TestNodeReq) (res *v1.TestNodeRes, err error)
+}

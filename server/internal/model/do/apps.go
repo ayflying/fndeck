@@ -32,4 +32,6 @@ type Apps struct {
 	CreatedAt       *gtime.Time // 创建时间
 	UpdatedAt       *gtime.Time // 更新时间
 	DeletedAt       *gtime.Time // 软删除时间
+	PgNodeId        any         // 应用独立 Schema 所在的 PG 数据节点 ID（0 表示沿用主库或环境变量池）
+	RedisNodeId     any         // 应用 KV 缓存所在的 Redis 数据节点 ID（0 表示沿用默认或系统 Redis）
 }

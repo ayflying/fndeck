@@ -1,0 +1,351 @@
+// Package datapool 管理平台级的 PG / Redis 数据资源池与数据节点实例，
+// 实现 Hub 控制面主库与用户应用业务数据层的彻底物理隔离，并支持多副本集群热缓存失效。
+package datapool
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+	_ "github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
+)
+
+type nodeExtra struct {
+	MasterName string `json:"master_name,omitempty"`
+}
+
+type cachedAppRedisEntry struct {
+	redisNodeID int64
+	expiresAt   time.Time
+}
+
+type cachedPGNodeDSN struct {
+	writeDSN  string
+	readDSN   string
+	expiresAt time.Time
+}
+
+var (
+	rtMu            sync.RWMutex
+	redisNodePools  = make(map[int64]redis.UniversalClient)
+	appRedisCache   = make(map[int64]cachedAppRedisEntry)
+	pgNodeDSNCache  = make(map[int64]cachedPGNodeDSN)
+	defaultRedisMu  sync.RWMutex
+	defaultRedisID  int64
+	defaultRedisExp time.Time
+)
+
+// MaskEndpointPreview 从 PG 或 Redis 连接串中提取脱敏主机摘要（绝不包含账号或密码明文）。
+func MaskEndpointPreview(engineType, rawDSN string) string {
+	raw := strings.TrimSpace(rawDSN)
+	if raw == "" {
+		return ""
+	}
+	parts := strings.Split(raw, ",")
+	previews := make([]string, 0, len(parts))
+	for _, p := range parts {
+		item := strings.TrimSpace(p)
+		if item == "" {
+			continue
+		}
+		if strings.Contains(item, "://") {
+			u, err := url.Parse(item)
+			if err != nil || u.Host == "" {
+				continue
+			}
+			entry := u.Host
+			if path := strings.Trim(u.Path, "/"); path != "" {
+				entry += "/" + path
+			}
+			previews = append(previews, entry)
+		} else {
+			// 纯 host:port 格式去掉可能存在的 @ 之前敏感段
+			if idx := strings.LastIndex(item, "@"); idx >= 0 {
+				item = item[idx+1:]
+			}
+			previews = append(previews, item)
+		}
+	}
+	joined := strings.Join(previews, ", ")
+	if len(joined) > 150 {
+		joined = joined[:147] + "..."
+	}
+	if joined == "" {
+		return engineType + "://***"
+	}
+	return joined
+}
+
+// ProbeConnection 真实探测 PG（含可选只读从库）或 Redis（单机/哨兵/集群）连通性与延迟。
+func ProbeConnection(ctx context.Context, engineType, mode, dsn, readDsn, masterName string) (int64, string, error) {
+	started := time.Now()
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	switch engineType {
+	case consts.DataEnginePG:
+		if strings.TrimSpace(dsn) == "" {
+			return 0, "", gerror.NewCode(gcode.CodeValidationFailed, "PostgreSQL 主连接串不能为空")
+		}
+		if err := probePG(pCtx, dsn); err != nil {
+			return time.Since(started).Milliseconds(), "", gerror.Wrap(err, "PostgreSQL 主库连通性检测失败")
+		}
+		msg := "PostgreSQL 主库连通性验证通过"
+		if strings.TrimSpace(readDsn) != "" {
+			if err := probePG(pCtx, readDsn); err != nil {
+				return time.Since(started).Milliseconds(), "", gerror.Wrap(err, "PostgreSQL 只读副本连通性检测失败")
+			}
+			msg = "PostgreSQL 主库与只读副本连通性均验证通过"
+		}
+		return time.Since(started).Milliseconds(), msg, nil
+
+	case consts.DataEngineRedis:
+		opts, err := redisclient.ParseUniversalOptions(dsn, masterName)
+		if err != nil {
+			return 0, "", gerror.NewCode(gcode.CodeValidationFailed, err.Error())
+		}
+		opts.PoolSize = 4
+		rc := redis.NewUniversalClient(opts)
+		defer rc.Close()
+		if err = rc.Ping(pCtx).Err(); err != nil {
+			return time.Since(started).Milliseconds(), "", gerror.Wrap(err, "Redis 连通性探测失败")
+		}
+		label := "单机"
+		if opts.MasterName != "" || mode == consts.DataModeSentinel {
+			label = "哨兵"
+		} else if len(opts.Addrs) > 1 || mode == consts.DataModeCluster {
+			label = fmt.Sprintf("集群(%d节点)", len(opts.Addrs))
+		}
+		return time.Since(started).Milliseconds(), fmt.Sprintf("Redis %s连通性验证通过", label), nil
+
+	default:
+		return 0, "", gerror.NewCode(gcode.CodeValidationFailed, "不支持的数据引擎类型")
+	}
+}
+
+func probePG(ctx context.Context, dsn string) error {
+	db, err := sql.Open("postgres", strings.TrimSpace(dsn))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var one int
+	return db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+}
+
+// InvalidateCache 清理指定数据节点（<=0 时清理全部）的本地连接池与路由缓存。
+func InvalidateCache(nodeID int64) {
+	rtMu.Lock()
+	if nodeID <= 0 {
+		for k, c := range redisNodePools {
+			_ = c.Close()
+			delete(redisNodePools, k)
+		}
+		appRedisCache = make(map[int64]cachedAppRedisEntry)
+		pgNodeDSNCache = make(map[int64]cachedPGNodeDSN)
+	} else {
+		if c, ok := redisNodePools[nodeID]; ok {
+			_ = c.Close()
+			delete(redisNodePools, nodeID)
+		}
+		delete(pgNodeDSNCache, nodeID)
+		appRedisCache = make(map[int64]cachedAppRedisEntry)
+	}
+	rtMu.Unlock()
+
+	defaultRedisMu.Lock()
+	defaultRedisExp = time.Time{}
+	defaultRedisMu.Unlock()
+}
+
+// ResolvePGNodeDSNs 按数据节点 ID 读取并解密 PG 主库（与可选只读从库）管理连接串。
+func ResolvePGNodeDSNs(ctx context.Context, nodeID int64) (writeDSN, readDSN string, ok bool) {
+	if nodeID <= 0 {
+		return "", "", false
+	}
+	now := time.Now()
+	rtMu.RLock()
+	if ent, exists := pgNodeDSNCache[nodeID]; exists && now.Before(ent.expiresAt) {
+		rtMu.RUnlock()
+		return ent.writeDSN, ent.readDSN, ent.writeDSN != ""
+	}
+	rtMu.RUnlock()
+
+	var rec *entity.DataNodes
+	if err := dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: nodeID, EngineType: consts.DataEnginePG}).Scan(&rec); err != nil || rec == nil {
+		return "", "", false
+	}
+	wPlain, err := crypto.DecryptSecret(rec.DsnCipher)
+	if err != nil || strings.TrimSpace(wPlain) == "" {
+		return "", "", false
+	}
+	rPlain := ""
+	if strings.TrimSpace(rec.ReadDsnCipher) != "" {
+		if dec, decErr := crypto.DecryptSecret(rec.ReadDsnCipher); decErr == nil {
+			rPlain = strings.TrimSpace(dec)
+		}
+	}
+	rtMu.Lock()
+	pgNodeDSNCache[nodeID] = cachedPGNodeDSN{
+		writeDSN:  strings.TrimSpace(wPlain),
+		readDSN:   rPlain,
+		expiresAt: now.Add(30 * time.Second),
+	}
+	rtMu.Unlock()
+	return strings.TrimSpace(wPlain), rPlain, true
+}
+
+// ResolveRedisClientByNodeID 返回指定 Redis 数据节点的共享客户端连接池。
+func ResolveRedisClientByNodeID(ctx context.Context, nodeID int64) redis.UniversalClient {
+	if nodeID <= 0 {
+		return nil
+	}
+	rtMu.RLock()
+	if c, ok := redisNodePools[nodeID]; ok {
+		rtMu.RUnlock()
+		return c
+	}
+	rtMu.RUnlock()
+
+	var rec *entity.DataNodes
+	if err := dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: nodeID, EngineType: consts.DataEngineRedis}).Scan(&rec); err != nil || rec == nil {
+		return nil
+	}
+	plainDSN, err := crypto.DecryptSecret(rec.DsnCipher)
+	if err != nil || strings.TrimSpace(plainDSN) == "" {
+		return nil
+	}
+	extra := parseNodeExtra(rec.ExtraJson)
+	opts, err := redisclient.ParseUniversalOptions(plainDSN, extra.MasterName)
+	if err != nil {
+		return nil
+	}
+	client := redis.NewUniversalClient(opts)
+
+	rtMu.Lock()
+	if existing, ok := redisNodePools[nodeID]; ok {
+		rtMu.Unlock()
+		_ = client.Close()
+		return existing
+	}
+	redisNodePools[nodeID] = client
+	rtMu.Unlock()
+	return client
+}
+
+// ResolveRedisClientForApp 解析指定应用 KV 应使用的用户 Redis 客户端：
+// 1. 优先使用应用显式绑定的 apps.redis_node_id；
+// 2. 若未绑定（存量应用），优先路由至平台默认 Redis 数据池中的在线节点；
+// 3. 若平台尚未配置任何 Redis 数据池，返回 nil（由 kv_store 兼容回落至系统 Redis / PG）。
+func ResolveRedisClientForApp(ctx context.Context, appID int64) redis.UniversalClient {
+	if appID <= 0 {
+		return nil
+	}
+	now := time.Now()
+	rtMu.RLock()
+	ent, cached := appRedisCache[appID]
+	rtMu.RUnlock()
+
+	var nodeID int64
+	if cached && now.Before(ent.expiresAt) {
+		nodeID = ent.redisNodeID
+	} else {
+		var appRec *entity.Apps
+		if err := dao.Apps.Ctx(ctx).
+			Fields(dao.Apps.Columns().RedisNodeId).
+			Where(do.Apps{Id: appID}).
+			Scan(&appRec); err == nil && appRec != nil {
+			nodeID = appRec.RedisNodeId
+		}
+		rtMu.Lock()
+		if len(appRedisCache) > 4096 {
+			appRedisCache = make(map[int64]cachedAppRedisEntry)
+		}
+		appRedisCache[appID] = cachedAppRedisEntry{
+			redisNodeID: nodeID,
+			expiresAt:   now.Add(5 * time.Second),
+		}
+		rtMu.Unlock()
+	}
+
+	if nodeID <= 0 {
+		nodeID = resolveDefaultRedisNodeID(ctx)
+	}
+	if nodeID <= 0 {
+		return nil
+	}
+	return ResolveRedisClientByNodeID(ctx, nodeID)
+}
+
+// ListAllRedisClients 返回所有在线 Redis 数据节点的共享客户端集合（供计费存储采样完整统计用户 KV 容量）。
+func ListAllRedisClients(ctx context.Context) []redis.UniversalClient {
+	var nodes []*entity.DataNodes
+	if err := dao.DataNodes.Ctx(ctx).
+		Where(do.DataNodes{EngineType: consts.DataEngineRedis, Status: consts.NodeStatusOnline}).
+		Scan(&nodes); err != nil || len(nodes) == 0 {
+		return nil
+	}
+	res := make([]redis.UniversalClient, 0, len(nodes))
+	for _, n := range nodes {
+		if rc := ResolveRedisClientByNodeID(ctx, n.Id); rc != nil {
+			res = append(res, rc)
+		}
+	}
+	return res
+}
+
+func resolveDefaultRedisNodeID(ctx context.Context) int64 {
+	now := time.Now()
+	defaultRedisMu.RLock()
+	if now.Before(defaultRedisExp) {
+		id := defaultRedisID
+		defaultRedisMu.RUnlock()
+		return id
+	}
+	defaultRedisMu.RUnlock()
+
+	var foundID int64
+	var defPool *entity.DataPools
+	if err := dao.DataPools.Ctx(ctx).
+		Where(do.DataPools{EngineType: consts.DataEngineRedis, IsDefault: true}).
+		Limit(1).
+		Scan(&defPool); err == nil && defPool != nil {
+		var node *entity.DataNodes
+		if err = dao.DataNodes.Ctx(ctx).
+			Where(do.DataNodes{PoolId: defPool.Id, Status: consts.NodeStatusOnline}).
+			OrderAsc(dao.DataNodes.Columns().Id).
+			Limit(1).
+			Scan(&node); err == nil && node != nil {
+			foundID = node.Id
+		}
+	}
+
+	defaultRedisMu.Lock()
+	defaultRedisID = foundID
+	defaultRedisExp = now.Add(10 * time.Second)
+	defaultRedisMu.Unlock()
+	return foundID
+}
+
+func parseNodeExtra(raw string) nodeExtra {
+	var e nodeExtra
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &e)
+	}
+	return e
+}

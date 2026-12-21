@@ -4,14 +4,16 @@ import "github.com/gogf/gf/v2/frame/g"
 
 // NodePoolItem 节点池摘要信息。
 type NodePoolItem struct {
-	Id                int64   `json:"id"                  dc:"节点池主键 ID"`
-	Slug              string  `json:"slug"                dc:"节点池唯一标识"`
-	Name              string  `json:"name"                dc:"节点池显示名称"`
-	DriverType        string  `json:"driver_type"         dc:"底层驱动类型（k3s-knative / docker）"`
-	Visibility        string  `json:"visibility"          dc:"可见策略（public / whitelist / admin_only）"`
-	AllowedWorkspaces []int64 `json:"allowed_workspaces"  dc:"白名单空间 ID 列表"`
-	OnlineNodes       int     `json:"online_nodes"        dc:"当前在线节点数"`
-	TotalNodes        int     `json:"total_nodes"         dc:"节点总数"`
+	Id                 int64   `json:"id"                    dc:"节点池主键 ID"`
+	Slug               string  `json:"slug"                  dc:"节点池唯一标识"`
+	Name               string  `json:"name"                  dc:"节点池显示名称"`
+	DriverType         string  `json:"driver_type"           dc:"底层驱动类型（k3s-knative / docker）"`
+	Visibility         string  `json:"visibility"            dc:"可见策略（public / whitelist / admin_only）"`
+	AllowedWorkspaces  []int64 `json:"allowed_workspaces"    dc:"白名单空间 ID 列表"`
+	DefaultPgPoolId    int64   `json:"default_pg_pool_id"    dc:"默认关联的 PG 数据池 ID（0 跟随平台默认）"`
+	DefaultRedisPoolId int64   `json:"default_redis_pool_id" dc:"默认关联的 Redis 数据池 ID（0 跟随平台默认）"`
+	OnlineNodes        int     `json:"online_nodes"          dc:"当前在线节点数"`
+	TotalNodes         int     `json:"total_nodes"           dc:"节点总数"`
 }
 
 // NodeItem 节点运行概览信息。
@@ -30,13 +32,15 @@ type NodeItem struct {
 
 // UpsertPoolReq 创建或更新节点池请求（仅 super_admin）。
 type UpsertPoolReq struct {
-	g.Meta            `path:"/admin/node-pools" method:"post" tags:"节点管理" summary:"创建或更新节点池"`
-	Slug              string  `json:"slug"               v:"required|length:2,32|regex:^[a-z0-9][a-z0-9-]*[a-z0-9]$" dc:"节点池短名"`
-	Name              string  `json:"name"               v:"required|length:1,64"                                    dc:"节点池名称"`
-	DriverType        string  `json:"driver_type"        v:"required|in:k3s-knative,docker"                          dc:"驱动类型"`
-	Visibility        string  `json:"visibility"         v:"required|in:public,whitelist,admin_only"                 dc:"可见范围"`
-	AllowedWorkspaces []int64 `json:"allowed_workspaces"                                                             dc:"白名单空间 ID 列表"`
-	DefaultLimitsJson string  `json:"default_limits_json"                                                            dc:"默认资源上限 JSON"`
+	g.Meta             `path:"/admin/node-pools" method:"post" tags:"节点管理" summary:"创建或更新节点池"`
+	Slug               string  `json:"slug"                  v:"required|length:2,32|regex:^[a-z0-9][a-z0-9-]*[a-z0-9]$" dc:"节点池短名"`
+	Name               string  `json:"name"                  v:"required|length:1,64"                                    dc:"节点池名称"`
+	DriverType         string  `json:"driver_type"           v:"required|in:k3s-knative,docker"                          dc:"驱动类型"`
+	Visibility         string  `json:"visibility"            v:"required|in:public,whitelist,admin_only"                 dc:"可见范围"`
+	AllowedWorkspaces  []int64 `json:"allowed_workspaces"                                                                dc:"白名单空间 ID 列表"`
+	DefaultLimitsJson  string  `json:"default_limits_json"                                                               dc:"默认资源上限 JSON"`
+	DefaultPgPoolId    int64   `json:"default_pg_pool_id"                                                                dc:"可选：默认亲和 PG 数据池 ID"`
+	DefaultRedisPoolId int64   `json:"default_redis_pool_id"                                                             dc:"可选：默认亲和 Redis 数据池 ID"`
 }
 
 // UpsertPoolRes 创建或更新节点池响应。

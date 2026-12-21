@@ -20,6 +20,7 @@ import (
 	ctrlBilling "github.com/ayflying/fndeck/server/internal/controller/billing"
 	ctrlCloud "github.com/ayflying/fndeck/server/internal/controller/cloud"
 	ctrlData "github.com/ayflying/fndeck/server/internal/controller/data"
+	ctrlDataPool "github.com/ayflying/fndeck/server/internal/controller/datapool"
 	ctrlNode "github.com/ayflying/fndeck/server/internal/controller/node"
 	ctrlToken "github.com/ayflying/fndeck/server/internal/controller/token"
 	ctrlWorkspace "github.com/ayflying/fndeck/server/internal/controller/workspace"
@@ -32,6 +33,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/cronsched"
+	"github.com/ayflying/fndeck/server/internal/service/datapool"
 	"github.com/ayflying/fndeck/server/internal/service/domaintls"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
@@ -144,6 +146,7 @@ func RegisterRoutes(s *ghttp.Server) {
 			ctrlWorkspace.NewV1(),
 			ctrlToken.NewV1(),
 			ctrlNode.NewV1(),
+			ctrlDataPool.NewV1(),
 			ctrlApp.NewV1(),
 			ctrlAdmin.NewV1(),
 			ctrlBilling.NewV1(),
@@ -179,6 +182,10 @@ func registerClusterHandlers(gw *gateway.Gateway) {
 	clusterbus.RegisterHandler(clusterbus.TopicDomainInvalidate, func(_ context.Context, domain string) {
 		gw.InvalidateDomainCache(domain)
 		domaintls.InvalidateHost(domain)
+	})
+	clusterbus.RegisterHandler(clusterbus.TopicDataPoolInvalidate, func(_ context.Context, rawNodeID string) {
+		nodeID, _ := strconv.ParseInt(strings.TrimSpace(rawNodeID), 10, 64)
+		datapool.InvalidateCache(nodeID)
 	})
 }
 

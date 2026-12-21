@@ -32,6 +32,8 @@ type AppItem struct {
 	AuthMode        string      `json:"auth_mode"         dc:"访问模式（public / token）"`
 	EnablePostgres  bool        `json:"enable_postgres"   dc:"是否开启独立 PG Schema"`
 	PgSchemaName    string      `json:"pg_schema_name"    dc:"独立 PG Schema 名称"`
+	PgNodeId        int64       `json:"pg_node_id"        dc:"绑定的 PG 数据节点 ID（0 为平台主库）"`
+	RedisNodeId     int64       `json:"redis_node_id"     dc:"绑定的 Redis 数据节点 ID（0 为平台默认/系统 Redis）"`
 	ActiveReleaseId int64       `json:"active_release_id" dc:"当前生效发布版本 ID"`
 	Status          string      `json:"status"            dc:"运行状态"`
 	Replicas        int         `json:"replicas"          dc:"当前活跃副本数"`
@@ -65,6 +67,8 @@ type CreateReq struct {
 	Runtime        string       `json:"runtime"         v:"in:node,python,"                                   dc:"代码运行时（mode=code 必填）"`
 	AuthMode       string       `json:"auth_mode"       v:"in:public,token,"                                  dc:"公网访问控制"`
 	EnablePostgres bool         `json:"enable_postgres"                                                       dc:"是否分配独立 PostgreSQL Schema"`
+	PgPoolSlug     string       `json:"pg_pool_slug"    v:"max-length:64"                                     dc:"可选：指定 PG 数据池标识（留空跟随计算池默认）"`
+	RedisPoolSlug  string       `json:"redis_pool_slug" v:"max-length:64"                                     dc:"可选：指定 Redis 数据池标识（留空跟随计算池默认）"`
 	ScaleConfig    *ScaleConfig `json:"scale_config"                                                          dc:"可选扩缩容与资源配置"`
 }
 

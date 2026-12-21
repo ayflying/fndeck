@@ -246,6 +246,16 @@
 
 ---
 
+### 八、用户数据资源池域（`000006` 已迁移落地）
+
+将用户业务 PostgreSQL Schema 与用户 KV Redis 从 Hub 控制面主库彻底物理隔离，新增 2 张核心表并扩展关联字段：
+- `data_pools`（PG / Redis 数据资源池表：记录引擎类型 `pg/redis`、可见策略 `public/whitelist/admin_only`、默认池标记与备注）
+- `data_nodes`（数据节点实例表：归属指定数据池，支持 `standalone / primary_replica / sentinel / cluster` 形态，主连接串与可选只读从库连接串全部 AES-256-GCM 加密落库，界面仅展示脱敏 `endpoint_preview`）
+- `node_pools` 扩展 `default_pg_pool_id` 与 `default_redis_pool_id`，实现算力池与数据池的就近亲和默认关联
+- `apps` 扩展 `pg_node_id` 与 `redis_node_id`，实现跨应用水平分库、独立 KV Redis 物理隔离及精准容量计费采样
+
+---
+
 ## 3. 迁移升级与代码生成工作流
 
 每次修改主数据库结构时，严格执行以下固定步骤：
@@ -275,4 +285,4 @@
 ### 4.2 安全护栏与多 PG 实例扩展预留
 - **禁止跨租户与危险会话指令**：因已切换至无 `SUPERUSER / CREATEDB / CREATEROLE` 权限的专属角色且撤销 `public` 权限，应用即使手写 `SELECT * FROM users` 或跨 Schema 查询也会被 PostgreSQL 内核直接拒绝；同时入口层拒绝明显越权或重置角色的语句（如 `RESET ROLE` / `SET ROLE` / `COPY ... PROGRAM`）。
 - **单应用并发配额**：按 `app_id` 限制同时在途的 SQL 请求并发数（默认 10），防止单一异常应用耗尽共享连接池。
-- **未来多 PG 实例池扩展**：`apps.pg_dsn_cipher` 已按应用粒度记录加密连接串，后续接入多台 PG 实例或外部托管 PG（CloudNativePG / RDS / Neon）时，仅需按目标 DSN 维度维护连接池映射，无需改动应用表结构与函数业务代码。
+- **多 PG 实例与数据池扩展**：`apps.pg_node_id` 与 `apps.pg_dsn_cipher` 已按应用粒度记录绑定的数据节点与加密连接串，接入多台 PG 实例、主从读写分离或外部高可用 PG 集群（如 CloudNativePG / Patroni）时，直接通过「PG 数据池」可视化纳管与均衡分配，无需改动函数业务代码。

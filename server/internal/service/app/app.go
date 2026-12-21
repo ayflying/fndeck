@@ -22,6 +22,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	svcDataPool "github.com/ayflying/fndeck/server/internal/service/datapool"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 	"github.com/ayflying/fndeck/server/internal/service/policy"
@@ -35,6 +36,7 @@ import (
 type Service struct {
 	wsSvc       *svcWorkspace.Service
 	nodeSvc     *svcNode.Service
+	dataPoolSvc *svcDataPool.Service
 	artifactSvc *artifact.Service
 	pgSchemaSvc *pgschema.Service
 	hub         *tunnel.Hub
@@ -45,6 +47,7 @@ func New() *Service {
 	return &Service{
 		wsSvc:       svcWorkspace.New(),
 		nodeSvc:     svcNode.New(),
+		dataPoolSvc: svcDataPool.New(),
 		artifactSvc: artifact.New(),
 		pgSchemaSvc: pgschema.New(),
 		hub:         tunnel.DefaultHub(),
@@ -189,10 +192,32 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		}
 	}
 
+	// 按优先级（显式指定数据池 -> 计算池默认亲和数据池 -> 平台默认数据池）选择独立 PG / Redis 数据节点
+	var selectedPGNode *entity.DataNodes
+	if req.EnablePostgres {
+		selectedPGNode, err = s.dataPoolSvc.SelectNodeForNewApp(ctx, authUser, ws.Id, consts.DataEnginePG, req.PgPoolSlug, pool.DefaultPgPoolId)
+		if err != nil {
+			return nil, err
+		}
+	}
+	selectedRedisNode, err := s.dataPoolSvc.SelectNodeForNewApp(ctx, authUser, ws.Id, consts.DataEngineRedis, req.RedisPoolSlug, pool.DefaultRedisPoolId)
+	if err != nil {
+		return nil, err
+	}
+	var pgNodeID, redisNodeID int64
+	if selectedPGNode != nil {
+		pgNodeID = selectedPGNode.Id
+	}
+	if selectedRedisNode != nil {
+		redisNodeID = selectedRedisNode.Id
+	}
+
 	appID, err := dao.Apps.Ctx(ctx).Data(do.Apps{
 		WorkspaceId:     ws.Id,
 		PoolId:          pool.Id,
 		AssignedNodeId:  assignedNodeId,
+		PgNodeId:        pgNodeID,
+		RedisNodeId:     redisNodeID,
 		Slug:            slug,
 		Mode:            req.Mode,
 		Runtime:         req.Runtime,
@@ -222,7 +247,17 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 
 	var pgSchemaName string
 	if req.EnablePostgres {
-		prov, provErr := s.pgSchemaSvc.Provision(ctx, ws.Id, appID)
+		var prov *pgschema.ProvisionResult
+		var provErr error
+		if selectedPGNode != nil {
+			if writeDSN, _, ok := svcDataPool.ResolvePGNodeDSNs(ctx, selectedPGNode.Id); ok {
+				prov, provErr = s.pgSchemaSvc.ProvisionOnDSN(ctx, ws.Id, appID, writeDSN)
+			} else {
+				provErr = gerror.NewCode(gcode.CodeInternalError, "解密目标 PG 数据节点连接串失败")
+			}
+		} else {
+			prov, provErr = s.pgSchemaSvc.Provision(ctx, ws.Id, appID)
+		}
 		if provErr != nil {
 			// 分配失败时回滚清理刚建的应用记录，避免半残数据
 			_, _ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Delete()
@@ -503,7 +538,7 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 		_ = appstorage.New().PurgeAppFiles(ctx, appRec.Id)
 		_ = staticsite.New().ClearStaticSite(ctx, appRec.Id)
 		if appRec.EnablePostgres && appRec.PgSchemaName != "" {
-			_ = s.pgSchemaSvc.Drop(ctx, ws.Id, appRec.Id, appRec.PgSchemaName, appRec.PgDsnCipher)
+			_ = s.pgSchemaSvc.DropWithNodeID(ctx, ws.Id, appRec.Id, appRec.PgSchemaName, appRec.PgNodeId, appRec.PgDsnCipher)
 		}
 	}
 
@@ -579,7 +614,31 @@ func (s *Service) EnsurePostgres(ctx context.Context, workspaceID int64, appRec 
 	if appRec.EnablePostgres && strings.TrimSpace(appRec.PgSchemaName) != "" {
 		return appRec, nil
 	}
-	prov, err := s.pgSchemaSvc.Provision(ctx, workspaceID, appRec.Id)
+	var (
+		prov     *pgschema.ProvisionResult
+		err      error
+		pgNodeID = appRec.PgNodeId
+	)
+	if pgNodeID <= 0 {
+		var preferredPGPoolID int64
+		var pool *entity.NodePools
+		if _ = dao.NodePools.Ctx(ctx).Where(do.NodePools{Id: appRec.PoolId}).Scan(&pool); pool != nil {
+			preferredPGPoolID = pool.DefaultPgPoolId
+		}
+		authUser, _ := bizctx.MustAuthUser(ctx)
+		if picked, pickErr := s.dataPoolSvc.SelectNodeForNewApp(ctx, authUser, workspaceID, consts.DataEnginePG, "", preferredPGPoolID); pickErr == nil && picked != nil {
+			pgNodeID = picked.Id
+		}
+	}
+	if pgNodeID > 0 {
+		if writeDSN, _, ok := svcDataPool.ResolvePGNodeDSNs(ctx, pgNodeID); ok {
+			prov, err = s.pgSchemaSvc.ProvisionOnDSN(ctx, workspaceID, appRec.Id, writeDSN)
+		} else {
+			err = gerror.NewCode(gcode.CodeInternalError, "解密目标 PG 数据节点连接串失败")
+		}
+	} else {
+		prov, err = s.pgSchemaSvc.Provision(ctx, workspaceID, appRec.Id)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -587,6 +646,7 @@ func (s *Service) EnsurePostgres(ctx context.Context, workspaceID int64, appRec 
 		Where(do.Apps{Id: appRec.Id}).
 		Data(do.Apps{
 			EnablePostgres: true,
+			PgNodeId:       pgNodeID,
 			PgSchemaName:   prov.SchemaName,
 			PgDsnCipher:    prov.DSNCipher,
 		}).Update()
@@ -594,6 +654,7 @@ func (s *Service) EnsurePostgres(ctx context.Context, workspaceID int64, appRec 
 		return nil, gerror.Wrap(err, "保存应用独立 PG Schema 信息失败")
 	}
 	appRec.EnablePostgres = true
+	appRec.PgNodeId = pgNodeID
 	appRec.PgSchemaName = prov.SchemaName
 	appRec.PgDsnCipher = prov.DSNCipher
 	return appRec, nil
@@ -679,6 +740,8 @@ func (s *Service) toAppItem(a *entity.Apps, wsSlug, poolSlug, driverType string)
 		AuthMode:        a.AuthMode,
 		EnablePostgres:  a.EnablePostgres,
 		PgSchemaName:    a.PgSchemaName,
+		PgNodeId:        a.PgNodeId,
+		RedisNodeId:     a.RedisNodeId,
 		ActiveReleaseId: a.ActiveReleaseId,
 		Status:          a.Status,
 		Replicas:        s.hub.GetAppReplicas(a.Id),

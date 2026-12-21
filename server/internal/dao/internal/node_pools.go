@@ -21,30 +21,34 @@ type NodePoolsDao struct {
 
 // NodePoolsColumns defines and stores column names for the table node_pools.
 type NodePoolsColumns struct {
-	Id                string // 节点池主键 ID
-	Slug              string // 节点池唯一标识（如 public-k3s、private-docker）
-	Name              string // 节点池显示名称
-	DriverType        string // 底层驱动类型：k3s-knative / docker
-	Visibility        string // 可见策略：public / whitelist / admin_only
-	AllowedWorkspaces string // 白名单空间 ID 数组（visibility=whitelist 时生效）
-	DefaultLimitsJson string // 默认单应用资源上限（CPU、内存、最大副本、超时）
-	CreatedAt         string // 创建时间
-	UpdatedAt         string // 更新时间
-	DeletedAt         string // 软删除时间
+	Id                 string // 节点池主键 ID
+	Slug               string // 节点池唯一标识（如 public-k3s、private-docker）
+	Name               string // 节点池显示名称
+	DriverType         string // 底层驱动类型：k3s-knative / docker
+	Visibility         string // 可见策略：public / whitelist / admin_only
+	AllowedWorkspaces  string // 白名单空间 ID 数组（visibility=whitelist 时生效）
+	DefaultLimitsJson  string // 默认单应用资源上限（CPU、内存、最大副本、超时）
+	CreatedAt          string // 创建时间
+	UpdatedAt          string // 更新时间
+	DeletedAt          string // 软删除时间
+	DefaultPgPoolId    string // 默认关联的 PG 数据池 ID（0 表示跟随平台默认 PG 池）
+	DefaultRedisPoolId string // 默认关联的 Redis 数据池 ID（0 表示跟随平台默认 Redis 池）
 }
 
 // nodePoolsColumns holds the columns for the table node_pools.
 var nodePoolsColumns = NodePoolsColumns{
-	Id:                "id",
-	Slug:              "slug",
-	Name:              "name",
-	DriverType:        "driver_type",
-	Visibility:        "visibility",
-	AllowedWorkspaces: "allowed_workspaces",
-	DefaultLimitsJson: "default_limits_json",
-	CreatedAt:         "created_at",
-	UpdatedAt:         "updated_at",
-	DeletedAt:         "deleted_at",
+	Id:                 "id",
+	Slug:               "slug",
+	Name:               "name",
+	DriverType:         "driver_type",
+	Visibility:         "visibility",
+	AllowedWorkspaces:  "allowed_workspaces",
+	DefaultLimitsJson:  "default_limits_json",
+	CreatedAt:          "created_at",
+	UpdatedAt:          "updated_at",
+	DeletedAt:          "deleted_at",
+	DefaultPgPoolId:    "default_pg_pool_id",
+	DefaultRedisPoolId: "default_redis_pool_id",
 }
 
 // NewNodePoolsDao creates and returns a new DAO object for table data access.
