@@ -377,6 +377,10 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 	if req.ClearRead {
 		effectiveRead = ""
 		updateData.ReadDsnCipher = ""
+		// 清空 PG 只读从库后自动降回单机模式，避免列表继续显示「主从读写分离」
+		if target.EngineType == consts.DataEnginePG {
+			updateData.Mode = consts.DataModeStandalone
+		}
 	} else if newRead := strings.TrimSpace(req.ReadDsn); newRead != "" {
 		cipher, err := crypto.EncryptSecret(newRead)
 		if err != nil {
@@ -392,7 +396,7 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 		eb, _ := json.Marshal(extra)
 		updateData.ExtraJson = string(eb)
 	}
-	if req.Mode != "" {
+	if req.Mode != "" && !(req.ClearRead && target.EngineType == consts.DataEnginePG) {
 		updateData.Mode = normalizeDataMode(target.EngineType, req.Mode, effectiveDSN, effectiveRead, extra.MasterName)
 	}
 

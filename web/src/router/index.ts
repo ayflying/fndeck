@@ -32,7 +32,7 @@ const router = createRouter({
         { path: 'dashboard', name: 'dashboard', component: DashboardView },
         { path: 'apps', name: 'apps', component: AppsView },
         { path: 'apps/:slug', name: 'app-detail', component: AppDetailView },
-        { path: 'nodes', name: 'nodes', component: NodesView },
+        { path: 'nodes/:tab(compute|pg|redis)?', name: 'nodes', component: NodesView },
         { path: 'access', name: 'access', component: AccessView },
         { path: 'billing', name: 'billing', component: BillingView },
         { path: 'alerts', name: 'alerts', component: AlertsView },

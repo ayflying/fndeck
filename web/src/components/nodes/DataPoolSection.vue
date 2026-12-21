@@ -12,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   Trash2,
+  X,
 } from 'lucide-vue-next';
 import type { DataNodeItem, DataPoolItem } from '@/types/api';
 import {
@@ -159,6 +160,9 @@ const deletePoolTarget = ref<DataPoolItem | null>(null);
 const deletingPool = ref(false);
 const deleteNodeTarget = ref<DataNodeItem | null>(null);
 const deletingNode = ref(false);
+// 单独移除 PG 只读从库确认（保留主库）
+const removeReplicaTarget = ref<DataNodeItem | null>(null);
+const removingReplica = ref(false);
 
 const modeOptions = computed(() => {
   if (props.engineType === 'pg') {
@@ -438,6 +442,28 @@ async function confirmDeleteNode() {
     deletingNode.value = false;
   }
 }
+
+async function confirmRemoveReplica() {
+  const target = removeReplicaTarget.value;
+  if (!target) return;
+  removingReplica.value = true;
+  try {
+    await updateDataNodeApi(target.id, {
+      pool_slug: target.pool_slug,
+      name: target.name,
+      mode: 'standalone',
+      clear_read_dsn: true,
+      status: target.status,
+    });
+    toast.success(`已解除 ${target.name} 的只读从库并切回单机模式`);
+    removeReplicaTarget.value = null;
+    emit('refresh');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '移除只读从库失败');
+  } finally {
+    removingReplica.value = false;
+  }
+}
 </script>
 
 <template>
@@ -579,8 +605,23 @@ async function confirmDeleteNode() {
               </td>
               <td class="font-mono-num text-xs" style="color: var(--text-secondary)">
                 <div>{{ n.endpoint_preview }}</div>
-                <div v-if="n.read_endpoint_preview" class="text-[11px]" style="color: var(--ok)">
-                  只读从库：{{ n.read_endpoint_preview }}
+                <div
+                  v-if="n.has_read_replica"
+                  class="text-[11px] mt-0.5 flex items-center gap-1.5 flex-wrap"
+                  style="color: var(--ok)"
+                >
+                  <span>只读从库：{{ n.read_endpoint_preview || '已配置' }}</span>
+                  <button
+                    v-if="isSuperAdmin"
+                    type="button"
+                    class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] cursor-pointer hover:opacity-80"
+                    style="border-color: var(--danger); color: var(--danger); background: transparent"
+                    title="仅移除只读从库配置，保留主库不变"
+                    @click="removeReplicaTarget = n"
+                  >
+                    <X class="w-3 h-3" />
+                    <span>移除从库</span>
+                  </button>
                 </div>
                 <div v-if="n.last_error" class="text-[11px] truncate max-w-xs" style="color: var(--danger)">
                   {{ n.last_error }}
@@ -896,6 +937,16 @@ async function confirmDeleteNode() {
       :loading="deletingNode"
       @close="deleteNodeTarget = null"
       @confirm="confirmDeleteNode"
+    />
+
+    <ConfirmModal
+      :open="!!removeReplicaTarget"
+      title="确认移除只读从库"
+      :message="`确定从 ${removeReplicaTarget?.name || ''} 解除只读从库（${removeReplicaTarget?.read_endpoint_preview || ''}）吗？主库与已绑定应用数据不受影响，将自动切回单机模式。`"
+      confirm-text="确认移除从库"
+      :loading="removingReplica"
+      @close="removeReplicaTarget = null"
+      @confirm="confirmRemoveReplica"
     />
 
     <DataNodeMemberModal

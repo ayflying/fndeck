@@ -62,6 +62,7 @@ const groups = computed(() => [
 
 const activeTopPath = computed(() => {
   if (route.path.startsWith('/apps')) return '/apps';
+  if (route.path.startsWith('/nodes')) return '/nodes';
   return route.path;
 });
 

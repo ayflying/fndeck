@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import {
   Cpu,
   Database,
@@ -35,10 +36,27 @@ import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 import DataPoolSection from '@/components/nodes/DataPoolSection.vue';
 
+const route = useRoute();
+const router = useRouter();
 const { currentWorkspace, isSuperAdmin } = useSession();
 const toast = useToast();
 
-const activeTab = ref<'compute' | 'pg' | 'redis'>('compute');
+type NodesTabKey = 'compute' | 'pg' | 'redis';
+
+function resolveTabFromRoute(): NodesTabKey {
+  const raw = String(route.params.tab || route.query.tab || '').toLowerCase();
+  if (raw === 'pg' || raw === 'redis') return raw;
+  return 'compute';
+}
+
+const activeTab = computed<NodesTabKey>(() => resolveTabFromRoute());
+
+function switchTab(tab: NodesTabKey) {
+  const targetPath = tab === 'compute' ? '/nodes' : `/nodes/${tab}`;
+  if (route.path !== targetPath || Object.keys(route.query).length > 0) {
+    void router.push(targetPath);
+  }
+}
 
 const pools = ref<NodePoolItem[]>([]);
 const nodes = ref<NodeItem[]>([]);
@@ -315,7 +333,7 @@ onMounted(() => void loadData());
             ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
             : { color: 'var(--text-secondary)' }
         "
-        @click="activeTab = 'compute'"
+        @click="switchTab('compute')"
       >
         <Cpu class="w-4 h-4" />
         <span>算力节点</span>
@@ -331,7 +349,7 @@ onMounted(() => void loadData());
             ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
             : { color: 'var(--text-secondary)' }
         "
-        @click="activeTab = 'pg'"
+        @click="switchTab('pg')"
       >
         <Database class="w-4 h-4" />
         <span>PG 数据池</span>
@@ -347,7 +365,7 @@ onMounted(() => void loadData());
             ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
             : { color: 'var(--text-secondary)' }
         "
-        @click="activeTab = 'redis'"
+        @click="switchTab('redis')"
       >
         <Layers class="w-4 h-4" />
         <span>Redis 数据池</span>
