@@ -184,7 +184,8 @@ async function copyDsnValue() {
 const deletePoolTarget = ref<DataPoolItem | null>(null);
 const deletingPool = ref(false);
 const deleteNodeTarget = ref<DataNodeItem | null>(null);
-const deleteStopContainer = ref(true);
+const deleteKeepVolume = ref(false);
+const deleteKeepContainer = ref(false);
 const deletingNode = ref(false);
 
 const modeOptions = computed(() => {
@@ -316,7 +317,8 @@ function openEditNodeModal(n: DataNodeItem) {
 
 function openDeleteNodeModal(n: DataNodeItem) {
   deleteNodeTarget.value = n;
-  deleteStopContainer.value = !!n.managed;
+  deleteKeepVolume.value = false;
+  deleteKeepContainer.value = false;
 }
 
 function regenerateCompose(newPassword = false) {
@@ -511,9 +513,15 @@ async function confirmDeleteNode() {
   try {
     await deleteDataNodeApi(
       deleteNodeTarget.value.id,
-      deleteNodeTarget.value.managed ? deleteStopContainer.value : false,
+      deleteNodeTarget.value.managed
+        ? { keep_container: deleteKeepContainer.value, keep_volume: deleteKeepVolume.value }
+        : undefined,
     );
-    toast.success(`已移除数据节点 ${deleteNodeTarget.value.name}`);
+    toast.success(
+      deleteNodeTarget.value.managed && !deleteKeepContainer.value
+        ? `已移除数据节点 ${deleteNodeTarget.value.name}，并同步清理宿主机托管容器${deleteKeepVolume.value ? '（已保留数据卷）' : '与数据卷'}`
+        : `已移除数据节点 ${deleteNodeTarget.value.name}`,
+    );
     deleteNodeTarget.value = null;
     emit('refresh');
   } catch (err) {
@@ -1034,20 +1042,30 @@ async function confirmDeleteNode() {
     <ConfirmModal
       :open="!!deleteNodeTarget"
       title="确认移除数据节点"
-      :message="`确定移除数据节点 ${deleteNodeTarget?.name || ''} 吗？若仍有应用绑定此节点将拒绝移除。`"
-      confirm-text="确认移除"
+      :message="
+        deleteNodeTarget?.managed
+          ? `确定移除算力托管节点 ${deleteNodeTarget.name} 吗？删除后将自动彻底清除算力节点上的全部托管容器与数据卷，不留残留（若仍有应用绑定将拒绝移除）。`
+          : `确定移除数据节点 ${deleteNodeTarget?.name || ''} 吗？若仍有应用绑定此节点将拒绝移除。`
+      "
+      confirm-text="确认删除"
       :loading="deletingNode"
       @close="deleteNodeTarget = null"
       @confirm="confirmDeleteNode"
     >
-      <label
+      <div
         v-if="deleteNodeTarget?.managed"
-        class="mt-3 flex items-center gap-2 text-xs cursor-pointer rounded-md border px-3 py-2"
+        class="mt-3 flex flex-col gap-2 text-xs rounded-md border px-3 py-2.5"
         style="border-color: var(--border-line); background: var(--bg-subtle)"
       >
-        <input v-model="deleteStopContainer" type="checkbox" />
-        <span>同步停止并清理算力节点上的所有托管容器（保留持久化数据卷）</span>
-      </label>
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input v-model="deleteKeepVolume" type="checkbox" :disabled="deleteKeepContainer" />
+          <span>保留持久化数据卷（仅删容器，不删历史数据）</span>
+        </label>
+        <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-muted)">
+          <input v-model="deleteKeepContainer" type="checkbox" />
+          <span>跳过宿主机清理，仅删除平台记录（宿主机已永久离线时勾选）</span>
+        </label>
+      </div>
     </ConfirmModal>
 
     <DataNodeMemberModal

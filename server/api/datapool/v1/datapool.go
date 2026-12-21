@@ -147,11 +147,12 @@ type UpdateNodeRes struct {
 	Node DataNodeItem `json:"node"`
 }
 
-// DeleteNodeReq 移除未绑定应用的数据节点（仅 super_admin）。
+// DeleteNodeReq 移除未绑定应用的数据节点（仅 super_admin）；算力托管节点默认彻底删除宿主机容器与数据卷，零残留。
 type DeleteNodeReq struct {
 	g.Meta        `path:"/admin/data-nodes/{id}" method:"delete" tags:"数据池管理" summary:"移除数据节点"`
 	Id            int64 `in:"path"  v:"required|min:1" dc:"数据节点 ID"`
-	StopContainer bool  `in:"query" json:"stop_container" dc:"若为算力托管节点，是否同步停止并清理宿主机容器（默认保留数据卷）"`
+	KeepContainer bool  `in:"query" json:"keep_container" dc:"为 true 时跳过宿主机容器清理、仅删平台记录（默认 false：自动删除托管容器）"`
+	KeepVolume    bool  `in:"query" json:"keep_volume"    dc:"为 true 时仅删容器保留命名数据卷（默认 false：同步清理数据卷不留残留）"`
 }
 
 // DeleteNodeRes 移除数据节点响应。
@@ -283,13 +284,14 @@ type DetailNodeRes struct {
 	BoundApps []DataNodeBoundAppItem `json:"bound_apps"`
 }
 
-// RemoveMemberReq 从已有 PG 主从或 Redis 哨兵/分片集群中单独移除指定成员（保留主库/其余节点）。
+// RemoveMemberReq 从已有 PG 主从或 Redis 哨兵/分片集群中单独移除指定成员（保留主库/其余节点）；托管成员默认同步彻底删除宿主机容器与数据卷。
 type RemoveMemberReq struct {
 	g.Meta        `path:"/admin/data-nodes/{id}/remove-member" method:"post" tags:"数据池管理" summary:"从已有数据集群单独移除成员"`
 	Id            int64  `in:"path"          v:"required|min:1"           dc:"数据节点/集群 ID"`
 	Addr          string `json:"addr"        v:"required|max-length:128"  dc:"待移除的成员地址（host:port）"`
 	Role          string `json:"role"        v:"max-length:32"            dc:"可选：成员角色（reader / master / replica / sentinel）"`
-	StopContainer bool   `json:"stop_container"                           dc:"若该成员由算力节点托管，是否同步停止并清理容器（保留数据卷）"`
+	KeepContainer bool   `json:"keep_container"                           dc:"为 true 时跳过宿主机容器清理、仅删集群记录（默认 false：自动删除托管容器）"`
+	KeepVolume    bool   `json:"keep_volume"                              dc:"为 true 时仅删容器保留命名数据卷（默认 false：同步清理数据卷不留残留）"`
 }
 
 // RemoveMemberRes 移除单个成员结果响应。

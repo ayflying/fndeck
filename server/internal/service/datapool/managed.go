@@ -173,6 +173,8 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 		if mode == consts.DataModeSentinel {
 			sentSpec := buildManagedRedisSentinelSpec(memberMeta, pwd, masterName, host, req.Port)
 			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, sentSpec); err != nil {
+				// 哨兵启动失败时同步回滚刚创建的数据容器与数据卷，不留残留
+				_ = callAgentDataContainerRemove(ctx, agentNode.NodeUid, memberMeta.ContainerName, memberMeta.VolumeName, true)
 				return nil, err
 			}
 			dsn = fmt.Sprintf("redis://:%s@%s:%d", pwd, host, sentPort)
@@ -318,12 +320,14 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 			return nil, err
 		}
 
-		// 等待 pg_basebackup 拉取完成并进入只读流复制（最多等待 90s）
+		// 等待 pg_basebackup 拉取完成并进入只读流复制（最多等待 90s）；若失败自动回滚清理容器与卷避免残留
 		readDSN := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, host, req.Port, pg.DBName, pg.SSLMode)
 		if waitErr := waitPGReady(ctx, readDSN, true, 90*time.Second); waitErr != nil {
-			return nil, gerror.Wrapf(waitErr, "从库容器 %s 已在节点「%s」启动，但等待只读流复制就绪超时，请稍后在「加从库」手动点一次「测试并并入集群」", svcName, agentNode.Name)
+			_ = cleanupManagedMemberContainers(ctx, newMeta, true)
+			return nil, gerror.Wrapf(waitErr, "等待从库容器 %s 进入只读流复制超时，已自动清理该容器避免残留", svcName)
 		}
 		if joinMsg, err = joinPGReplica(ctx, target, plainDSN, host, req.Port); err != nil {
+			_ = cleanupManagedMemberContainers(ctx, newMeta, true)
 			return nil, err
 		}
 
@@ -386,13 +390,16 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 			}
 			sentSpec := buildManagedRedisSentinelSpec(newMeta, opts.Password, masterName, primaryHost, primaryPort)
 			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, sentSpec); err != nil {
+				_ = cleanupManagedMemberContainers(ctx, newMeta, true)
 				return nil, err
 			}
 			if waitErr := waitRedisReady(ctx, host, req.Port, opts.Password, 20*time.Second); waitErr != nil {
-				return nil, gerror.Wrap(waitErr, "等待新从库就绪超时")
+				_ = cleanupManagedMemberContainers(ctx, newMeta, true)
+				return nil, gerror.Wrap(waitErr, "等待新从库就绪超时，已自动清理容器避免残留")
 			}
 			time.Sleep(1500 * time.Millisecond)
 			if joinMsg, err = joinRedisSentinelMember(ctx, target, plainDSN, host, req.Port, sentPort); err != nil {
+				_ = cleanupManagedMemberContainers(ctx, newMeta, true)
 				return nil, err
 			}
 		} else {
@@ -422,9 +429,11 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 				return nil, err
 			}
 			if waitErr := waitRedisReady(ctx, host, req.Port, opts.Password, 20*time.Second); waitErr != nil {
-				return nil, gerror.Wrap(waitErr, "等待新 Cluster 节点就绪超时")
+				_ = cleanupManagedMemberContainers(ctx, newMeta, true)
+				return nil, gerror.Wrap(waitErr, "等待新 Cluster 节点就绪超时，已自动清理容器避免残留")
 			}
 			if joinMsg, err = joinRedisClusterMember(ctx, target, plainDSN, host, req.Port, role); err != nil {
+				_ = cleanupManagedMemberContainers(ctx, newMeta, true)
 				return nil, err
 			}
 		}
@@ -523,12 +532,12 @@ func updateManagedPGNode(ctx context.Context, target *entity.DataNodes, plainDSN
 		return "", err
 	}
 
-	// 若主从显式降回单机模式，同步清理只读从库记录与托管从库容器（保留卷）
+	// 若主从显式降回单机模式，同步彻底清理只读从库容器及数据卷，不留残留
 	if target.Mode == consts.DataModePrimaryReplica && nextMode == consts.DataModeStandalone {
 		kept := make([]v1.ManagedMemberMeta, 0, len(extra.ManagedMembers))
 		for _, m := range extra.ManagedMembers {
 			if m.Role == "reader" {
-				_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.ContainerName, m.VolumeName, false)
+				_ = cleanupManagedMemberContainers(ctx, m, true)
 				continue
 			}
 			kept = append(kept, m)
@@ -664,9 +673,9 @@ func updateManagedRedisNode(ctx context.Context, target *entity.DataNodes, plain
 				return "", gerror.NewCode(gcode.CodeValidationFailed, "切换为 Redis Cluster 模式时端口需 <= 55535（需映射 +10000 总线端口）")
 			}
 
-			// 若从 sentinel 切到 standalone / cluster，清理原哨兵容器
+			// 若从 sentinel 切到 standalone / cluster，彻底清理原哨兵容器及其配置卷
 			if target.Mode == consts.DataModeSentinel && nextMode != consts.DataModeSentinel && m.SentinelContainer != "" {
-				_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.SentinelContainer, "", false)
+				_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.SentinelContainer, sentinelVolumeName(m.SentinelContainer), true)
 				m.SentinelContainer = ""
 				m.SentinelAddr = ""
 				m.SentinelPort = 0
@@ -875,7 +884,7 @@ func buildManagedRedisSentinelSpec(m v1.ManagedMemberMeta, pwd, masterName, prim
 	if sentName == "" {
 		sentName = m.ContainerName + "-sentinel"
 	}
-	sentVol := strings.ReplaceAll(sentName, "-", "_") + "_data"
+	sentVol := sentinelVolumeName(sentName)
 	authLine := ""
 	if pwd != "" {
 		authLine = fmt.Sprintf(`  echo "sentinel auth-pass %s %s" >> /data/sentinel.conf`, masterName, escapeShellDoubleQuote(pwd))
@@ -931,6 +940,36 @@ func callAgentDataContainerUp(ctx context.Context, nodeUID string, spec tunnel.D
 		return gerror.Wrapf(err, "通知算力节点 %s 启动数据容器 %s 失败（若提示未知指令请先更新该节点的 fndeck-agent 至最新版）", nodeUID, spec.ContainerName)
 	}
 	return nil
+}
+
+func sentinelVolumeName(sentContainer string) string {
+	name := strings.TrimSpace(sentContainer)
+	if name == "" {
+		return ""
+	}
+	return strings.ReplaceAll(name, "-", "_") + "_data"
+}
+
+// cleanupManagedMemberContainers 彻底清理单个托管成员关联的容器（含哨兵容器）及对应持久化卷。
+func cleanupManagedMemberContainers(ctx context.Context, m v1.ManagedMemberMeta, removeVolume bool) error {
+	if err := callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.ContainerName, m.VolumeName, removeVolume); err != nil {
+		return err
+	}
+	if m.SentinelContainer != "" {
+		if err := callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.SentinelContainer, sentinelVolumeName(m.SentinelContainer), removeVolume); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func callAgentDataContainerRemove(ctx context.Context, nodeUID, containerName, volumeName string, removeVolume bool) error {

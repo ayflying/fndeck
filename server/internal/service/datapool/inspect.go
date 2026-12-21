@@ -197,21 +197,23 @@ func (s *Service) RemoveMember(ctx context.Context, req *v1.RemoveMemberReq) (*v
 		return nil, err
 	}
 
-	// 若该成员在托管列表中，清理元数据并按需通知对应算力节点停删容器（默认保留数据卷）
+	// 若该成员在托管列表中，默认同步彻底删除对应算力节点上的容器（含哨兵容器）及数据卷，不留残留
 	extra := parseNodeExtra(target.ExtraJson)
 	if len(extra.ManagedMembers) > 0 {
 		kept := make([]v1.ManagedMemberMeta, 0, len(extra.ManagedMembers))
 		removedManaged := false
+		cleanedAny := false
 		for _, m := range extra.ManagedMembers {
 			match := strings.EqualFold(m.Addr, targetAddr) || strings.EqualFold(m.SentinelAddr, targetAddr) ||
 				(target.EngineType == consts.DataEnginePG && m.Role == "reader")
 			if match {
 				removedManaged = true
-				if req.StopContainer {
-					_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.ContainerName, m.VolumeName, false)
-					if m.SentinelContainer != "" {
-						_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.SentinelContainer, "", false)
+				if !req.KeepContainer {
+					if rmErr := cleanupManagedMemberContainers(ctx, m, !req.KeepVolume); rmErr != nil {
+						return nil, gerror.Wrapf(rmErr, "清理算力节点「%s」上的托管容器 %s 失败（若宿主机已永久离线，可勾选「仅删平台记录」）",
+							firstNonEmpty(m.AgentNodeName, m.AgentNodeUid), m.ContainerName)
 					}
+					cleanedAny = true
 				}
 				continue
 			}
@@ -220,6 +222,13 @@ func (s *Service) RemoveMember(ctx context.Context, req *v1.RemoveMemberReq) (*v
 		if removedManaged {
 			extra.ManagedMembers = kept
 			_ = saveNodeExtra(ctx, target.Id, extra)
+			if cleanedAny {
+				if req.KeepVolume {
+					msg += "，并已同步删除宿主机托管容器（保留数据卷）"
+				} else {
+					msg += "，并已同步彻底删除宿主机容器与数据卷"
+				}
+			}
 		}
 	}
 

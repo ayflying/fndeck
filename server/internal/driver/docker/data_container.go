@@ -158,7 +158,10 @@ func (d *Driver) HandleDataContainerRemove(ctx context.Context, req tunnel.DataC
 	if req.RemoveVolume {
 		vol := strings.TrimSpace(req.VolumeName)
 		if strings.HasPrefix(vol, "fndeck_") && safeDataNameRe.MatchString(vol) {
-			_, _, _ = d.dockerJSON(ctx, http.MethodDelete, "/volumes/"+url.PathEscape(vol), nil)
+			vCode, vRaw, vErr := d.dockerJSON(ctx, http.MethodDelete, "/volumes/"+url.PathEscape(vol)+"?force=true", nil)
+			if vErr != nil || (vCode != http.StatusNoContent && vCode != http.StatusOK && vCode != http.StatusNotFound) {
+				return gerror.Newf("移除托管数据卷 %s 失败（HTTP %d）: %v %s", vol, vCode, vErr, strings.TrimSpace(string(vRaw)))
+			}
 		}
 	}
 	return nil
@@ -213,7 +216,8 @@ func (d *Driver) removeDataContainerIfExists(ctx context.Context, containerName 
 		}
 	}
 	_, _, _ = d.dockerJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(containerName)+"/stop?t=10", nil)
-	delCode, delRaw, delErr := d.dockerJSON(ctx, http.MethodDelete, "/containers/"+url.PathEscape(containerName)+"?force=true", nil)
+	// v=true 仅清理容器附带的匿名卷，不会删除显式挂载的命名持久化卷
+	delCode, delRaw, delErr := d.dockerJSON(ctx, http.MethodDelete, "/containers/"+url.PathEscape(containerName)+"?force=true&v=true", nil)
 	if delErr != nil || (delCode != http.StatusNoContent && delCode != http.StatusOK && delCode != http.StatusNotFound) {
 		return gerror.Newf("移除旧托管容器 %s 失败（HTTP %d）: %v %s", containerName, delCode, delErr, strings.TrimSpace(string(delRaw)))
 	}

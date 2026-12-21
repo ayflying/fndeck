@@ -53,12 +53,12 @@
 | `GET` | `/api/v1/nodes/{id}/detail` | 查看单台算力节点的完整心跳资源指标、历史趋势曲线与同池托管应用状态 | `viewer+` |
 | `GET` | `/api/v1/data-pools` | 列出当前空间有权使用的 PG / Redis 数据池及数据节点概览（脱敏主机摘要与绑定应用数） | `viewer+` |
 | `POST/DELETE` | `/api/v1/admin/data-pools[/{id}]` | 创建/更新/删除 PG 或 Redis 数据资源池（支持可见策略与平台默认池标记） | `super_admin` |
-| `POST/PUT/DELETE` | `/api/v1/admin/data-nodes[/{id}]` | 纳管/更新/移除 PG 或 Redis 数据节点（支持单机、主从读写分离、Sentinel 哨兵、Cluster 集群，连接串加密存库） | `super_admin` |
+| `POST/PUT/DELETE` | `/api/v1/admin/data-nodes[/{id}]` | 纳管/更新/移除 PG 或 Redis 数据节点（支持单机、主从读写分离、Sentinel 哨兵、Cluster 集群，连接串加密存库；移除算力托管节点默认同步彻底清理宿主机容器及数据卷不留残留，可选 `keep_volume`/`keep_container`） | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/test` | 实时探测新建连接串或已有数据节点的连通性与延迟，并自动刷新节点在线状态 | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/{id}/member-compose` | 自动复用已有 PG 主库或 Redis 哨兵/分片集群的加密凭据与主节点信息，生成新成员的 `docker-compose.yml` 编排 | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/{id}/join-member` | 实时探测新启动的集群成员（执行 PG 只读流复制校验、Redis 哨兵核验或 Cluster 自动 `CLUSTER MEET`/分槽/副本挂载），并自动合并写入原节点连接串 | `super_admin` |
 | `GET` | `/api/v1/data-nodes/{id}/detail` | 并发采集 PG / Redis 集群各真实成员的实时状态、角色/槽位、CPU（Redis 进程 CPU 或关联同机算力节点宿主机 CPU）、内存/连接、复制延迟、PG 活跃会话及绑定应用空间占用 | `viewer+` |
-| `POST` | `/api/v1/admin/data-nodes/{id}/remove-member` | 从已有 PG 主从或 Redis 哨兵/分片集群单独移除指定成员（支持 `stop_container=true` 同步清理算力托管容器并保留数据卷；PG 自动切回单机；Redis Cluster 校验无持有槽位并执行 `CLUSTER FORGET` 后从入口剔除） | `super_admin` |
+| `POST` | `/api/v1/admin/data-nodes/{id}/remove-member` | 从已有 PG 主从或 Redis 哨兵/分片集群单独移除指定成员（托管成员默认同步彻底删除宿主机容器及数据卷不留残留，可选 `keep_volume`/`keep_container`；PG 自动切回单机；Redis Cluster 校验无持有槽位并执行 `CLUSTER FORGET` 后从入口剔除） | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/{id}/switch-role` | 在线切换 Redis Cluster 指定成员角色（0 槽位主分片通过 `CLUSTER REPLICATE` 秒切为从副本；从副本通过 `CLUSTER FAILOVER` 安全提升为主分片） | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/provision` | 通过在线 Docker 算力节点一键自动部署并纳管 PG / Redis 托管节点（自动生成强密码、挂载独立数据卷、探测就绪并加密入池） | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/{id}/provision-member` | 通过在线 Docker 算力节点一键自动扩容 PG 只读从库或 Redis 哨兵/分片集群新成员（复用原集群密码并自动完成流复制或 `CLUSTER MEET` 并入） | `super_admin` |

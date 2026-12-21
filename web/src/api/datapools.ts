@@ -74,9 +74,12 @@ export function updateDataNodeApi(
   });
 }
 
-export function deleteDataNodeApi(id: number, stopContainer = false) {
-  const qs = stopContainer ? '?stop_container=true' : '';
-  return requestApi<{ deleted: boolean }>(`/api/v1/admin/data-nodes/${id}${qs}`, {
+export function deleteDataNodeApi(id: number, opts?: { keep_container?: boolean; keep_volume?: boolean }) {
+  const qs = new URLSearchParams();
+  if (opts?.keep_container) qs.set('keep_container', 'true');
+  if (opts?.keep_volume) qs.set('keep_volume', 'true');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestApi<{ deleted: boolean }>(`/api/v1/admin/data-nodes/${id}${suffix}`, {
     method: 'DELETE',
   });
 }
@@ -136,7 +139,8 @@ export function removeDataNodeMemberApi(
   payload: {
     addr: string;
     role?: string;
-    stop_container?: boolean;
+    keep_container?: boolean;
+    keep_volume?: boolean;
   },
 ) {
   return requestApi<DataNodeRemoveMemberRes>(`/api/v1/admin/data-nodes/${nodeId}/remove-member`, {

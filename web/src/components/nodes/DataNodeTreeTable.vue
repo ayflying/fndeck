@@ -48,7 +48,8 @@ const detailMap = reactive<Record<number, DataNodeDetailRes>>({});
 
 // 移除单个成员确认弹窗
 const removeMemberCtx = ref<{ node: DataNodeItem; member: DataNodeMemberDetail } | null>(null);
-const removeStopContainer = ref(true);
+const removeKeepVolume = ref(false);
+const removeKeepContainer = ref(false);
 const removingMember = ref(false);
 
 // Redis Cluster 主从角色切换弹窗
@@ -169,7 +170,8 @@ watch(
 
 function openRemoveMember(node: DataNodeItem, member: DataNodeMemberDetail) {
   removeMemberCtx.value = { node, member };
-  removeStopContainer.value = !!member.managed;
+  removeKeepVolume.value = false;
+  removeKeepContainer.value = false;
 }
 
 async function confirmRemoveMember() {
@@ -180,7 +182,8 @@ async function confirmRemoveMember() {
     const res = await removeDataNodeMemberApi(ctx.node.id, {
       addr: ctx.member.addr,
       role: ctx.member.role,
-      stop_container: ctx.member.managed ? removeStopContainer.value : undefined,
+      keep_container: ctx.member.managed ? removeKeepContainer.value : undefined,
+      keep_volume: ctx.member.managed ? removeKeepVolume.value : undefined,
     });
     toast.success(res.message || '成员已移除');
     removeMemberCtx.value = null;
@@ -472,20 +475,30 @@ function handleRoleSwitched() {
     <ConfirmModal
       :open="!!removeMemberCtx"
       title="确认移除集群成员"
-      :message="`确定从 ${removeMemberCtx?.node.name || ''} 移除成员 ${removeMemberCtx?.member.addr || ''}（${removeMemberCtx?.member.role_label || ''}）吗？主库与其余成员不受影响。`"
+      :message="
+        removeMemberCtx?.member.managed
+          ? `确定从 ${removeMemberCtx.node.name} 移除算力托管成员 ${removeMemberCtx.member.addr}（${removeMemberCtx.member.role_label}）吗？将自动彻底删除该成员的宿主机容器与数据卷，不留残留；主库与其余成员不受影响。`
+          : `确定从 ${removeMemberCtx?.node.name || ''} 移除成员 ${removeMemberCtx?.member.addr || ''}（${removeMemberCtx?.member.role_label || ''}）吗？主库与其余成员不受影响。`
+      "
       confirm-text="确认移除成员"
       :loading="removingMember"
       @close="removeMemberCtx = null"
       @confirm="confirmRemoveMember"
     >
-      <label
+      <div
         v-if="removeMemberCtx?.member.managed"
-        class="mt-3 flex items-center gap-2 text-xs cursor-pointer rounded-md border px-3 py-2"
+        class="mt-3 flex flex-col gap-2 text-xs rounded-md border px-3 py-2.5"
         style="border-color: var(--border-line); background: var(--bg-subtle)"
       >
-        <input v-model="removeStopContainer" type="checkbox" />
-        <span>同步停止并清理算力节点上的托管容器（保留持久化数据卷）</span>
-      </label>
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input v-model="removeKeepVolume" type="checkbox" :disabled="removeKeepContainer" />
+          <span>保留持久化数据卷（仅删容器，不删历史数据）</span>
+        </label>
+        <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-muted)">
+          <input v-model="removeKeepContainer" type="checkbox" />
+          <span>跳过宿主机清理，仅删除集群记录（宿主机已永久离线时勾选）</span>
+        </label>
+      </div>
     </ConfirmModal>
 
     <SwitchRoleModal

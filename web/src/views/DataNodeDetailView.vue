@@ -41,7 +41,8 @@ const selectedAddr = ref('');
 const memberModalOpen = ref(false);
 
 const removeTarget = ref<DataNodeMemberDetail | null>(null);
-const removeStopContainer = ref(true);
+const removeKeepVolume = ref(false);
+const removeKeepContainer = ref(false);
 const removing = ref(false);
 
 const switchRoleTarget = ref<DataNodeMemberDetail | null>(null);
@@ -88,7 +89,8 @@ function openConfigModal(targetAddr = '') {
 
 function openRemoveConfirm(m: DataNodeMemberDetail) {
   removeTarget.value = m;
-  removeStopContainer.value = !!m.managed;
+  removeKeepVolume.value = false;
+  removeKeepContainer.value = false;
 }
 
 function formatBytes(bytes: number) {
@@ -158,7 +160,8 @@ async function confirmRemoveMember() {
     const res = await removeDataNodeMemberApi(detail.value.node.id, {
       addr: removeTarget.value.addr,
       role: removeTarget.value.role,
-      stop_container: removeTarget.value.managed ? removeStopContainer.value : undefined,
+      keep_container: removeTarget.value.managed ? removeKeepContainer.value : undefined,
+      keep_volume: removeTarget.value.managed ? removeKeepVolume.value : undefined,
     });
     toast.success(res.message || '成员已移除');
     removeTarget.value = null;
@@ -606,20 +609,30 @@ onMounted(() => void loadDetail());
     <ConfirmModal
       :open="!!removeTarget"
       title="确认移除集群成员"
-      :message="`确定从 ${detail?.node.name || ''} 中移除成员 ${removeTarget?.addr || ''}（${removeTarget?.role_label || ''}）吗？`"
+      :message="
+        removeTarget?.managed
+          ? `确定从 ${detail?.node.name || ''} 移除算力托管成员 ${removeTarget.addr}（${removeTarget.role_label}）吗？将自动彻底删除该成员的宿主机容器与数据卷，不留残留。`
+          : `确定从 ${detail?.node.name || ''} 中移除成员 ${removeTarget?.addr || ''}（${removeTarget?.role_label || ''}）吗？`
+      "
       confirm-text="确认移除成员"
       :loading="removing"
       @close="removeTarget = null"
       @confirm="confirmRemoveMember"
     >
-      <label
+      <div
         v-if="removeTarget?.managed"
-        class="mt-3 flex items-center gap-2 text-xs cursor-pointer rounded-md border px-3 py-2"
+        class="mt-3 flex flex-col gap-2 text-xs rounded-md border px-3 py-2.5"
         style="border-color: var(--border-line); background: var(--bg-subtle)"
       >
-        <input v-model="removeStopContainer" type="checkbox" />
-        <span>同步停止并清理算力节点上的托管容器（保留持久化数据卷）</span>
-      </label>
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input v-model="removeKeepVolume" type="checkbox" :disabled="removeKeepContainer" />
+          <span>保留持久化数据卷（仅删容器，不删历史数据）</span>
+        </label>
+        <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-muted)">
+          <input v-model="removeKeepContainer" type="checkbox" />
+          <span>跳过宿主机清理，仅删除集群记录（宿主机已永久离线时勾选）</span>
+        </label>
+      </div>
     </ConfirmModal>
   </div>
 </template>

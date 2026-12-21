@@ -423,8 +423,9 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 	return &v1.UpdateNodeRes{Node: toDataNodeItem(refreshed, targetPool.Slug, bound)}, nil
 }
 
-// DeleteNode 移除未绑定任何应用的数据节点（仅 super_admin）；若为算力托管且 stopContainer=true 则同步停止宿主机容器（保留卷）。
-func (s *Service) DeleteNode(ctx context.Context, nodeID int64, stopContainer bool) error {
+// DeleteNode 移除未绑定任何应用的数据节点（仅 super_admin）；
+// 若为算力节点自动部署的托管节点，默认同步彻底删除宿主机上的容器（含哨兵容器）及数据卷，不留残留。
+func (s *Service) DeleteNode(ctx context.Context, nodeID int64, keepContainer, keepVolume bool) error {
 	if _, err := requireSuperAdmin(ctx); err != nil {
 		return err
 	}
@@ -445,12 +446,13 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID int64, stopContainer bo
 	if boundApps > 0 {
 		return gerror.NewCodef(gcode.CodeBusinessValidationFailed, "该数据节点仍绑定 %d 个应用，请先删除或迁移相关应用后再移除", boundApps)
 	}
-	if stopContainer {
-		extra := parseNodeExtra(target.ExtraJson)
+	extra := parseNodeExtra(target.ExtraJson)
+	if !keepContainer && len(extra.ManagedMembers) > 0 {
+		removeVol := !keepVolume
 		for _, m := range extra.ManagedMembers {
-			_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.ContainerName, m.VolumeName, false)
-			if m.SentinelContainer != "" {
-				_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.SentinelContainer, "", false)
+			if rmErr := cleanupManagedMemberContainers(ctx, m, removeVol); rmErr != nil {
+				return gerror.Wrapf(rmErr, "清理算力节点「%s」上的托管容器 %s 失败（若该算力节点已永久下线，可勾选「仅删平台记录」强制移除）",
+					firstNonEmpty(m.AgentNodeName, m.AgentNodeUid), m.ContainerName)
 			}
 		}
 	}
@@ -459,7 +461,12 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID int64, stopContainer bo
 	}
 	InvalidateCache(target.Id)
 	clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(target.Id, 10))
-	audit.Record(ctx, "datanode.delete", "data_node", target.Name, map[string]any{"node_id": target.Id, "stop_container": stopContainer})
+	audit.Record(ctx, "datanode.delete", "data_node", target.Name, map[string]any{
+		"node_id":        target.Id,
+		"keep_container": keepContainer,
+		"keep_volume":    keepVolume,
+		"managed_count":  len(extra.ManagedMembers),
+	})
 	return nil
 }
 
