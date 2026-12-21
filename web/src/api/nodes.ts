@@ -1,4 +1,4 @@
-import type { NodeItem, NodePoolItem } from '@/types/api';
+import type { ComputeNodeDetailRes, NodeItem, NodePoolItem } from '@/types/api';
 import { requestApi } from './http';
 
 export interface BootstrapTokenResult {
@@ -12,6 +12,10 @@ export interface BootstrapTokenResult {
 export function listNodesApi(workspaceSlug?: string) {
   const qs = workspaceSlug ? `?workspace=${encodeURIComponent(workspaceSlug)}` : '';
   return requestApi<{ pools: NodePoolItem[]; nodes: NodeItem[] }>(`/api/v1/nodes${qs}`);
+}
+
+export function getComputeNodeDetailApi(id: number, minutes = 60) {
+  return requestApi<ComputeNodeDetailRes>(`/api/v1/nodes/${id}/detail?minutes=${minutes}`);
 }
 
 export function upsertPoolApi(payload: {

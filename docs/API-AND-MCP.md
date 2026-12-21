@@ -49,7 +49,8 @@
 | `GET` | `/api/v1/admin/settings` | 读取系统动态配置快照（OTLP / S3 / Casdoor / 平台基础策略，敏感密钥脱敏） | `super_admin` |
 | `PUT` | `/api/v1/admin/settings/casdoor` | 保存并热生效 Casdoor 单点登录配置（AES-256-GCM 加密存库并广播多副本） | `super_admin` |
 | `POST` | `/api/v1/admin/settings/casdoor/test` | 探测 Casdoor OIDC 发现端点连通性与证书格式 | `super_admin` |
-| `GET` | `/api/v1/nodes` | 查看当前空间有权调度的在线节点池及健康概览 | `viewer+` |
+| `GET` | `/api/v1/nodes` | 查看当前空间有权调度的在线节点池及健康概览（附算力节点实时 CPU/内存/磁盘摘要） | `viewer+` |
+| `GET` | `/api/v1/nodes/{id}/detail` | 查看单台算力节点的完整心跳资源指标、历史趋势曲线与同池托管应用状态 | `viewer+` |
 | `GET` | `/api/v1/data-pools` | 列出当前空间有权使用的 PG / Redis 数据池及数据节点概览（脱敏主机摘要与绑定应用数） | `viewer+` |
 | `POST/DELETE` | `/api/v1/admin/data-pools[/{id}]` | 创建/更新/删除 PG 或 Redis 数据资源池（支持可见策略与平台默认池标记） | `super_admin` |
 | `POST/PUT/DELETE` | `/api/v1/admin/data-nodes[/{id}]` | 纳管/更新/移除 PG 或 Redis 数据节点（支持单机、主从读写分离、Sentinel 哨兵、Cluster 集群，连接串加密存库） | `super_admin` |

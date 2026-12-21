@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   Cpu,
   Database,
+  ExternalLink,
   KeyRound,
   Layers,
   Pencil,
@@ -423,51 +424,77 @@ onMounted(() => void loadData());
                 <th>节点 UID</th>
                 <th>所属节点池</th>
                 <th>驱动类型</th>
+                <th>CPU / 内存</th>
                 <th>架构</th>
                 <th>状态</th>
                 <th>最近心跳</th>
-                <th v-if="isSuperAdmin">操作</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="n in nodes" :key="n.id">
-                <td class="font-medium">{{ n.name }}</td>
+                <td class="font-medium">
+                  <RouterLink
+                    :to="`/nodes/compute/${n.id}`"
+                    class="hover:underline"
+                    style="color: var(--accent)"
+                  >
+                    {{ n.name }}
+                  </RouterLink>
+                </td>
                 <td class="font-mono-num text-xs" style="color: var(--text-muted)">{{ n.node_uid }}</td>
                 <td class="font-mono-num text-xs">{{ n.pool_slug }}</td>
                 <td><StatusBadge :value="n.driver_type" /></td>
+                <td class="font-mono-num text-xs" style="color: var(--text-secondary)">
+                  <template v-if="n.cpu_percent !== undefined && n.cpu_percent >= 0">
+                    CPU {{ n.cpu_percent.toFixed(1) }}% · 内存
+                    {{ n.mem_percent !== undefined && n.mem_percent >= 0 ? `${n.mem_percent.toFixed(0)}%` : '-' }}
+                  </template>
+                  <span v-else style="color: var(--text-muted)">-</span>
+                </td>
                 <td class="font-mono-num text-xs">{{ n.arch || '-' }}</td>
                 <td><StatusBadge :value="n.status" /></td>
                 <td class="font-mono-num text-xs" style="color: var(--text-muted)">
                   {{ n.last_heartbeat_at ? n.last_heartbeat_at.slice(0, 19).replace('T', ' ') : '-' }}
                 </td>
-                <td v-if="isSuperAdmin">
+                <td>
                   <div class="inline-flex items-center gap-1.5">
-                    <button
-                      v-if="isPendingNode(n)"
-                      type="button"
+                    <RouterLink
+                      :to="`/nodes/compute/${n.id}`"
                       class="deck-btn deck-btn-sm !px-2"
-                      title="查看接入编排与令牌（首次连接前可再次查看）"
-                      @click="openNodeTokenModal(n)"
+                      title="查看算力节点实时资源与托管应用详情"
                     >
-                      <KeyRound class="w-3.5 h-3.5" />
-                      <span>接入编排</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="deck-btn deck-btn-sm !px-2"
-                      title="编辑节点配置"
-                      @click="openEditNodeModal(n)"
-                    >
-                      <Pencil class="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      class="deck-btn deck-btn-sm deck-btn-danger !px-2"
-                      title="移除节点"
-                      @click="deleteNodeTarget = n"
-                    >
-                      <Trash2 class="w-3.5 h-3.5" />
-                    </button>
+                      <ExternalLink class="w-3.5 h-3.5" />
+                      <span>详情</span>
+                    </RouterLink>
+                    <template v-if="isSuperAdmin">
+                      <button
+                        v-if="isPendingNode(n)"
+                        type="button"
+                        class="deck-btn deck-btn-sm !px-2"
+                        title="查看接入编排与令牌（首次连接前可再次查看）"
+                        @click="openNodeTokenModal(n)"
+                      >
+                        <KeyRound class="w-3.5 h-3.5" />
+                        <span>接入编排</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="deck-btn deck-btn-sm !px-2"
+                        title="编辑节点配置"
+                        @click="openEditNodeModal(n)"
+                      >
+                        <Pencil class="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        class="deck-btn deck-btn-sm deck-btn-danger !px-2"
+                        title="移除节点"
+                        @click="deleteNodeTarget = n"
+                      >
+                        <Trash2 class="w-3.5 h-3.5" />
+                      </button>
+                    </template>
                   </div>
                 </td>
               </tr>

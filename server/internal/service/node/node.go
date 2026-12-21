@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
-
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/os/gtime"
@@ -259,22 +257,7 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 		if status == consts.NodeStatusOnline {
 			visiblePools[poolIdx].OnlineNodes++
 		}
-		lastHB := ""
-		if n.LastHeartbeatAt != nil && !n.LastHeartbeatAt.IsZero() {
-			lastHB = n.LastHeartbeatAt.Time.Format(time.RFC3339)
-		}
-		nodeItems = append(nodeItems, v1.NodeItem{
-			Id:               n.Id,
-			NodeUid:          n.NodeUid,
-			PoolId:           n.PoolId,
-			PoolSlug:         poolSlugMap[n.PoolId],
-			Name:             n.Name,
-			DriverType:       n.DriverType,
-			DirectIngressUrl: n.DirectIngressUrl,
-			Status:           status,
-			Arch:             n.Arch,
-			LastHeartbeatAt:  lastHB,
-		})
+		nodeItems = append(nodeItems, s.buildNodeItem(n, poolSlugMap[n.PoolId], status))
 	}
 
 	return &v1.ListRes{

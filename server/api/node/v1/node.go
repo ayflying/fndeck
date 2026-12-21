@@ -18,16 +18,20 @@ type NodePoolItem struct {
 
 // NodeItem 节点运行概览信息。
 type NodeItem struct {
-	Id               int64  `json:"id"                 dc:"节点主键 ID"`
-	NodeUid          string `json:"node_uid"           dc:"节点全局唯一标识"`
-	PoolId           int64  `json:"pool_id"            dc:"归属节点池 ID"`
-	PoolSlug         string `json:"pool_slug"          dc:"归属节点池标识"`
-	Name             string `json:"name"               dc:"节点名称"`
-	DriverType       string `json:"driver_type"        dc:"驱动类型"`
-	DirectIngressUrl string `json:"direct_ingress_url" dc:"可选直连入口地址"`
-	Status           string `json:"status"             dc:"在线状态（online / offline / draining）"`
-	Arch             string `json:"arch"               dc:"CPU 架构"`
-	LastHeartbeatAt  string `json:"last_heartbeat_at"  dc:"最近心跳时间"`
+	Id               int64   `json:"id"                 dc:"节点主键 ID"`
+	NodeUid          string  `json:"node_uid"           dc:"节点全局唯一标识"`
+	PoolId           int64   `json:"pool_id"            dc:"归属节点池 ID"`
+	PoolSlug         string  `json:"pool_slug"          dc:"归属节点池标识"`
+	Name             string  `json:"name"               dc:"节点名称"`
+	DriverType       string  `json:"driver_type"        dc:"驱动类型"`
+	DirectIngressUrl string  `json:"direct_ingress_url" dc:"可选直连入口地址"`
+	Status           string  `json:"status"             dc:"在线状态（online / offline / draining）"`
+	Arch             string  `json:"arch"               dc:"CPU 架构"`
+	ClientIp         string  `json:"client_ip"          dc:"在线隧道来源 IP"`
+	CpuPercent       float64 `json:"cpu_percent"        dc:"最近上报 CPU 使用率（-1 表示无数据）"`
+	MemPercent       float64 `json:"mem_percent"        dc:"最近上报内存使用率（-1 表示无数据）"`
+	DiskPercent      float64 `json:"disk_percent"       dc:"最近上报磁盘使用率（-1 表示无数据）"`
+	LastHeartbeatAt  string  `json:"last_heartbeat_at"  dc:"最近心跳时间"`
 }
 
 // UpsertPoolReq 创建或更新节点池请求（仅 super_admin）。
@@ -118,4 +122,38 @@ type DeleteNodeReq struct {
 // DeleteNodeRes 移除计算节点响应。
 type DeleteNodeRes struct {
 	Deleted bool `json:"deleted"`
+}
+
+// NodeMetricPoint 算力节点单分钟历史资源采样点。
+type NodeMetricPoint struct {
+	Time    int64              `json:"time"    dc:"采样时间戳（秒）"`
+	Metrics map[string]float64 `json:"metrics" dc:"资源指标快照（cpu_percent/mem_percent/disk_percent 等）"`
+}
+
+// NodeHostedAppItem 运行在当前算力节点/同池的应用摘要。
+type NodeHostedAppItem struct {
+	AppId         int64  `json:"app_id"         dc:"应用 ID"`
+	WorkspaceSlug string `json:"workspace_slug" dc:"所属空间标识"`
+	AppSlug       string `json:"app_slug"       dc:"应用标识"`
+	Mode          string `json:"mode"           dc:"运行轨道（code / image）"`
+	Status        string `json:"status"         dc:"应用状态"`
+	HostedOnNode  bool   `json:"hosted_on_node" dc:"是否已确认由当前算力节点承载"`
+	Replicas      int    `json:"replicas"       dc:"当前活跃副本数"`
+}
+
+// DetailNodeReq 获取单台算力节点的实时指标、历史趋势与托管应用详情。
+type DetailNodeReq struct {
+	g.Meta  `path:"/nodes/{id}/detail" method:"get" tags:"节点管理" summary:"查看算力节点详情与实时资源指标"`
+	Id      int64 `in:"path"  v:"required|min:1"       dc:"计算节点 ID"`
+	Minutes int   `in:"query" v:"min:0|max:1440"       dc:"历史趋势窗口分钟数（默认 60，最大 1440）"`
+}
+
+// DetailNodeRes 算力节点详情响应。
+type DetailNodeRes struct {
+	Node        NodeItem            `json:"node"         dc:"节点基本信息"`
+	Pool        NodePoolItem        `json:"pool"         dc:"所属计算池信息"`
+	Metrics     map[string]float64  `json:"metrics"      dc:"最新一次完整宿主机心跳指标"`
+	History     []NodeMetricPoint   `json:"history"      dc:"时间窗口内资源历史趋势点"`
+	HostedApps  []NodeHostedAppItem `json:"hosted_apps"  dc:"所属池与当前节点托管的应用列表"`
+	TunnelAlive bool                `json:"tunnel_alive" dc:"当前 Hub 隧道会话是否在线"`
 }

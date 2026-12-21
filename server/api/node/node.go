@@ -17,4 +17,5 @@ type INodeV1 interface {
 	GetBootstrapToken(ctx context.Context, req *v1.GetBootstrapTokenReq) (res *v1.GetBootstrapTokenRes, err error)
 	List(ctx context.Context, req *v1.ListReq) (res *v1.ListRes, err error)
 	DeleteNode(ctx context.Context, req *v1.DeleteNodeReq) (res *v1.DeleteNodeRes, err error)
+	DetailNode(ctx context.Context, req *v1.DetailNodeReq) (res *v1.DetailNodeRes, err error)
 }

@@ -169,7 +169,35 @@ export interface NodeItem {
   direct_ingress_url?: string;
   status: string;
   arch: string;
+  client_ip?: string;
+  cpu_percent?: number;
+  mem_percent?: number;
+  disk_percent?: number;
   last_heartbeat_at: string;
+}
+
+export interface NodeMetricPoint {
+  time: number;
+  metrics: Record<string, number>;
+}
+
+export interface NodeHostedAppItem {
+  app_id: number;
+  workspace_slug: string;
+  app_slug: string;
+  mode: string;
+  status: string;
+  hosted_on_node: boolean;
+  replicas: number;
+}
+
+export interface ComputeNodeDetailRes {
+  node: NodeItem;
+  pool: NodePoolItem;
+  metrics: Record<string, number>;
+  history: NodeMetricPoint[];
+  hosted_apps: NodeHostedAppItem[];
+  tunnel_alive: boolean;
 }
 
 export interface ScaleConfig {

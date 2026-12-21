@@ -7,6 +7,7 @@ import AppsView from '@/views/AppsView.vue';
 import AppDetailView from '@/views/AppDetailView.vue';
 import NodesView from '@/views/NodesView.vue';
 import DataNodeDetailView from '@/views/DataNodeDetailView.vue';
+import ComputeNodeDetailView from '@/views/ComputeNodeDetailView.vue';
 import AccessView from '@/views/AccessView.vue';
 import UsersView from '@/views/UsersView.vue';
 import GroupsView from '@/views/GroupsView.vue';
@@ -33,6 +34,7 @@ const router = createRouter({
         { path: 'dashboard', name: 'dashboard', component: DashboardView },
         { path: 'apps', name: 'apps', component: AppsView },
         { path: 'apps/:slug', name: 'app-detail', component: AppDetailView },
+        { path: 'nodes/compute/:id(\\d+)', name: 'compute-node-detail', component: ComputeNodeDetailView },
         { path: 'nodes/:engine(pg|redis)/:id(\\d+)', name: 'data-node-detail', component: DataNodeDetailView },
         { path: 'nodes/:tab(compute|pg|redis)?', name: 'nodes', component: NodesView },
         { path: 'access', name: 'access', component: AccessView },

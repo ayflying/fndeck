@@ -235,8 +235,10 @@ func removeRedisClusterOrSentinelMember(ctx context.Context, target *entity.Data
 		return "", err
 	}
 
-	// Cluster 模式移除前先检查槽位持有情况，防止误删带槽主分片导致集群不可用
+	// Cluster 模式移除前先检查槽位持有情况，防止误删在线且持槽的主分片；
+	// 若目标已离线（fail）或无槽位，向全部在线节点广播 CLUSTER FORGET 彻底清理拓扑幽灵记录。
 	forgotCount := 0
+	foundInTopology := false
 	if target.Mode == consts.DataModeCluster {
 		pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
@@ -252,12 +254,13 @@ func removeRedisClusterOrSentinelMember(ctx context.Context, target *entity.Data
 				if targetClusterID == "" {
 					for _, cn := range parseRedisClusterNodes(rawNodes) {
 						if strings.EqualFold(cn.Addr, targetAddr) {
-							if cn.Slots > 0 {
+							foundInTopology = true
+							if !cn.Failed && cn.Slots > 0 {
 								for _, oc := range onlineOthers {
 									_ = oc.Close()
 								}
 								return "", gerror.NewCodef(gcode.CodeBusinessValidationFailed,
-									"成员 %s 当前仍持有 %d 个哈希槽，直接移除会导致部分键不可读写；请先迁移其槽位后再移除",
+									"成员 %s 当前在线且仍持有 %d 个哈希槽，直接移除会导致部分键不可读写；请先迁移其槽位后再移除",
 									targetAddr, cn.Slots)
 							}
 							targetClusterID = cn.ID
@@ -283,6 +286,13 @@ func removeRedisClusterOrSentinelMember(ctx context.Context, target *entity.Data
 
 	nextDSN, remain, removed := removeRedisMemberFromDSN(rawDSN, targetAddr)
 	if !removed {
+		// 该成员仅存在于 Redis Cluster 内部 nodes.conf 拓扑（如历史 announce-ip 残留的离线幽灵节点）
+		if target.Mode == consts.DataModeCluster && (forgotCount > 0 || !foundInTopology) {
+			if forgotCount > 0 {
+				return fmt.Sprintf("已从 Redis Cluster 内部拓扑移除残留/离线成员 %s（已在 %d 个在线节点执行 CLUSTER FORGET）", targetAddr, forgotCount), nil
+			}
+			return fmt.Sprintf("成员 %s 已不在集群入口与拓扑中，刷新即可同步最新状态", targetAddr), nil
+		}
 		return "", gerror.NewCodef(gcode.CodeNotFound, "集群连接配置中未找到成员 %s（若为仅由拓扑发现的远端副本，请先停止对应容器）", targetAddr)
 	}
 	if remain == 0 {
@@ -562,7 +572,6 @@ func discoverRedisClusterTargets(ctx context.Context, opts *redis.UniversalOptio
 
 	seen := make(map[string]bool)
 	targets := make([]redisProbeTarget, 0, len(opts.Addrs)+len(topoMap))
-	removableAllowed := len(opts.Addrs) > 1
 
 	addTarget := func(addr string) {
 		key := strings.ToLower(addr)
@@ -579,11 +588,13 @@ func discoverRedisClusterTargets(ctx context.Context, opts *redis.UniversalOptio
 				label = "从副本"
 			}
 		}
+		// 仅保留配置中至少 1 个入口时才可删除；不在配置串里的拓扑残留节点（如离线幽灵节点）始终允许通过 CLUSTER FORGET 移除
+		canRemove := !configSet[key] || len(opts.Addrs) > 1
 		targets = append(targets, redisProbeTarget{
 			addr:      addr,
 			role:      role,
 			roleLabel: label,
-			removable: removableAllowed && configSet[key],
+			removable: canRemove,
 			slots:     slots,
 		})
 	}

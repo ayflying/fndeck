@@ -36,8 +36,8 @@ const emit = defineEmits<{
 
 const toast = useToast();
 
-// 折叠状态（默认全部展开，与树形集群视图一致）
-const collapsedMap = reactive<Record<number, boolean>>({});
+// 展开状态（默认全部折叠，用户手动点击后才展开并按需采集实时成员详情）
+const expandedMap = reactive<Record<number, boolean>>({});
 // 异步加载的各集群实时成员详情（含 CPU / 内存 / 连接数 / 槽位）
 const detailMap = reactive<Record<number, DataNodeDetailRes>>({});
 
@@ -46,11 +46,15 @@ const removeMemberCtx = ref<{ node: DataNodeItem; member: DataNodeMemberDetail }
 const removingMember = ref(false);
 
 function toggleCollapse(nodeId: number) {
-  collapsedMap[nodeId] = !collapsedMap[nodeId];
+  const next = !expandedMap[nodeId];
+  expandedMap[nodeId] = next;
+  if (next) {
+    void fetchSingleDetail(nodeId);
+  }
 }
 
 function isExpanded(nodeId: number) {
-  return !collapsedMap[nodeId];
+  return !!expandedMap[nodeId];
 }
 
 function modeLabel(mode: string) {
@@ -118,31 +122,24 @@ function membersForNode(n: DataNodeItem): DataNodeMemberDetail[] {
   }));
 }
 
-let fetchSeq = 0;
-async function refreshLiveDetails(list: DataNodeItem[]) {
-  const seq = ++fetchSeq;
-  await Promise.all(
-    list.map(async (n) => {
-      try {
-        const res = await getDataNodeDetailApi(n.id);
-        if (seq === fetchSeq) {
-          detailMap[n.id] = res;
-        }
-      } catch {
-        // 单节点详情探测失败不影响整表展示
-      }
-    }),
-  );
+async function fetchSingleDetail(nodeId: number) {
+  try {
+    detailMap[nodeId] = await getDataNodeDetailApi(nodeId);
+  } catch {
+    // 单节点详情探测失败不影响整表展示
+  }
 }
 
 watch(
   () => props.nodes.map((n) => `${n.id}:${n.endpoint_preview}:${n.read_endpoint_preview || ''}:${n.status}`).join('|'),
   () => {
-    if (props.nodes.length > 0) {
-      void refreshLiveDetails(props.nodes);
+    // 仅刷新当前已被用户展开的集群详情，避免折叠状态下产生多余实时探测
+    for (const n of props.nodes) {
+      if (expandedMap[n.id]) {
+        void fetchSingleDetail(n.id);
+      }
     }
   },
-  { immediate: true },
 );
 
 async function confirmRemoveMember() {
