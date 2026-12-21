@@ -1,6 +1,14 @@
 import type { NodeItem, NodePoolItem } from '@/types/api';
 import { requestApi } from './http';
 
+export interface BootstrapTokenResult {
+  node_uid: string;
+  agent_token: string;
+  driver_type: string;
+  connect_path: string;
+  regenerated?: boolean;
+}
+
 export function listNodesApi(workspaceSlug?: string) {
   const qs = workspaceSlug ? `?workspace=${encodeURIComponent(workspaceSlug)}` : '';
   return requestApi<{ pools: NodePoolItem[]; nodes: NodeItem[] }>(`/api/v1/nodes${qs}`);
@@ -23,15 +31,33 @@ export function upsertPoolApi(payload: {
 export function issueBootstrapTokenApi(payload: {
   pool_slug: string;
   node_name: string;
+  arch?: string;
   direct_ingress_url?: string;
 }) {
-  return requestApi<{
-    node_uid: string;
-    agent_token: string;
-    driver_type: string;
-    connect_path: string;
-  }>('/api/v1/admin/nodes/bootstrap-token', {
+  return requestApi<BootstrapTokenResult>('/api/v1/admin/nodes/bootstrap-token', {
     method: 'POST',
+    body: payload,
+  });
+}
+
+export function getNodeBootstrapTokenApi(id: number, regenerate = false) {
+  return requestApi<BootstrapTokenResult>(`/api/v1/admin/nodes/${id}/bootstrap-token`, {
+    method: 'POST',
+    body: { regenerate },
+  });
+}
+
+export function updateNodeApi(
+  id: number,
+  payload: {
+    pool_slug?: string;
+    node_name: string;
+    arch?: string;
+    direct_ingress_url?: string;
+  },
+) {
+  return requestApi<{ node: NodeItem }>(`/api/v1/admin/nodes/${id}`, {
+    method: 'PUT',
     body: payload,
   });
 }

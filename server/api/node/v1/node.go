@@ -16,15 +16,16 @@ type NodePoolItem struct {
 
 // NodeItem 节点运行概览信息。
 type NodeItem struct {
-	Id              int64  `json:"id"                dc:"节点主键 ID"`
-	NodeUid         string `json:"node_uid"          dc:"节点全局唯一标识"`
-	PoolId          int64  `json:"pool_id"           dc:"归属节点池 ID"`
-	PoolSlug        string `json:"pool_slug"         dc:"归属节点池标识"`
-	Name            string `json:"name"              dc:"节点名称"`
-	DriverType      string `json:"driver_type"       dc:"驱动类型"`
-	Status          string `json:"status"            dc:"在线状态（online / offline / draining）"`
-	Arch            string `json:"arch"              dc:"CPU 架构"`
-	LastHeartbeatAt string `json:"last_heartbeat_at" dc:"最近心跳时间"`
+	Id               int64  `json:"id"                 dc:"节点主键 ID"`
+	NodeUid          string `json:"node_uid"           dc:"节点全局唯一标识"`
+	PoolId           int64  `json:"pool_id"            dc:"归属节点池 ID"`
+	PoolSlug         string `json:"pool_slug"          dc:"归属节点池标识"`
+	Name             string `json:"name"               dc:"节点名称"`
+	DriverType       string `json:"driver_type"        dc:"驱动类型"`
+	DirectIngressUrl string `json:"direct_ingress_url" dc:"可选直连入口地址"`
+	Status           string `json:"status"             dc:"在线状态（online / offline / draining）"`
+	Arch             string `json:"arch"               dc:"CPU 架构"`
+	LastHeartbeatAt  string `json:"last_heartbeat_at"  dc:"最近心跳时间"`
 }
 
 // UpsertPoolReq 创建或更新节点池请求（仅 super_admin）。
@@ -43,20 +44,53 @@ type UpsertPoolRes struct {
 	Pool NodePoolItem `json:"pool" dc:"节点池信息"`
 }
 
-// IssueBootstrapTokenReq 签发一次性 Agent 接入令牌请求（仅 super_admin）。
+// IssueBootstrapTokenReq 签发 Agent 接入令牌请求（仅 super_admin）。
 type IssueBootstrapTokenReq struct {
 	g.Meta           `path:"/admin/nodes/bootstrap-token" method:"post" tags:"节点管理" summary:"签发 Agent 接入令牌"`
-	PoolSlug         string `json:"pool_slug"          v:"required|max-length:64"  dc:"目标节点池 slug"`
-	NodeName         string `json:"node_name"          v:"required|length:1,64"    dc:"节点名称"`
-	DirectIngressUrl string `json:"direct_ingress_url" v:"max-length:255"          dc:"可选：K3s 直连入口地址"`
+	PoolSlug         string `json:"pool_slug"          v:"required|max-length:64"    dc:"目标节点池 slug"`
+	NodeName         string `json:"node_name"          v:"required|length:1,64"      dc:"节点名称"`
+	Arch             string `json:"arch"               v:"in:,amd64,arm64"           dc:"可选：预设 CPU 架构（amd64 / arm64）"`
+	DirectIngressUrl string `json:"direct_ingress_url" v:"max-length:255"            dc:"可选：K3s 直连入口地址"`
 }
 
-// IssueBootstrapTokenRes 签发一次性 Agent 接入令牌响应。
+// IssueBootstrapTokenRes 签发 Agent 接入令牌响应。
 type IssueBootstrapTokenRes struct {
-	NodeUid     string `json:"node_uid"        dc:"节点全局唯一标识（X-Agent-ID）"`
-	AgentToken  string `json:"agent_token"     dc:"Agent 认证令牌（仅本次返回，用于启动 Agent）"`
+	NodeUid     string `json:"node_uid"        dc:"节点全局唯一标识（FNDECK_NODE_UID）"`
+	AgentToken  string `json:"agent_token"     dc:"Agent 认证令牌（用于启动 Agent）"`
 	DriverType  string `json:"driver_type"     dc:"目标驱动类型"`
 	ConnectPath string `json:"connect_path"    dc:"Hub WebSocket 接入路径"`
+	Regenerated bool   `json:"regenerated"     dc:"本次是否重新生成了新令牌"`
+}
+
+// UpdateNodeReq 修改计算节点配置请求（仅 super_admin）。
+type UpdateNodeReq struct {
+	g.Meta           `path:"/admin/nodes/{id}" method:"put" tags:"节点管理" summary:"修改计算节点配置"`
+	Id               int64  `in:"path"                v:"required|min:1"         dc:"节点主键 ID"`
+	PoolSlug         string `json:"pool_slug"         v:"max-length:64"          dc:"可选：调整归属节点池 slug"`
+	NodeName         string `json:"node_name"         v:"required|length:1,64"   dc:"节点名称"`
+	Arch             string `json:"arch"              v:"in:,amd64,arm64"        dc:"可选：CPU 架构（amd64 / arm64）"`
+	DirectIngressUrl string `json:"direct_ingress_url" v:"max-length:255"        dc:"可选：直连入口地址（留空表示走加密隧道）"`
+}
+
+// UpdateNodeRes 修改计算节点配置响应。
+type UpdateNodeRes struct {
+	Node NodeItem `json:"node" dc:"更新后的节点信息"`
+}
+
+// GetBootstrapTokenReq 再次查看尚未接入节点的连接令牌请求（仅 super_admin）。
+type GetBootstrapTokenReq struct {
+	g.Meta     `path:"/admin/nodes/{id}/bootstrap-token" method:"post" tags:"节点管理" summary:"查看或重置未接入节点令牌"`
+	Id         int64 `in:"path"         v:"required|min:1" dc:"节点主键 ID"`
+	Regenerate bool  `json:"regenerate"                    dc:"是否主动重新签发新令牌（使旧令牌失效）"`
+}
+
+// GetBootstrapTokenRes 再次查看尚未接入节点的连接令牌响应。
+type GetBootstrapTokenRes struct {
+	NodeUid     string `json:"node_uid"        dc:"节点全局唯一标识（FNDECK_NODE_UID）"`
+	AgentToken  string `json:"agent_token"     dc:"Agent 认证令牌（仅首次成功连接前可查看）"`
+	DriverType  string `json:"driver_type"     dc:"目标驱动类型"`
+	ConnectPath string `json:"connect_path"    dc:"Hub WebSocket 接入路径"`
+	Regenerated bool   `json:"regenerated"     dc:"本次是否自动或手动重新生成了新令牌"`
 }
 
 // ListReq 查看当前空间有权调度的节点池与在线节点概览。

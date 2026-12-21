@@ -151,6 +151,7 @@ func (s *Service) IssueBootstrapToken(ctx context.Context, req *v1.IssueBootstra
 		PoolId:           pool.Id,
 		Name:             strings.TrimSpace(req.NodeName),
 		DriverType:       pool.DriverType,
+		Arch:             strings.TrimSpace(req.Arch),
 		AgentTokenHash:   crypto.SHA256Hex(agentToken),
 		DirectIngressUrl: strings.TrimSpace(req.DirectIngressUrl),
 		Status:           consts.NodeStatusOffline,
@@ -158,6 +159,8 @@ func (s *Service) IssueBootstrapToken(ctx context.Context, req *v1.IssueBootstra
 	if err != nil {
 		return nil, gerror.Wrap(err, "登记节点信息失败")
 	}
+	// 节点首次连接成功前以 AES-256-GCM 加密暂存接入令牌，方便超管在未上线前随时再次查看编排配置
+	_ = savePendingBootstrapToken(ctx, nodeUID, agentToken, authUser.UserId)
 
 	audit.Record(ctx, "node.bootstrap_token", "node", nodeUID, map[string]any{
 		"pool_slug": req.PoolSlug,
@@ -253,15 +256,16 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 			lastHB = n.LastHeartbeatAt.Time.Format(time.RFC3339)
 		}
 		nodeItems = append(nodeItems, v1.NodeItem{
-			Id:              n.Id,
-			NodeUid:         n.NodeUid,
-			PoolId:          n.PoolId,
-			PoolSlug:        poolSlugMap[n.PoolId],
-			Name:            n.Name,
-			DriverType:      n.DriverType,
-			Status:          status,
-			Arch:            n.Arch,
-			LastHeartbeatAt: lastHB,
+			Id:               n.Id,
+			NodeUid:          n.NodeUid,
+			PoolId:           n.PoolId,
+			PoolSlug:         poolSlugMap[n.PoolId],
+			Name:             n.Name,
+			DriverType:       n.DriverType,
+			DirectIngressUrl: n.DirectIngressUrl,
+			Status:           status,
+			Arch:             n.Arch,
+			LastHeartbeatAt:  lastHB,
 		})
 	}
 
@@ -336,6 +340,7 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID int64) error {
 	if _, err = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: target.Id}).Delete(); err != nil {
 		return gerror.Wrap(err, "删除节点失败")
 	}
+	clearPendingBootstrapToken(ctx, target.NodeUid)
 	audit.Record(ctx, "node.delete", "node", target.NodeUid, map[string]any{
 		"node_id":   target.Id,
 		"node_name": target.Name,
@@ -375,9 +380,13 @@ func (s *Service) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb tunne
 		}
 	}
 	result, err := dao.Nodes.Ctx(ctx).Where(do.Nodes{NodeUid: nodeUID}).Data(data).Update()
-	if err == nil && len(hb.Metrics) > 0 {
-		if n, err := result.RowsAffected(); err == nil && n > 0 {
-			resourcehistory.Record(nodeUID, now.Unix(), hb.Metrics)
+	if err == nil {
+		// 节点首次成功上报心跳后立即清理暂存令牌密文，杜绝已上线凭据二次回显
+		clearPendingBootstrapToken(ctx, nodeUID)
+		if len(hb.Metrics) > 0 {
+			if n, err := result.RowsAffected(); err == nil && n > 0 {
+				resourcehistory.Record(nodeUID, now.Unix(), hb.Metrics)
+			}
 		}
 	}
 }

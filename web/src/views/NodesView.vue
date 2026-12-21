@@ -1,10 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { Plus, RefreshCw, Terminal, Trash2 } from 'lucide-vue-next';
+import { KeyRound, Pencil, Plus, RefreshCw, RotateCcw, Terminal, Trash2 } from 'lucide-vue-next';
 import type { NodeItem, NodePoolItem } from '@/types/api';
-import { deleteNodeApi, issueBootstrapTokenApi, listNodesApi, upsertPoolApi } from '@/api/nodes';
+import {
+  deleteNodeApi,
+  getNodeBootstrapTokenApi,
+  issueBootstrapTokenApi,
+  listNodesApi,
+  updateNodeApi,
+  upsertPoolApi,
+  type BootstrapTokenResult,
+} from '@/api/nodes';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
+import { buildNodeJoinManifest } from '@/utils/nodeManifest';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
@@ -30,162 +39,52 @@ const poolForm = reactive({
   visibility: 'public',
 });
 
-// 签发接入命令弹框
+// 签发 / 再次查看接入编排弹框
 const joinOpen = ref(false);
 const issuing = ref(false);
+const viewingNode = ref<NodeItem | null>(null);
+const loadingToken = ref(false);
 const joinForm = reactive({
   pool_slug: '',
   name: '',
   arch: 'amd64',
   direct_ingress_url: '',
 });
-const issuedResult = ref<{
-  node_uid: string;
-  agent_token: string;
-  driver_type: string;
-  connect_path: string;
-} | null>(null);
+const issuedResult = ref<BootstrapTokenResult | null>(null);
+
+// 编辑已有节点配置弹框
+const editNodeOpen = ref(false);
+const savingNode = ref(false);
+const editingNode = ref<NodeItem | null>(null);
+const editNodeForm = reactive({
+  pool_slug: '',
+  name: '',
+  arch: '',
+  direct_ingress_url: '',
+});
 
 // 删除节点确认弹框
 const deleteNodeTarget = ref<NodeItem | null>(null);
 const deletingNode = ref(false);
 
-const joinManifestLabel = computed(() => {
-  if (!issuedResult.value) return '';
-  return issuedResult.value.driver_type === 'docker'
-    ? 'Docker Compose 编排配置 (docker-compose.yml)'
-    : 'Kubernetes 编排清单 (fndeck-agent.yaml)';
+/** 节点尚未首次成功接入（无历史心跳且不在线），允许再次查看连接令牌与编排 */
+function isPendingNode(n: NodeItem) {
+  return !n.last_heartbeat_at && n.status !== 'online';
+}
+
+const joinModalTitle = computed(() => {
+  if (viewingNode.value) {
+    return `节点「${viewingNode.value.name}」接入编排`;
+  }
+  return '签发 Agent 接入令牌';
 });
 
-const joinManifestHint = computed(() => {
-  if (!issuedResult.value) return '';
-  return issuedResult.value.driver_type === 'docker'
-    ? '接入令牌已签发（仅展示一次）。可直接粘贴到容器编排工具部署，或保存为 docker-compose.yml 后执行 docker compose up -d：'
-    : '接入令牌已签发（仅展示一次）。可导入 K3s 编排平台部署，或保存为 fndeck-agent.yaml 后执行 kubectl apply -f fndeck-agent.yaml：';
-});
-
-const joinManifest = computed(() => {
+const joinManifestView = computed(() => {
   const r = issuedResult.value;
-  if (!r) return '';
+  if (!r) return null;
   const path = r.connect_path || '/agent/connect';
   const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`;
-  if (r.driver_type === 'docker') {
-    const suffix = r.node_uid.slice(-6);
-    // Docker 驱动需挂载 /var/lib/fndeck 同路径宿主机目录，确保宿主机 Docker 可将代码包绑定进函数容器
-    return [
-      `services:`,
-      `  fndeck-agent:`,
-      `    image: ayflying/fndeck-agent:latest`,
-      `    container_name: fndeck-agent-${suffix}`,
-      `    restart: unless-stopped`,
-      `    network_mode: host`,
-      `    volumes:`,
-      `      - /var/run/docker.sock:/var/run/docker.sock`,
-      `      - /var/lib/fndeck:/var/lib/fndeck`,
-      `    environment:`,
-      `      TZ: Asia/Shanghai`,
-      `      FNDECK_DRIVER: "docker"`,
-      `      FNDECK_HUB_WS_URL: "${wsUrl}"`,
-      `      FNDECK_NODE_UID: "${r.node_uid}"`,
-      `      FNDECK_AGENT_TOKEN: "${r.agent_token}"`,
-      `      FNDECK_WORK_DIR: "/var/lib/fndeck"`,
-    ].join('\n');
-  }
-  return [
-    `apiVersion: v1`,
-    `kind: Namespace`,
-    `metadata:`,
-    `  name: fndeck-system`,
-    `---`,
-    `apiVersion: v1`,
-    `kind: ServiceAccount`,
-    `metadata:`,
-    `  name: fndeck-agent`,
-    `  namespace: fndeck-system`,
-    `---`,
-    `apiVersion: rbac.authorization.k8s.io/v1`,
-    `kind: ClusterRole`,
-    `metadata:`,
-    `  name: fndeck-agent-role`,
-    `rules:`,
-    `  - apiGroups: [""]`,
-    `    resources: ["namespaces", "resourcequotas", "limitranges", "pods", "pods/log"]`,
-    `    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]`,
-    `  - apiGroups: ["networking.k8s.io"]`,
-    `    resources: ["networkpolicies"]`,
-    `    verbs: ["get", "list", "create", "update", "patch"]`,
-    `  - apiGroups: ["serving.knative.dev"]`,
-    `    resources: ["services"]`,
-    `    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]`,
-    `---`,
-    `apiVersion: rbac.authorization.k8s.io/v1`,
-    `kind: ClusterRoleBinding`,
-    `metadata:`,
-    `  name: fndeck-agent-binding`,
-    `roleRef:`,
-    `  apiGroup: rbac.authorization.k8s.io`,
-    `  kind: ClusterRole`,
-    `  name: fndeck-agent-role`,
-    `subjects:`,
-    `  - kind: ServiceAccount`,
-    `    name: fndeck-agent`,
-    `    namespace: fndeck-system`,
-    `---`,
-    `apiVersion: v1`,
-    `kind: Secret`,
-    `metadata:`,
-    `  name: fndeck-agent-secret`,
-    `  namespace: fndeck-system`,
-    `type: Opaque`,
-    `stringData:`,
-    `  hub_ws_url: "${wsUrl}"`,
-    `  node_uid: "${r.node_uid}"`,
-    `  agent_token: "${r.agent_token}"`,
-    `---`,
-    `apiVersion: apps/v1`,
-    `kind: Deployment`,
-    `metadata:`,
-    `  name: fndeck-agent`,
-    `  namespace: fndeck-system`,
-    `spec:`,
-    `  replicas: 1`,
-    `  selector:`,
-    `    matchLabels:`,
-    `      app: fndeck-agent`,
-    `  template:`,
-    `    metadata:`,
-    `      labels:`,
-    `        app: fndeck-agent`,
-    `    spec:`,
-    `      serviceAccountName: fndeck-agent`,
-    `      containers:`,
-    `        - name: agent`,
-    `          image: ayflying/fndeck-agent:latest`,
-    `          env:`,
-    `            - name: FNDECK_DRIVER`,
-    `              value: "k3s-knative"`,
-    `            - name: FNDECK_HUB_WS_URL`,
-    `              valueFrom:`,
-    `                secretKeyRef:`,
-    `                  name: fndeck-agent-secret`,
-    `                  key: hub_ws_url`,
-    `            - name: FNDECK_NODE_UID`,
-    `              valueFrom:`,
-    `                secretKeyRef:`,
-    `                  name: fndeck-agent-secret`,
-    `                  key: node_uid`,
-    `            - name: FNDECK_AGENT_TOKEN`,
-    `              valueFrom:`,
-    `                secretKeyRef:`,
-    `                  name: fndeck-agent-secret`,
-    `                  key: agent_token`,
-    `            - name: FNDECK_KOURIER_ADDR`,
-    `              value: "kourier-internal.kourier-system.svc.cluster.local:80"`,
-    `          resources:`,
-    `            limits:`,
-    `              cpu: "200m"`,
-    `              memory: "128Mi"`,
-  ].join('\n');
+  return buildNodeJoinManifest(r, wsUrl);
 });
 
 async function loadData() {
@@ -239,8 +138,10 @@ async function savePool() {
 }
 
 function openJoinModal() {
+  viewingNode.value = null;
   issuedResult.value = null;
   joinForm.name = '';
+  joinForm.arch = 'amd64';
   joinForm.direct_ingress_url = '';
   if (!joinForm.pool_slug && pools.value.length > 0) {
     joinForm.pool_slug = pools.value[0].slug;
@@ -254,6 +155,7 @@ async function issueJoinToken() {
     issuedResult.value = await issueBootstrapTokenApi({
       pool_slug: joinForm.pool_slug,
       node_name: joinForm.name.trim(),
+      arch: joinForm.arch || undefined,
       direct_ingress_url: joinForm.direct_ingress_url.trim() || undefined,
     });
     toast.success('已签发节点接入令牌，请复制编排配置部署');
@@ -262,6 +164,60 @@ async function issueJoinToken() {
     toast.error(err instanceof Error ? err.message : '签发接入令牌失败');
   } finally {
     issuing.value = false;
+  }
+}
+
+async function openNodeTokenModal(n: NodeItem, regenerate = false) {
+  viewingNode.value = n;
+  if (!regenerate) {
+    issuedResult.value = null;
+    joinOpen.value = true;
+  }
+  loadingToken.value = true;
+  try {
+    const res = await getNodeBootstrapTokenApi(n.id, regenerate);
+    issuedResult.value = res;
+    if (regenerate) {
+      toast.success('已重新生成接入令牌，旧令牌已失效');
+    } else if (res.regenerated) {
+      toast.info('该节点未保存旧令牌，已自动重新签发接入令牌');
+    }
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '读取节点接入令牌失败');
+    if (!issuedResult.value) {
+      joinOpen.value = false;
+    }
+  } finally {
+    loadingToken.value = false;
+  }
+}
+
+function openEditNodeModal(n: NodeItem) {
+  editingNode.value = n;
+  editNodeForm.pool_slug = n.pool_slug;
+  editNodeForm.name = n.name;
+  editNodeForm.arch = n.arch || '';
+  editNodeForm.direct_ingress_url = n.direct_ingress_url || '';
+  editNodeOpen.value = true;
+}
+
+async function saveNodeConfig() {
+  if (!editingNode.value) return;
+  savingNode.value = true;
+  try {
+    await updateNodeApi(editingNode.value.id, {
+      pool_slug: editNodeForm.pool_slug,
+      node_name: editNodeForm.name.trim(),
+      arch: editNodeForm.arch,
+      direct_ingress_url: editNodeForm.direct_ingress_url.trim(),
+    });
+    toast.success('节点配置已更新');
+    editNodeOpen.value = false;
+    await loadData();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '更新节点配置失败');
+  } finally {
+    savingNode.value = false;
   }
 }
 
@@ -366,14 +322,34 @@ onMounted(() => void loadData());
                 {{ n.last_heartbeat_at ? n.last_heartbeat_at.slice(0, 19).replace('T', ' ') : '-' }}
               </td>
               <td v-if="isSuperAdmin">
-                <button
-                  type="button"
-                  class="deck-btn deck-btn-sm deck-btn-danger !px-2"
-                  title="移除节点"
-                  @click="deleteNodeTarget = n"
-                >
-                  <Trash2 class="w-3.5 h-3.5" />
-                </button>
+                <div class="inline-flex items-center gap-1.5">
+                  <button
+                    v-if="isPendingNode(n)"
+                    type="button"
+                    class="deck-btn deck-btn-sm !px-2"
+                    title="查看接入编排与令牌（首次连接前可再次查看）"
+                    @click="openNodeTokenModal(n)"
+                  >
+                    <KeyRound class="w-3.5 h-3.5" />
+                    <span>接入编排</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="deck-btn deck-btn-sm !px-2"
+                    title="编辑节点配置"
+                    @click="openEditNodeModal(n)"
+                  >
+                    <Pencil class="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    class="deck-btn deck-btn-sm deck-btn-danger !px-2"
+                    title="移除节点"
+                    @click="deleteNodeTarget = n"
+                  >
+                    <Trash2 class="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -412,19 +388,23 @@ onMounted(() => void loadData());
       </template>
     </BaseModal>
 
-    <!-- 接入新节点弹框 -->
+    <!-- 接入新节点 / 查看待接入节点编排弹框 -->
     <BaseModal
       :open="joinOpen"
-      title="签发 Agent 接入令牌"
-      subtitle="节点 Agent 反向通过加密 WebSocket 隧道连接 Hub，无需暴露宿主机端口"
+      :title="joinModalTitle"
+      subtitle="节点 Agent 反向通过加密 WebSocket 隧道连接 Hub，无需暴露宿主机端口；首次成功接入后将自动销毁暂存明文令牌"
       width="lg"
       @close="joinOpen = false"
     >
-      <div v-if="issuedResult" class="flex flex-col gap-3">
+      <div v-if="loadingToken && !issuedResult" class="py-8 text-center text-xs" style="color: var(--text-muted)">
+        正在加载节点接入编排配置...
+      </div>
+
+      <div v-else-if="issuedResult && joinManifestView" class="flex flex-col gap-3">
         <p class="text-xs" style="color: var(--ok)">
-          {{ joinManifestHint }}
+          {{ issuedResult.regenerated ? '已为该待接入节点生成新的接入令牌。' : '节点尚未连接成功前可随时再次查看此编排。' }}{{ joinManifestView.hint }}
         </p>
-        <CopyBlock :label="joinManifestLabel" :content="joinManifest" />
+        <CopyBlock :label="joinManifestView.label" :content="joinManifestView.content" />
       </div>
 
       <div v-else class="flex flex-col gap-3.5">
@@ -454,15 +434,74 @@ onMounted(() => void loadData());
       </div>
 
       <template #footer>
+        <button
+          v-if="viewingNode && issuedResult"
+          type="button"
+          class="deck-btn mr-auto"
+          :disabled="loadingToken"
+          @click="openNodeTokenModal(viewingNode, true)"
+        >
+          <RotateCcw class="w-3.5 h-3.5" :class="{ 'animate-spin': loadingToken }" />
+          {{ loadingToken ? '重置中...' : '重置令牌' }}
+        </button>
         <button type="button" class="deck-btn" @click="joinOpen = false">关闭</button>
         <button
-          v-if="!issuedResult"
+          v-if="!issuedResult && !viewingNode"
           type="button"
           class="deck-btn deck-btn-primary"
           :disabled="issuing"
           @click="issueJoinToken"
         >
           {{ issuing ? '签发中...' : '生成接入编排' }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <!-- 编辑计算节点配置弹框 -->
+    <BaseModal
+      :open="editNodeOpen"
+      title="编辑计算节点配置"
+      :subtitle="editingNode ? `节点 UID：${editingNode.node_uid}` : ''"
+      width="md"
+      @close="editNodeOpen = false"
+    >
+      <div class="flex flex-col gap-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <FormField label="节点备注名称" required>
+            <input v-model="editNodeForm.name" class="deck-input" placeholder="如 docker-243" />
+          </FormField>
+          <FormField label="归属节点池" required>
+            <select v-model="editNodeForm.pool_slug" class="deck-select">
+              <option v-for="p in pools" :key="p.id" :value="p.slug">
+                {{ p.name }} ({{ p.driver_type }})
+              </option>
+            </select>
+          </FormField>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <FormField label="CPU 架构">
+            <select v-model="editNodeForm.arch" class="deck-select">
+              <option value="">自动（由 Agent 心跳上报）</option>
+              <option value="amd64">amd64 (x86_64)</option>
+              <option value="arm64">arm64 (ARM)</option>
+            </select>
+          </FormField>
+          <FormField label="可选直连 Ingress 地址">
+            <input
+              v-model="editNodeForm.direct_ingress_url"
+              class="deck-input font-mono-num"
+              placeholder="留空默认走加密隧道"
+            />
+          </FormField>
+        </div>
+        <p class="text-xs" style="color: var(--text-muted)">
+          提示：未连接成功的节点可自由调整归属节点池与驱动类型；已在线或已绑定应用的节点不支持切换至不同驱动类型的池。
+        </p>
+      </div>
+      <template #footer>
+        <button type="button" class="deck-btn" @click="editNodeOpen = false">取消</button>
+        <button type="button" class="deck-btn deck-btn-primary" :disabled="savingNode" @click="saveNodeConfig">
+          {{ savingNode ? '保存中...' : '保存修改' }}
         </button>
       </template>
     </BaseModal>
