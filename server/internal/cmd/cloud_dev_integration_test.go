@@ -119,14 +119,18 @@ func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 		t.Fatalf("初始化节点池失败: %v", err)
 	}
 
-	// 2. 验证已移除的 static 轨道被参数校验拒绝
-	code, _ = apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/workspaces/%s/apps", baseURL, ws), token, map[string]any{
+	// 2. 验证已移除的 static 轨道被参数校验拒绝（GoFrame 标准响应中间件返回 HTTP 200 且业务 code != 0）
+	code, badRaw := apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/workspaces/%s/apps", baseURL, ws), token, map[string]any{
 		"slug":      "bad-static",
 		"pool_slug": "default-pool",
 		"mode":      "static",
 	})
-	if code == http.StatusOK {
-		t.Fatalf("已移除的 static 轨道不应创建成功")
+	var badEnv struct {
+		Code int `json:"code"`
+	}
+	_ = json.Unmarshal(badRaw, &badEnv)
+	if code == http.StatusOK && badEnv.Code == 0 {
+		t.Fatalf("已移除的 static 轨道不应创建成功: body=%s", string(badRaw))
 	}
 
 	// 2.1 创建常规 code 应用（暂不发布后端代码、节点池也无在线节点，仍可零容器部署与访问静态网页）
