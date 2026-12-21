@@ -85,6 +85,34 @@ func SiteTitle() string {
 	return generalCfg.SiteTitle
 }
 
+// NormalizeBaseDomain 清洗默认泛域名后缀（转小写、去除误填的协议前缀、通配符 *. 及末尾斜杠）。
+func NormalizeBaseDomain(raw string) string {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	d = strings.TrimPrefix(d, "https://")
+	d = strings.TrimPrefix(d, "http://")
+	if idx := strings.IndexByte(d, '/'); idx >= 0 {
+		d = d[:idx]
+	}
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.Trim(d, ".")
+	return d
+}
+
+// DefaultDomain 返回当前生效的默认泛域名后缀（热配置优先，其次环境变量 FNDECK_BASE_DOMAIN，最后兜底 fn.local.test）。
+// 供应用 URL 构造、网关泛域名路由、自定义域名保留校验与 Cron 调度统一复用，确保改一处全链路即时生效。
+func DefaultDomain() string {
+	generalMu.RLock()
+	configured := NormalizeBaseDomain(generalCfg.DefaultDomain)
+	generalMu.RUnlock()
+	if configured != "" {
+		return configured
+	}
+	if envDom := NormalizeBaseDomain(os.Getenv("FNDECK_BASE_DOMAIN")); envDom != "" {
+		return envDom
+	}
+	return "fn.local.test"
+}
+
 // Bootstrap 在 Hub 启动时从数据库加载已保存的 OTLP、S3 与平台基础配置并热应用。
 func (s *Service) Bootstrap(ctx context.Context) {
 	if otlpCfg, ok := s.loadOTLP(ctx); ok {
@@ -233,11 +261,12 @@ func (s *Service) TestS3(ctx context.Context, incoming artifact.S3Config) error 
 	return artifact.TestS3Connection(ctx, merged)
 }
 
-// SaveGeneral 保存平台基础策略配置。
+// SaveGeneral 保存平台基础策略配置并立即热生效至全链路与多副本集群。
 func (s *Service) SaveGeneral(ctx context.Context, userID int64, cfg GeneralConfig) (*SanitizedSettingsView, error) {
 	if strings.TrimSpace(cfg.SiteTitle) == "" {
 		cfg.SiteTitle = "fndeck"
 	}
+	cfg.DefaultDomain = NormalizeBaseDomain(cfg.DefaultDomain)
 	if err := s.saveEncrypted(ctx, KeyGeneral, userID, cfg); err != nil {
 		return nil, err
 	}
@@ -447,6 +476,7 @@ func defaultGeneralFromEnv() GeneralConfig {
 }
 
 func setGeneralCache(cfg GeneralConfig) {
+	cfg.DefaultDomain = NormalizeBaseDomain(cfg.DefaultDomain)
 	generalMu.Lock()
 	generalCfg = cfg
 	generalMu.Unlock()

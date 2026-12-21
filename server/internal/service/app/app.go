@@ -27,6 +27,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 	"github.com/ayflying/fndeck/server/internal/service/policy"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -51,12 +52,9 @@ func New() *Service {
 	}
 }
 
-// BuildAppURL 构造应用的标准泛域名访问地址。
+// BuildAppURL 构造应用的标准泛域名访问地址（实时读取系统管理的默认泛域名后缀）。
 func BuildAppURL(wsSlug, appSlug string) string {
-	baseDomain := strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN"))
-	if baseDomain == "" {
-		baseDomain = "fn.local.test"
-	}
+	baseDomain := sysconfig.DefaultDomain()
 	scheme := strings.TrimSpace(os.Getenv("FNDECK_PUBLIC_SCHEME"))
 	if scheme == "" {
 		scheme = "https"

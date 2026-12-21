@@ -18,6 +18,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 )
 
 var customDomainPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
@@ -177,13 +178,7 @@ func (s *Service) DeleteDomain(ctx context.Context, req *v1.DeleteDomainReq) (*v
 }
 
 func currentBaseDomain() string {
-	urlStr := BuildAppURL("w", "a")
-	// 从 scheme://a.w.<base> 提取 base
-	parts := strings.SplitN(urlStr, "a.w.", 2)
-	if len(parts) == 2 {
-		return parts[1]
-	}
-	return "fn.local.test"
+	return sysconfig.DefaultDomain()
 }
 
 func toAppDomainItem(d *entity.AppDomains) v1.AppDomainItem {

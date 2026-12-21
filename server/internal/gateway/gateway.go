@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +23,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -71,13 +71,9 @@ func (g *Gateway) InvalidateDomainCache(domain string) {
 	g.domainMu.Unlock()
 }
 
-// BaseDomain 读取当前泛域名后缀（如 fn.example.com）。
+// BaseDomain 读取当前生效的泛域名后缀（热配置优先，其次环境变量，最后兜底 fn.local.test）。
 func BaseDomain() string {
-	d := strings.ToLower(strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN")))
-	if d == "" {
-		return "fn.local.test"
-	}
-	return d
+	return sysconfig.DefaultDomain()
 }
 
 // HookBeforeServe 挂载在 GoFrame HookBeforeServe 阶段（优先于静态文件托管与普通路由），

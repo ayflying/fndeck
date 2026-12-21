@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +21,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/alert"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -323,9 +323,5 @@ func truncateText(s string, maxLen int) string {
 }
 
 func baseDomain() string {
-	d := strings.ToLower(strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN")))
-	if d == "" {
-		return "fn.local.test"
-	}
-	return d
+	return sysconfig.DefaultDomain()
 }

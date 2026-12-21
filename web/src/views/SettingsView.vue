@@ -22,7 +22,7 @@ import CasdoorSettingsPanel from '@/components/settings/CasdoorSettingsPanel.vue
 const { health, refreshHealth } = useSession();
 const toast = useToast();
 
-const activeSection = ref<'otlp' | 's3' | 'casdoor' | 'general'>('otlp');
+const activeSection = ref<'general' | 'otlp' | 's3' | 'casdoor'>('general');
 const loading = ref(false);
 const saving = ref(false);
 const testing = ref(false);
@@ -237,6 +237,20 @@ onMounted(() => void loadSettings());
         <button
           type="button"
           class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          :aria-pressed="activeSection === 'general'"
+          :style="
+            activeSection === 'general'
+              ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+              : { color: 'var(--text-secondary)' }
+          "
+          @click="activeSection = 'general'"
+        >
+          <span class="inline-flex items-center gap-2"><ShieldCheck class="w-4 h-4" /> 平台基础策略</span>
+        </button>
+
+        <button
+          type="button"
+          class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
           :aria-pressed="activeSection === 'otlp'"
           :style="
             activeSection === 'otlp'
@@ -280,20 +294,6 @@ onMounted(() => void loadSettings());
             :value="casdoorForm.enabled ? 'enabled' : 'disabled'"
             :label="casdoorForm.enabled ? '已开' : '关闭'"
           />
-        </button>
-
-        <button
-          type="button"
-          class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
-          :aria-pressed="activeSection === 'general'"
-          :style="
-            activeSection === 'general'
-              ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
-              : { color: 'var(--text-secondary)' }
-          "
-          @click="activeSection = 'general'"
-        >
-          <span class="inline-flex items-center gap-2"><ShieldCheck class="w-4 h-4" /> 平台基础策略</span>
         </button>
       </nav>
 
@@ -496,8 +496,8 @@ onMounted(() => void loadSettings());
             <FormField label="平台名称">
               <input v-model="generalForm.site_title" class="deck-input" />
             </FormField>
-            <FormField label="默认泛域名后缀">
-              <input v-model="generalForm.default_domain" class="deck-input font-mono-num" />
+            <FormField label="默认泛域名后缀" hint="保存后即时生效，所有应用默认地址与泛域名路由将自动切换（无需重启）">
+              <input v-model="generalForm.default_domain" class="deck-input font-mono-num" placeholder="如 fn.example.com" />
             </FormField>
           </div>
 
