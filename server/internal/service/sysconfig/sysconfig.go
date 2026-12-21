@@ -18,6 +18,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
+	"github.com/ayflying/fndeck/server/internal/service/casdoor"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
@@ -28,6 +29,7 @@ const (
 	KeyS3      = "s3"
 	KeyGeneral = "general"
 	KeyBilling = "billing"
+	KeyCasdoor = "casdoor"
 
 	maskedPlaceholder = "********"
 )
@@ -41,11 +43,13 @@ type GeneralConfig struct {
 
 // SanitizedSettingsView 返回给管理 Web 的脱敏配置快照（不回显密文，标明已配置的密钥字段）。
 type SanitizedSettingsView struct {
-	OTLP        telemetry.OTLPConfig `json:"otlp"`
-	OTLPKeysSet []string             `json:"otlp_header_keys_set"`
-	S3          artifact.S3Config    `json:"s3"`
-	S3HasSecret bool                 `json:"s3_has_secret"`
-	General     GeneralConfig        `json:"general"`
+	OTLP             telemetry.OTLPConfig `json:"otlp"`
+	OTLPKeysSet      []string             `json:"otlp_header_keys_set"`
+	S3               artifact.S3Config    `json:"s3"`
+	S3HasSecret      bool                 `json:"s3_has_secret"`
+	General          GeneralConfig        `json:"general"`
+	Casdoor          casdoor.Config       `json:"casdoor"`
+	CasdoorHasSecret bool                 `json:"casdoor_has_secret"`
 }
 
 var (
@@ -71,6 +75,16 @@ func AllowRegister() bool {
 	return generalCfg.AllowRegister
 }
 
+// SiteTitle 返回当前平台名称（供登录页等公开接口动态读取）。
+func SiteTitle() string {
+	generalMu.RLock()
+	defer generalMu.RUnlock()
+	if strings.TrimSpace(generalCfg.SiteTitle) == "" {
+		return "fndeck"
+	}
+	return generalCfg.SiteTitle
+}
+
 // Bootstrap 在 Hub 启动时从数据库加载已保存的 OTLP、S3 与平台基础配置并热应用。
 func (s *Service) Bootstrap(ctx context.Context) {
 	if otlpCfg, ok := s.loadOTLP(ctx); ok {
@@ -90,6 +104,10 @@ func (s *Service) Bootstrap(ctx context.Context) {
 	if billCfg, ok := s.loadBilling(ctx); ok {
 		billing.ApplyConfig(billCfg)
 		g.Log().Infof(ctx, "已从系统管理加载按量计费配置（enabled=%v, enforce_mode=%s）", billCfg.Enabled, billCfg.EnforceMode)
+	}
+	if cdCfg, ok := s.loadCasdoor(ctx); ok {
+		casdoor.ApplyConfig(cdCfg)
+		g.Log().Infof(ctx, "已从系统管理加载 Casdoor 认证配置（enabled=%v, disable_local_user_login=%v）", cdCfg.Enabled, cdCfg.DisableLocalUserLogin)
 	}
 }
 
@@ -111,6 +129,10 @@ func (s *Service) ReloadKey(ctx context.Context, key string) {
 	case KeyBilling:
 		if billCfg, ok := s.loadBilling(ctx); ok {
 			billing.ApplyConfig(billCfg)
+		}
+	case KeyCasdoor:
+		if cdCfg, ok := s.loadCasdoor(ctx); ok {
+			casdoor.ApplyConfig(cdCfg)
 		}
 	default:
 		s.Bootstrap(ctx)
@@ -149,12 +171,24 @@ func (s *Service) GetAll(ctx context.Context) (*SanitizedSettingsView, error) {
 		genCfg = defaultGeneralFromEnv()
 	}
 
+	cdCfg, hasCasdoor := s.loadCasdoor(ctx)
+	if !hasCasdoor {
+		cdCfg = casdoor.DefaultFromEnv()
+	}
+	cdCfg = casdoor.NormalizeConfig(cdCfg)
+	cdHasSecret := strings.TrimSpace(cdCfg.ClientSecret) != ""
+	if cdHasSecret {
+		cdCfg.ClientSecret = ""
+	}
+
 	return &SanitizedSettingsView{
-		OTLP:        otlpCfg,
-		OTLPKeysSet: setKeys,
-		S3:          s3Cfg,
-		S3HasSecret: hasSecret,
-		General:     genCfg,
+		OTLP:             otlpCfg,
+		OTLPKeysSet:      setKeys,
+		S3:               s3Cfg,
+		S3HasSecret:      hasSecret,
+		General:          genCfg,
+		Casdoor:          cdCfg,
+		CasdoorHasSecret: cdHasSecret,
 	}, nil
 }
 
@@ -210,6 +244,26 @@ func (s *Service) SaveGeneral(ctx context.Context, userID int64, cfg GeneralConf
 	setGeneralCache(cfg)
 	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyGeneral)
 	return s.GetAll(ctx)
+}
+
+// SaveCasdoor 保存并热生效 Casdoor 单点登录配置（留空 ClientSecret 时保留库中原密文）。
+func (s *Service) SaveCasdoor(ctx context.Context, userID int64, incoming casdoor.Config) (*SanitizedSettingsView, error) {
+	merged := casdoor.NormalizeConfig(s.mergeCasdoorSecret(ctx, incoming))
+	if err := casdoor.ValidateConfig(merged, false); err != nil {
+		return nil, err
+	}
+	if err := s.saveEncrypted(ctx, KeyCasdoor, userID, merged); err != nil {
+		return nil, err
+	}
+	casdoor.ApplyConfig(merged)
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyCasdoor)
+	return s.GetAll(ctx)
+}
+
+// TestCasdoor 真实探测 Casdoor 服务连通性与证书格式（自动合并已保存的 ClientSecret）。
+func (s *Service) TestCasdoor(ctx context.Context, incoming casdoor.Config) (string, error) {
+	merged := casdoor.NormalizeConfig(s.mergeCasdoorSecret(ctx, incoming))
+	return casdoor.TestConnection(ctx, merged)
 }
 
 // GetBillingConfig 读取当前按量计费配置（未持久化时返回默认推荐配置）。
@@ -271,6 +325,23 @@ func (s *Service) mergeS3Secret(ctx context.Context, incoming artifact.S3Config)
 		}
 	}
 	return incoming
+}
+
+func (s *Service) mergeCasdoorSecret(ctx context.Context, incoming casdoor.Config) casdoor.Config {
+	if strings.TrimSpace(incoming.ClientSecret) == "" || strings.TrimSpace(incoming.ClientSecret) == maskedPlaceholder {
+		if prev, ok := s.loadCasdoor(ctx); ok && strings.TrimSpace(prev.ClientSecret) != "" {
+			incoming.ClientSecret = prev.ClientSecret
+		} else {
+			incoming.ClientSecret = strings.TrimSpace(os.Getenv("FNDECK_CASDOOR_CLIENT_SECRET"))
+		}
+	}
+	return incoming
+}
+
+func (s *Service) loadCasdoor(ctx context.Context) (casdoor.Config, bool) {
+	var cfg casdoor.Config
+	ok := s.loadEncrypted(ctx, KeyCasdoor, &cfg)
+	return cfg, ok
 }
 
 func (s *Service) loadOTLP(ctx context.Context) (telemetry.OTLPConfig, bool) {

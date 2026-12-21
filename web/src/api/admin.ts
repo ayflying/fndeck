@@ -2,6 +2,7 @@ import type {
   AdminGroupItem,
   AdminUserItem,
   AuditLogItem,
+  CasdoorConfig,
   GeneralConfig,
   GroupQuota,
   OTLPConfig,
@@ -134,6 +135,20 @@ export function testS3SettingsApi(payload: Partial<S3Config>) {
 export function saveGeneralSettingsApi(payload: GeneralConfig) {
   return requestApi<{ settings: SystemSettingsView }>('/api/v1/admin/settings/general', {
     method: 'PUT',
+    body: payload,
+  });
+}
+
+export function saveCasdoorSettingsApi(payload: CasdoorConfig) {
+  return requestApi<{ settings: SystemSettingsView }>('/api/v1/admin/settings/casdoor', {
+    method: 'PUT',
+    body: payload,
+  });
+}
+
+export function testCasdoorSettingsApi(payload: Partial<CasdoorConfig>) {
+  return requestApi<{ ok: boolean; message: string }>('/api/v1/admin/settings/casdoor/test', {
+    method: 'POST',
     body: payload,
   });
 }

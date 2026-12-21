@@ -55,3 +55,42 @@ type MeRes struct {
 	PATWorkspaceId int64       `json:"pat_workspace_id" dc:"PAT 限定的工作空间 ID（0 表示不限）"`
 	PATScopes      []string    `json:"pat_scopes"       dc:"PAT 授权范围列表"`
 }
+
+// AuthConfigReq 获取登录页公开认证配置请求（免鉴权）。
+type AuthConfigReq struct {
+	g.Meta `path:"/auth/config" method:"get" tags:"认证" summary:"获取登录页公开认证策略（含 Casdoor 开关）"`
+}
+
+// AuthConfigRes 登录页公开认证配置响应（仅包含脱敏后的安全字段）。
+type AuthConfigRes struct {
+	SiteTitle             string `json:"site_title"               dc:"平台显示名称"`
+	AllowRegister         bool   `json:"allow_register"           dc:"是否允许新用户自助注册"`
+	CasdoorEnabled        bool   `json:"casdoor_enabled"          dc:"是否启用 Casdoor 单点登录"`
+	DisableLocalUserLogin bool   `json:"disable_local_user_login" dc:"开启 Casdoor 后是否关闭普通用户账密登录（超管保留应急通道）"`
+}
+
+// CasdoorAuthorizeReq 获取 Casdoor OAuth2 授权跳转链接请求（免鉴权）。
+type CasdoorAuthorizeReq struct {
+	g.Meta      `path:"/auth/casdoor/authorize" method:"get" tags:"认证" summary:"获取 Casdoor OAuth2 授权跳转地址"`
+	RedirectURI string `in:"query" json:"redirect_uri" v:"max-length:512" dc:"可选回调地址，未在系统管理固定配置时生效"`
+}
+
+// CasdoorAuthorizeRes 获取 Casdoor OAuth2 授权跳转链接响应。
+type CasdoorAuthorizeRes struct {
+	AuthorizeURL string `json:"authorize_url" dc:"Casdoor OAuth2 完整授权跳转地址"`
+}
+
+// CasdoorCallbackReq Casdoor OAuth2 回调登录请求（免鉴权）。
+type CasdoorCallbackReq struct {
+	g.Meta      `path:"/auth/casdoor/callback" method:"post" tags:"认证" summary:"使用 Casdoor OAuth2 授权码完成登录"`
+	Code        string `json:"code"         v:"required|max-length:512" dc:"Casdoor 回调授权码"`
+	State       string `json:"state"        v:"required|max-length:256" dc:"防 CSRF 状态令牌"`
+	RedirectURI string `json:"redirect_uri" v:"max-length:512"          dc:"发起授权时使用的回调地址"`
+}
+
+// CasdoorCallbackRes Casdoor OAuth2 回调登录响应。
+type CasdoorCallbackRes struct {
+	User        UserProfile `json:"user"         dc:"用户信息"`
+	AccessToken string      `json:"access_token" dc:"JWT 访问令牌"`
+	ExpiresIn   int64       `json:"expires_in"   dc:"令牌有效期（秒）"`
+}

@@ -26,8 +26,11 @@
 ### 1.2 账号与空间基础接口
 | 方法 | 路径 | 说明 | 权限要求 |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/auth/register` | 注册新用户（受全局注册开关控制），自动创建个人空间 | 公开 |
-| `POST` | `/api/v1/auth/login` | 邮箱/用户名密码登录，签发 JWT | 公开 |
+| `POST` | `/api/v1/auth/register` | 注册新用户（受全局注册开关与 Casdoor 策略控制），自动创建个人空间 | 公开 |
+| `POST` | `/api/v1/auth/login` | 邮箱/用户名密码登录，签发 JWT（开启 Casdoor 且关闭普通用户本地登录时仅超级管理员可用） | 公开 |
+| `GET` | `/api/v1/auth/config` | 获取登录页公开认证策略（站点标题、自助注册开关、Casdoor 开关与普通用户本地登录开关） | 公开 |
+| `GET` | `/api/v1/auth/casdoor/authorize` | 签发防 CSRF state 并返回 Casdoor OAuth2 授权跳转地址 | 公开 |
+| `POST` | `/api/v1/auth/casdoor/callback` | 校验 OAuth2 回调并换取 Casdoor 身份，匹配/自动创建本地用户后签发 JWT | 公开 |
 | `GET` | `/api/v1/workspaces` | 列出当前用户所属工作空间与角色 | 已登录 |
 | `POST` | `/api/v1/workspaces/{ws}/members` | 邀请成员并分配角色（`developer` / `viewer`） | `workspace_owner` |
 | `POST` | `/api/v1/tokens` | 创建受限 PAT（明文仅创建时返回一次） | 已登录 |
@@ -40,7 +43,12 @@
 | 方法 | 路径 | 说明 | 权限要求 |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/api/v1/admin/node-pools` | 创建/更新节点池与空间可见白名单（如把私有 Docker/NAS 池设为仅超管可见） | `super_admin` |
-| `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发一次性 Agent 接入令牌（指定归属节点池与驱动类型） | `super_admin` |
+| `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发 Agent 接入令牌并登记新节点（指定归属节点池、名称、架构与直连地址） | `super_admin` |
+| `POST` | `/api/v1/admin/nodes/{id}/bootstrap-token` | 再次获取尚未连接成功节点的接入令牌与编排（支持主动重置；首次连接成功后自动焚毁密文并禁止回显） | `super_admin` |
+| `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、归属节点池、CPU 架构、直连入口地址；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
+| `GET` | `/api/v1/admin/settings` | 读取系统动态配置快照（OTLP / S3 / Casdoor / 平台基础策略，敏感密钥脱敏） | `super_admin` |
+| `PUT` | `/api/v1/admin/settings/casdoor` | 保存并热生效 Casdoor 单点登录配置（AES-256-GCM 加密存库并广播多副本） | `super_admin` |
+| `POST` | `/api/v1/admin/settings/casdoor/test` | 探测 Casdoor OIDC 发现端点连通性与证书格式 | `super_admin` |
 | `GET` | `/api/v1/nodes` | 查看当前空间有权调度的在线节点池及健康概览 | `viewer+` |
 
 ---

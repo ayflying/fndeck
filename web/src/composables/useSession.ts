@@ -1,7 +1,13 @@
 import { computed, ref } from 'vue';
 import type { HealthInfo, UserInfo, WorkspaceItem } from '@/types/api';
 import { listWorkspacesApi } from '@/api/access';
-import { fetchHealth, fetchMeApi, loginApi, registerApi } from '@/api/auth';
+import {
+  casdoorCallbackApi,
+  fetchHealth,
+  fetchMeApi,
+  loginApi,
+  registerApi,
+} from '@/api/auth';
 import { getAuthToken, setAuthToken } from '@/api/http';
 
 const WS_STORAGE_KEY = 'fndeck_active_ws';
@@ -85,8 +91,11 @@ export function useSession() {
     }
   }
 
-  async function login(account: string, password: string) {
-    const res = await loginApi(account, password);
+  async function applyAuthResult(res: {
+    access_token: string;
+    user: UserInfo;
+    workspaces?: WorkspaceItem[];
+  }) {
     setAuthToken(res.access_token);
     user.value = res.user;
     if (Array.isArray(res.workspaces) && res.workspaces.length > 0) {
@@ -97,6 +106,11 @@ export function useSession() {
     await refreshHealth();
   }
 
+  async function login(account: string, password: string) {
+    const res = await loginApi(account, password);
+    await applyAuthResult(res);
+  }
+
   async function register(payload: {
     username: string;
     email: string;
@@ -104,14 +118,16 @@ export function useSession() {
     display_name?: string;
   }) {
     const res = await registerApi(payload);
-    setAuthToken(res.access_token);
-    user.value = res.user;
-    if (Array.isArray(res.workspaces) && res.workspaces.length > 0) {
-      syncWorkspaceSelection(res.workspaces);
-    } else {
-      await refreshWorkspaces();
-    }
-    await refreshHealth();
+    await applyAuthResult(res);
+  }
+
+  async function loginWithCasdoor(code: string, state: string, redirectUri?: string) {
+    const res = await casdoorCallbackApi({
+      code,
+      state,
+      redirect_uri: redirectUri,
+    });
+    await applyAuthResult(res);
   }
 
   function logout() {
@@ -135,6 +151,7 @@ export function useSession() {
     initSession,
     login,
     register,
+    loginWithCasdoor,
     logout,
     syncWorkspaceSelection,
   };

@@ -286,12 +286,34 @@ export interface GeneralConfig {
   default_domain: string;
 }
 
+export interface CasdoorConfig {
+  enabled: boolean;
+  endpoint: string;
+  client_id: string;
+  client_secret: string;
+  organization_name: string;
+  application_name: string;
+  certificate: string;
+  redirect_uri: string;
+  auto_create_user: boolean;
+  disable_local_user_login: boolean;
+}
+
+export interface AuthPublicConfig {
+  site_title: string;
+  allow_register: boolean;
+  casdoor_enabled: boolean;
+  disable_local_user_login: boolean;
+}
+
 export interface SystemSettingsView {
   otlp: OTLPConfig;
   otlp_header_keys_set: string[];
   s3: S3Config;
   s3_has_secret: boolean;
   general: GeneralConfig;
+  casdoor: CasdoorConfig;
+  casdoor_has_secret: boolean;
 }
 
 export interface AppDomainItem {

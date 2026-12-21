@@ -1,4 +1,4 @@
-import type { HealthInfo, UserInfo, WorkspaceItem } from '@/types/api';
+import type { AuthPublicConfig, HealthInfo, UserInfo, WorkspaceItem } from '@/types/api';
 import { requestApi } from './http';
 
 export function fetchHealth() {
@@ -37,4 +37,28 @@ export function fetchMeApi() {
     user: UserInfo;
     workspaces?: WorkspaceItem[];
   }>('/api/v1/auth/me');
+}
+
+export function fetchAuthConfigApi() {
+  return requestApi<AuthPublicConfig>('/api/v1/auth/config');
+}
+
+export function getCasdoorAuthorizeApi(redirectUri?: string) {
+  const qs = redirectUri ? `?redirect_uri=${encodeURIComponent(redirectUri)}` : '';
+  return requestApi<{ authorize_url: string }>(`/api/v1/auth/casdoor/authorize${qs}`);
+}
+
+export function casdoorCallbackApi(payload: {
+  code: string;
+  state: string;
+  redirect_uri?: string;
+}) {
+  return requestApi<{
+    access_token: string;
+    user: UserInfo;
+    workspaces?: WorkspaceItem[];
+  }>('/api/v1/auth/casdoor/callback', {
+    method: 'POST',
+    body: payload,
+  });
 }

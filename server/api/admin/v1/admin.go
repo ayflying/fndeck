@@ -4,6 +4,7 @@ import (
 	"github.com/gogf/gf/v2/frame/g"
 
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/casdoor"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 )
@@ -347,6 +348,44 @@ type SaveGeneralRes struct {
 	Settings sysconfig.SanitizedSettingsView `json:"settings"`
 }
 
+// SaveCasdoorReq 保存并热生效 Casdoor 单点登录配置。
+type SaveCasdoorReq struct {
+	g.Meta                `path:"/admin/settings/casdoor" method:"put" tags:"系统管理" summary:"保存并热生效 Casdoor 认证配置"`
+	Enabled               bool   `json:"enabled"`
+	Endpoint              string `json:"endpoint"`
+	ClientId              string `json:"client_id"`
+	ClientSecret          string `json:"client_secret"`
+	OrganizationName      string `json:"organization_name"`
+	ApplicationName       string `json:"application_name"`
+	Certificate           string `json:"certificate"`
+	RedirectURI           string `json:"redirect_uri"`
+	AutoCreateUser        bool   `json:"auto_create_user"`
+	DisableLocalUserLogin bool   `json:"disable_local_user_login"`
+}
+
+// SaveCasdoorRes 保存 Casdoor 配置响应。
+type SaveCasdoorRes struct {
+	Settings sysconfig.SanitizedSettingsView `json:"settings"`
+}
+
+// TestCasdoorReq 测试 Casdoor OIDC 服务连通性与证书配置。
+type TestCasdoorReq struct {
+	g.Meta           `path:"/admin/settings/casdoor/test" method:"post" tags:"系统管理" summary:"测试 Casdoor 连通性与配置"`
+	Endpoint         string `json:"endpoint"`
+	ClientId         string `json:"client_id"`
+	ClientSecret     string `json:"client_secret"`
+	OrganizationName string `json:"organization_name"`
+	ApplicationName  string `json:"application_name"`
+	Certificate      string `json:"certificate"`
+	RedirectURI      string `json:"redirect_uri"`
+}
+
+// TestCasdoorRes Casdoor 连通性测试结果。
+type TestCasdoorRes struct {
+	Ok      bool   `json:"ok"`
+	Message string `json:"message"`
+}
+
 // ==================== 平台审计日志（仅 super_admin） ====================
 
 // AuditLogItem 审计日志列表展示结构。
@@ -435,5 +474,35 @@ func (r *TestS3Req) ToS3Config() artifact.S3Config {
 		AccessKey: r.AccessKey,
 		SecretKey: r.SecretKey,
 		PathStyle: r.PathStyle,
+	}
+}
+
+// ToCasdoorConfig 将保存请求转换为 Casdoor 配置结构。
+func (r *SaveCasdoorReq) ToCasdoorConfig() casdoor.Config {
+	return casdoor.Config{
+		Enabled:               r.Enabled,
+		Endpoint:              r.Endpoint,
+		ClientId:              r.ClientId,
+		ClientSecret:          r.ClientSecret,
+		OrganizationName:      r.OrganizationName,
+		ApplicationName:       r.ApplicationName,
+		Certificate:           r.Certificate,
+		RedirectURI:           r.RedirectURI,
+		AutoCreateUser:        r.AutoCreateUser,
+		DisableLocalUserLogin: r.DisableLocalUserLogin,
+	}
+}
+
+// ToCasdoorConfig 将测试请求转换为 Casdoor 配置结构。
+func (r *TestCasdoorReq) ToCasdoorConfig() casdoor.Config {
+	return casdoor.Config{
+		Enabled:          true,
+		Endpoint:         r.Endpoint,
+		ClientId:         r.ClientId,
+		ClientSecret:     r.ClientSecret,
+		OrganizationName: r.OrganizationName,
+		ApplicationName:  r.ApplicationName,
+		Certificate:      r.Certificate,
+		RedirectURI:      r.RedirectURI,
 	}
 }

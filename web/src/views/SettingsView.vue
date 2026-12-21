@@ -1,28 +1,33 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue';
-import { Activity, Database, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-vue-next';
+import { Activity, Database, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-vue-next';
 import {
   getSystemSettingsApi,
+  saveCasdoorSettingsApi,
   saveGeneralSettingsApi,
   saveOTLPSettingsApi,
   saveS3SettingsApi,
+  testCasdoorSettingsApi,
   testOTLPSettingsApi,
   testS3SettingsApi,
 } from '@/api/admin';
+import type { CasdoorConfig } from '@/types/api';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import FormField from '@/components/ui/FormField.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
+import CasdoorSettingsPanel from '@/components/settings/CasdoorSettingsPanel.vue';
 
 const { health, refreshHealth } = useSession();
 const toast = useToast();
 
-const activeSection = ref<'otlp' | 's3' | 'general'>('otlp');
+const activeSection = ref<'otlp' | 's3' | 'casdoor' | 'general'>('otlp');
 const loading = ref(false);
 const saving = ref(false);
 const testing = ref(false);
 const s3HasSecret = ref(false);
+const casdoorHasSecret = ref(false);
 
 interface HeaderRow {
   key: string;
@@ -60,6 +65,19 @@ const generalForm = reactive({
   default_domain: 'fn.local.test',
 });
 
+const casdoorForm = reactive<CasdoorConfig>({
+  enabled: false,
+  endpoint: '',
+  client_id: '',
+  client_secret: '',
+  organization_name: '',
+  application_name: '',
+  certificate: '',
+  redirect_uri: '',
+  auto_create_user: true,
+  disable_local_user_login: false,
+});
+
 function applyView(settings: Awaited<ReturnType<typeof getSystemSettingsApi>>['settings']) {
   Object.assign(otlpForm, settings.otlp);
   otlpHeaders.value = Object.entries(settings.otlp.headers || {}).map(([key, value]) => ({
@@ -69,6 +87,10 @@ function applyView(settings: Awaited<ReturnType<typeof getSystemSettingsApi>>['s
   Object.assign(s3Form, settings.s3);
   s3HasSecret.value = settings.s3_has_secret;
   Object.assign(generalForm, settings.general);
+  if (settings.casdoor) {
+    Object.assign(casdoorForm, settings.casdoor);
+  }
+  casdoorHasSecret.value = Boolean(settings.casdoor_has_secret);
 }
 
 async function loadSettings() {
@@ -166,6 +188,33 @@ async function saveGeneral() {
   }
 }
 
+async function saveCasdoor(payload: CasdoorConfig) {
+  saving.value = true;
+  try {
+    const res = await saveCasdoorSettingsApi(payload);
+    applyView(res.settings);
+    toast.success(
+      payload.enabled ? 'Casdoor 单点登录配置已加密保存并热生效' : '已关闭 Casdoor 单点登录',
+    );
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '保存 Casdoor 配置失败');
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function testCasdoor(payload: Partial<CasdoorConfig>) {
+  testing.value = true;
+  try {
+    const res = await testCasdoorSettingsApi(payload);
+    toast.success(res.message || 'Casdoor 连通性验证通过');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : 'Casdoor 连通性测试失败');
+  } finally {
+    testing.value = false;
+  }
+}
+
 onMounted(() => void loadSettings());
 </script>
 
@@ -173,7 +222,7 @@ onMounted(() => void loadSettings());
   <div class="w-full flex flex-col gap-4">
     <PageHeader
       title="系统管理"
-      subtitle="动态配置 OTLP 可观测性（日志与指标）、S3 对象存储与平台基础策略，全部 AES-256-GCM 加密存库并热生效"
+      subtitle="动态配置 OTLP 可观测性、S3 对象存储、Casdoor 单点登录与平台基础策略，全部 AES-256-GCM 加密存库并热生效"
     >
       <template #actions>
         <button type="button" class="deck-btn" :disabled="loading" @click="loadSettings">
@@ -213,6 +262,24 @@ onMounted(() => void loadSettings());
         >
           <span class="inline-flex items-center gap-2"><Database class="w-4 h-4" /> 对象存储（S3）</span>
           <StatusBadge :value="s3Form.enabled ? 's3' : 'local'" :label="s3Form.enabled ? 'S3' : '本地'" />
+        </button>
+
+        <button
+          type="button"
+          class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          :aria-pressed="activeSection === 'casdoor'"
+          :style="
+            activeSection === 'casdoor'
+              ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+              : { color: 'var(--text-secondary)' }
+          "
+          @click="activeSection = 'casdoor'"
+        >
+          <span class="inline-flex items-center gap-2"><KeyRound class="w-4 h-4" /> 单点登录（Casdoor）</span>
+          <StatusBadge
+            :value="casdoorForm.enabled ? 'enabled' : 'disabled'"
+            :label="casdoorForm.enabled ? '已开' : '关闭'"
+          />
         </button>
 
         <button
@@ -407,6 +474,17 @@ onMounted(() => void loadSettings());
             </button>
           </div>
         </div>
+
+        <!-- Casdoor 单点登录配置 -->
+        <CasdoorSettingsPanel
+          v-else-if="activeSection === 'casdoor'"
+          :config="casdoorForm"
+          :has-secret="casdoorHasSecret"
+          :saving="saving"
+          :testing="testing"
+          @save="saveCasdoor"
+          @test="testCasdoor"
+        />
 
         <!-- 平台基础策略 -->
         <div v-else class="deck-panel p-5 flex flex-col gap-4">

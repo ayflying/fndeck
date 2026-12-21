@@ -19,6 +19,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
+	"github.com/ayflying/fndeck/server/internal/service/casdoor"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/jwtutil"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
@@ -79,6 +80,8 @@ func (s *Service) Register(ctx context.Context, req *v1.RegisterReq) (*v1.Regist
 		}
 		if totalUsers == 0 {
 			systemRole = consts.SystemRoleSuperAdmin
+		} else if casdoor.EffectiveDisableLocalUserLogin() {
+			return gerror.NewCode(gcode.CodeNotAuthorized, "当前平台已关闭普通用户本地注册，请使用 Casdoor 登录")
 		} else if !sysconfig.AllowRegister() {
 			return gerror.NewCode(gcode.CodeNotAuthorized, "当前平台已关闭自助注册，请联系管理员开通账号")
 		}
@@ -95,38 +98,8 @@ func (s *Service) Register(ctx context.Context, req *v1.RegisterReq) (*v1.Regist
 			return gerror.Wrap(txErr, "创建用户记录失败")
 		}
 
-		// 若默认工作空间 slug 已被占用，追加短随机后缀确保注册不冲突
-		slugCount, txErr := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Slug: defaultSlug}).Count()
-		if txErr != nil {
-			return gerror.Wrap(txErr, "校验默认工作空间标识失败")
-		}
-		if slugCount > 0 {
-			suffix, randErr := crypto.GenerateRandomToken("", 3)
-			if randErr != nil {
-				return randErr
-			}
-			defaultSlug = defaultSlug + "-" + suffix
-		}
-
-		wsId, txErr := dao.Workspaces.Ctx(ctx).Data(do.Workspaces{
-			Slug:        defaultSlug,
-			Name:        displayName + " 的工作空间",
-			OwnerUserId: userId,
-			QuotaJson:   `{"max_apps":20,"max_pg_schemas":5,"allow_custom_image":false}`,
-		}).InsertAndGetId()
-		if txErr != nil {
-			return gerror.Wrap(txErr, "创建默认工作空间失败")
-		}
-
-		_, txErr = dao.WorkspaceMembers.Ctx(ctx).Data(do.WorkspaceMembers{
-			WorkspaceId: wsId,
-			UserId:      userId,
-			Role:        consts.WorkspaceRoleOwner,
-		}).Insert()
-		if txErr != nil {
-			return gerror.Wrap(txErr, "写入默认工作空间所有者关系失败")
-		}
-		return nil
+		defaultSlug, txErr = createDefaultWorkspaceTx(ctx, userId, username, displayName)
+		return txErr
 	})
 	if err != nil {
 		return nil, err
@@ -168,6 +141,11 @@ func (s *Service) Login(ctx context.Context, req *v1.LoginReq) (*v1.LoginRes, er
 	}
 	if user.Status != consts.UserStatusActive {
 		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前账号已被禁用")
+	}
+	// 开启 Casdoor 且勾选“关闭普通用户本地登录”时，仅超级管理员保留本地账密应急登录通道；
+	// 在密码校验之后再检查角色，避免通过报错差异被枚举管理员账号。
+	if casdoor.EffectiveDisableLocalUserLogin() && user.SystemRole != consts.SystemRoleSuperAdmin {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前平台已关闭普通用户账号密码登录，请使用 Casdoor 登录")
 	}
 
 	// 更新最近登录时间（仅写入业务字段，updated_at 由框架自动维护）
@@ -302,6 +280,42 @@ func (s *Service) authenticatePAT(ctx context.Context, plainToken string) (*bizc
 		PATWorkspaceId: pat.WorkspaceId,
 		PATScopes:      scopes,
 	}, nil
+}
+
+// createDefaultWorkspaceTx 在当前数据库事务内为新用户创建个人默认工作空间并绑定所有者角色。
+func createDefaultWorkspaceTx(ctx context.Context, userId int64, username, displayName string) (string, error) {
+	defaultSlug := buildDefaultWorkspaceSlug(username)
+	slugCount, err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Slug: defaultSlug}).Count()
+	if err != nil {
+		return "", gerror.Wrap(err, "校验默认工作空间标识失败")
+	}
+	if slugCount > 0 {
+		suffix, randErr := crypto.GenerateRandomToken("", 3)
+		if randErr != nil {
+			return "", randErr
+		}
+		defaultSlug = defaultSlug + "-" + suffix
+	}
+
+	wsId, err := dao.Workspaces.Ctx(ctx).Data(do.Workspaces{
+		Slug:        defaultSlug,
+		Name:        displayName + " 的工作空间",
+		OwnerUserId: userId,
+		QuotaJson:   `{"max_apps":20,"max_pg_schemas":5,"allow_custom_image":false}`,
+	}).InsertAndGetId()
+	if err != nil {
+		return "", gerror.Wrap(err, "创建默认工作空间失败")
+	}
+
+	_, err = dao.WorkspaceMembers.Ctx(ctx).Data(do.WorkspaceMembers{
+		WorkspaceId: wsId,
+		UserId:      userId,
+		Role:        consts.WorkspaceRoleOwner,
+	}).Insert()
+	if err != nil {
+		return "", gerror.Wrap(err, "写入默认工作空间所有者关系失败")
+	}
+	return defaultSlug, nil
 }
 
 // buildDefaultWorkspaceSlug 将用户名规范化为符合子域名规则的小写连字符 slug。

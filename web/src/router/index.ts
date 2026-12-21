@@ -77,8 +77,14 @@ router.beforeEach(async (to) => {
   if (!initialized.value) {
     await initSession();
   }
+  // Casdoor OAuth2 回调落地在站点根路径（?code=...&state=...）时，优先交由登录页完成换取令牌
+  const searchParams = new URLSearchParams(window.location.search);
+  const hasOAuthCallback = searchParams.has('code') && searchParams.has('state');
+  if (hasOAuthCallback && to.path !== '/login') {
+    return '/login';
+  }
   if (to.meta.public) {
-    if (user.value && to.path === '/login') {
+    if (user.value && to.path === '/login' && !hasOAuthCallback) {
       return '/dashboard';
     }
     return true;

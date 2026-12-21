@@ -50,8 +50,11 @@ func RegisterRoutes(s *ghttp.Server) {
 		gw            = gateway.New(tunnelHub)
 		mcpSrv        = mcp.New()
 		publicRoutes  = map[string]struct{}{
-			"POST /api/v1/auth/register": {},
-			"POST /api/v1/auth/login":    {},
+			"POST /api/v1/auth/register":          {},
+			"POST /api/v1/auth/login":             {},
+			"GET /api/v1/auth/config":             {},
+			"GET /api/v1/auth/casdoor/authorize":  {},
+			"POST /api/v1/auth/casdoor/callback":  {},
 		}
 	)
 

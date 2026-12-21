@@ -138,3 +138,36 @@ func (s *Service) SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (*v1.
 	})
 	return &v1.SaveGeneralRes{Settings: *view}, nil
 }
+
+// SaveCasdoor 保存并热生效 Casdoor 单点登录配置（仅 super_admin）。
+func (s *Service) SaveCasdoor(ctx context.Context, req *v1.SaveCasdoorReq) (*v1.SaveCasdoorRes, error) {
+	actor, err := requireSuperAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.cfgSvc.SaveCasdoor(ctx, actor.UserId, req.ToCasdoorConfig())
+	if err != nil {
+		return nil, err
+	}
+	audit.Record(ctx, "settings.casdoor.save", "settings", "casdoor", map[string]any{
+		"enabled":                  view.Casdoor.Enabled,
+		"endpoint":                 view.Casdoor.Endpoint,
+		"organization_name":        view.Casdoor.OrganizationName,
+		"application_name":         view.Casdoor.ApplicationName,
+		"auto_create_user":         view.Casdoor.AutoCreateUser,
+		"disable_local_user_login": view.Casdoor.DisableLocalUserLogin,
+	})
+	return &v1.SaveCasdoorRes{Settings: *view}, nil
+}
+
+// TestCasdoor 探测 Casdoor 服务连通性与证书配置（仅 super_admin）。
+func (s *Service) TestCasdoor(ctx context.Context, req *v1.TestCasdoorReq) (*v1.TestCasdoorRes, error) {
+	if _, err := requireSuperAdmin(ctx); err != nil {
+		return nil, err
+	}
+	msg, err := s.cfgSvc.TestCasdoor(ctx, req.ToCasdoorConfig())
+	if err != nil {
+		return nil, err
+	}
+	return &v1.TestCasdoorRes{Ok: true, Message: msg}, nil
+}
