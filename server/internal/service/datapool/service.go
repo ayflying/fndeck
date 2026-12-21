@@ -685,6 +685,7 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 			members[i].AgentNodeName = mm.AgentNodeName
 		}
 	}
+	members = appendPendingManagedMemberSummaries(n, members, managedList)
 	return v1.DataNodeItem{
 		Id:                  n.Id,
 		PoolId:              n.PoolId,

@@ -6,6 +6,7 @@ import (
 
 	v1 "github.com/ayflying/fndeck/server/api/datapool/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
 )
 
 func TestBuildManagedPGSpecs(t *testing.T) {
@@ -113,5 +114,43 @@ func TestSanitizeManagedHelpers(t *testing.T) {
 	}
 	if s := generateRandomSecret(22); len(s) != 22 {
 		t.Fatalf("expected secret length 22, got %d", len(s))
+	}
+}
+
+func TestPendingManagedMemberSummariesAndRemovalGuard(t *testing.T) {
+	pgNode := &entity.DataNodes{
+		Id:         8,
+		EngineType: consts.DataEnginePG,
+		Mode:       consts.DataModePrimaryReplica,
+	}
+	primaryDSN := "postgres://fndeck_apps:pass@10.7.107.102:5435/fndeck_apps?sslmode=disable"
+	managed := []v1.ManagedMemberMeta{
+		{Addr: "10.7.107.102:5435", Role: "writer", ContainerName: "fndeck-fndeck_apps", AgentNodeName: "140"},
+		{Addr: "10.7.166.87:5436", Role: "reader", ContainerName: "fndeck-fndeck_apps-replica-5436", AgentNodeName: "243"},
+	}
+
+	// 从库尚未并入 ReadDsnCipher 时，摘要列表仍应展示“同步中”且允许移除，避免孤儿容器不可见
+	summaries := extractMemberSummaries(pgNode, primaryDSN, "")
+	summaries = appendPendingManagedMemberSummaries(pgNode, summaries, managed)
+	if len(summaries) != 2 {
+		t.Fatalf("期望主库+同步中从库共 2 个成员，实际=%d: %+v", len(summaries), summaries)
+	}
+	if summaries[1].Addr != "10.7.166.87:5436" || !summaries[1].Removable || !strings.Contains(summaries[1].RoleLabel, "同步中") {
+		t.Fatalf("待并入从库摘要异常: %+v", summaries[1])
+	}
+	if !isPendingManagedMember(pgNode, primaryDSN, "10.7.166.87:5436", managed) {
+		t.Fatalf("尚未写入 ReadDsnCipher 的托管从库应判定为 pending")
+	}
+
+	// 并入 ReadDsnCipher 后不应重复出现，且不再判定为 pending
+	readDSN := "postgres://fndeck_apps:pass@10.7.166.87:5436/fndeck_apps?sslmode=disable"
+	pgNode.ReadDsnCipher = "encrypted"
+	joined := extractMemberSummaries(pgNode, primaryDSN, readDSN)
+	joined = appendPendingManagedMemberSummaries(pgNode, joined, managed)
+	if len(joined) != 2 {
+		t.Fatalf("并入后成员数不应重复，期望 2，实际=%d: %+v", len(joined), joined)
+	}
+	if isPendingManagedMember(pgNode, primaryDSN, "10.7.166.87:5436", managed) {
+		t.Fatalf("已写入 ReadDsnCipher 的托管从库不应再判定为 pending")
 	}
 }

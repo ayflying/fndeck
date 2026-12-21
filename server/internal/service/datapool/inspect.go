@@ -163,6 +163,8 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 			}
 		}
 	}
+	// 将已先保存托管元数据、但仍在后台初始化/拉取快照尚未并入连接串的成员也补入详情列表，便于观测与一键清理
+	members = appendPendingManagedMemberDetails(target, members, extra.ManagedMembers)
 
 	return &v1.DetailNodeRes{
 		Node:      toDataNodeItem(target, pool.Slug, len(boundApps)),
@@ -185,21 +187,28 @@ func (s *Service) RemoveMember(ctx context.Context, req *v1.RemoveMemberReq) (*v
 		return nil, err
 	}
 
+	extra := parseNodeExtra(target.ExtraJson)
 	var msg string
-	switch target.EngineType {
-	case consts.DataEnginePG:
-		msg, err = removePGReplicaMember(ctx, target, targetAddr, req.Role)
-	case consts.DataEngineRedis:
-		msg, err = removeRedisClusterOrSentinelMember(ctx, target, plainDSN, targetAddr)
-	default:
-		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "不支持的数据引擎类型")
-	}
-	if err != nil {
-		return nil, err
+	// 判断是否属于「已先保存托管元数据、仍在后台同步尚未并入连接串」的待并入成员：
+	// 此类成员直接跳过主连接串摘除，交由下方托管容器清理逻辑彻底删除容器与数据卷，避免残留孤儿容器。
+	isPendingManaged := isPendingManagedMember(target, plainDSN, targetAddr, extra.ManagedMembers)
+	if isPendingManaged {
+		msg = fmt.Sprintf("已取消待并入成员 %s", targetAddr)
+	} else {
+		switch target.EngineType {
+		case consts.DataEnginePG:
+			msg, err = removePGReplicaMember(ctx, target, targetAddr, req.Role)
+		case consts.DataEngineRedis:
+			msg, err = removeRedisClusterOrSentinelMember(ctx, target, plainDSN, targetAddr)
+		default:
+			return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "不支持的数据引擎类型")
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// 若该成员在托管列表中，默认同步彻底删除对应算力节点上的容器（含哨兵容器）及数据卷，不留残留
-	extra := parseNodeExtra(target.ExtraJson)
 	if len(extra.ManagedMembers) > 0 {
 		kept := make([]v1.ManagedMemberMeta, 0, len(extra.ManagedMembers))
 		removedManaged := false
@@ -255,6 +264,135 @@ func (s *Service) RemoveMember(ctx context.Context, req *v1.RemoveMemberReq) (*v
 		Message: msg,
 		Node:    toDataNodeItem(refreshed, pool.Slug, bound),
 	}, nil
+}
+
+// appendPendingManagedMemberSummaries 将已先落盘托管元数据但尚未并入连接串的成员追加到列表树摘要中，
+// 保证容器一旦在算力节点拉起就在控制台立即可见、可追踪、可一键删除清理。
+func appendPendingManagedMemberSummaries(n *entity.DataNodes, members []v1.DataNodeMemberSummary, managed []v1.ManagedMemberMeta) []v1.DataNodeMemberSummary {
+	if n == nil || len(managed) == 0 {
+		return members
+	}
+	seen := make(map[string]bool, len(members))
+	for _, m := range members {
+		seen[strings.ToLower(strings.TrimSpace(m.Addr))] = true
+	}
+	for _, mm := range managed {
+		addr := strings.TrimSpace(mm.Addr)
+		sentAddr := strings.TrimSpace(mm.SentinelAddr)
+		if (addr != "" && seen[strings.ToLower(addr)]) || (sentAddr != "" && seen[strings.ToLower(sentAddr)]) {
+			continue
+		}
+		displayAddr := addr
+		role := mm.Role
+		label := "成员（初始化中）"
+		if n.EngineType == consts.DataEnginePG {
+			if role == "" {
+				role = "reader"
+			}
+			label = "读取器从库（同步中）"
+		} else if n.Mode == consts.DataModeSentinel {
+			if sentAddr != "" {
+				displayAddr = sentAddr
+			}
+			role = "sentinel"
+			label = "哨兵节点（初始化中）"
+		} else {
+			if role == "" {
+				role = "master"
+			}
+			label = "集群成员（初始化中）"
+		}
+		if displayAddr == "" {
+			continue
+		}
+		seen[strings.ToLower(displayAddr)] = true
+		members = append(members, v1.DataNodeMemberSummary{
+			Addr:          displayAddr,
+			Role:          role,
+			RoleLabel:     label,
+			Removable:     true,
+			Managed:       true,
+			AgentNodeName: mm.AgentNodeName,
+		})
+	}
+	return members
+}
+
+// appendPendingManagedMemberDetails 将尚未并入主连接串的托管成员追加到详情页成员列表。
+func appendPendingManagedMemberDetails(n *entity.DataNodes, members []v1.DataNodeMemberDetail, managed []v1.ManagedMemberMeta) []v1.DataNodeMemberDetail {
+	if n == nil || len(managed) == 0 {
+		return members
+	}
+	seen := make(map[string]bool, len(members))
+	for _, m := range members {
+		seen[strings.ToLower(strings.TrimSpace(m.Addr))] = true
+	}
+	for _, mm := range managed {
+		addr := strings.TrimSpace(mm.Addr)
+		sentAddr := strings.TrimSpace(mm.SentinelAddr)
+		if (addr != "" && seen[strings.ToLower(addr)]) || (sentAddr != "" && seen[strings.ToLower(sentAddr)]) {
+			continue
+		}
+		displayAddr := addr
+		role := mm.Role
+		label := "托管成员（初始化中）"
+		errHint := "托管容器正在后台初始化，就绪后自动并入集群"
+		if n.EngineType == consts.DataEnginePG {
+			if role == "" {
+				role = "reader"
+			}
+			label = "读取器从库（同步中）"
+			errHint = "托管从库正在后台执行压缩全量同步，完成后自动并入开启读写分离"
+		} else if n.Mode == consts.DataModeSentinel {
+			if sentAddr != "" {
+				displayAddr = sentAddr
+			}
+			role = "sentinel"
+			label = "哨兵节点（初始化中）"
+		} else {
+			if role == "" {
+				role = "master"
+			}
+			label = "集群成员（初始化中）"
+		}
+		if displayAddr == "" {
+			continue
+		}
+		seen[strings.ToLower(displayAddr)] = true
+		members = append(members, v1.DataNodeMemberDetail{
+			Addr:          displayAddr,
+			Role:          role,
+			RoleLabel:     label,
+			Status:        "offline",
+			Removable:     true,
+			Managed:       true,
+			AgentNodeUid:  mm.AgentNodeUid,
+			AgentNodeName: mm.AgentNodeName,
+			ContainerName: mm.ContainerName,
+			Error:         errHint,
+		})
+	}
+	return members
+}
+
+// isPendingManagedMember 判断待移除地址是否属于“已落盘托管元数据但尚未并入连接串”的成员。
+func isPendingManagedMember(n *entity.DataNodes, plainDSN, targetAddr string, managed []v1.ManagedMemberMeta) bool {
+	if findManagedMember(managed, targetAddr) == nil {
+		return false
+	}
+	if n.EngineType == consts.DataEnginePG {
+		return strings.TrimSpace(n.ReadDsnCipher) == ""
+	}
+	opts, err := redisclient.ParseUniversalOptions(plainDSN, parseNodeExtra(n.ExtraJson).MasterName)
+	if err != nil {
+		return false
+	}
+	for _, a := range opts.Addrs {
+		if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(targetAddr)) {
+			return false
+		}
+	}
+	return true
 }
 
 func removePGReplicaMember(ctx context.Context, target *entity.DataNodes, targetAddr, role string) (string, error) {
