@@ -96,7 +96,11 @@ func (s *Service) CasdoorCallback(ctx context.Context, req *v1.CasdoorCallbackRe
 	}, nil
 }
 
-// findOrProvisionCasdoorUser 优先按邮箱匹配现有未删除用户，其次按用户名匹配；未命中时按配置自动建号。
+// findOrProvisionCasdoorUser 按相同邮箱（大小写无关）自动绑定已有未删除本地账号，保留原角色与工作空间数据。
+// 规则：
+// 1. Casdoor 返回了邮箱时，严格按邮箱匹配绑定已有账号；若无同邮箱账号，不按用户名跨邮箱误绑（防止如同名 admin 串号）。
+// 2. 仅当 Casdoor 未返回邮箱时，退回按用户名匹配已有账号。
+// 3. 未命中已有账号时，按配置决定自动建号或拒绝登录。
 func (s *Service) findOrProvisionCasdoorUser(ctx context.Context, cfg casdoor.Config, cdUser *casdoor.UserInfo) (*entity.Users, error) {
 	var (
 		email    = strings.ToLower(strings.TrimSpace(cdUser.Email))
@@ -105,11 +109,12 @@ func (s *Service) findOrProvisionCasdoorUser(ctx context.Context, cfg casdoor.Co
 	)
 
 	if email != "" {
-		if err := dao.Users.Ctx(ctx).Where(do.Users{Email: email}).Scan(&existing); err != nil {
+		if err := dao.Users.Ctx(ctx).
+			Where("LOWER("+dao.Users.Columns().Email+") = ?", email).
+			Scan(&existing); err != nil {
 			return nil, gerror.Wrap(err, "按邮箱查询本地用户失败")
 		}
-	}
-	if existing == nil && rawName != "" {
+	} else if rawName != "" {
 		if err := dao.Users.Ctx(ctx).Where(do.Users{Username: rawName}).Scan(&existing); err != nil {
 			return nil, gerror.Wrap(err, "按用户名查询本地用户失败")
 		}

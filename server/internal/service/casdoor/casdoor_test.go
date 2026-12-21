@@ -205,6 +205,53 @@ func TestCasdoorOAuthWithCertificateAndUserInfo(t *testing.T) {
 	}
 }
 
+func TestFetchUserInfoBackfillsEmailFromGetAccount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok-123",
+				"token_type":   "Bearer",
+			})
+		case "/api/userinfo":
+			// 模拟部分 Casdoor 配置下 userinfo 仅返回 sub/name 而不返回 email
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub":                "cd-u-2",
+				"preferred_username": "casdoor_user",
+			})
+		case "/api/get-account":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "ok",
+				"data": map[string]any{
+					"owner":       "built-in",
+					"name":        "casdoor_user",
+					"id":          "cd-u-2",
+					"displayName": "安酱",
+					"email":       "AnJiang@Example.com",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		Enabled:          true,
+		Endpoint:         srv.URL,
+		ClientId:         "cid",
+		ClientSecret:     "csec",
+		OrganizationName: "built-in",
+	}
+	user, err := ExchangeCodeAndGetUser(context.Background(), cfg, "ok-code", "https://deck.example.com/")
+	if err != nil {
+		t.Fatalf("补全邮箱路径失败: %v", err)
+	}
+	if user.Email != "anjiang@example.com" || user.Owner != "built-in" {
+		t.Fatalf("期望从 /api/get-account 补全小写邮箱和组织，实际: %+v", user)
+	}
+}
+
 func generateSelfSignedRSACert(t *testing.T) (*rsa.PrivateKey, string) {
 	t.Helper()
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)

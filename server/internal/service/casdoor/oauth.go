@@ -339,6 +339,12 @@ func fetchUserInfo(ctx context.Context, cfg Config, accessToken string) (*UserIn
 	client := &http.Client{Timeout: oauthHTTPTimeout}
 	// 优先调用标准 OIDC /api/userinfo
 	if u, err := requestUserInfoEndpoint(ctx, client, cfg.Endpoint+"/api/userinfo", accessToken); err == nil {
+		// 部分 Casdoor 实例的 /api/userinfo 不返回邮箱或组织字段，补充请求 /api/get-account 确保同邮箱准确绑定已有账号
+		if u.Email == "" || u.Owner == "" {
+			if acc, accErr := requestAccountEndpoint(ctx, client, cfg.Endpoint+"/api/get-account", accessToken); accErr == nil {
+				mergeMissingUserFields(u, acc)
+			}
+		}
 		return u, nil
 	}
 	// 兼容部分 Casdoor 旧版或定制部署，降级尝试 /api/get-account

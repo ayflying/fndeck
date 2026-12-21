@@ -30,7 +30,7 @@
 | `POST` | `/api/v1/auth/login` | 邮箱/用户名密码登录，签发 JWT（开启 Casdoor 且关闭普通用户本地登录时仅超级管理员可用） | 公开 |
 | `GET` | `/api/v1/auth/config` | 获取登录页公开认证策略（站点标题、自助注册开关、Casdoor 开关与普通用户本地登录开关） | 公开 |
 | `GET` | `/api/v1/auth/casdoor/authorize` | 签发防 CSRF state 并返回 Casdoor OAuth2 授权跳转地址 | 公开 |
-| `POST` | `/api/v1/auth/casdoor/callback` | 校验 OAuth2 回调并换取 Casdoor 身份，匹配/自动创建本地用户后签发 JWT | 公开 |
+| `POST` | `/api/v1/auth/casdoor/callback` | 校验 OAuth2 回调并换取 Casdoor 身份，按相同邮箱（大小写无关）自动绑定已有本地账号或按配置建号后签发 JWT | 公开 |
 | `GET` | `/api/v1/workspaces` | 列出当前用户所属工作空间与角色 | 已登录 |
 | `POST` | `/api/v1/workspaces/{ws}/members` | 邀请成员并分配角色（`developer` / `viewer`） | `workspace_owner` |
 | `POST` | `/api/v1/tokens` | 创建受限 PAT（明文仅创建时返回一次） | 已登录 |

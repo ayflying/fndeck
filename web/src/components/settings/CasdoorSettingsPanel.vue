@@ -195,7 +195,7 @@ function handleTest() {
       <label class="flex items-start gap-2 text-xs cursor-pointer">
         <input v-model="form.auto_create_user" type="checkbox" class="mt-0.5" />
         <span>
-          首次通过 Casdoor 登录时自动创建本地用户及个人默认工作空间（已有同邮箱或同用户名账号时自动关联）
+          首次通过 Casdoor 登录时自动创建本地用户及个人默认工作空间（若 Casdoor 邮箱与已有本地账号邮箱相同，无论是否开启此项都会自动绑定到原账号，保留原有角色与数据）
         </span>
       </label>
 
