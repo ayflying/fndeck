@@ -19,6 +19,9 @@ func TestConfigureOpenAPIRedocV2Template(t *testing.T) {
 	if !strings.Contains(gfRedocV2Template, `redoc/v2.5.0/bundles/redoc.standalone.js`) {
 		t.Fatalf("Swagger 模板应锁定为 Redoc v2.5.0 兼容版本")
 	}
+	if !strings.Contains(gfRedocV2Template, `href="/favicon.svg"`) || !strings.Contains(gfRedocV2Template, `href="/favicon.ico"`) {
+		t.Fatalf("Swagger 模板缺少网页图标（favicon.svg / favicon.ico）声明")
+	}
 
 	s := g.Server("test-openapi-swagger")
 	configureOpenAPI(s)

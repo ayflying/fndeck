@@ -14,9 +14,12 @@ const gfRedocV2Template = `
 <!DOCTYPE html>
 <html>
 	<head>
-	<title>API Reference</title>
+	<title>fndeck API Reference</title>
 	<meta charset="utf-8"/>
 	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="theme-color" content="#0F172A"/>
+	<link rel="icon" type="image/svg+xml" href="/favicon.svg"/>
+	<link rel="icon" href="/favicon.ico" sizes="any"/>
 	<style>
 		body {
 			margin:  0;
