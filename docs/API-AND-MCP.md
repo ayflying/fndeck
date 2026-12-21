@@ -56,6 +56,8 @@
 | `POST` | `/api/v1/admin/data-nodes/test` | 实时探测新建连接串或已有数据节点的连通性与延迟，并自动刷新节点在线状态 | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/{id}/member-compose` | 自动复用已有 PG 主库或 Redis 哨兵/分片集群的加密凭据与主节点信息，生成新成员的 `docker-compose.yml` 编排 | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/{id}/join-member` | 实时探测新启动的集群成员（执行 PG 只读流复制校验、Redis 哨兵核验或 Cluster 自动 `CLUSTER MEET`/分槽/副本挂载），并自动合并写入原节点连接串 | `super_admin` |
+| `GET` | `/api/v1/data-nodes/{id}/detail` | 并发采集 PG / Redis 集群各真实成员的实时状态、角色/槽位、CPU（Redis 进程 CPU 或关联同机算力节点宿主机 CPU）、内存/连接、复制延迟、PG 活跃会话及绑定应用空间占用 | `viewer+` |
+| `POST` | `/api/v1/admin/data-nodes/{id}/remove-member` | 从已有 PG 主从或 Redis 哨兵/分片集群单独移除指定成员（PG 自动切回单机；Redis Cluster 自动校验无持有槽位并执行 `CLUSTER FORGET` 后从入口剔除） | `super_admin` |
 
 ---
 

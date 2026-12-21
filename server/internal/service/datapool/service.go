@@ -648,9 +648,12 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 		lastCheck = n.LastCheckAt.Time.Format(time.RFC3339)
 	}
 	extra := parseNodeExtra(n.ExtraJson)
+	plainDSN, _ := crypto.DecryptSecret(n.DsnCipher)
+	readPlain := ""
 	readPreview := ""
 	if strings.TrimSpace(n.ReadDsnCipher) != "" {
 		if dec, err := crypto.DecryptSecret(n.ReadDsnCipher); err == nil && strings.TrimSpace(dec) != "" {
+			readPlain = dec
 			readPreview = MaskEndpointPreview(n.EngineType, dec)
 		}
 	}
@@ -669,6 +672,7 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 		BoundApps:           boundApps,
 		LastCheckAt:         lastCheck,
 		LastError:           n.LastError,
+		Members:             extractMemberSummaries(n, plainDSN, readPlain),
 	}
 }
 

@@ -17,22 +17,31 @@ type DataPoolItem struct {
 	BoundApps         int     `json:"bound_apps"         dc:"当前池内已绑定应用数"`
 }
 
+// DataNodeMemberSummary 集群/主从节点的轻量成员条目（用于树形列表零阻塞展开）。
+type DataNodeMemberSummary struct {
+	Addr      string `json:"addr"       dc:"脱敏成员地址（host:port）"`
+	Role      string `json:"role"       dc:"成员角色（writer / reader / master / replica / sentinel）"`
+	RoleLabel string `json:"role_label" dc:"成员角色中文说明"`
+	Removable bool   `json:"removable"  dc:"是否支持单独移除此成员"`
+}
+
 // DataNodeItem 数据节点实例概览（绝不回显明文连接串或密码，仅展示脱敏主机摘要）。
 type DataNodeItem struct {
-	Id              int64  `json:"id"               dc:"数据节点主键 ID"`
-	PoolId          int64  `json:"pool_id"          dc:"归属数据池 ID"`
-	PoolSlug        string `json:"pool_slug"        dc:"归属数据池标识"`
-	Name            string `json:"name"             dc:"节点名称"`
-	EngineType      string `json:"engine_type"      dc:"引擎类型（pg / redis）"`
-	Mode            string `json:"mode"             dc:"部署形态（standalone / primary_replica / sentinel / cluster）"`
-	EndpointPreview     string `json:"endpoint_preview"      dc:"脱敏后的主机端口摘要"`
-	ReadEndpointPreview string `json:"read_endpoint_preview" dc:"脱敏后的只读副本主机端口摘要（仅 PG 主从）"`
-	HasReadReplica      bool   `json:"has_read_replica"      dc:"是否已配置只读从库"`
-	MasterName      string `json:"master_name"      dc:"Redis 哨兵 Master 名称（仅 sentinel 模式）"`
-	Status          string `json:"status"           dc:"节点状态（online / offline / draining）"`
-	BoundApps       int    `json:"bound_apps"       dc:"当前绑定在此节点上的应用数"`
-	LastCheckAt     string `json:"last_check_at"    dc:"最近一次连通性探测时间"`
-	LastError       string `json:"last_error"       dc:"最近探测失败原因"`
+	Id                  int64                   `json:"id"                    dc:"数据节点主键 ID"`
+	PoolId              int64                   `json:"pool_id"               dc:"归属数据池 ID"`
+	PoolSlug            string                  `json:"pool_slug"             dc:"归属数据池标识"`
+	Name                string                  `json:"name"                  dc:"节点名称"`
+	EngineType          string                  `json:"engine_type"           dc:"引擎类型（pg / redis）"`
+	Mode                string                  `json:"mode"                  dc:"部署形态（standalone / primary_replica / sentinel / cluster）"`
+	EndpointPreview     string                  `json:"endpoint_preview"      dc:"脱敏后的主机端口摘要"`
+	ReadEndpointPreview string                  `json:"read_endpoint_preview" dc:"脱敏后的只读副本主机端口摘要（仅 PG 主从）"`
+	HasReadReplica      bool                    `json:"has_read_replica"      dc:"是否已配置只读从库"`
+	MasterName          string                  `json:"master_name"           dc:"Redis 哨兵 Master 名称（仅 sentinel 模式）"`
+	Status              string                  `json:"status"                dc:"节点状态（online / offline / draining）"`
+	BoundApps           int                     `json:"bound_apps"            dc:"当前绑定在此节点上的应用数"`
+	LastCheckAt         string                  `json:"last_check_at"         dc:"最近一次连通性探测时间"`
+	LastError           string                  `json:"last_error"            dc:"最近探测失败原因"`
+	Members             []DataNodeMemberSummary `json:"members"               dc:"成员实例列表（用于树形展示与单独管理）"`
 }
 
 // ListReq 列出当前用户/空间有权查看的数据池与数据节点。
@@ -175,6 +184,84 @@ type JoinMemberReq struct {
 
 // JoinMemberRes 并入已有集群结果响应。
 type JoinMemberRes struct {
+	Ok      bool         `json:"ok"`
+	Message string       `json:"message"`
+	Node    DataNodeItem `json:"node"`
+}
+
+// PGActivityItem PostgreSQL 当前会话与查询活动概览。
+type PGActivityItem struct {
+	Pid        int    `json:"pid"         dc:"会话进程 ID"`
+	Username   string `json:"username"    dc:"数据库用户"`
+	State      string `json:"state"       dc:"会话状态"`
+	DurationMs int64  `json:"duration_ms" dc:"当前查询已执行毫秒数"`
+	Query      string `json:"query"       dc:"SQL 摘要（已截断）"`
+}
+
+// DataNodeMemberDetail 单个 PG / Redis 集群成员的实时健康与负载详情。
+type DataNodeMemberDetail struct {
+	Addr             string            `json:"addr"               dc:"脱敏成员地址（host:port）"`
+	Role             string            `json:"role"               dc:"成员角色（writer / reader / master / replica / sentinel）"`
+	RoleLabel        string            `json:"role_label"         dc:"成员角色中文标签"`
+	Status           string            `json:"status"             dc:"实时探测状态（online / offline）"`
+	LatencyMs        int64             `json:"latency_ms"         dc:"实时探测延迟（毫秒）"`
+	Version          string            `json:"version"            dc:"引擎版本号"`
+	Removable        bool              `json:"removable"          dc:"是否允许单独从此集群移除"`
+	Slots            string            `json:"slots"              dc:"Redis Cluster 持有槽位区间"`
+	CpuPercent       float64           `json:"cpu_percent"        dc:"实时 CPU 百分比（-1 表示无数据）"`
+	CpuSource        string            `json:"cpu_source"         dc:"CPU 数据来源（redis_process / host_agent / 空）"`
+	HostNodeName     string            `json:"host_node_name"     dc:"自动匹配到的同机算力节点名"`
+	HostCpuPercent   float64           `json:"host_cpu_percent"   dc:"同机算力节点宿主机 CPU 百分比（-1 表示未匹配）"`
+	HostMemPercent   float64           `json:"host_mem_percent"   dc:"同机算力节点宿主机内存百分比（-1 表示未匹配）"`
+	MemoryUsedBytes  int64             `json:"memory_used_bytes"  dc:"Redis 已用内存字节数"`
+	MemoryLimitBytes int64             `json:"memory_limit_bytes" dc:"Redis 内存上限字节数"`
+	MemoryPercent    float64           `json:"memory_percent"     dc:"内存使用率百分比（-1 表示无上限或无数据）"`
+	Connections      int64             `json:"connections"        dc:"当前客户端连接数"`
+	MaxConnections   int64             `json:"max_connections"    dc:"最大允许连接数"`
+	ActiveQueries    int64             `json:"active_queries"     dc:"PG 当前活跃查询数"`
+	OpsPerSec        int64             `json:"ops_per_sec"        dc:"Redis 实时每秒操作数（QPS）"`
+	KeyCount         int64             `json:"key_count"          dc:"Redis 总 Key 数"`
+	HitRate          float64           `json:"hit_rate"           dc:"缓存命中率百分比（-1 表示无数据）"`
+	DbSizeBytes      int64             `json:"db_size_bytes"      dc:"PG 当前库占用磁盘字节数"`
+	ReplState        string            `json:"repl_state"         dc:"主从同步状态与延迟摘要"`
+	UptimeSec        int64             `json:"uptime_sec"         dc:"实例已运行时长（秒）"`
+	Error            string            `json:"error"              dc:"探测失败原因"`
+	ExtraStats       map[string]string `json:"extra_stats"        dc:"补充运行参数与状态键值"`
+	TopQueries       []PGActivityItem  `json:"top_queries"        dc:"PG 当前活跃会话列表"`
+}
+
+// DataNodeBoundAppItem 绑定在当前数据节点上的应用及独立 Schema 空间占用。
+type DataNodeBoundAppItem struct {
+	AppId           int64  `json:"app_id"            dc:"应用 ID"`
+	WorkspaceSlug   string `json:"workspace_slug"    dc:"所属空间标识"`
+	AppSlug         string `json:"app_slug"          dc:"应用标识"`
+	PgSchemaName    string `json:"pg_schema_name"    dc:"PG 独立 Schema 名（仅 PG 节点）"`
+	SchemaSizeBytes int64  `json:"schema_size_bytes" dc:"Schema 占用磁盘字节数"`
+}
+
+// DetailNodeReq 获取指定数据集群及所有成员的实时拓扑、负载指标与绑定应用详情。
+type DetailNodeReq struct {
+	g.Meta `path:"/data-nodes/{id}/detail" method:"get" tags:"数据池管理" summary:"查看数据集群与成员实时详情"`
+	Id     int64 `in:"path" v:"required|min:1" dc:"数据节点/集群 ID"`
+}
+
+// DetailNodeRes 数据集群与成员实时详情响应。
+type DetailNodeRes struct {
+	Node      DataNodeItem           `json:"node"`
+	Members   []DataNodeMemberDetail `json:"members"`
+	BoundApps []DataNodeBoundAppItem `json:"bound_apps"`
+}
+
+// RemoveMemberReq 从已有 PG 主从或 Redis 哨兵/分片集群中单独移除指定成员（保留主库/其余节点）。
+type RemoveMemberReq struct {
+	g.Meta `path:"/admin/data-nodes/{id}/remove-member" method:"post" tags:"数据池管理" summary:"从已有数据集群单独移除成员"`
+	Id     int64  `in:"path"          v:"required|min:1"           dc:"数据节点/集群 ID"`
+	Addr   string `json:"addr"        v:"required|max-length:128"  dc:"待移除的成员地址（host:port）"`
+	Role   string `json:"role"        v:"max-length:32"            dc:"可选：成员角色（reader / master / replica / sentinel）"`
+}
+
+// RemoveMemberRes 移除单个成员结果响应。
+type RemoveMemberRes struct {
 	Ok      bool         `json:"ok"`
 	Message string       `json:"message"`
 	Node    DataNodeItem `json:"node"`

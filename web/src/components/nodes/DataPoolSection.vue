@@ -8,11 +8,9 @@ import {
   EyeOff,
   FileCode2,
   GitBranchPlus,
-  Pencil,
   Plus,
   RefreshCw,
   Trash2,
-  X,
 } from 'lucide-vue-next';
 import type { DataNodeItem, DataPoolItem } from '@/types/api';
 import {
@@ -36,6 +34,7 @@ import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 import DataNodeMemberModal from './DataNodeMemberModal.vue';
+import DataNodeTreeTable from './DataNodeTreeTable.vue';
 
 const props = defineProps<{
   engineType: 'pg' | 'redis';
@@ -160,9 +159,6 @@ const deletePoolTarget = ref<DataPoolItem | null>(null);
 const deletingPool = ref(false);
 const deleteNodeTarget = ref<DataNodeItem | null>(null);
 const deletingNode = ref(false);
-// 单独移除 PG 只读从库确认（保留主库）
-const removeReplicaTarget = ref<DataNodeItem | null>(null);
-const removingReplica = ref(false);
 
 const modeOptions = computed(() => {
   if (props.engineType === 'pg') {
@@ -177,19 +173,6 @@ const modeOptions = computed(() => {
     { value: 'cluster', label: '分片集群 (cluster)' },
   ];
 });
-
-function modeLabel(mode: string) {
-  switch (mode) {
-    case 'primary_replica':
-      return '主从读写分离';
-    case 'sentinel':
-      return '哨兵集群';
-    case 'cluster':
-      return '分片集群';
-    default:
-      return '单机/统一入口';
-  }
-}
 
 function openPoolModal(p?: DataPoolItem) {
   if (p) {
@@ -442,28 +425,6 @@ async function confirmDeleteNode() {
     deletingNode.value = false;
   }
 }
-
-async function confirmRemoveReplica() {
-  const target = removeReplicaTarget.value;
-  if (!target) return;
-  removingReplica.value = true;
-  try {
-    await updateDataNodeApi(target.id, {
-      pool_slug: target.pool_slug,
-      name: target.name,
-      mode: 'standalone',
-      clear_read_dsn: true,
-      status: target.status,
-    });
-    toast.success(`已解除 ${target.name} 的只读从库并切回单机模式`);
-    removeReplicaTarget.value = null;
-    emit('refresh');
-  } catch (err) {
-    toast.error(err instanceof Error ? err.message : '移除只读从库失败');
-  } finally {
-    removingReplica.value = false;
-  }
-}
 </script>
 
 <template>
@@ -567,116 +528,21 @@ async function confirmRemoveReplica() {
       </button>
     </EmptyState>
 
-    <!-- 已纳管数据节点表格 -->
-    <div class="deck-panel overflow-hidden">
-      <div class="px-4 py-3 border-b flex items-center justify-between" style="border-color: var(--border-line)">
-        <h2 class="text-sm font-semibold">已纳管 {{ engineLabel }} 数据节点</h2>
-        <span class="text-xs" style="color: var(--text-muted)">共 {{ nodes.length }} 台数据节点</span>
-      </div>
-      <EmptyState
-        v-if="!loading && nodes.length === 0"
-        :title="`暂未纳管任何 ${engineLabel} 数据节点`"
-        :description="pools.length > 0 ? '可点击「生成容器编排并接入」快速创建独立数据容器，或直接填入已有集群连接串接入' : '请先创建一个数据池，再向池内添加数据节点'"
-      />
-      <div v-else class="deck-table-wrap">
-        <table class="deck-table">
-          <thead>
-            <tr>
-              <th>节点名称</th>
-              <th>所属数据池</th>
-              <th>部署形态</th>
-              <th>连接地址（脱敏）</th>
-              <th>绑定应用</th>
-              <th>状态</th>
-              <th>最近检测</th>
-              <th v-if="isSuperAdmin">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="n in nodes" :key="n.id">
-              <td class="font-medium">{{ n.name }}</td>
-              <td class="font-mono-num text-xs">{{ n.pool_slug }}</td>
-              <td class="text-xs">
-                <span>{{ modeLabel(n.mode) }}</span>
-                <span v-if="n.has_read_replica" class="ml-1 text-[11px]" style="color: var(--ok)">(含从库)</span>
-                <span v-if="n.master_name" class="ml-1 text-[11px] font-mono-num" style="color: var(--text-muted)">
-                  ({{ n.master_name }})
-                </span>
-              </td>
-              <td class="font-mono-num text-xs" style="color: var(--text-secondary)">
-                <div>{{ n.endpoint_preview }}</div>
-                <div
-                  v-if="n.has_read_replica"
-                  class="text-[11px] mt-0.5 flex items-center gap-1.5 flex-wrap"
-                  style="color: var(--ok)"
-                >
-                  <span>只读从库：{{ n.read_endpoint_preview || '已配置' }}</span>
-                  <button
-                    v-if="isSuperAdmin"
-                    type="button"
-                    class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] cursor-pointer hover:opacity-80"
-                    style="border-color: var(--danger); color: var(--danger); background: transparent"
-                    title="仅移除只读从库配置，保留主库不变"
-                    @click="removeReplicaTarget = n"
-                  >
-                    <X class="w-3 h-3" />
-                    <span>移除从库</span>
-                  </button>
-                </div>
-                <div v-if="n.last_error" class="text-[11px] truncate max-w-xs" style="color: var(--danger)">
-                  {{ n.last_error }}
-                </div>
-              </td>
-              <td class="font-mono-num text-xs">{{ n.bound_apps }}</td>
-              <td><StatusBadge :value="n.status" /></td>
-              <td class="font-mono-num text-xs" style="color: var(--text-muted)">
-                {{ n.last_check_at ? n.last_check_at.slice(0, 19).replace('T', ' ') : '-' }}
-              </td>
-              <td v-if="isSuperAdmin">
-                <div class="inline-flex items-center gap-1.5">
-                  <button
-                    v-if="engineType === 'pg' || n.mode === 'sentinel' || n.mode === 'cluster'"
-                    type="button"
-                    class="deck-btn deck-btn-sm !px-2"
-                    :title="engineType === 'pg' ? '复用此主库凭据快速添加只读从库' : '复用此集群密码快速扩容新成员节点'"
-                    @click="openMemberModal(n.id)"
-                  >
-                    <GitBranchPlus class="w-3.5 h-3.5" />
-                    <span>{{ engineType === 'pg' ? '加从库' : '加成员' }}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="deck-btn deck-btn-sm !px-2"
-                    title="实时探测连通性"
-                    :disabled="probingNodeId === n.id"
-                    @click="handleProbeExistingNode(n)"
-                  >
-                    <Activity class="w-3.5 h-3.5" :class="{ 'animate-pulse': probingNodeId === n.id }" />
-                    <span>探测</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="deck-btn deck-btn-sm !px-2"
-                    title="编辑数据节点"
-                    @click="openEditNodeModal(n)"
-                  >
-                    <Pencil class="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    class="deck-btn deck-btn-sm deck-btn-danger !px-2"
-                    title="移除数据节点"
-                    @click="deleteNodeTarget = n"
-                  >
-                    <Trash2 class="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+    <!-- 已纳管集群与成员树形表格 -->
+    <DataNodeTreeTable
+      :engine-type="engineType"
+      :engine-label="engineLabel"
+      :nodes="nodes"
+      :has-pools="pools.length > 0"
+      :loading="loading"
+      :is-super-admin="isSuperAdmin"
+      :probing-node-id="probingNodeId"
+      @probe="handleProbeExistingNode"
+      @edit="openEditNodeModal"
+      @delete="deleteNodeTarget = $event"
+      @expand="openMemberModal"
+      @refresh="emit('refresh')"
+    />
 
     <!-- 新建/编辑数据池弹框 -->
     <BaseModal
@@ -937,16 +803,6 @@ async function confirmRemoveReplica() {
       :loading="deletingNode"
       @close="deleteNodeTarget = null"
       @confirm="confirmDeleteNode"
-    />
-
-    <ConfirmModal
-      :open="!!removeReplicaTarget"
-      title="确认移除只读从库"
-      :message="`确定从 ${removeReplicaTarget?.name || ''} 解除只读从库（${removeReplicaTarget?.read_endpoint_preview || ''}）吗？主库与已绑定应用数据不受影响，将自动切回单机模式。`"
-      confirm-text="确认移除从库"
-      :loading="removingReplica"
-      @close="removeReplicaTarget = null"
-      @confirm="confirmRemoveReplica"
     />
 
     <DataNodeMemberModal

@@ -60,6 +60,13 @@ export interface DataPoolItem {
   bound_apps: number;
 }
 
+export interface DataNodeMemberSummary {
+  addr: string;
+  role: string;
+  role_label: string;
+  removable: boolean;
+}
+
 export interface DataNodeItem {
   id: number;
   pool_id: number;
@@ -75,6 +82,66 @@ export interface DataNodeItem {
   bound_apps: number;
   last_check_at: string;
   last_error: string;
+  members?: DataNodeMemberSummary[];
+}
+
+export interface PGActivityItem {
+  pid: number;
+  username: string;
+  state: string;
+  duration_ms: number;
+  query: string;
+}
+
+export interface DataNodeMemberDetail {
+  addr: string;
+  role: string;
+  role_label: string;
+  status: 'online' | 'offline' | string;
+  latency_ms: number;
+  version: string;
+  removable: boolean;
+  slots: string;
+  cpu_percent: number;
+  cpu_source: 'redis_process' | 'host_agent' | string;
+  host_node_name: string;
+  host_cpu_percent: number;
+  host_mem_percent: number;
+  memory_used_bytes: number;
+  memory_limit_bytes: number;
+  memory_percent: number;
+  connections: number;
+  max_connections: number;
+  active_queries: number;
+  ops_per_sec: number;
+  key_count: number;
+  hit_rate: number;
+  db_size_bytes: number;
+  repl_state: string;
+  uptime_sec: number;
+  error: string;
+  extra_stats?: Record<string, string>;
+  top_queries?: PGActivityItem[];
+}
+
+export interface DataNodeBoundAppItem {
+  app_id: number;
+  workspace_slug: string;
+  app_slug: string;
+  pg_schema_name: string;
+  schema_size_bytes: number;
+}
+
+export interface DataNodeDetailRes {
+  node: DataNodeItem;
+  members: DataNodeMemberDetail[];
+  bound_apps: DataNodeBoundAppItem[];
+}
+
+export interface DataNodeRemoveMemberRes {
+  ok: boolean;
+  message: string;
+  node: DataNodeItem;
 }
 
 export interface DataNodeMemberComposeRes {

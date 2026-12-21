@@ -1,7 +1,9 @@
 import type {
+  DataNodeDetailRes,
   DataNodeItem,
   DataNodeJoinMemberRes,
   DataNodeMemberComposeRes,
+  DataNodeRemoveMemberRes,
   DataPoolItem,
 } from '@/types/api';
 import { requestApi } from './http';
@@ -116,6 +118,23 @@ export function joinDataNodeMemberApi(
   },
 ) {
   return requestApi<DataNodeJoinMemberRes>(`/api/v1/admin/data-nodes/${nodeId}/join-member`, {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function getDataNodeDetailApi(nodeId: number) {
+  return requestApi<DataNodeDetailRes>(`/api/v1/data-nodes/${nodeId}/detail`);
+}
+
+export function removeDataNodeMemberApi(
+  nodeId: number,
+  payload: {
+    addr: string;
+    role?: string;
+  },
+) {
+  return requestApi<DataNodeRemoveMemberRes>(`/api/v1/admin/data-nodes/${nodeId}/remove-member`, {
     method: 'POST',
     body: payload,
   });

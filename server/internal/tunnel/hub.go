@@ -36,6 +36,7 @@ type ConnectCallback func(ctx context.Context, nodeUID string)
 
 type agentSession struct {
 	nodeUID    string
+	clientIP   string
 	session    *yamux.Session
 	mu         sync.Mutex
 	closed     chan struct{}
@@ -128,6 +129,17 @@ func (h *Hub) UnmarkAppHosted(nodeUID string, appID int64) {
 	as.mu.Unlock()
 }
 
+// ClientIP 返回在线 Agent 握手时记录的客户端来源 IP（供同宿主机数据节点匹配宿主机 CPU/内存指标）。
+func (h *Hub) ClientIP(nodeUID string) string {
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as == nil {
+		return ""
+	}
+	return as.clientIP
+}
+
 // IsAppHostedOnNode 判断指定节点当前会话是否已确认托管该应用。
 // 若节点刚断电重启连上来，其 hostedApps 为空，网关据此触发首包自动重下发自愈。
 func (h *Hub) IsAppHostedOnNode(nodeUID string, appID int64) bool {
@@ -204,6 +216,7 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 
 	as := &agentSession{
 		nodeUID:    nodeUID,
+		clientIP:   strings.TrimSpace(r.GetClientIp()),
 		session:    session,
 		closed:     make(chan struct{}),
 		hostedApps: make(map[int64]bool),
