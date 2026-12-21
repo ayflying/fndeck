@@ -26,6 +26,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/gateway"
 	"github.com/ayflying/fndeck/server/internal/mcp"
 	"github.com/ayflying/fndeck/server/internal/service/alert"
+	svcApp "github.com/ayflying/fndeck/server/internal/service/app"
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
@@ -47,6 +48,7 @@ func RegisterRoutes(s *ghttp.Server) {
 	var (
 		middlewareSvc = svcMiddleware.New()
 		nodeSvc       = svcNode.New()
+		appSvc        = svcApp.New()
 		artifactSvc   = artifact.New()
 		tunnelHub     = tunnel.DefaultHub()
 		gw            = gateway.New(tunnelHub)
@@ -60,12 +62,14 @@ func RegisterRoutes(s *ghttp.Server) {
 		}
 	)
 
-	// 绑定 Agent 握手鉴权、心跳更新与断线回调
+	// 绑定 Agent 握手鉴权、心跳更新、断线与重连自愈对账回调
 	tunnelHub.SetCallbacks(
 		nodeSvc.VerifyAgentCredentials,
 		nodeSvc.OnAgentHeartbeat,
 		nodeSvc.OnAgentDisconnect,
 	)
+	tunnelHub.SetConnectCallback(appSvc.ReconcileNodeOnConnect)
+	gw.SetReconciler(appSvc)
 
 	// 注册多副本 Hub 集群广播回调（热配置与缓存失效跨副本秒级同步）
 	registerClusterHandlers(gw)

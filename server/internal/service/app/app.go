@@ -438,12 +438,21 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		if rel != nil {
 			_, _ = s.dispatchReleaseToNode(ctx, ws, refreshed, rel)
 		}
-		if migrating && oldNodeUID != "" && s.hub.IsOnline(oldNodeUID) {
-			_ = s.hub.CallControl(ctx, oldNodeUID, tunnel.CmdDeleteApp, tunnel.DeleteAppRequest{
-				AppID:         refreshed.Id,
-				WorkspaceSlug: ws.Slug,
-				AppSlug:       refreshed.Slug,
-			}, nil)
+		if migrating && oldNodeUID != "" {
+			if s.hub.IsOnline(oldNodeUID) {
+				_ = s.hub.CallControl(ctx, oldNodeUID, tunnel.CmdDeleteApp, tunnel.DeleteAppRequest{
+					AppID:         refreshed.Id,
+					WorkspaceSlug: ws.Slug,
+					AppSlug:       refreshed.Slug,
+				}, nil)
+				s.hub.UnmarkAppHosted(oldNodeUID, refreshed.Id)
+			} else {
+				recordStaleCleanup(oldNodeUID, staleAppCleanup{
+					AppID:         refreshed.Id,
+					WorkspaceSlug: ws.Slug,
+					AppSlug:       refreshed.Slug,
+				})
+			}
 		}
 	}
 
@@ -469,12 +478,21 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 	}
 
 	if appRec.AssignedNodeId > 0 {
-		if n := s.getNodeByID(ctx, appRec.AssignedNodeId); n != nil && s.hub.IsOnline(n.NodeUid) {
-			_ = s.hub.CallControl(ctx, n.NodeUid, tunnel.CmdDeleteApp, tunnel.DeleteAppRequest{
-				AppID:         appRec.Id,
-				WorkspaceSlug: ws.Slug,
-				AppSlug:       appRec.Slug,
-			}, nil)
+		if n := s.getNodeByID(ctx, appRec.AssignedNodeId); n != nil {
+			if s.hub.IsOnline(n.NodeUid) {
+				_ = s.hub.CallControl(ctx, n.NodeUid, tunnel.CmdDeleteApp, tunnel.DeleteAppRequest{
+					AppID:         appRec.Id,
+					WorkspaceSlug: ws.Slug,
+					AppSlug:       appRec.Slug,
+				}, nil)
+				s.hub.UnmarkAppHosted(n.NodeUid, appRec.Id)
+			} else {
+				recordStaleCleanup(n.NodeUid, staleAppCleanup{
+					AppID:         appRec.Id,
+					WorkspaceSlug: ws.Slug,
+					AppSlug:       appRec.Slug,
+				})
+			}
 		}
 	}
 

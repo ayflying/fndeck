@@ -30,11 +30,12 @@ import (
 
 // Gateway 负责识别泛域名与自定义独立域名请求，并将流量安全转发至对应节点（直连 Ingress 或加密隧道）。
 type Gateway struct {
-	hub           *tunnel.Hub
-	mu            sync.Mutex
-	limiters      map[int64]*appLimiter
-	domainMu      sync.RWMutex
-	domainCache   map[string]customDomainCacheEntry
+	hub         *tunnel.Hub
+	reconciler  AppReconciler
+	mu          sync.Mutex
+	limiters    map[int64]*appLimiter
+	domainMu    sync.RWMutex
+	domainCache map[string]customDomainCacheEntry
 }
 
 type customDomainCacheEntry struct {
@@ -250,14 +251,17 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		}
 	}
 
-	if appRec.AssignedNodeId <= 0 {
-		writeGatewayErr(r, http.StatusServiceUnavailable, "应用尚未分配可用执行节点")
-		return
-	}
 	var targetNode *entity.Nodes
-	if err := dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: appRec.AssignedNodeId}).Scan(&targetNode); err != nil || targetNode == nil {
-		writeGatewayErr(r, http.StatusServiceUnavailable, "目标执行节点不存在")
-		return
+	if appRec.AssignedNodeId > 0 {
+		_ = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: appRec.AssignedNodeId}).Scan(&targetNode)
+	}
+	if targetNode == nil {
+		if recovered, recErr := g.tryFailoverOnOffline(ctx, ws, appRec); recErr == nil && recovered != nil {
+			targetNode = recovered
+		} else {
+			writeGatewayErr(r, http.StatusServiceUnavailable, "应用尚未分配可用执行节点")
+			return
+		}
 	}
 
 	if peerVerified && !tunnel.VerifyPeerRequest(r.Request, targetNode.NodeUid) {
@@ -310,8 +314,35 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 				recordBilling()
 				return
 			}
+			// 节点已确认离线：满足宽限期后自动故障转移至同节点池其他在线节点，避免服务中断
+			if failoverNode, failErr := g.tryFailoverOnOffline(ctx, ws, appRec); failErr == nil && failoverNode != nil {
+				targetNode = failoverNode
+				if targetNode.DirectIngressUrl != "" {
+					g.proxyDirectIngress(r, cw, targetNode.DirectIngressUrl, ws.Slug, appRec.Slug, startedAt)
+					recordBilling()
+					return
+				}
+				if !g.hub.HasLocalSession(targetNode.NodeUid) {
+					if peerURL := g.hub.FindNodeOwnerPeer(ctx, targetNode.NodeUid); peerURL != "" {
+						g.proxyToPeerHub(r, cw, peerURL, targetNode.NodeUid)
+						recordBilling()
+						return
+					}
+				}
+			} else if failErr != nil {
+				writeGatewayErr(r, http.StatusServiceUnavailable, failErr.Error())
+				return
+			}
 		}
-		writeGatewayErr(r, http.StatusServiceUnavailable, "目标执行节点当前离线")
+		if !g.hub.HasLocalSession(targetNode.NodeUid) {
+			writeGatewayErr(r, http.StatusServiceUnavailable, "目标执行节点当前离线")
+			return
+		}
+	}
+
+	// 若 Docker 节点刚断电重启上线且内存尚未托管此应用，先自动重下发当前活跃版本再转发首包
+	if healErr := g.ensureDockerNodeHosted(ctx, ws, appRec, targetNode); healErr != nil {
+		writeGatewayErr(r, http.StatusBadGateway, "节点重连自愈恢复应用失败："+healErr.Error())
 		return
 	}
 

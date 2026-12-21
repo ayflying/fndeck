@@ -407,23 +407,7 @@ func (s *Service) OnAgentDisconnect(ctx context.Context, nodeUID string) {
 	})
 }
 
-// SelectOnlineNode 在目标节点池中选择一个在线节点（优先选择当前隧道在线节点）。
+// SelectOnlineNode 在目标节点池中按负载均衡策略选择一个最优在线节点。
 func (s *Service) SelectOnlineNode(ctx context.Context, poolId int64) (*entity.Nodes, error) {
-	var nodes []*entity.Nodes
-	err := dao.Nodes.Ctx(ctx).
-		Where(do.Nodes{PoolId: poolId}).
-		OrderAsc(dao.Nodes.Columns().Id).
-		Scan(&nodes)
-	if err != nil {
-		return nil, gerror.Wrap(err, "查询节点池在线节点失败")
-	}
-	for _, n := range nodes {
-		if s.hub.IsOnline(n.NodeUid) {
-			return n, nil
-		}
-	}
-	if len(nodes) > 0 {
-		return nodes[0], nil
-	}
-	return nil, nil
+	return s.SelectBestOnlineNode(ctx, poolId, 0, false)
 }

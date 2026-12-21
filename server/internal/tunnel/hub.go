@@ -31,21 +31,27 @@ type HeartbeatCallback func(ctx context.Context, nodeUID string, hb HeartbeatPay
 // DisconnectCallback 在 Agent 断线时触发，将节点状态标记为离线。
 type DisconnectCallback func(ctx context.Context, nodeUID string)
 
+// ConnectCallback 在 Agent 完成握手并登记上线后异步触发，供控制面执行常驻应用对账与僵尸容器清理。
+type ConnectCallback func(ctx context.Context, nodeUID string)
+
 type agentSession struct {
-	nodeUID string
-	session *yamux.Session
-	mu      sync.Mutex
-	closed  chan struct{}
+	nodeUID    string
+	session    *yamux.Session
+	mu         sync.Mutex
+	closed     chan struct{}
+	hostedApps map[int64]bool // 当前会话已确认托管（心跳上报或本次已下发）的应用集合
 }
 
 // Hub 维护全部在线 Agent 的复用会话注册表，提供控制指令下发与流量穿透拨号能力。
 type Hub struct {
 	mu           sync.RWMutex
 	sessions     map[string]*agentSession
-	replicas     map[int64]int // 最近一次心跳上报的应用副本数缓存
+	replicas     map[int64]int        // 最近一次心跳上报的应用副本数缓存
+	offlineSince map[string]time.Time // 节点最近一次断线时间（用于故障转移宽限期判定，防止网络闪断误切）
 	authFn       AgentAuthFunc
 	heartbeatCb  HeartbeatCallback
 	disconnectCb DisconnectCallback
+	connectCb    ConnectCallback
 	upgrader     websocket.Upgrader
 }
 
@@ -65,8 +71,9 @@ func DefaultHub() *Hub {
 // NewHub 创建独立的隧道 Hub 实例（便于单元测试隔离）。
 func NewHub() *Hub {
 	return &Hub{
-		sessions: make(map[string]*agentSession),
-		replicas: make(map[int64]int),
+		sessions:     make(map[string]*agentSession),
+		replicas:     make(map[int64]int),
+		offlineSince: make(map[string]time.Time),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
@@ -80,6 +87,74 @@ func (h *Hub) SetCallbacks(authFn AgentAuthFunc, hbCb HeartbeatCallback, discCb 
 	h.authFn = authFn
 	h.heartbeatCb = hbCb
 	h.disconnectCb = discCb
+}
+
+// SetConnectCallback 注册节点重连上线后的异步对账回调。
+func (h *Hub) SetConnectCallback(cb ConnectCallback) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.connectCb = cb
+}
+
+// MarkAppHosted 记录指定节点当前已托管某应用（版本下发成功或心跳确认后调用）。
+func (h *Hub) MarkAppHosted(nodeUID string, appID int64) {
+	if appID <= 0 {
+		return
+	}
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as == nil {
+		return
+	}
+	as.mu.Lock()
+	as.hostedApps[appID] = true
+	as.mu.Unlock()
+}
+
+// UnmarkAppHosted 从节点托管集合中移除指定应用（应用删除或迁走后调用）。
+func (h *Hub) UnmarkAppHosted(nodeUID string, appID int64) {
+	if appID <= 0 {
+		return
+	}
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as == nil {
+		return
+	}
+	as.mu.Lock()
+	delete(as.hostedApps, appID)
+	as.mu.Unlock()
+}
+
+// IsAppHostedOnNode 判断指定节点当前会话是否已确认托管该应用。
+// 若节点刚断电重启连上来，其 hostedApps 为空，网关据此触发首包自动重下发自愈。
+func (h *Hub) IsAppHostedOnNode(nodeUID string, appID int64) bool {
+	if appID <= 0 {
+		return false
+	}
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as == nil {
+		return false
+	}
+	as.mu.Lock()
+	ok := as.hostedApps[appID]
+	as.mu.Unlock()
+	return ok
+}
+
+// OfflineSince 返回节点最近一次断线时间（若当前在线或未记录则返回零值）。
+func (h *Hub) OfflineSince(nodeUID string) (time.Time, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if as, ok := h.sessions[nodeUID]; ok && !as.session.IsClosed() {
+		return time.Time{}, false
+	}
+	ts, ok := h.offlineSince[nodeUID]
+	return ts, ok
 }
 
 // HandleAgentConnect 处理 Agent 主动发起的 WebSocket 长连接握手。
@@ -128,9 +203,10 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 	}
 
 	as := &agentSession{
-		nodeUID: nodeUID,
-		session: session,
-		closed:  make(chan struct{}),
+		nodeUID:    nodeUID,
+		session:    session,
+		closed:     make(chan struct{}),
+		hostedApps: make(map[int64]bool),
 	}
 
 	// 若同节点已有旧连接，关闭旧连接再替换，避免僵尸会话堆积
@@ -139,14 +215,19 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 		_ = old.session.Close()
 	}
 	h.sessions[nodeUID] = as
+	delete(h.offlineSince, nodeUID)
 	hbCb := h.heartbeatCb
 	discCb := h.disconnectCb
+	connCb := h.connectCb
 	h.mu.Unlock()
 
 	// 上线后立即登记分布式归属并触发一次空心跳回调更新为 online 状态
 	h.registerPeerOwner(context.Background(), nodeUID)
 	if hbCb != nil {
 		hbCb(context.Background(), nodeUID, HeartbeatPayload{})
+	}
+	if connCb != nil {
+		go connCb(context.Background(), nodeUID)
 	}
 
 	// 阻塞监听 Agent 主动打开的心跳上报流，直到会话断开
@@ -158,6 +239,7 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 	h.mu.Lock()
 	if cur, ok := h.sessions[nodeUID]; ok && cur == as {
 		delete(h.sessions, nodeUID)
+		h.offlineSince[nodeUID] = time.Now()
 	}
 	h.mu.Unlock()
 
@@ -191,6 +273,11 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 				_ = json.Unmarshal(env.Payload, &hb)
 				h.registerPeerOwner(context.Background(), as.nodeUID)
 				if len(hb.AppReplicas) > 0 {
+					as.mu.Lock()
+					for appID := range hb.AppReplicas {
+						as.hostedApps[appID] = true
+					}
+					as.mu.Unlock()
 					h.mu.Lock()
 					for appID, count := range hb.AppReplicas {
 						h.replicas[appID] = count

@@ -267,20 +267,39 @@ func (s *Service) dispatchReleaseToNode(ctx context.Context, ws *entity.Workspac
 }
 
 func (s *Service) dispatchReleaseToNodeWithCmd(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases, command []string) (*tunnel.ApplyReleaseResult, error) {
-	if appRec.AssignedNodeId <= 0 {
-		return &tunnel.ApplyReleaseResult{
-			Status:    consts.AppStatusSleeping,
-			BuildLogs: "节点池暂无在线节点，版本已登记等待节点上线后自动对账",
-		}, nil
-	}
 	targetNode := s.getNodeByID(ctx, appRec.AssignedNodeId)
+	// 若尚未分配节点或当前绑定节点已离线，自动切往同节点池内负载最低的在线节点，确保发版不因单节点掉线卡死
+	if targetNode == nil || !s.hub.IsOnline(targetNode.NodeUid) {
+		excludeID := int64(0)
+		if targetNode != nil {
+			excludeID = targetNode.Id
+		}
+		nextNode, selErr := s.nodeSvc.SelectBestOnlineNode(ctx, appRec.PoolId, excludeID, true)
+		if selErr == nil && nextNode != nil {
+			if targetNode != nil && targetNode.NodeUid != "" {
+				recordStaleCleanup(targetNode.NodeUid, staleAppCleanup{
+					AppID:         appRec.Id,
+					WorkspaceSlug: ws.Slug,
+					AppSlug:       appRec.Slug,
+				})
+			}
+			targetNode = nextNode
+			appRec.AssignedNodeId = nextNode.Id
+			_, _ = dao.Apps.Ctx(ctx).
+				Where(do.Apps{Id: appRec.Id}).
+				Data(do.Apps{AssignedNodeId: nextNode.Id}).Update()
+		}
+	}
 	if targetNode == nil || !s.hub.IsOnline(targetNode.NodeUid) {
 		return &tunnel.ApplyReleaseResult{
 			Status:    consts.AppStatusSleeping,
-			BuildLogs: "目标节点当前离线，版本已保存等待节点重连后生效",
+			BuildLogs: "节点池当前无在线节点，版本已保存等待节点上线后自动恢复",
 		}, nil
 	}
+	return s.dispatchReleaseToSpecificNode(ctx, ws, appRec, rel, targetNode, command)
+}
 
+func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases, targetNode *entity.Nodes, command []string) (*tunnel.ApplyReleaseResult, error) {
 	scaleCfg := parseScaleConfig(appRec.ScaleConfigJson, targetNode.DriverType)
 	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel)
 
@@ -324,6 +343,7 @@ func (s *Service) dispatchReleaseToNodeWithCmd(ctx context.Context, ws *entity.W
 	if err := s.hub.CallControl(ctx, targetNode.NodeUid, tunnel.CmdApplyRelease, spec, &res); err != nil {
 		return nil, err
 	}
+	s.hub.MarkAppHosted(targetNode.NodeUid, appRec.Id)
 	return &res, nil
 }
 
