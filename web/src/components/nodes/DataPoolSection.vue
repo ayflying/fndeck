@@ -7,7 +7,6 @@ import {
   Eye,
   EyeOff,
   FileCode2,
-  GitBranchPlus,
   Plus,
   RefreshCw,
   Trash2,
@@ -93,17 +92,12 @@ const composeForm = reactive({
 });
 const generatedCompose = ref<DataNodeComposeResult | null>(null);
 
-// 向已有集群 / 主库扩容添加成员弹框（无需手填已有密码与连接串）
+// 向已有集群 / 主库扩容添加成员弹框（直接从列表行点入，无需手填已有密码与连接串）
 const memberModalOpen = ref(false);
 const memberTargetNodeId = ref<number | null>(null);
-const expandableNodes = computed(() =>
-  props.engineType === 'pg'
-    ? props.nodes
-    : props.nodes.filter((n) => n.mode === 'sentinel' || n.mode === 'cluster'),
-);
 
-function openMemberModal(nodeId?: number) {
-  memberTargetNodeId.value = nodeId ?? expandableNodes.value[0]?.id ?? null;
+function openMemberModal(nodeId: number) {
+  memberTargetNodeId.value = nodeId;
   memberModalOpen.value = true;
 }
 
@@ -447,16 +441,6 @@ async function confirmDeleteNode() {
         <button type="button" class="deck-btn" @click="openPoolModal()">
           <Plus class="w-3.5 h-3.5" />
           新建{{ engineLabel }}池
-        </button>
-        <button
-          v-if="expandableNodes.length > 0"
-          type="button"
-          class="deck-btn"
-          :title="engineType === 'pg' ? '直接选择已有 PG 主库并生成只读从库编排' : '直接选择已有 Redis 集群自动复用密码扩容新节点'"
-          @click="openMemberModal()"
-        >
-          <GitBranchPlus class="w-3.5 h-3.5" />
-          {{ engineType === 'pg' ? '向已有主库加从库' : '向已有集群加成员' }}
         </button>
         <button
           type="button"
@@ -808,7 +792,7 @@ async function confirmDeleteNode() {
     <DataNodeMemberModal
       :open="memberModalOpen"
       :engine-type="engineType"
-      :candidates="expandableNodes"
+      :candidates="nodes"
       :initial-node-id="memberTargetNodeId"
       @close="memberModalOpen = false"
       @joined="emit('refresh')"

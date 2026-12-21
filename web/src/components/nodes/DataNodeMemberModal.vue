@@ -41,9 +41,13 @@ const selectedNode = computed(() => props.candidates.find((n) => n.id === form.t
 const isRedisSentinel = computed(() => props.engineType === 'redis' && selectedNode.value?.mode === 'sentinel');
 const isRedisCluster = computed(() => props.engineType === 'redis' && selectedNode.value?.mode === 'cluster');
 
-const modalTitle = computed(() =>
-  props.engineType === 'pg' ? '向已有 PostgreSQL 主库添加只读从库' : '向已有 Redis 集群添加成员节点',
-);
+const modalTitle = computed(() => {
+  const name = selectedNode.value?.name;
+  if (props.engineType === 'pg') {
+    return name ? `向 ${name} 添加只读从库` : '添加 PostgreSQL 只读从库';
+  }
+  return name ? `向 ${name} 添加集群成员` : '添加 Redis 集群成员';
+});
 
 function resetDefaultsForTarget(nodeId: number) {
   form.targetNodeId = nodeId;
@@ -157,26 +161,22 @@ async function handleJoinMember() {
   <BaseModal
     :open="open"
     :title="modalTitle"
-    subtitle="只需选择已有集群并填写新机器 IP 与端口，系统自动复用原集群密码生成编排并自动并入连接串，全程零手填凭据"
+    subtitle="只需填写新机器 IP 与端口，系统自动复用原集群密码生成编排并自动并入连接串，全程零手填凭据"
     width="lg"
     @close="emit('close')"
   >
     <div class="flex flex-col gap-3.5">
-      <FormField :label="engineType === 'pg' ? '选择已有 PostgreSQL 主库' : '选择要加入的已有 Redis 集群'" required>
-        <select v-model.number="form.targetNodeId" class="deck-select">
-          <option v-for="n in candidates" :key="n.id" :value="n.id">
-            {{ n.name }}（{{ n.pool_slug }} · {{ n.mode }} · {{ n.endpoint_preview }}）
-          </option>
-        </select>
-      </FormField>
-
       <div
         v-if="selectedNode"
         class="rounded-md border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
         style="border-color: var(--border-line); background: var(--bg-subtle); color: var(--text-secondary)"
       >
         <span>
-          当前已纳管入口：<code class="font-mono-num">{{ selectedNode.endpoint_preview }}</code>
+          目标{{ engineType === 'pg' ? '主库' : '集群' }}：<b style="color: var(--text-primary)">{{ selectedNode.name }}</b>
+          （{{ selectedNode.pool_slug }} · {{ selectedNode.mode }}）
+        </span>
+        <span>
+          当前入口：<code class="font-mono-num">{{ selectedNode.endpoint_preview }}</code>
         </span>
         <span v-if="selectedNode.read_endpoint_preview" style="color: var(--ok)">
           当前从库：<code class="font-mono-num">{{ selectedNode.read_endpoint_preview }}</code>
