@@ -127,7 +127,7 @@ func RegisterRoutes(s *ghttp.Server) {
 	// 面向迷你应用运行期的内置轻量数据 API（按 FNDECK_DATA_TOKEN 强隔离应用命名空间）
 	s.Group("/data/v1", func(group *ghttp.RouterGroup) {
 		group.Middleware(
-			ghttp.MiddlewareHandlerResponse,
+			middlewareSvc.HandlerResponse,
 			middlewareSvc.AppDataAuth,
 		)
 		group.Bind(ctrlData.NewV1())
@@ -138,7 +138,7 @@ func RegisterRoutes(s *ghttp.Server) {
 	// 平台控制面 REST API
 	s.Group("/api/v1", func(group *ghttp.RouterGroup) {
 		group.Middleware(
-			ghttp.MiddlewareHandlerResponse,
+			middlewareSvc.HandlerResponse,
 			middlewareSvc.AuthWithWhitelist(publicRoutes),
 		)
 		group.Bind(

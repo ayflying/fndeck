@@ -12,7 +12,7 @@ function styleFor(kind: string) {
 </script>
 
 <template>
-  <div class="fixed top-4 right-4 z-[60] flex flex-col gap-2 w-80 max-w-[90vw] pointer-events-none">
+  <div class="fixed top-4 right-4 z-[60] flex flex-col gap-2 w-96 max-w-[92vw] pointer-events-none">
     <div
       v-for="item in toasts"
       :key="item.id"

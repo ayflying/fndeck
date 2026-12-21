@@ -27,6 +27,7 @@ import (
 
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/driver"
+	"github.com/ayflying/fndeck/server/internal/service/errfmt"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
@@ -579,7 +580,7 @@ func (d *Driver) createContainer(ctx context.Context, name, image string, spec t
 		return err
 	}
 	if code != http.StatusCreated && code != http.StatusOK {
-		return gerror.Newf("创建 Docker 容器失败 (status=%d): %s", code, string(raw))
+		return gerror.Newf("创建 Docker 容器失败：%s", errfmt.ExtractDockerMessage(raw))
 	}
 	return nil
 }
@@ -590,7 +591,7 @@ func (d *Driver) startContainer(ctx context.Context, name string) error {
 		return err
 	}
 	if code != http.StatusNoContent && code != http.StatusNotModified && code != http.StatusOK {
-		return gerror.Newf("启动 Docker 容器失败 (status=%d): %s", code, string(raw))
+		return gerror.Newf("启动 Docker 容器失败：%s", errfmt.ExtractDockerMessage(raw))
 	}
 	return nil
 }

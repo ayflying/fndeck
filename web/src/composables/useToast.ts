@@ -21,7 +21,7 @@ export function useToast() {
   return {
     toasts,
     success: (msg: string) => push('success', msg),
-    error: (msg: string) => push('error', msg, 4500),
+    error: (msg: string) => push('error', msg, 6000),
     info: (msg: string) => push('info', msg),
     remove: (id: number) => {
       toasts.value = toasts.value.filter((t) => t.id !== id);

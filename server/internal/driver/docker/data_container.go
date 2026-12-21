@@ -13,6 +13,7 @@ import (
 
 	"github.com/gogf/gf/v2/errors/gerror"
 
+	"github.com/ayflying/fndeck/server/internal/service/errfmt"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
@@ -128,7 +129,11 @@ func (d *Driver) HandleDataContainerUp(ctx context.Context, spec tunnel.DataCont
 	createPath := "/containers/create?name=" + url.QueryEscape(spec.ContainerName)
 	code, raw, err := d.dockerJSON(ctx, http.MethodPost, createPath, payload)
 	if err != nil || (code != http.StatusCreated && code != http.StatusOK) {
-		return nil, gerror.Newf("创建托管数据容器 %s 失败（HTTP %d）: %v %s", spec.ContainerName, code, err, strings.TrimSpace(string(raw)))
+		detail := errfmt.ExtractDockerMessage(raw)
+		if detail == "" && err != nil {
+			detail = errfmt.Friendly(err)
+		}
+		return nil, gerror.Newf("创建托管数据容器 %s 失败：%s", spec.ContainerName, detail)
 	}
 	var createResp struct {
 		ID string `json:"Id"`
@@ -191,7 +196,7 @@ func (d *Driver) ensureDataImage(ctx context.Context, imageRef string) error {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode >= 400 {
-		return gerror.Newf("拉取镜像 %s 失败（HTTP %d）: %s", imageRef, resp.StatusCode, strings.TrimSpace(string(body)))
+		return gerror.Newf("拉取镜像 %s 失败：%s", imageRef, errfmt.ExtractDockerMessage(body))
 	}
 	return nil
 }

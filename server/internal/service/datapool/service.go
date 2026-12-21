@@ -20,6 +20,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/errfmt"
 	"github.com/ayflying/fndeck/server/internal/service/workspace"
 )
 
@@ -508,7 +509,7 @@ func (s *Service) TestNode(ctx context.Context, req *v1.TestNodeReq) (*v1.TestNo
 		lastErr := ""
 		if probeErr != nil {
 			nextStatus = consts.NodeStatusOffline
-			lastErr = truncateStr(probeErr.Error(), 240)
+			lastErr = truncateStr(errfmt.Friendly(probeErr), 240)
 		}
 		if existing.Status == consts.NodeStatusDraining && probeErr == nil {
 			nextStatus = consts.NodeStatusDraining
@@ -526,7 +527,7 @@ func (s *Service) TestNode(ctx context.Context, req *v1.TestNodeReq) (*v1.TestNo
 		return &v1.TestNodeRes{
 			Ok:        false,
 			LatencyMs: latencyMs,
-			Message:   probeErr.Error(),
+			Message:   errfmt.Friendly(probeErr),
 		}, nil
 	}
 	return &v1.TestNodeRes{

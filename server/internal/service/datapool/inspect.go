@@ -27,6 +27,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/errfmt"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -446,7 +447,7 @@ func probeSinglePGMember(ctx context.Context, dsn, role, roleLabel string, remov
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		detail.Status = consts.NodeStatusOffline
-		detail.Error = truncateStr(err.Error(), 200)
+		detail.Error = truncateStr(errfmt.Friendly(err), 200)
 		return detail, nil
 	}
 	defer db.Close()
@@ -460,7 +461,7 @@ func probeSinglePGMember(ctx context.Context, dsn, role, roleLabel string, remov
 		Scan(&fullVer, &inRecovery, &dbSize, &uptimeSec); err != nil {
 		detail.Status = consts.NodeStatusOffline
 		detail.LatencyMs = time.Since(started).Milliseconds()
-		detail.Error = truncateStr(err.Error(), 200)
+		detail.Error = truncateStr(errfmt.Friendly(err), 200)
 		return detail, nil
 	}
 
@@ -755,7 +756,7 @@ func probeSingleRedisMember(ctx context.Context, t redisProbeTarget, username, p
 		if err := sc.Ping(pCtx).Err(); err != nil {
 			detail.Status = consts.NodeStatusOffline
 			detail.LatencyMs = time.Since(started).Milliseconds()
-			detail.Error = truncateStr(err.Error(), 200)
+			detail.Error = truncateStr(errfmt.Friendly(err), 200)
 			return detail
 		}
 		detail.Status = consts.NodeStatusOnline
@@ -792,7 +793,7 @@ func probeSingleRedisMember(ctx context.Context, t redisProbeTarget, username, p
 	if err := rc.Ping(pCtx).Err(); err != nil {
 		detail.Status = consts.NodeStatusOffline
 		detail.LatencyMs = time.Since(started).Milliseconds()
-		detail.Error = truncateStr(err.Error(), 200)
+		detail.Error = truncateStr(errfmt.Friendly(err), 200)
 		return detail
 	}
 	detail.Status = consts.NodeStatusOnline
