@@ -288,6 +288,8 @@ func removeRedisClusterOrSentinelMember(ctx context.Context, target *entity.Data
 	// 若目标已离线（fail）或无槽位，向全部在线节点广播 CLUSTER FORGET 彻底清理拓扑幽灵记录。
 	forgotCount := 0
 	foundInTopology := false
+	var selfAliasOwner string
+	var lastForgetErr error
 	if target.Mode == consts.DataModeCluster {
 		pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
@@ -300,31 +302,46 @@ func removeRedisClusterOrSentinelMember(ctx context.Context, target *entity.Data
 			c := redis.NewClient(&redis.Options{Addr: addr, Username: opts.Username, Password: opts.Password})
 			if rawNodes, nErr := c.ClusterNodes(pCtx).Result(); nErr == nil {
 				onlineOthers = append(onlineOthers, c)
-				if targetClusterID == "" {
-					for _, cn := range parseRedisClusterNodes(rawNodes) {
-						if strings.EqualFold(cn.Addr, targetAddr) {
-							foundInTopology = true
-							if !cn.Failed && cn.Slots > 0 {
-								for _, oc := range onlineOthers {
-									_ = oc.Close()
-								}
-								return "", gerror.NewCodef(gcode.CodeBusinessValidationFailed,
-									"成员 %s 当前在线且仍持有 %d 个哈希槽，直接移除会导致部分键不可读写；请先迁移其槽位后再移除",
-									targetAddr, cn.Slots)
-							}
-							targetClusterID = cn.ID
-							break
+				for _, cn := range parseRedisClusterNodes(rawNodes) {
+					if strings.EqualFold(cn.Addr, targetAddr) {
+						foundInTopology = true
+						// 若在线种子节点的 myself 自身广播地址正好是 targetAddr，说明该节点容器的 --cluster-announce-ip 写成了别的 IP
+						if cn.IsSelf && !strings.EqualFold(addr, targetAddr) {
+							selfAliasOwner = addr
 						}
+						if !cn.Failed && cn.Slots > 0 {
+							for _, oc := range onlineOthers {
+								_ = oc.Close()
+							}
+							return "", gerror.NewCodef(gcode.CodeBusinessValidationFailed,
+								"成员 %s 当前在线且仍持有 %d 个哈希槽，直接移除会导致部分键不可读写；请先迁移其槽位后再移除",
+								targetAddr, cn.Slots)
+						}
+						if targetClusterID == "" {
+							targetClusterID = cn.ID
+						}
+						break
 					}
 				}
 			} else {
 				_ = c.Close()
 			}
 		}
+		if selfAliasOwner != "" {
+			for _, oc := range onlineOthers {
+				_ = oc.Close()
+			}
+			ownerHost, _, _ := net.SplitHostPort(selfAliasOwner)
+			return "", gerror.NewCodef(gcode.CodeBusinessValidationFailed,
+				"成员 %s 实际是节点 %s 自身上报的 --cluster-announce-ip（与实际 IP 不一致导致的幽灵地址），Redis 不允许 FORGET 自身；请将 %s 容器的 --cluster-announce-ip 改为 %s 并重启",
+				targetAddr, selfAliasOwner, selfAliasOwner, ownerHost)
+		}
 		if targetClusterID != "" {
 			for _, oc := range onlineOthers {
 				if fErr := oc.ClusterForget(pCtx, targetClusterID).Err(); fErr == nil {
 					forgotCount++
+				} else {
+					lastForgetErr = fErr
 				}
 			}
 		}
@@ -341,6 +358,9 @@ func removeRedisClusterOrSentinelMember(ctx context.Context, target *entity.Data
 				return fmt.Sprintf("已从 Redis Cluster 内部拓扑移除残留/离线成员 %s（已在 %d 个在线节点执行 CLUSTER FORGET）", targetAddr, forgotCount), nil
 			}
 			return fmt.Sprintf("成员 %s 已不在集群入口与拓扑中，刷新即可同步最新状态", targetAddr), nil
+		}
+		if lastForgetErr != nil {
+			return "", gerror.Wrapf(lastForgetErr, "向 Redis 集群执行 CLUSTER FORGET 移除成员 %s 失败", targetAddr)
 		}
 		return "", gerror.NewCodef(gcode.CodeNotFound, "集群连接配置中未找到成员 %s（若为仅由拓扑发现的远端副本，请先停止对应容器）", targetAddr)
 	}
@@ -609,11 +629,23 @@ func discoverRedisClusterTargets(ctx context.Context, opts *redis.UniversalOptio
 		raw, err := c.ClusterNodes(pCtx).Result()
 		_ = c.Close()
 		if err == nil && strings.TrimSpace(raw) != "" {
+			rawRanges := parseRedisClusterSlotRanges(raw)
 			for _, cn := range parseRedisClusterNodes(raw) {
-				topoMap[strings.ToLower(cn.Addr)] = cn
-			}
-			for k, v := range parseRedisClusterSlotRanges(raw) {
-				slotRangeMap[k] = v
+				addrKey := strings.ToLower(cn.Addr)
+				// 若种子节点自身（myself）上报的 announce-ip 与实际接入地址不一致，归一化映射到接入地址，避免展示出幽灵假离线节点
+				if cn.IsSelf && !strings.EqualFold(cn.Addr, addr) {
+					seedKey := strings.ToLower(addr)
+					cn.Addr = addr
+					topoMap[seedKey] = cn
+					if rng, ok := rawRanges[addrKey]; ok {
+						slotRangeMap[seedKey] = rng
+					}
+					continue
+				}
+				topoMap[addrKey] = cn
+				if rng, ok := rawRanges[addrKey]; ok {
+					slotRangeMap[addrKey] = rng
+				}
 			}
 			break
 		}

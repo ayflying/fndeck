@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"time"
 
@@ -54,7 +56,10 @@ func (c *AgentClient) RunForever(ctx context.Context) error {
 		if time.Since(start) > 30*time.Second {
 			backoff = time.Second
 		}
-		_ = err
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[%s] Hub 隧道连接异常/断开：%v（%s 后自动重连）\n",
+				time.Now().Format("2006-01-02 15:04:05"), err, backoff)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -78,8 +83,13 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
 	}
-	ws, _, err := dialer.DialContext(ctx, c.HubWSURL, header)
+	ws, resp, err := dialer.DialContext(ctx, c.HubWSURL, header)
 	if err != nil {
+		if resp != nil {
+			bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+			_ = resp.Body.Close()
+			return gerror.Wrapf(err, "连接 Hub WebSocket 隧道失败（HTTP %d %s）", resp.StatusCode, string(bodySnippet))
+		}
 		return gerror.Wrap(err, "连接 Hub WebSocket 隧道失败")
 	}
 
@@ -92,6 +102,8 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 		return gerror.Wrap(err, "初始化 Agent yamux 会话失败")
 	}
 	defer session.Close()
+	fmt.Printf("[%s] 已成功建立 Hub 隧道连接：node=%s, hub=%s\n",
+		time.Now().Format("2006-01-02 15:04:05"), c.NodeUID, c.HubWSURL)
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

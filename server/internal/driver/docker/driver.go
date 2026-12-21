@@ -46,10 +46,11 @@ type managedApp struct {
 
 // Driver 为纯 Docker 节点驱动实现。
 type Driver struct {
-	socketPath string
-	workDir    string
-	httpClient *http.Client
-	apiBase    string
+	socketPath  string
+	workDir     string
+	hostWorkDir string // 供宿主机 Docker 挂载给函数容器的真实源路径（自动适配命名储存卷与宿主机绑定目录）
+	httpClient  *http.Client
+	apiBase     string
 
 	mu        sync.RWMutex
 	apps      map[int64]*managedApp
@@ -92,22 +93,161 @@ func New(cfg Config) *Driver {
 	}
 
 	return &Driver{
-		socketPath: sock,
-		workDir:    workDir,
-		httpClient: &http.Client{Transport: transport, Timeout: 60 * time.Second},
-		apiBase:    apiBase,
-		apps:       make(map[int64]*managedApp),
-		stopCh:     make(chan struct{}),
+		socketPath:  sock,
+		workDir:     workDir,
+		hostWorkDir: workDir,
+		httpClient:  &http.Client{Transport: transport, Timeout: 60 * time.Second},
+		apiBase:     apiBase,
+		apps:        make(map[int64]*managedApp),
+		stopCh:      make(chan struct{}),
 	}
 }
 
-// Start 确保隔离网络与缓存目录就绪，并启动后台空闲休眠回收协程。
+// Start 确保隔离网络与缓存目录就绪，自动解析宿主机储存卷/挂载源路径，并启动后台空闲休眠回收协程。
 func (d *Driver) Start(ctx context.Context) error {
 	_ = os.MkdirAll(filepath.Join(d.workDir, "apps"), 0o755)
 	_ = os.MkdirAll(filepath.Join(d.workDir, "deps-cache"), 0o755)
+	d.resolveHostWorkDir(ctx)
 	_ = d.ensureNetwork(ctx)
 	go d.idleReaperLoop()
 	return nil
+}
+
+// resolveHostWorkDir 在容器化运行 Agent（Docker-out-of-Docker）时，通过 docker.sock 自检自身容器在 workDir 上的挂载源，
+// 自动将命名储存卷（如 fndeck_work:/var/lib/fndeck）或自定义宿主机目录解析为真实宿主机路径，
+// 使拉起的用户函数容器与装包容器无缝挂载代码和依赖缓存。
+func (d *Driver) resolveHostWorkDir(ctx context.Context) {
+	target := filepath.Clean(d.workDir)
+	if target == "" || target == "." {
+		return
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	// 1. 优先从 Linux /proc/self/mountinfo 提取自身 64 位容器 ID（兼容 network_mode: host）
+	if selfID := detectSelfContainerID(); selfID != "" {
+		if src, mType, ok := d.inspectMountSource(inspectCtx, selfID, target); ok {
+			d.hostWorkDir = src
+			fmt.Printf("Docker 工作目录宿主机映射已解析：container=%s -> host=%s (%s)\n", target, src, mType)
+			return
+		}
+	}
+
+	// 2. 兜底扫描运行中容器列表，按 FNDECK_NODE_UID 或挂载目标匹配当前 Agent 容器
+	nodeUID := strings.TrimSpace(os.Getenv("FNDECK_NODE_UID"))
+	code, raw, err := d.dockerJSON(inspectCtx, http.MethodGet, "/containers/json", nil)
+	if err != nil || code != http.StatusOK {
+		return
+	}
+	var list []struct {
+		ID     string   `json:"Id"`
+		Image  string   `json:"Image"`
+		Names  []string `json:"Names"`
+		Mounts []struct {
+			Type        string `json:"Type"`
+			Source      string `json:"Source"`
+			Destination string `json:"Destination"`
+		} `json:"Mounts"`
+	}
+	if json.Unmarshal(raw, &list) != nil {
+		return
+	}
+	for _, c := range list {
+		matchedName := strings.Contains(strings.ToLower(c.Image), "fndeck-agent")
+		for _, n := range c.Names {
+			if strings.Contains(strings.ToLower(n), "fndeck-agent") {
+				matchedName = true
+			}
+			if nodeUID != "" && len(nodeUID) >= 6 && strings.HasSuffix(n, nodeUID[len(nodeUID)-6:]) {
+				matchedName = true
+			}
+		}
+		if !matchedName {
+			continue
+		}
+		for _, m := range c.Mounts {
+			if filepath.Clean(m.Destination) == target && strings.TrimSpace(m.Source) != "" {
+				d.hostWorkDir = m.Source
+				fmt.Printf("Docker 工作目录宿主机映射已解析：container=%s -> host=%s (%s)\n", target, m.Source, m.Type)
+				return
+			}
+		}
+	}
+}
+
+func (d *Driver) inspectMountSource(ctx context.Context, containerID, target string) (source, mountType string, ok bool) {
+	code, raw, err := d.dockerJSON(ctx, http.MethodGet, "/containers/"+containerID+"/json", nil)
+	if err != nil || code != http.StatusOK {
+		return "", "", false
+	}
+	var info struct {
+		Mounts []struct {
+			Type        string `json:"Type"`
+			Source      string `json:"Source"`
+			Destination string `json:"Destination"`
+		} `json:"Mounts"`
+	}
+	if json.Unmarshal(raw, &info) != nil {
+		return "", "", false
+	}
+	for _, m := range info.Mounts {
+		if filepath.Clean(m.Destination) == target && strings.TrimSpace(m.Source) != "" {
+			return m.Source, m.Type, true
+		}
+	}
+	return "", "", false
+}
+
+// detectSelfContainerID 从 Linux /proc/self/mountinfo 或 /proc/self/cgroup 提取当前容器 64 位 ID。
+func detectSelfContainerID() string {
+	for _, p := range []string{"/proc/self/mountinfo", "/proc/self/cgroup"} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		if id := extractContainerIDFromProcText(string(data)); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func extractContainerIDFromProcText(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		for _, marker := range []string{"/docker/containers/", "/containers/", "docker-"} {
+			idx := strings.Index(line, marker)
+			if idx < 0 {
+				continue
+			}
+			rest := line[idx+len(marker):]
+			if len(rest) >= 64 && isHexString(rest[:64]) {
+				return rest[:64]
+			}
+		}
+	}
+	return ""
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// toHostPath 将容器内 workDir 下的路径映射为宿主机真实路径，供宿主机 Docker 挂载进用户函数或装包容器。
+func (d *Driver) toHostPath(containerPath string) string {
+	if containerPath == "" || d.hostWorkDir == "" || d.hostWorkDir == d.workDir {
+		return containerPath
+	}
+	rel, err := filepath.Rel(d.workDir, containerPath)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return containerPath
+	}
+	return strings.TrimRight(d.hostWorkDir, "/") + "/" + filepath.ToSlash(rel)
 }
 
 // Stop 停止后台空闲休眠回收协程。
@@ -375,13 +515,13 @@ func (d *Driver) createContainer(ctx context.Context, name, image string, spec t
 
 	binds := make([]string, 0, 2)
 	if codeDir != "" {
-		binds = append(binds, codeDir+":/app/code:ro")
+		binds = append(binds, d.toHostPath(codeDir)+":/app/code:ro")
 	}
 	if depsDir != "" {
 		if spec.Runtime == consts.RuntimeNode {
-			binds = append(binds, depsDir+":/app/deps/node_modules:ro")
+			binds = append(binds, d.toHostPath(depsDir)+":/app/deps/node_modules:ro")
 		} else {
-			binds = append(binds, depsDir+":/app/deps/site-packages:ro")
+			binds = append(binds, d.toHostPath(depsDir)+":/app/deps/site-packages:ro")
 		}
 	}
 
@@ -481,7 +621,7 @@ func (d *Driver) buildDepsLayer(ctx context.Context, image, rt, codeDir, depsDir
 		"Image": image,
 		"Cmd":   cmd,
 		"HostConfig": map[string]any{
-			"Binds":      []string{codeDir + ":/src:ro", depsDir + ":/deps:rw"},
+			"Binds":      []string{d.toHostPath(codeDir) + ":/src:ro", d.toHostPath(depsDir) + ":/deps:rw"},
 			"Memory":     int64(512 * 1024 * 1024),
 			"MemorySwap": int64(512 * 1024 * 1024),
 			"NanoCpus":   int64(1e9),

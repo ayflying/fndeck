@@ -16,7 +16,7 @@ export function buildNodeJoinManifest(
 ): NodeJoinManifestView {
   if (result.driver_type === 'docker') {
     const suffix = result.node_uid.slice(-6);
-    // Docker 驱动需挂载 /var/lib/fndeck 同路径宿主机目录，确保宿主机 Docker 可将代码包绑定进函数容器
+    // 默认使用 Docker 命名储存卷挂载工作目录（Agent 启动时自动解析卷在宿主机上的真实路径），避免 NAS 宿主机目录权限与残留问题
     return {
       label: 'Docker Compose 编排配置 (docker-compose.yml)',
       hint: '可直接粘贴到容器编排工具部署，或保存为 docker-compose.yml 后执行 docker compose up -d：',
@@ -29,7 +29,7 @@ export function buildNodeJoinManifest(
         `    network_mode: host`,
         `    volumes:`,
         `      - /var/run/docker.sock:/var/run/docker.sock`,
-        `      - /var/lib/fndeck:/var/lib/fndeck`,
+        `      - fndeck_work:/var/lib/fndeck`,
         `    environment:`,
         `      TZ: Asia/Shanghai`,
         `      FNDECK_DRIVER: "docker"`,
@@ -37,6 +37,9 @@ export function buildNodeJoinManifest(
         `      FNDECK_NODE_UID: "${result.node_uid}"`,
         `      FNDECK_AGENT_TOKEN: "${result.agent_token}"`,
         `      FNDECK_WORK_DIR: "/var/lib/fndeck"`,
+        ``,
+        `volumes:`,
+        `  fndeck_work:`,
       ].join('\n'),
     };
   }
