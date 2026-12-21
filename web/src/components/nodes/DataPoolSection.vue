@@ -29,6 +29,7 @@ import {
   generateSafePassword,
   type DataNodeComposeResult,
 } from '@/utils/dataNodeManifest';
+import { buildNodeHostIPOptions } from '@/utils/nodeIps';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
@@ -345,6 +346,11 @@ function regenerateCompose(newPassword = false) {
 }
 
 // 切换算力节点时自动带出其 IP
+const selectedAutoAgentNode = computed(
+  () => onlineDockerNodes.value.find((n) => n.node_uid === autoForm.agent_node_uid) || null,
+);
+const autoHostIPOptions = computed(() => buildNodeHostIPOptions(selectedAutoAgentNode.value));
+
 watch(
   () => autoForm.agent_node_uid,
   (uid) => {
@@ -777,8 +783,24 @@ async function confirmDeleteNode() {
                   </option>
                 </select>
               </FormField>
-              <FormField label="对外可达宿主机 IP" required hint="Hub 及其他节点直连此 IP 访问数据库">
+              <FormField label="对外可达宿主机 IP" required hint="默认带出隧道 IP；同局域网可点选内网 IP">
                 <input v-model="autoForm.host" class="deck-input font-mono-num" placeholder="10.7.107.102" />
+                <div v-if="autoHostIPOptions.length > 1" class="flex flex-wrap gap-1.5 mt-1.5">
+                  <button
+                    v-for="opt in autoHostIPOptions"
+                    :key="opt.ip"
+                    type="button"
+                    class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
+                    :style="
+                      autoForm.host.trim() === opt.ip
+                        ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
+                        : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
+                    "
+                    @click="autoForm.host = opt.ip"
+                  >
+                    {{ opt.ip }} ({{ opt.tag }})
+                  </button>
+                </div>
               </FormField>
               <FormField :label="engineType === 'pg' ? '映射端口' : 'Redis 数据端口'" required>
                 <input v-model.number="autoForm.port" type="number" min="1" max="65535" class="deck-input font-mono-num" />

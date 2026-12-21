@@ -37,6 +37,7 @@ type ConnectCallback func(ctx context.Context, nodeUID string)
 type agentSession struct {
 	nodeUID    string
 	clientIP   string
+	hostIPs    []string
 	session    *yamux.Session
 	mu         sync.Mutex
 	closed     chan struct{}
@@ -138,6 +139,38 @@ func (h *Hub) ClientIP(nodeUID string) string {
 		return ""
 	}
 	return as.clientIP
+}
+
+// HostIPs 返回在线 Agent 上报的宿主机候选可达 IP 列表（自动将隧道来源 clientIP 置顶去重）。
+func (h *Hub) HostIPs(nodeUID string) []string {
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as == nil {
+		return nil
+	}
+	as.mu.Lock()
+	reported := append([]string(nil), as.hostIPs...)
+	as.mu.Unlock()
+
+	out := make([]string, 0, len(reported)+1)
+	seen := make(map[string]struct{}, len(reported)+1)
+	add := func(ip string) {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			return
+		}
+		if _, ok := seen[ip]; ok {
+			return
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	add(as.clientIP)
+	for _, ip := range reported {
+		add(ip)
+	}
+	return out
 }
 
 // IsAppHostedOnNode 判断指定节点当前会话是否已确认托管该应用。
@@ -285,6 +318,11 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 				var hb HeartbeatPayload
 				_ = json.Unmarshal(env.Payload, &hb)
 				h.registerPeerOwner(context.Background(), as.nodeUID)
+				if len(hb.HostIPs) > 0 {
+					as.mu.Lock()
+					as.hostIPs = append([]string(nil), hb.HostIPs...)
+					as.mu.Unlock()
+				}
 				if len(hb.AppReplicas) > 0 {
 					as.mu.Lock()
 					for appID := range hb.AppReplicas {

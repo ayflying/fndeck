@@ -13,6 +13,7 @@ import (
 
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/os/gtime"
 	"github.com/redis/go-redis/v9"
 
@@ -320,15 +321,17 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 			return nil, err
 		}
 
-		// 等待 pg_basebackup 拉取完成并进入只读流复制（最多等待 90s）；若失败自动回滚清理容器与卷避免残留
+		// 同步等待 45 秒（避开公网反代超时）：开启服务端 gzip 压缩后中小库通常 5~25 秒内就绪并立即并入；
+		// 若因数据库体积较大或跨网链路较慢仍在拉取基线，不再强杀删卷，改为记录托管容器并在后台续接自动并入。
 		readDSN := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, host, req.Port, pg.DBName, pg.SSLMode)
-		if waitErr := waitPGReady(ctx, readDSN, true, 90*time.Second); waitErr != nil {
-			_ = cleanupManagedMemberContainers(ctx, newMeta, true)
-			return nil, gerror.Wrapf(waitErr, "等待从库容器 %s 进入只读流复制超时，已自动清理该容器避免残留", svcName)
-		}
-		if joinMsg, err = joinPGReplica(ctx, target, plainDSN, host, req.Port); err != nil {
-			_ = cleanupManagedMemberContainers(ctx, newMeta, true)
-			return nil, err
+		if waitErr := waitPGReady(ctx, readDSN, true, 45*time.Second); waitErr != nil {
+			joinMsg = fmt.Sprintf("从库容器 %s 已启动，正在后台拉取压缩全量快照（大库或慢链路耗时较长），同步完成后将自动并入集群开启读写分离，可稍后刷新查看", svcName)
+			go continuePGReplicaJoinAsync(target.Id, target.Name, plainDSN, host, req.Port, readDSN)
+		} else {
+			if joinMsg, err = joinPGReplica(ctx, target, plainDSN, host, req.Port); err != nil {
+				_ = cleanupManagedMemberContainers(ctx, newMeta, true)
+				return nil, err
+			}
 		}
 
 	case consts.DataEngineRedis:
@@ -800,7 +803,7 @@ chown -R postgres:postgres /var/lib/postgresql/data
 chmod 700 /var/lib/postgresql/data
 if [ ! -s /var/lib/postgresql/data/postgresql.conf ] || [ ! -f /var/lib/postgresql/data/standby.signal ]; then
   find /var/lib/postgresql/data -mindepth 1 -delete
-  su-exec postgres pg_basebackup -h %s -p %d -U %s -D /var/lib/postgresql/data -Fp -Xs -P -R
+  su-exec postgres pg_basebackup -h %s -p %d -U %s -D /var/lib/postgresql/data -Fp --compress=server-gzip -Xs -c fast -P -R
 fi
 exec docker-entrypoint.sh postgres -c hot_standby=on -c max_connections=%d -c shared_buffers=%s`,
 		pg.Host, pg.Port, pg.User, maxConn, sharedBuf,
@@ -983,6 +986,30 @@ func callAgentDataContainerRemove(ctx context.Context, nodeUID, containerName, v
 		VolumeName:    volumeName,
 		RemoveVolume:  removeVolume,
 	}, nil)
+}
+
+// continuePGReplicaJoinAsync 用于大库或跨网慢链路场景：在同步窗口外继续等待从库完成全量基线拉取并自动并入只读流复制。
+func continuePGReplicaJoinAsync(nodeID int64, nodeName, primaryDSN, host string, port int, readDSN string) {
+	bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
+	if err := waitPGReady(bgCtx, readDSN, true, 15*time.Minute); err != nil {
+		g.Log().Warningf(bgCtx, "数据节点 %s(%d) 后台等待从库 %s:%d 就绪失败: %v", nodeName, nodeID, host, port, err)
+		return
+	}
+
+	var freshTarget *entity.DataNodes
+	if err := dao.DataNodes.Ctx(bgCtx).Where(do.DataNodes{Id: nodeID}).Scan(&freshTarget); err != nil || freshTarget == nil {
+		return
+	}
+	msg, err := joinPGReplica(bgCtx, freshTarget, primaryDSN, host, port)
+	if err != nil {
+		g.Log().Warningf(bgCtx, "数据节点 %s(%d) 后台自动并入从库 %s:%d 失败: %v", nodeName, nodeID, host, port, err)
+		return
+	}
+	InvalidateCache(nodeID)
+	clusterbus.Publish(bgCtx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(nodeID, 10))
+	g.Log().Infof(bgCtx, "数据节点 %s(%d) 后台从库自动并入完成: %s", nodeName, nodeID, msg)
 }
 
 func waitPGReady(ctx context.Context, dsn string, expectRecovery bool, timeout time.Duration) error {

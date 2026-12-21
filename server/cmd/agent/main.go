@@ -117,6 +117,7 @@ func (d *monitoredDriver) CollectHeartbeat(ctx context.Context) tunnel.Heartbeat
 		}
 		hb.Metrics = metrics
 	}
+	hb.HostIPs = hostmetrics.CollectHostIPs()
 	return hb
 }
 

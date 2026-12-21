@@ -9,6 +9,7 @@ import {
 } from '@/api/datapools';
 import { listNodesApi } from '@/api/nodes';
 import { useToast } from '@/composables/useToast';
+import { buildNodeHostIPOptions } from '@/utils/nodeIps';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
@@ -58,6 +59,10 @@ const onlineDockerNodes = computed<NodeItem[]>(() =>
 );
 
 const selectedNode = computed(() => props.candidates.find((n) => n.id === form.targetNodeId) || null);
+const selectedAgentNode = computed(
+  () => onlineDockerNodes.value.find((n) => n.node_uid === form.agent_node_uid) || null,
+);
+const hostIPOptions = computed(() => buildNodeHostIPOptions(selectedAgentNode.value));
 const isRedisSentinel = computed(() => props.engineType === 'redis' && selectedNode.value?.mode === 'sentinel');
 const isRedisCluster = computed(() => props.engineType === 'redis' && selectedNode.value?.mode === 'cluster');
 
@@ -334,8 +339,24 @@ async function handleJoinMember() {
               </option>
             </select>
           </FormField>
-          <FormField label="宿主机对外可达 IP" required hint="默认带出节点隧道 IP，需与原主节点互通">
+          <FormField label="宿主机对外可达 IP" required hint="默认带出节点隧道 IP；同局域网节点可点选内网 IP 提速">
             <input v-model="form.host" class="deck-input font-mono-num" placeholder="例如 10.7.166.87" />
+            <div v-if="hostIPOptions.length > 1" class="flex flex-wrap gap-1.5 mt-1.5">
+              <button
+                v-for="opt in hostIPOptions"
+                :key="opt.ip"
+                type="button"
+                class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
+                :style="
+                  form.host.trim() === opt.ip
+                    ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
+                    : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
+                "
+                @click="form.host = opt.ip"
+              >
+                {{ opt.ip }} ({{ opt.tag }})
+              </button>
+            </div>
           </FormField>
         </div>
       </template>

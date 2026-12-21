@@ -43,7 +43,7 @@ func TestBuildManagedPGSpecs(t *testing.T) {
 		Password: "SecretPass123",
 	})
 	repScript := strings.Join(repSpec.Entrypoint, " ")
-	for _, want := range []string{"pg_basebackup", "standby.signal", "hot_standby=on", "max_connections=300"} {
+	for _, want := range []string{"pg_basebackup", "--compress=server-gzip", "-c fast", "standby.signal", "hot_standby=on", "max_connections=300"} {
 		if !strings.Contains(repScript, want) {
 			t.Fatalf("replica script missing %q: %s", want, repScript)
 		}

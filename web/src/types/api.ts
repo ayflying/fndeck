@@ -217,6 +217,7 @@ export interface NodeItem {
   status: string;
   arch: string;
   client_ip?: string;
+  host_ips?: string[];
   cpu_percent?: number;
   mem_percent?: number;
   disk_percent?: number;

@@ -27,7 +27,8 @@ type NodeItem struct {
 	DirectIngressUrl string  `json:"direct_ingress_url" dc:"可选直连入口地址"`
 	Status           string  `json:"status"             dc:"在线状态（online / offline / draining）"`
 	Arch             string  `json:"arch"               dc:"CPU 架构"`
-	ClientIp         string  `json:"client_ip"          dc:"在线隧道来源 IP"`
+	ClientIp         string   `json:"client_ip"          dc:"在线隧道来源 IP"`
+	HostIps          []string `json:"host_ips,omitempty" dc:"节点上报的候选可达 IP 列表"`
 	CpuPercent       float64 `json:"cpu_percent"        dc:"最近上报 CPU 使用率（-1 表示无数据）"`
 	MemPercent       float64 `json:"mem_percent"        dc:"最近上报内存使用率（-1 表示无数据）"`
 	DiskPercent      float64 `json:"disk_percent"       dc:"最近上报磁盘使用率（-1 表示无数据）"`

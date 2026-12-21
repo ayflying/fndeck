@@ -42,7 +42,7 @@ func TestParsePGConnectionDSNAndReplicaCompose(t *testing.T) {
 		`container_name: fndeck-fndeck_apps-replica`,
 		`PGPASSWORD: "Secret123"`,
 		`"5436:5432"`,
-		`pg_basebackup -h 10.7.122.184 -p 5435 -U fndeck_apps -D /var/lib/postgresql/data`,
+		`pg_basebackup -h 10.7.122.184 -p 5435 -U fndeck_apps -D /var/lib/postgresql/data -Fp --compress=server-gzip -Xs -c fast -P -R`,
 		`standby.signal`,
 		`hot_standby=on`,
 	} {

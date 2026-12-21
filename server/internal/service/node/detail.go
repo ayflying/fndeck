@@ -161,6 +161,7 @@ func (s *Service) buildNodeItem(n *entity.Nodes, poolSlug, status string) v1.Nod
 		Status:           status,
 		Arch:             n.Arch,
 		ClientIp:         s.hub.ClientIP(n.NodeUid),
+		HostIps:          s.hub.HostIPs(n.NodeUid),
 		CpuPercent:       metricOrNeg1(metrics, "cpu_percent"),
 		MemPercent:       metricOrNeg1(metrics, "mem_percent"),
 		DiskPercent:      metricOrNeg1(metrics, "disk_percent"),

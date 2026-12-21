@@ -45,6 +45,7 @@ type HeartbeatPayload struct {
 	ActiveApps  int            `json:"active_apps"`
 	AppReplicas map[int64]int  `json:"app_replicas,omitempty"`
 	Metrics     map[string]any `json:"metrics,omitempty"`
+	HostIPs     []string       `json:"host_ips,omitempty"`
 }
 
 // ReleaseSpec 为 Hub 下发给 Agent 的目标版本完整运行规格。
