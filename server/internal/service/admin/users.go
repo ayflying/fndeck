@@ -302,6 +302,7 @@ func toAdminUserItem(u *entity.Users, groups []v1.GroupBrief) v1.AdminUserItem {
 		Username:    u.Username,
 		Email:       u.Email,
 		DisplayName: u.DisplayName,
+		AvatarUrl:   u.AvatarUrl,
 		SystemRole:  u.SystemRole,
 		Status:      u.Status,
 		Groups:      groups,

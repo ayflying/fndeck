@@ -145,6 +145,7 @@ func TestCasdoorOAuthWithCertificateAndUserInfo(t *testing.T) {
 				"preferred_username": "alice",
 				"displayName":        "爱丽丝",
 				"email":              "alice@example.com",
+				"picture":            "https://cdn.example.com/avatars/alice.png",
 				"owner":              "built-in",
 			})
 		default:
@@ -177,8 +178,8 @@ func TestCasdoorOAuthWithCertificateAndUserInfo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("证书验签路径获取用户失败: %v", err)
 	}
-	if user.Name != "alice" || user.Email != "alice@example.com" || user.DisplayName != "爱丽丝" {
-		t.Fatalf("证书验签解析用户不符: %+v", user)
+	if user.Name != "alice" || user.Email != "alice@example.com" || user.DisplayName != "爱丽丝" || user.Avatar != "https://cdn.example.com/avatars/alice.png" {
+		t.Fatalf("证书验签解析用户不符（应自动补全头像）: %+v", user)
 	}
 
 	// 2. 组织不匹配时应拒绝登录
@@ -200,7 +201,7 @@ func TestCasdoorOAuthWithCertificateAndUserInfo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("userinfo 路径获取用户失败: %v", err)
 	}
-	if user2.Name != "alice" || user2.Email != "alice@example.com" {
+	if user2.Name != "alice" || user2.Email != "alice@example.com" || user2.Avatar != "https://cdn.example.com/avatars/alice.png" {
 		t.Fatalf("userinfo 解析用户不符: %+v", user2)
 	}
 }
@@ -228,6 +229,7 @@ func TestFetchUserInfoBackfillsEmailFromGetAccount(t *testing.T) {
 					"id":          "cd-u-2",
 					"displayName": "安酱",
 					"email":       "AnJiang@Example.com",
+					"avatar":      "/files/avatars/anjiang.jpg",
 				},
 			})
 		default:
@@ -247,8 +249,23 @@ func TestFetchUserInfoBackfillsEmailFromGetAccount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("补全邮箱路径失败: %v", err)
 	}
-	if user.Email != "anjiang@example.com" || user.Owner != "built-in" {
-		t.Fatalf("期望从 /api/get-account 补全小写邮箱和组织，实际: %+v", user)
+	wantAvatar := srv.URL + "/files/avatars/anjiang.jpg"
+	if user.Email != "anjiang@example.com" || user.Owner != "built-in" || user.Avatar != wantAvatar {
+		t.Fatalf("期望从 /api/get-account 补全小写邮箱、组织和相对头像地址，实际: %+v", user)
+	}
+}
+
+func TestSanitizeAvatarURL(t *testing.T) {
+	if got := SanitizeAvatarURL("https://auth.example.com/", "/img/a.png"); got != "https://auth.example.com/img/a.png" {
+		t.Fatalf("相对路径拼接错误: %q", got)
+	}
+	if got := SanitizeAvatarURL("https://auth.example.com", "https://cdn.example.com/u.webp"); got != "https://cdn.example.com/u.webp" {
+		t.Fatalf("绝对 HTTPS 地址不应被改动: %q", got)
+	}
+	for _, bad := range []string{"javascript:alert(1)", "data:image/png;base64,xxx", "//evil.com/a.png", "ftp://a.com/x.png"} {
+		if got := SanitizeAvatarURL("https://auth.example.com", bad); got != "" {
+			t.Fatalf("非法头像地址 %q 应被过滤，实际返回 %q", bad, got)
+		}
 	}
 }
 

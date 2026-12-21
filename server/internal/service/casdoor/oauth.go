@@ -175,8 +175,8 @@ func ExchangeCodeAndGetUser(ctx context.Context, cfg Config, code, redirectURI s
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		// 若 JWT 中未携带邮箱或用户名，尝试通过 userinfo 补充
-		if user.Email == "" || user.Name == "" {
+		// 若 JWT 中未携带邮箱、用户名或头像，尝试通过 userinfo 补充
+		if user.Email == "" || user.Name == "" || user.Avatar == "" {
 			if fetched, fetchErr := fetchUserInfo(ctx, cfg, accessToken); fetchErr == nil {
 				mergeMissingUserFields(user, fetched)
 			}
@@ -339,8 +339,8 @@ func fetchUserInfo(ctx context.Context, cfg Config, accessToken string) (*UserIn
 	client := &http.Client{Timeout: oauthHTTPTimeout}
 	// 优先调用标准 OIDC /api/userinfo
 	if u, err := requestUserInfoEndpoint(ctx, client, cfg.Endpoint+"/api/userinfo", accessToken); err == nil {
-		// 部分 Casdoor 实例的 /api/userinfo 不返回邮箱或组织字段，补充请求 /api/get-account 确保同邮箱准确绑定已有账号
-		if u.Email == "" || u.Owner == "" {
+		// 部分 Casdoor 实例的 /api/userinfo 不返回邮箱、组织或头像字段，补充请求 /api/get-account 确保完整同步
+		if u.Email == "" || u.Owner == "" || u.Avatar == "" {
 			if acc, accErr := requestAccountEndpoint(ctx, client, cfg.Endpoint+"/api/get-account", accessToken); accErr == nil {
 				mergeMissingUserFields(u, acc)
 			}
@@ -379,6 +379,7 @@ func requestUserInfoEndpoint(ctx context.Context, client *http.Client, endpoint,
 		DisplayName       string `json:"displayName"`
 		Email             string `json:"email"`
 		Picture           string `json:"picture"`
+		Avatar            string `json:"avatar"`
 		Owner             string `json:"owner"`
 		Error             string `json:"error"`
 	}
@@ -396,7 +397,7 @@ func requestUserInfoEndpoint(ctx context.Context, client *http.Client, endpoint,
 		Name:        username,
 		DisplayName: firstNonEmpty(payload.DisplayName, payload.Name, username),
 		Email:       strings.ToLower(strings.TrimSpace(payload.Email)),
-		Avatar:      strings.TrimSpace(payload.Picture),
+		Avatar:      firstNonEmpty(payload.Picture, payload.Avatar),
 	}, nil
 }
 
@@ -460,7 +461,34 @@ func finalizeUserInfo(cfg Config, u *UserInfo) (*UserInfo, error) {
 	if u.Name == "" && u.Email == "" {
 		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "Casdoor 用户缺少用户名与邮箱，无法登录")
 	}
+	u.Avatar = SanitizeAvatarURL(cfg.Endpoint, u.Avatar)
 	return u, nil
+}
+
+// SanitizeAvatarURL 校验并规整外部单点登录返回的头像地址：
+// 1. 允许标准 http/https 绝对 URL；
+// 2. 允许以单斜杠开头的相对路径（自动拼接 Casdoor Endpoint）；
+// 3. 拒绝 javascript:/data: 等不安全协议，并限制长度不超过数据库列宽（512）。
+func SanitizeAvatarURL(endpoint, raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//") {
+		base := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+		if base == "" {
+			return ""
+		}
+		s = base + s
+	}
+	parsed, err := url.Parse(s)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	if len(s) > 512 {
+		return ""
+	}
+	return s
 }
 
 func mergeMissingUserFields(dst, src *UserInfo) {

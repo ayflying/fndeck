@@ -32,6 +32,7 @@ type UsersColumns struct {
 	CreatedAt    string // 创建时间
 	UpdatedAt    string // 更新时间
 	DeletedAt    string // 软删除时间
+	AvatarUrl    string // 用户头像地址（支持由 Casdoor 等外部单点登录自动同步）
 }
 
 // usersColumns holds the columns for the table users.
@@ -47,6 +48,7 @@ var usersColumns = UsersColumns{
 	CreatedAt:    "created_at",
 	UpdatedAt:    "updated_at",
 	DeletedAt:    "deleted_at",
+	AvatarUrl:    "avatar_url",
 }
 
 // NewUsersDao creates and returns a new DAO object for table data access.

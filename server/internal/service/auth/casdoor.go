@@ -73,9 +73,15 @@ func (s *Service) CasdoorCallback(ctx context.Context, req *v1.CasdoorCallbackRe
 		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前账号已被禁用")
 	}
 
+	updateData := do.Users{LastLoginAt: gtime.Now()}
+	avatarURL := casdoor.SanitizeAvatarURL(cdCfg.Endpoint, cdUser.Avatar)
+	if avatarURL != "" && avatarURL != user.AvatarUrl {
+		updateData.AvatarUrl = avatarURL
+		user.AvatarUrl = avatarURL
+	}
 	_, _ = dao.Users.Ctx(ctx).
 		Where(do.Users{Id: user.Id}).
-		Data(do.Users{LastLoginAt: gtime.Now()}).
+		Data(updateData).
 		Update()
 
 	tokenStr, expiresIn, err := jwtutil.SignToken(user.Id, user.Username, user.SystemRole)
@@ -89,6 +95,7 @@ func (s *Service) CasdoorCallback(ctx context.Context, req *v1.CasdoorCallbackRe
 			Username:    user.Username,
 			Email:       user.Email,
 			DisplayName: user.DisplayName,
+			AvatarUrl:   user.AvatarUrl,
 			SystemRole:  user.SystemRole,
 		},
 		AccessToken: tokenStr,
@@ -190,11 +197,13 @@ func (s *Service) findOrProvisionCasdoorUser(ctx context.Context, cfg casdoor.Co
 			finalEmail = strings.ToLower(finalUsername) + "+" + suffix + "@casdoor.local"
 		}
 
+		avatarURL := casdoor.SanitizeAvatarURL(cfg.Endpoint, cdUser.Avatar)
 		userId, txErr := dao.Users.Ctx(ctx).Data(do.Users{
 			Username:     finalUsername,
 			Email:        finalEmail,
 			PasswordHash: passwordHash,
 			DisplayName:  displayName,
+			AvatarUrl:    avatarURL,
 			SystemRole:   systemRole,
 			Status:       consts.UserStatusActive,
 		}).InsertAndGetId()
@@ -211,6 +220,7 @@ func (s *Service) findOrProvisionCasdoorUser(ctx context.Context, cfg casdoor.Co
 			Username:    finalUsername,
 			Email:       finalEmail,
 			DisplayName: displayName,
+			AvatarUrl:   avatarURL,
 			SystemRole:  systemRole,
 			Status:      consts.UserStatusActive,
 		}

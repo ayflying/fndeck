@@ -20,6 +20,7 @@ import FormField from '@/components/ui/FormField.vue';
 const toast = useToast();
 
 const users = ref<AdminUserItem[]>([]);
+const failedAvatars = ref<Record<number, boolean>>({});
 const groups = ref<AdminGroupItem[]>([]);
 const loading = ref(false);
 const keyword = ref('');
@@ -212,8 +213,29 @@ onMounted(() => void loadData());
           <tbody>
             <tr v-for="u in users" :key="u.id">
               <td>
-                <div class="font-mono-num font-semibold">{{ u.username }}</div>
-                <div class="text-xs" style="color: var(--text-muted)">{{ u.display_name }}</div>
+                <div class="flex items-center gap-2.5">
+                  <img
+                    v-if="u.avatar_url && !failedAvatars[u.id]"
+                    :src="u.avatar_url"
+                    :alt="u.display_name || u.username"
+                    referrerpolicy="no-referrer"
+                    class="size-8 rounded-full object-cover shrink-0"
+                    style="background: var(--bg-subtle)"
+                    @error="failedAvatars[u.id] = true"
+                  />
+                  <span
+                    v-else
+                    aria-hidden="true"
+                    class="size-8 rounded-full grid place-items-center text-xs font-semibold shrink-0"
+                    style="background: var(--bg-subtle); color: var(--text-secondary)"
+                  >
+                    {{ (u.display_name || u.username || '').slice(0, 1).toUpperCase() }}
+                  </span>
+                  <div class="min-w-0">
+                    <div class="font-mono-num font-semibold">{{ u.username }}</div>
+                    <div class="text-xs" style="color: var(--text-muted)">{{ u.display_name }}</div>
+                  </div>
+                </div>
               </td>
               <td class="font-mono-num text-xs">{{ u.email }}</td>
               <td><StatusBadge :value="u.system_role" /></td>

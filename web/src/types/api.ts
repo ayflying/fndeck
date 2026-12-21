@@ -14,6 +14,7 @@ export interface UserInfo {
   username: string;
   email: string;
   display_name: string;
+  avatar_url?: string;
   system_role: 'super_admin' | 'user' | string;
 }
 
@@ -410,6 +411,7 @@ export interface AdminUserItem {
   username: string;
   email: string;
   display_name: string;
+  avatar_url?: string;
   system_role: string;
   status: number;
   groups: GroupBrief[];

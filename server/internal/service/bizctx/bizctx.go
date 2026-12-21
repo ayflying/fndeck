@@ -20,6 +20,7 @@ type AuthUser struct {
 	Username       string
 	Email          string
 	DisplayName    string
+	AvatarUrl      string
 	SystemRole     string
 	AuthType       string   // jwt 或 pat
 	PATId          int64    // 若为 PAT 认证，记录令牌主键 ID

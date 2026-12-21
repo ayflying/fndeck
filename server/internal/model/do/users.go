@@ -23,4 +23,5 @@ type Users struct {
 	CreatedAt    *gtime.Time // 创建时间
 	UpdatedAt    *gtime.Time // 更新时间
 	DeletedAt    *gtime.Time // 软删除时间
+	AvatarUrl    any         // 用户头像地址（支持由 Casdoor 等外部单点登录自动同步）
 }

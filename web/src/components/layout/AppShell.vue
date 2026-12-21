@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Activity,
@@ -55,6 +55,10 @@ const adminNav = [
 ];
 
 const menuOpen = ref(false);
+const avatarLoadFailed = ref(false);
+watch(() => user.value?.avatar_url, () => {
+  avatarLoadFailed.value = false;
+});
 const groups = computed(() => [
   { title: '工作空间', items: mainNav },
   ...(isSuperAdmin.value ? [{ title: '平台管理', items: adminNav }] : []),
@@ -130,7 +134,19 @@ function handleLogout() {
 
       <!-- 底部当前用户信息与退出 -->
       <div class="p-4 border-t border-white/10 lg:flex items-center gap-3 shrink-0" :class="menuOpen ? 'flex' : 'hidden'">
-        <span aria-hidden="true" class="size-9 grid place-items-center rounded-full bg-blue-400/20 text-blue-100 font-semibold">{{ (user?.display_name || user?.username || '').slice(0, 1) }}</span>
+        <img
+          v-if="user?.avatar_url && !avatarLoadFailed"
+          :src="user.avatar_url"
+          :alt="user?.display_name || user?.username || '用户头像'"
+          referrerpolicy="no-referrer"
+          class="size-9 rounded-full object-cover shrink-0 bg-slate-800"
+          @error="avatarLoadFailed = true"
+        />
+        <span
+          v-else
+          aria-hidden="true"
+          class="size-9 grid place-items-center rounded-full bg-blue-400/20 text-blue-100 font-semibold shrink-0"
+        >{{ (user?.display_name || user?.username || '').slice(0, 1) }}</span>
         <div class="min-w-0 flex-1">
           <div class="text-sm font-medium text-slate-100 truncate">
             {{ user?.display_name || user?.username }}

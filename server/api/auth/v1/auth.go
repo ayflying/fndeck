@@ -18,6 +18,7 @@ type UserProfile struct {
 	Username    string `json:"username"     dc:"登录用户名"`
 	Email       string `json:"email"        dc:"邮箱地址"`
 	DisplayName string `json:"display_name" dc:"显示昵称"`
+	AvatarUrl   string `json:"avatar_url"   dc:"用户头像地址"`
 	SystemRole  string `json:"system_role"  dc:"系统级角色"`
 }
 

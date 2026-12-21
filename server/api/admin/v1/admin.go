@@ -97,6 +97,7 @@ type AdminUserItem struct {
 	Username    string       `json:"username"`
 	Email       string       `json:"email"`
 	DisplayName string       `json:"display_name"`
+	AvatarUrl   string       `json:"avatar_url"`
 	SystemRole  string       `json:"system_role"`
 	Status      int          `json:"status"`
 	Groups      []GroupBrief `json:"groups"`

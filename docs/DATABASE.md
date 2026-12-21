@@ -31,6 +31,7 @@
 | `email` | `VARCHAR(128)` | NOT NULL | 邮箱地址（未删除唯一） |
 | `password_hash` | `VARCHAR(255)` | NOT NULL | 密码单向哈希值 |
 | `display_name` | `VARCHAR(64)` | NOT NULL DEFAULT '' | 显示昵称 |
+| `avatar_url` | `VARCHAR(512)` | NOT NULL DEFAULT '' | 用户头像地址（支持由 Casdoor 等外部单点登录自动同步） |
 | `system_role` | `VARCHAR(32)` | NOT NULL DEFAULT 'user' | 系统级角色：`super_admin` / `user` |
 | `status` | `SMALLINT` | NOT NULL DEFAULT 1 | 账号状态：`1` 正常、`0` 禁用 |
 | `last_login_at` | `TIMESTAMPTZ` | NULL | 最近登录时间 |
