@@ -275,8 +275,8 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	toolsResp := callMCP(t, baseURL, aiPAT, "tools/list", map[string]any{})
 	tools := toolsResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 15 {
-		t.Fatalf("MCP 工具数量应为 15，实际=%d", len(tools))
+	if len(tools) != 11 {
+		t.Fatalf("MCP 工具数量应为 11，实际=%d", len(tools))
 	}
 
 	// 通过 MCP create_app 创建开启独立 PG Schema 且 token 保护的应用
@@ -439,20 +439,16 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("迁移联动异常: onK3s=%v removedFromDocker=%v", onK3s, removedFromDocker)
 	}
 
-	// 9. 通过 MCP 回滚与销毁应用（keep_data=false 同步清理独立 PG Schema）
-	rbCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
-		"name": "rollback_app", "arguments": map[string]any{"app": "score-board"},
-	})["result"].(map[string]any)
-	if rbCall["isError"].(bool) {
-		t.Fatalf("MCP rollback_app 失败: %+v", rbCall)
+	// 9. 通过 REST API 回滚与销毁应用（keep_data=false 同步清理独立 PG Schema）
+	_, rbRes := doJSON[appv1.RollbackRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps/score-board/rollback", aliceJWT, map[string]any{})
+	if rbRes.Code != 0 {
+		t.Fatalf("回滚应用失败: %+v", rbRes)
 	}
 
 	// 关闭租户连接后删除应用，确认独立 Schema 被干净回收
 	_ = tenantDB.Close()
-	delCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
-		"name": "delete_app", "arguments": map[string]any{"app": "score-board", "keep_data": false},
-	})["result"].(map[string]any)
-	if delCall["isError"].(bool) {
-		t.Fatalf("MCP delete_app 失败: %+v", delCall)
+	_, delRes := doJSON[appv1.DeleteRes](t, baseURL, http.MethodDelete, "/api/v1/workspaces/alice/apps/score-board?keep_data=false", aliceJWT, nil)
+	if delRes.Code != 0 {
+		t.Fatalf("删除应用失败: %+v", delRes)
 	}
 }

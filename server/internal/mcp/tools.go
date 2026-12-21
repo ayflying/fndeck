@@ -56,19 +56,6 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "delete_app",
-			"description": "销毁指定应用（可指定是否保留内置 KV 与 PG Schema 数据）",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"app"},
-				"properties": map[string]any{
-					"workspace": map[string]any{"type": "string"},
-					"app":       map[string]any{"type": "string"},
-					"keep_data": map[string]any{"type": "boolean"},
-				},
-			},
-		},
-		{
 			"name":        "deploy_code",
 			"description": "上传热加载源码文件与可选依赖清单，生成新版本并秒级上线。直接兼容主流云函数标准写法（Node：Cloudflare Workers {fetch} / Vercel (req,res) / AWS Lambda handler / 腾讯云 SCF main_handler；Python：FastAPI / Flask app / AWS Lambda handler / 腾讯云 SCF main_handler / GCF main），无需私有框架封装。",
 			"inputSchema": map[string]any{
@@ -97,19 +84,6 @@ func toolDefinitions() []map[string]any {
 					"port":      map[string]any{"type": "integer"},
 					"command":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"note":      map[string]any{"type": "string"},
-				},
-			},
-		},
-		{
-			"name":        "rollback_app",
-			"description": "一键回滚应用到指定或上一个稳定版本",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"app"},
-				"properties": map[string]any{
-					"workspace":  map[string]any{"type": "string"},
-					"app":        map[string]any{"type": "string"},
-					"release_id": map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -174,22 +148,6 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "manage_domain",
-			"description": "管理应用绑定的自定义独立域名（支持 list / add / delete）",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"app", "action"},
-				"properties": map[string]any{
-					"workspace": map[string]any{"type": "string"},
-					"app":       map[string]any{"type": "string"},
-					"action":    map[string]any{"type": "string", "enum": []string{"list", "add", "delete"}},
-					"domain":    map[string]any{"type": "string", "description": "action=add 时必填，如 api.example.com"},
-					"note":      map[string]any{"type": "string"},
-					"domain_id": map[string]any{"type": "integer", "description": "action=delete 时必填"},
-				},
-			},
-		},
-		{
 			"name":        "manage_cron",
 			"description": "管理应用定时任务触发器（支持 list / create / update / delete / run，支持标准 5 段 Cron 表达式如 */5 * * * *）",
 			"inputSchema": map[string]any{
@@ -207,26 +165,6 @@ func toolDefinitions() []map[string]any {
 					"target_path":  map[string]any{"type": "string", "description": "触发相对路径，如 /cron/sync"},
 					"payload_json": map[string]any{"type": "string"},
 					"enabled":      map[string]any{"type": "boolean"},
-				},
-			},
-		},
-		{
-			"name":        "manage_files",
-			"description": "管理应用级云存储文件（列举、上传文本或 base64 二进制、签发短期直链、删除）",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"app", "action"},
-				"properties": map[string]any{
-					"workspace":      map[string]any{"type": "string"},
-					"app":            map[string]any{"type": "string"},
-					"action":         map[string]any{"type": "string", "enum": []string{"list", "upload", "sign", "delete"}},
-					"file_path":      map[string]any{"type": "string", "description": "应用内相对文件路径（如 images/a.png）"},
-					"prefix":         map[string]any{"type": "string"},
-					"content_text":   map[string]any{"type": "string"},
-					"content_base64": map[string]any{"type": "string"},
-					"content_type":   map[string]any{"type": "string"},
-					"is_public":      map[string]any{"type": "boolean"},
-					"ttl_seconds":    map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -316,21 +254,6 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return s.appSvc.List(ctx, &appv1.ListReq{Ws: ws})
 
-	case "delete_app":
-		var args struct {
-			Workspace string `json:"workspace"`
-			App       string `json:"app"`
-			KeepData  bool   `json:"keep_data"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return nil, gerror.Wrap(err, "解析 delete_app 参数失败")
-		}
-		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
-		if err != nil {
-			return nil, err
-		}
-		return s.appSvc.Delete(ctx, &appv1.DeleteReq{Ws: ws, App: args.App, KeepData: args.KeepData})
-
 	case "deploy_code":
 		var args struct {
 			Workspace    string            `json:"workspace"`
@@ -381,21 +304,6 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			Note:    args.Note,
 		})
 
-	case "rollback_app":
-		var args struct {
-			Workspace string `json:"workspace"`
-			App       string `json:"app"`
-			ReleaseId int64  `json:"release_id"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return nil, gerror.Wrap(err, "解析 rollback_app 参数失败")
-		}
-		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
-		if err != nil {
-			return nil, err
-		}
-		return s.appSvc.Rollback(ctx, &appv1.RollbackReq{Ws: ws, App: args.App, ReleaseId: args.ReleaseId})
-
 	case "set_env":
 		var args struct {
 			Workspace string             `json:"workspace"`
@@ -433,14 +341,8 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return s.appSvc.Logs(ctx, &appv1.LogsReq{Ws: ws, App: args.App, Lines: args.Lines, Type: args.Type})
 
-	case "manage_domain":
-		return s.handleManageDomain(ctx, rawArgs)
-
 	case "manage_cron":
 		return s.handleManageCron(ctx, rawArgs)
-
-	case "manage_files":
-		return s.handleManageFiles(ctx, rawArgs)
 
 	case "deploy_static":
 		return s.handleDeployStatic(ctx, rawArgs)
@@ -538,34 +440,6 @@ func (s *Server) handleQueryAppSQL(ctx context.Context, rawArgs json.RawMessage)
 		return &datav1.SQLBatchRes{Results: results}, nil
 	}
 	return s.dataSvc.SQLQueryByApp(ctx, appRec, args.Sql, args.Params)
-}
-
-func (s *Server) handleManageDomain(ctx context.Context, rawArgs json.RawMessage) (any, error) {
-	var args struct {
-		Workspace string `json:"workspace"`
-		App       string `json:"app"`
-		Action    string `json:"action"`
-		Domain    string `json:"domain"`
-		Note      string `json:"note"`
-		DomainId  int64  `json:"domain_id"`
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return nil, gerror.Wrap(err, "解析 manage_domain 参数失败")
-	}
-	ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
-	if err != nil {
-		return nil, err
-	}
-	switch strings.ToLower(strings.TrimSpace(args.Action)) {
-	case "list":
-		return s.appSvc.ListDomains(ctx, &appv1.ListDomainsReq{Ws: ws, App: args.App})
-	case "add":
-		return s.appSvc.CreateDomain(ctx, &appv1.CreateDomainReq{Ws: ws, App: args.App, Domain: args.Domain, Note: args.Note})
-	case "delete":
-		return s.appSvc.DeleteDomain(ctx, &appv1.DeleteDomainReq{Ws: ws, App: args.App, DomainId: args.DomainId})
-	default:
-		return nil, gerror.NewCode(gcode.CodeValidationFailed, "manage_domain 仅支持 list / add / delete")
-	}
 }
 
 func (s *Server) handleManageCron(ctx context.Context, rawArgs json.RawMessage) (any, error) {

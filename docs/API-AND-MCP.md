@@ -128,25 +128,23 @@
 
 Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PAT 鉴权；同时 CLI 提供 `fndeckctl mcp stdio` 桥接本地 Stdio 模式）。
 
-### 5.1 15 个核心工具定义
+### 5.1 11 个核心工具定义
 
 | 工具名 | 必填参数 | 可选参数 | 返回关键字段 |
 | :--- | :--- | :--- | :--- |
 | `list_nodes` | 无 | `workspace` | 有权使用的节点池列表、驱动类型、在线节点数、剩余配额 |
 | `create_app` | `name`, `mode`(`code`/`image`), `pool` | `runtime`(`node`/`python`), `auth_mode`(`public`/`token`), `enable_postgres`, `min_scale`, `max_scale` | `app_id`, `url`, `data_enabled`, `postgres_enabled` |
 | `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`） |
-| `delete_app` | `app` | `keep_data`(默认 `false`) | 删除结果确认 |
-| `deploy_code` | `app`, `files`(文件路径→内容映射) | `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码直接兼容 Cloudflare Workers / Vercel / AWS Lambda / 阿里云 FC / 腾讯云 SCF / FastAPI / Flask 等主流标准） |
+| `deploy_code` | `app`, `files`(文件路径→内容映射) | `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码直接兼容主流无服务器函数与 FastAPI / Flask 等标准写法） |
 | `deploy_image` | `app`, `image` | `port`(默认 `8080`), `command`, `note` | `release_id`, `status`, `url` |
-| `rollback_app` | `app` | `release_id`(不填则回退上一版) | `active_release_id`, `status` |
 | `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除) | 无 | 已生效的键名列表（不回显密文值） |
 | `query_kv` | `app`, `action`(`list`/`get`/`set`/`delete`) | `key`, `prefix`, `value` | 对应 KV 结果（自动适配 Redis/PG 后端，方便 AI 联调验证） |
 | `query_app_sql` | `app`, `sql` | `params`(参数数组), `statements`(多语句事务批处理), `enable_postgres`(未开启时可自动补开) | `columns`, `rows`, `rows_affected`, `truncated`（方便 AI 直接在应用独立 Schema 建表、跑迁移与查库验收） |
 | `get_logs` | `app` | `lines`(默认 `100`), `type`(`runtime`/`build`) | 按时间排序的日志文本（已自动脱敏环境变量值） |
-| `manage_domain` | `app`, `action`(`list`/`add`/`delete`) | `domain`, `note`, `domain_id` | 自定义独立域名列表、绑定结果（含校验令牌）或解绑确认 |
 | `manage_cron` | `app`, `action`(`list`/`create`/`update`/`delete`/`run`) | `cron_id`, `name`, `schedule`, `timezone`, `http_method`, `target_path`, `payload_json`, `enabled` | 定时任务配置或立即手动触发的状态码、耗时与响应体预览 |
-| `manage_files` | `app`, `action`(`list`/`upload`/`sign`/`delete`) | `file_path`, `prefix`, `content_text`, `content_base64`, `content_type`, `is_public`, `ttl_seconds` | 应用级云存储文件列表、上传元信息、短期签名直链或删除确认 |
-| `deploy_static` | `app`, `files`(相对路径→文本或 `base64:` 内容) | `spa_fallback`(默认 `true`), `note` | 前端静态网页托管版本号、文件总数与总字节数（支持纯静态或与云函数同域一体） |
+| `deploy_static` | `app`, `files`(相对路径→文本或 `base64:` 内容) | `spa_fallback`(默认 `true`), `note` | 前端静态网页托管版本号、文件总数与总字节数（支持零容器纯静态或与云函数同域一体） |
+
+> 高危或低频运维操作（销毁应用、版本回滚、自定义域名绑定与云存储文件管理）统一收敛到 Web 管理台与 REST API，不通过 MCP 暴露给 AI，降低上下文占用与误操作风险。
 
 ### 5.2 AI 典型端到端调用流（“单机秒变联网”闭环）
 1. AI 调用 `list_nodes` → 选中可用节点池（如 `public-k3s` 或 `private-nas`）。

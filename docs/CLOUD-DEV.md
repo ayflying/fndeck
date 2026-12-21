@@ -21,9 +21,8 @@
    - `DELETE /data/v1/files?path=images/a.png` — 删除指定文件并释放底层对象。
 2. **公开与签名直链入口（`GET /files/{app_id}/{path}`，免登录直出）**：
    - 当文件标记为 `is_public = true` 或携带有效 `expires` + `sig` 签名参数时直接流式返回文件，附带 `Content-Type`、`ETag` 与缓存头，并同步校验所属账号计费欠费/每日出网流量上限。
-3. **控制面管理接口与 MCP**：
+3. **控制面管理接口**：
    - REST API：`/api/v1/workspaces/{ws}/apps/{app}/files`（列表、上传、切换公开属性、生成签名链接、删除），供 Vue 3 应用详情「云存储」标签页调用。
-   - MCP 工具：`manage_files`（支持 `list` / `upload` / `delete` / `sign`）。
 
 ---
 
