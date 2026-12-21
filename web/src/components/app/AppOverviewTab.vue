@@ -129,7 +129,7 @@ async function enablePostgresNow() {
         </FormField>
       </div>
 
-      <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+      <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
         <FormField label="最小实例数">
           <input v-model.number="form.min_scale" type="number" min="0" max="5" class="deck-input font-mono-num" />
         </FormField>

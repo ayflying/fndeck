@@ -314,7 +314,7 @@ onMounted(() => {
           </FormField>
         </div>
 
-        <div class="grid grid-cols-2 gap-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           <FormField label="最小实例数 (0 为缩容到零)">
             <input v-model.number="createForm.min_scale" type="number" min="0" max="5" class="deck-input font-mono-num" />
           </FormField>

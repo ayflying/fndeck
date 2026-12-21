@@ -62,7 +62,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown));
       <div
         :class="[
           widthClassMap[width],
-          'max-w-full max-h-[88vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden',
+          'max-w-full w-full sm:w-auto max-h-[calc(100dvh-2rem)] sm:max-h-[88vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden',
         ]"
         style="background: var(--bg-surface); border-color: var(--border-strong)"
       >

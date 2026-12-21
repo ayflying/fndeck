@@ -312,7 +312,7 @@ onMounted(() => void loadCrons());
           </div>
         </FormField>
 
-        <div class="grid grid-cols-3 gap-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
           <FormField label="HTTP 方法" required>
             <select v-model="form.http_method" class="deck-select">
               <option value="POST">POST</option>

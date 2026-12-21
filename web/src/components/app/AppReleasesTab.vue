@@ -214,7 +214,7 @@ async function handleRollback(releaseId: number) {
         <FormField label="OCI 容器镜像地址" required>
           <input v-model="imageForm.image" class="deck-input font-mono-num" placeholder="nginx:alpine" />
         </FormField>
-        <div class="grid grid-cols-2 gap-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           <FormField label="容器监听端口">
             <input v-model.number="imageForm.port" type="number" class="deck-input font-mono-num" />
           </FormField>

@@ -170,10 +170,10 @@ function handleLogout() {
     <div class="flex-1 min-w-0 flex flex-col">
       <!-- 顶部工作空间选择与系统遥测状态带 -->
       <header
-        class="h-14 lg:h-16 shrink-0 px-3 sm:px-6 lg:px-7 flex items-center justify-between gap-2 border-b sticky top-0 z-20"
+        class="shell-header min-h-14 lg:min-h-16 shrink-0 px-3 sm:px-6 lg:px-7 py-2 sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 border-b sticky top-0 z-20"
         style="background: var(--bg-surface); border-color: var(--border-line)"
       >
-        <label class="flex items-center gap-3 min-w-0">
+        <label class="flex items-center gap-3 min-w-0 flex-1 sm:flex-none">
           <span class="hidden sm:inline text-xs shrink-0" style="color: var(--text-muted)">当前空间</span>
           <select
             class="deck-select max-w-xs sm:!w-auto !py-1.5 font-medium truncate"
@@ -187,7 +187,7 @@ function handleLogout() {
           </select>
         </label>
 
-        <div class="flex items-center gap-2 shrink-0">
+        <div class="shell-header-actions flex items-center gap-2 shrink-0 ml-auto">
           <div
             v-if="health"
             class="hidden md:flex items-center gap-2 mr-2 text-xs"
@@ -242,4 +242,7 @@ function handleLogout() {
 }
 .shell-link.selected :deep(svg) { color: #94c9ff; }
 aside :focus-visible { outline-color: #94c9ff; }
+@media (max-width: 639px) {
+  .shell-header-actions { width: 100%; justify-content: flex-end; }
+}
 </style>

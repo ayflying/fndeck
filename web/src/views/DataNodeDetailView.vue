@@ -518,7 +518,7 @@ onMounted(() => void loadDetail());
           class="deck-panel p-4 flex flex-col gap-2.5"
         >
           <h3 class="text-sm font-semibold">节点运行参数快照（{{ selectedMember.addr }}）</h3>
-          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+          <div class="grid grid-cols-1 min-[400px]:grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
             <div
               v-for="(val, key) in selectedMember.extra_stats"
               :key="key"

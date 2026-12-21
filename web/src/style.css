@@ -66,10 +66,17 @@ body,
   padding: 0;
   width: 100%;
   min-height: 100vh;
+  overflow-x: hidden;
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+/* 移动端使用安全区，并避免 flex/grid 内容把视口撑出横向滚动条。 */
+body {
+  min-width: 320px;
+  padding-bottom: env(safe-area-inset-bottom);
 }
 
 :where(button, a, select, input, textarea, [tabindex]):focus-visible {
@@ -221,6 +228,8 @@ html.dark .deck-btn-primary {
 @media (max-width: 640px) {
   .deck-table :is(th, td) { padding: 10px 12px; }
   .deck-btn, .deck-input, .deck-select { min-height: 40px; }
+  /* iOS Safari 输入框字号低于 16px 会自动放大页面。 */
+  .deck-input, .deck-select, .deck-textarea { font-size: 16px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
