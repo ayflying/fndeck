@@ -51,7 +51,7 @@ func (s *Service) MemberCompose(ctx context.Context, req *v1.MemberComposeReq) (
 
 	switch target.EngineType {
 	case consts.DataEnginePG:
-		return buildPGReplicaCompose(target, plainDSN, host, req.Port, req.MemberName)
+		return buildPGReplicaCompose(target, plainDSN, host, req.Port, req.MemberName, req.PrimaryReplHost)
 	case consts.DataEngineRedis:
 		switch target.Mode {
 		case consts.DataModeSentinel:
@@ -191,8 +191,12 @@ func parsePGConnectionDSN(raw string) (*parsedPGDSN, error) {
 	}, nil
 }
 
-func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string, port int, memberName string) (*v1.MemberComposeRes, error) {
+func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string, port int, memberName, primaryReplHost string) (*v1.MemberComposeRes, error) {
 	pg, err := parsePGConnectionDSN(primaryDSN)
+	if err != nil {
+		return nil, err
+	}
+	replPG, err := applyPGPrimaryReplHost(pg, primaryReplHost)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +223,7 @@ func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string,
 		fmt.Sprintf("      - \"%d:5432\"", port),
 		"    environment:",
 		"      TZ: Asia/Shanghai",
-		fmt.Sprintf("      PGPASSWORD: \"%s\"", escapeYAMLQuoted(pg.Password)),
+		fmt.Sprintf("      PGPASSWORD: \"%s\"", escapeYAMLQuoted(replPG.Password)),
 		"    entrypoint:",
 		"      - /bin/sh",
 		"      - -c",
@@ -230,13 +234,13 @@ func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string,
 		"        chmod 700 /var/lib/postgresql/data",
 		"        if [ ! -s /var/lib/postgresql/data/postgresql.conf ] || [ ! -f /var/lib/postgresql/data/standby.signal ]; then",
 		"          find /var/lib/postgresql/data -mindepth 1 -delete",
-		fmt.Sprintf("          su-exec postgres pg_basebackup -h %s -p %d -U %s -D /var/lib/postgresql/data -Fp --compress=server-gzip -Xs -c fast -P -R", pg.Host, pg.Port, pg.User),
+		fmt.Sprintf("          su-exec postgres pg_basebackup -h %s -p %d -U %s -D /var/lib/postgresql/data -Fp --compress=server-gzip -Xs -c fast -P -R", replPG.Host, replPG.Port, replPG.User),
 		"        fi",
 		"        exec docker-entrypoint.sh postgres -c hot_standby=on",
 		"    volumes:",
 		fmt.Sprintf("      - %s:/var/lib/postgresql/data", volName),
 		"    healthcheck:",
-		fmt.Sprintf("      test: [\"CMD-SHELL\", \"pg_isready -U %s -d %s\"]", pg.User, pg.DBName),
+		fmt.Sprintf("      test: [\"CMD-SHELL\", \"pg_isready -U %s -d %s\"]", replPG.User, replPG.DBName),
 		"      interval: 5s",
 		"      timeout: 3s",
 		"      retries: 15",
@@ -248,11 +252,41 @@ func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string,
 	preview := fmt.Sprintf("%s:%d/%s", newHost, port, pg.DBName)
 	return &v1.MemberComposeRes{
 		ComposeYaml:   compose,
-		Label:         fmt.Sprintf("PostgreSQL 只读从库编排（跟随主库 %s:%d）", pg.Host, pg.Port),
-		Summary:       fmt.Sprintf("已自动复用主库 %s:%d 的账号密码。启动后将自动拉取基线并流复制，点击下方「测试并并入集群」即可开启读写分离。", pg.Host, pg.Port),
+		Label:         fmt.Sprintf("PostgreSQL 只读从库编排（跟随主库 %s:%d）", replPG.Host, replPG.Port),
+		Summary:       fmt.Sprintf("已自动复用主库 %s:%d 的账号密码。启动后将自动拉取基线并流复制，点击下方「测试并并入集群」即可开启读写分离。", replPG.Host, replPG.Port),
 		PreviewAddr:   preview,
 		EffectivePort: port,
 	}, nil
+}
+
+// applyPGPrimaryReplHost 解析可选的主库复制直连地址（支持纯 IP/域名或 host:port）；
+// 留空时沿用主库接入地址，仅替换从库 pg_basebackup 与 WAL 流复制连接的主库地址，不影响 Hub 对外访问入口。
+func applyPGPrimaryReplHost(pg *parsedPGDSN, raw string) (*parsedPGDSN, error) {
+	if pg == nil {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "主库连接信息为空")
+	}
+	cp := *pg
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return &cp, nil
+	}
+	replHost := trimmed
+	replPort := cp.Port
+	if h, pStr, splitErr := net.SplitHostPort(trimmed); splitErr == nil {
+		replHost = h
+		p, pErr := strconv.Atoi(strings.TrimSpace(pStr))
+		if pErr != nil || p < 1 || p > 65535 {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "主库复制直连端口必须在 1-65535 之间")
+		}
+		replPort = p
+	}
+	cleanHost, err := sanitizeMemberHost(replHost)
+	if err != nil {
+		return nil, gerror.Wrap(err, "主库复制内网 IP 格式不合法")
+	}
+	cp.Host = cleanHost
+	cp.Port = replPort
+	return &cp, nil
 }
 
 func joinPGReplica(ctx context.Context, target *entity.DataNodes, primaryDSN, newHost string, port int) (string, error) {

@@ -49,6 +49,7 @@ const form = reactive({
   max_memory_policy: 'allkeys-lru',
   append_only: true,
   member_name: '',
+  primary_repl_host: '',
 });
 
 const allComputeNodes = computed<NodeItem[]>(() =>
@@ -63,6 +64,15 @@ const selectedAgentNode = computed(
   () => onlineDockerNodes.value.find((n) => n.node_uid === form.agent_node_uid) || null,
 );
 const hostIPOptions = computed(() => buildNodeHostIPOptions(selectedAgentNode.value));
+
+// 若主库本身由某台在线算力节点托管，自动带出主库宿主机的候选内网 IP，方便一键填入“主库复制内网 IP”
+const primaryReplIPOptions = computed(() => {
+  if (props.engineType !== 'pg' || !selectedNode.value) return [];
+  const writerMeta = (selectedNode.value.managed_members || []).find((m) => m.role === 'writer');
+  if (!writerMeta?.agent_node_uid) return [];
+  const primaryAgent = onlineDockerNodes.value.find((n) => n.node_uid === writerMeta.agent_node_uid);
+  return buildNodeHostIPOptions(primaryAgent).filter((opt) => opt.ip !== writerMeta.host);
+});
 const isRedisSentinel = computed(() => props.engineType === 'redis' && selectedNode.value?.mode === 'sentinel');
 const isRedisCluster = computed(() => props.engineType === 'redis' && selectedNode.value?.mode === 'cluster');
 
@@ -108,6 +118,7 @@ function resetDefaultsForTarget(nodeId: number) {
   form.max_memory_policy = 'allkeys-lru';
   form.append_only = true;
   form.member_name = '';
+  form.primary_repl_host = '';
   composeRes.value = null;
 }
 
@@ -146,6 +157,7 @@ watch(
     form.role,
     form.max_memory_mb,
     form.member_name,
+    form.primary_repl_host,
   ],
   () => {
     if (!props.open || deployWay.value !== 'manual') return;
@@ -181,6 +193,7 @@ async function handleGenerateCompose(silent = false) {
       role: isRedisCluster.value ? form.role : undefined,
       max_memory_mb: props.engineType === 'redis' ? Number(form.max_memory_mb) || 512 : undefined,
       member_name: form.member_name.trim() || undefined,
+      primary_repl_host: props.engineType === 'pg' ? form.primary_repl_host.trim() || undefined : undefined,
     });
     if (!silent) {
       toast.success('已自动复用原集群配置并生成成员编排');
@@ -220,6 +233,7 @@ async function handleProvisionAuto() {
       max_memory_policy: props.engineType === 'redis' ? form.max_memory_policy : undefined,
       append_only: props.engineType === 'redis' ? form.append_only : undefined,
       member_name: form.member_name.trim() || undefined,
+      primary_repl_host: props.engineType === 'pg' ? form.primary_repl_host.trim() || undefined : undefined,
     });
     toast.success(res.message || '已在算力节点自动部署并并入集群');
     emit('joined');
@@ -385,6 +399,33 @@ async function handleJoinMember() {
         </FormField>
         <FormField label="可选：容器名后缀">
           <input v-model="form.member_name" class="deck-input font-mono-num" placeholder="留空自动命名" />
+        </FormField>
+        <FormField
+          v-if="engineType === 'pg'"
+          label="可选：主库复制内网 IP"
+          hint="仅用于从库拉取主库同步；留空走主库接入地址，同局域网可填内网 IP 提速"
+        >
+          <input
+            v-model="form.primary_repl_host"
+            class="deck-input font-mono-num"
+            placeholder="例如 192.168.50.140"
+          />
+          <div v-if="primaryReplIPOptions.length > 0" class="flex flex-wrap gap-1.5 mt-1.5">
+            <button
+              v-for="opt in primaryReplIPOptions"
+              :key="opt.ip"
+              type="button"
+              class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
+              :style="
+                form.primary_repl_host.trim() === opt.ip
+                  ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
+                  : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
+              "
+              @click="form.primary_repl_host = opt.ip"
+            >
+              主库 {{ opt.ip }} ({{ opt.tag }})
+            </button>
+          </div>
         </FormField>
       </div>
 

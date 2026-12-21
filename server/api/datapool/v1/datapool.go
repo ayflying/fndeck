@@ -186,8 +186,9 @@ type MemberComposeReq struct {
 	Port         int    `json:"port"          v:"min:0|max:65535"           dc:"新成员主服务映射端口（留空用默认值）"`
 	SentinelPort int    `json:"sentinel_port" v:"min:0|max:65535"           dc:"Redis 哨兵映射端口（仅 sentinel 模式，默认 26380）"`
 	Role         string `json:"role"          v:"in:,master,replica"        dc:"新成员角色（Redis Cluster 可选 master/replica）"`
-	MaxMemoryMb  int    `json:"max_memory_mb" v:"min:0|max:131072"          dc:"Redis 内存上限 MB（默认 512）"`
-	MemberName   string `json:"member_name"   v:"max-length:64"             dc:"可选：新成员容器名后缀"`
+	MaxMemoryMb     int    `json:"max_memory_mb"     v:"min:0|max:131072"          dc:"Redis 内存上限 MB（默认 512）"`
+	MemberName      string `json:"member_name"       v:"max-length:64"             dc:"可选：新成员容器名后缀"`
+	PrimaryReplHost string `json:"primary_repl_host" v:"max-length:128"            dc:"可选：PG 主库复制直连内网 IP（留空沿用主库接入 IP）"`
 }
 
 // MemberComposeRes 集群扩容成员编排响应。
@@ -357,6 +358,7 @@ type ProvisionMemberReq struct {
 	MaxMemoryPolicy string `json:"max_memory_policy" v:"max-length:32"              dc:"Redis 淘汰策略"`
 	AppendOnly      *bool  `json:"append_only"                                      dc:"Redis AOF 开关"`
 	MemberName      string `json:"member_name"       v:"max-length:64"              dc:"可选容器名后缀"`
+	PrimaryReplHost string `json:"primary_repl_host" v:"max-length:128"             dc:"可选：PG 主库复制直连内网 IP（留空沿用主库接入 IP）"`
 }
 
 // ProvisionMemberRes 算力节点自动扩容响应。

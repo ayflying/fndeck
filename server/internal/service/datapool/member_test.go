@@ -33,7 +33,7 @@ func TestParsePGConnectionDSNAndReplicaCompose(t *testing.T) {
 		Id:         1,
 		Name:       "pg-main",
 		EngineType: consts.DataEnginePG,
-	}, dsn, "192.168.50.243", 5436, "")
+	}, dsn, "192.168.50.243", 5436, "", "")
 	if err != nil {
 		t.Fatalf("生成 PG 从库编排失败: %v", err)
 	}
@@ -52,6 +52,19 @@ func TestParsePGConnectionDSNAndReplicaCompose(t *testing.T) {
 	}
 	if strings.Contains(res.ComposeYaml, "$") {
 		t.Fatalf("PG 从库编排不应包含易受 Compose 面板转义影响的 $ 符号:\n%s", res.ComposeYaml)
+	}
+
+	// 指定同局域网主库复制内网 IP 时，应替换 pg_basebackup 连接地址并沿用主库端口
+	resLan, err := buildPGReplicaCompose(&entity.DataNodes{
+		Id:         1,
+		Name:       "pg-main",
+		EngineType: consts.DataEnginePG,
+	}, dsn, "10.7.166.87", 5436, "", "192.168.50.140")
+	if err != nil {
+		t.Fatalf("指定主库内网复制 IP 生成编排失败: %v", err)
+	}
+	if !strings.Contains(resLan.ComposeYaml, "pg_basebackup -h 192.168.50.140 -p 5435 ") {
+		t.Fatalf("未替换为主库内网复制 IP:\n%s", resLan.ComposeYaml)
 	}
 }
 

@@ -107,6 +107,7 @@ export function generateDataNodeMemberComposeApi(
     role?: 'master' | 'replica';
     max_memory_mb?: number;
     member_name?: string;
+    primary_repl_host?: string;
   },
 ) {
   return requestApi<DataNodeMemberComposeRes>(`/api/v1/admin/data-nodes/${nodeId}/member-compose`, {
@@ -199,6 +200,7 @@ export function provisionDataNodeMemberApi(
     max_memory_policy?: string;
     append_only?: boolean;
     member_name?: string;
+    primary_repl_host?: string;
   },
 ) {
   return requestApi<DataNodeJoinMemberRes>(`/api/v1/admin/data-nodes/${nodeId}/provision-member`, {

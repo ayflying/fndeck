@@ -301,6 +301,10 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 		if pErr != nil {
 			return nil, pErr
 		}
+		replPG, replErr := applyPGPrimaryReplHost(pg, req.PrimaryReplHost)
+		if replErr != nil {
+			return nil, replErr
+		}
 		img := strings.TrimSpace(req.Image)
 		if img == "" {
 			img = defaultPGImage
@@ -336,7 +340,7 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 			SharedBuffers:  sharedBuf,
 			DbName:         pg.DBName,
 		}
-		spec := buildManagedPGReplicaSpec(newMeta, pg)
+		spec := buildManagedPGReplicaSpec(newMeta, replPG)
 		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
 			return nil, err
 		}
