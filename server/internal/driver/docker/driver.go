@@ -288,7 +288,17 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 	if spec.Mode == consts.AppModeCode {
 		imageRef = resolveCodeRuntimeImage(spec.Runtime)
 		codeDir = filepath.Join(d.workDir, "apps", fmt.Sprintf("app-%d-v%d", spec.AppID, spec.VersionNo))
-		if err := driver.DownloadAndExtractBundle(ctx, spec.ArtifactURL, spec.ArtifactSHA256, codeDir); err != nil {
+		// 默认沿用 HTTP 下载，只有旧地址不可达或返回异常时才回退到
+		// Hub↔Agent 已建立的 WebSocket/yamux 直传，兼容现有节点并避免无谓传输大包。
+		err := driver.DownloadAndExtractBundle(ctx, spec.ArtifactURL, spec.ArtifactSHA256, codeDir)
+		if err != nil && len(spec.ArtifactData) > 0 {
+			fallbackErr := driver.ExtractBundleBytes(spec.ArtifactData, spec.ArtifactSHA256, codeDir)
+			if fallbackErr == nil {
+				err = nil
+				buildLogs.WriteString("HTTP 代码包下载失败，已回退 WebSocket/yamux 直传\n")
+			}
+		}
+		if err != nil {
 			return nil, err
 		}
 		buildLogs.WriteString("代码包下载并校验解压完成\n")

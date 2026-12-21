@@ -105,6 +105,67 @@ func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, des
 	return nil
 }
 
+// ExtractBundleBytes 校验并解压 Hub 通过 WebSocket 控制流直接传来的 gzip 代码包。
+func ExtractBundleBytes(raw []byte, expectedSHA, destDir string) error {
+	if len(raw) == 0 {
+		return gerror.New("代码包为空")
+	}
+	if expectedSHA != "" {
+		sum := sha256.Sum256(raw)
+		if !strings.EqualFold(hex.EncodeToString(sum[:]), expectedSHA) {
+			return gerror.New("代码包 SHA-256 校验失败，拒绝解压执行")
+		}
+	}
+	if err := os.RemoveAll(destDir); err != nil {
+		return gerror.Wrap(err, "清理旧代码目录失败")
+	}
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return gerror.Wrap(err, "创建代码目录失败")
+	}
+	gzr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return gerror.Wrap(err, "解压 gzip 代码包失败")
+	}
+	defer gzr.Close()
+	tr := tar.NewReader(gzr)
+	cleanRoot := filepath.Clean(destDir)
+	for {
+		hdr, nextErr := tr.Next()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			return gerror.Wrap(nextErr, "解析 tar 代码包失败")
+		}
+		target := filepath.Join(destDir, filepath.Clean(hdr.Name))
+		if target != cleanRoot && !strings.HasPrefix(target, cleanRoot+string(os.PathSeparator)) {
+			return gerror.New("代码包包含越界路径，拒绝解压")
+		}
+		if hdr.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(f, io.LimitReader(tr, 64<<20))
+		closeErr := f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return nil
+}
+
 // RelayBidirectional 在代理流与上游目标 TCP 连接之间做全双工字节转发（天然兼容 HTTP/SSE/WebSocket）。
 func RelayBidirectional(clientConn net.Conn, clientReader io.Reader, upstream net.Conn) error {
 	defer upstream.Close()

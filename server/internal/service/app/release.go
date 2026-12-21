@@ -309,7 +309,13 @@ func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.
 	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel)
 
 	artifactURL := ""
+	var artifactData []byte
 	if rel.ArtifactPath != "" {
+		// 通过已建立的 Hub↔Agent WebSocket/yamux 控制流直接传包，避免 Agent
+		// 访问 Hub 容器网络地址失败；保留 URL 作为旧 Agent 的兼容回退。
+		if data, readErr := s.artifactSvc.ReadBundle(rel.ArtifactPath); readErr == nil {
+			artifactData = data
+		}
 		exp, sig := artifact.SignDownloadPath(rel.ArtifactPath, 30*time.Minute)
 		hubInternalURL := artifactDownloadBaseURL()
 		artifactURL = fmt.Sprintf("%s/internal/artifacts/download?path=%s&expires=%d&sig=%s",
@@ -326,6 +332,7 @@ func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.
 		Runtime:        appRec.Runtime,
 		ArtifactURL:    artifactURL,
 		ArtifactSHA256: strings.TrimSpace(rel.ArtifactSha256),
+		ArtifactData:   artifactData,
 		DepsHash:       strings.TrimSpace(rel.DepsHash),
 		EntryPoint:     rel.EntryPoint,
 		ImageRef:       rel.ImageRef,

@@ -22,12 +22,12 @@ const (
 
 // 控制指令类型常量
 const (
-	CmdHeartbeat    = "heartbeat"
-	CmdApplyRelease = "apply_release"
-	CmdDeleteApp    = "delete_app"
-	CmdGetLogs            = "get_logs"
-	CmdInspectApp         = "inspect_app"
-	CmdDataContainerUp    = "data_container_up"
+	CmdHeartbeat           = "heartbeat"
+	CmdApplyRelease        = "apply_release"
+	CmdDeleteApp           = "delete_app"
+	CmdGetLogs             = "get_logs"
+	CmdInspectApp          = "inspect_app"
+	CmdDataContainerUp     = "data_container_up"
 	CmdDataContainerRemove = "data_container_remove"
 )
 
@@ -50,15 +50,18 @@ type HeartbeatPayload struct {
 
 // ReleaseSpec 为 Hub 下发给 Agent 的目标版本完整运行规格。
 type ReleaseSpec struct {
-	AppID          int64             `json:"app_id"`
-	WorkspaceSlug  string            `json:"workspace_slug"`
-	AppSlug        string            `json:"app_slug"`
-	ReleaseID      int64             `json:"release_id"`
-	VersionNo      int               `json:"version_no"`
-	Mode           string            `json:"mode"`
-	Runtime        string            `json:"runtime"`
-	ArtifactURL    string            `json:"artifact_url"`
-	ArtifactSHA256 string            `json:"artifact_sha256"`
+	AppID          int64  `json:"app_id"`
+	WorkspaceSlug  string `json:"workspace_slug"`
+	AppSlug        string `json:"app_slug"`
+	ReleaseID      int64  `json:"release_id"`
+	VersionNo      int    `json:"version_no"`
+	Mode           string `json:"mode"`
+	Runtime        string `json:"runtime"`
+	ArtifactURL    string `json:"artifact_url"`
+	ArtifactSHA256 string `json:"artifact_sha256"`
+	// ArtifactData 是 Hub 通过 Agent 已建立的 WebSocket/yamux 控制流直接下发的 gzip 包。
+	// 优先使用该字段，避免节点必须解析 Hub 容器网络内的下载地址。
+	ArtifactData   []byte            `json:"artifact_data,omitempty"`
 	DepsHash       string            `json:"deps_hash"`
 	EntryPoint     string            `json:"entry_point"`
 	ImageRef       string            `json:"image_ref"`
