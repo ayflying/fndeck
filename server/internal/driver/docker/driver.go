@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -341,6 +343,11 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 		replicas = 1
 	}
 
+	// 容器重建成功后清理该应用超出上限的旧版本解压目录，避免宿主机磁盘持续增长
+	if spec.Mode == consts.AppModeCode {
+		pruneAppCodeDirs(filepath.Join(d.workDir, "apps"), spec.AppID, codeDir, consts.MaxRetainedAppVersions)
+	}
+
 	return &tunnel.ApplyReleaseResult{
 		Status:       status,
 		Replicas:     replicas,
@@ -354,7 +361,80 @@ func (d *Driver) HandleDeleteApp(ctx context.Context, req tunnel.DeleteAppReques
 	d.mu.Lock()
 	delete(d.apps, req.AppID)
 	d.mu.Unlock()
-	return d.removeContainer(ctx, fmt.Sprintf("fndeck-app-%d", req.AppID))
+	err := d.removeContainer(ctx, fmt.Sprintf("fndeck-app-%d", req.AppID))
+	removeAllAppCodeDirs(filepath.Join(d.workDir, "apps"), req.AppID)
+	return err
+}
+
+// pruneAppCodeDirs 清理指定应用在本地 apps/ 目录下超出 maxKeep 个的旧版本代码解压目录（绝不删除当前挂载的 keepDir）。
+func pruneAppCodeDirs(appsRoot string, appID int64, keepDir string, maxKeep int) {
+	if maxKeep <= 0 || appID <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(appsRoot)
+	if err != nil {
+		return
+	}
+	prefix := fmt.Sprintf("app-%d-v", appID)
+	type verDir struct {
+		ver  int
+		path string
+	}
+	var dirs []verDir
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		v, pErr := strconv.Atoi(strings.TrimPrefix(e.Name(), prefix))
+		if pErr != nil {
+			continue
+		}
+		dirs = append(dirs, verDir{ver: v, path: filepath.Join(appsRoot, e.Name())})
+	}
+	if len(dirs) <= maxKeep {
+		return
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].ver > dirs[j].ver })
+
+	keepClean := filepath.Clean(keepDir)
+	kept := make(map[string]struct{}, maxKeep)
+	if keepDir != "" {
+		for _, item := range dirs {
+			if filepath.Clean(item.path) == keepClean {
+				kept[item.path] = struct{}{}
+				break
+			}
+		}
+	}
+	for _, item := range dirs {
+		if len(kept) >= maxKeep {
+			break
+		}
+		kept[item.path] = struct{}{}
+	}
+	for _, item := range dirs {
+		if _, ok := kept[item.path]; ok {
+			continue
+		}
+		_ = os.RemoveAll(item.path)
+	}
+}
+
+// removeAllAppCodeDirs 在删除应用时清理宿主机该应用残留的全部本地代码版本目录。
+func removeAllAppCodeDirs(appsRoot string, appID int64) {
+	if appID <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(appsRoot)
+	if err != nil {
+		return
+	}
+	prefix := fmt.Sprintf("app-%d-v", appID)
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), prefix) {
+			_ = os.RemoveAll(filepath.Join(appsRoot, e.Name()))
+		}
+	}
 }
 
 // HandleGetLogs 从 Docker Engine 拉取最近 N 行容器标准输出与错误日志。

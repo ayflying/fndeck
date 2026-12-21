@@ -245,10 +245,15 @@ func (s *Service) activateRelease(ctx context.Context, ws *entity.Workspaces, ap
 		}).Update()
 
 	updateApp := do.Apps{Status: appStatus}
+	nextActiveID := appRec.ActiveReleaseId
 	if relStatus == consts.ReleaseStatusActive {
 		updateApp.ActiveReleaseId = rel.Id
+		nextActiveID = rel.Id
 	}
 	_, _ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Data(updateApp).Update()
+
+	// 每次发布落库后自动按上限裁剪旧历史版本与对应代码包，最多保留最近 5 个版本
+	s.pruneOldReleases(ctx, appRec.Id, nextActiveID)
 
 	if dispatchErr != nil {
 		return nil, dispatchErr
@@ -306,10 +311,7 @@ func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.
 	artifactURL := ""
 	if rel.ArtifactPath != "" {
 		exp, sig := artifact.SignDownloadPath(rel.ArtifactPath, 30*time.Minute)
-		hubInternalURL := strings.TrimRight(os.Getenv("FNDECK_HUB_INTERNAL_URL"), "/")
-		if hubInternalURL == "" {
-			hubInternalURL = "http://127.0.0.1:8000"
-		}
+		hubInternalURL := artifactDownloadBaseURL()
 		artifactURL = fmt.Sprintf("%s/internal/artifacts/download?path=%s&expires=%d&sig=%s",
 			hubInternalURL, url.QueryEscape(rel.ArtifactPath), exp, sig)
 	}
@@ -348,10 +350,7 @@ func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.
 }
 
 func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases) map[string]string {
-	hubDataURL := strings.TrimRight(os.Getenv("FNDECK_HUB_INTERNAL_URL"), "/")
-	if hubDataURL == "" {
-		hubDataURL = "http://127.0.0.1:8000"
-	}
+	hubDataURL := artifactDownloadBaseURL()
 	res := map[string]string{
 		"PORT":                fmt.Sprintf("%d", rel.ContainerPort),
 		"FNDECK_APP_ID":       fmt.Sprintf("%d", appRec.Id),
@@ -374,6 +373,38 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 	return res
 }
 
+// artifactDownloadBaseURL 返回 Agent 和应用容器都能访问的 Hub 地址。
+// 代码包会由远端节点主动下载，因此不能使用 FNDECK_HUB_INTERNAL_URL：该变量
+// 可能是仅存在于 Hub 容器网络内的 "http://hub:8000"。只接受显式公网地址，
+// 或由泛域名生成的 HTTPS 地址，避免把不可达主机名下发给节点。
+func artifactDownloadBaseURL() string {
+	for _, key := range []string{"FNDECK_HUB_PUBLIC_URL", "FNDECK_PUBLIC_URL", "FNDECK_HUB_INTERNAL_URL"} {
+		if base := safeHubURL(os.Getenv(key)); base != "" {
+			return base
+		}
+	}
+	if domain := strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN")); domain != "" {
+		return "https://" + strings.TrimRight(domain, "/")
+	}
+	return "http://127.0.0.1:8000"
+}
+
+func safeHubURL(raw string) string {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "hub" || host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return ""
+	}
+	return raw
+}
+
 func (s *Service) nextVersionNo(ctx context.Context, appID int64) int {
 	var latest *entity.AppReleases
 	_ = dao.AppReleases.Ctx(ctx).
@@ -385,6 +416,85 @@ func (s *Service) nextVersionNo(ctx context.Context, appID int64) int {
 		return 1
 	}
 	return latest.VersionNo + 1
+}
+
+// selectReleasesToPrune 从按 version_no DESC 排好序的版本列表中筛出超出上限的旧版本。
+// 优先保护当前正在运行的 activeReleaseID（即使已回滚到较早版本也不会误删），再按最新版本号补足至 maxKeep 条。
+func selectReleasesToPrune(releases []*entity.AppReleases, activeReleaseID int64, maxKeep int) (toDelete []*entity.AppReleases, keptArtifacts map[string]struct{}) {
+	keptArtifacts = make(map[string]struct{})
+	if maxKeep <= 0 || len(releases) <= maxKeep {
+		for _, r := range releases {
+			if p := strings.TrimSpace(r.ArtifactPath); p != "" {
+				keptArtifacts[p] = struct{}{}
+			}
+		}
+		return nil, keptArtifacts
+	}
+
+	keepIDs := make(map[int64]struct{}, maxKeep)
+	if activeReleaseID > 0 {
+		for _, r := range releases {
+			if r.Id == activeReleaseID {
+				keepIDs[r.Id] = struct{}{}
+				break
+			}
+		}
+	}
+	for _, r := range releases {
+		if len(keepIDs) >= maxKeep {
+			break
+		}
+		keepIDs[r.Id] = struct{}{}
+	}
+
+	for _, r := range releases {
+		if _, ok := keepIDs[r.Id]; ok {
+			if p := strings.TrimSpace(r.ArtifactPath); p != "" {
+				keptArtifacts[p] = struct{}{}
+			}
+			continue
+		}
+		toDelete = append(toDelete, r)
+	}
+	return toDelete, keptArtifacts
+}
+
+// pruneOldReleases 自动清理超出上限（默认 5 个）的历史版本记录与对应存储代码包，防止磁盘和表记录无限膨胀。
+func (s *Service) pruneOldReleases(ctx context.Context, appID, activeReleaseID int64) {
+	var releases []*entity.AppReleases
+	if err := dao.AppReleases.Ctx(ctx).
+		Where(do.AppReleases{AppId: appID}).
+		OrderDesc(dao.AppReleases.Columns().VersionNo).
+		Scan(&releases); err != nil {
+		return
+	}
+	toDelete, keptArtifacts := selectReleasesToPrune(releases, activeReleaseID, consts.MaxRetainedAppVersions)
+	if len(toDelete) == 0 {
+		return
+	}
+	delIDs := make([]int64, 0, len(toDelete))
+	for _, r := range toDelete {
+		delIDs = append(delIDs, r.Id)
+		if p := strings.TrimSpace(r.ArtifactPath); p != "" {
+			if _, stillUsed := keptArtifacts[p]; !stillUsed {
+				_ = s.artifactSvc.DeleteBundle(ctx, p)
+			}
+		}
+	}
+	_, _ = dao.AppReleases.Ctx(ctx).WhereIn(dao.AppReleases.Columns().Id, delIDs).Delete()
+}
+
+// purgeAppReleaseArtifacts 在删除应用时清理该应用残留的全部历史代码包对象。
+func (s *Service) purgeAppReleaseArtifacts(ctx context.Context, appID int64) {
+	var releases []*entity.AppReleases
+	if err := dao.AppReleases.Ctx(ctx).Where(do.AppReleases{AppId: appID}).Scan(&releases); err != nil {
+		return
+	}
+	for _, r := range releases {
+		if p := strings.TrimSpace(r.ArtifactPath); p != "" {
+			_ = s.artifactSvc.DeleteBundle(ctx, p)
+		}
+	}
 }
 
 func (s *Service) loadSecretValues(ctx context.Context, appID int64, pgDsnCipher string) []string {

@@ -63,6 +63,16 @@ func (l *localStore) Delete(_ context.Context, relPath string) error {
 	if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
 		return gerror.Wrap(err, "删除本地存储文件失败")
 	}
+	// 顺手清理变空的父级版本目录，避免历史版本清理后留下大量空文件夹（绝不删除 baseDir 本身）
+	baseClean := filepath.Clean(l.baseDir)
+	for dir := filepath.Dir(fullPath); dir != baseClean && dir != "." && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+		if !strings.HasPrefix(dir, baseClean+string(filepath.Separator)) {
+			break
+		}
+		if err := os.Remove(dir); err != nil {
+			break
+		}
+	}
 	return nil
 }
 

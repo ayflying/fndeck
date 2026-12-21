@@ -266,7 +266,80 @@ func (s *Service) commitStaticVersion(ctx context.Context, appID, userID int64, 
 	}
 
 	InvalidateAppCache(appID)
+	// 自动按上限清理旧静态版本记录与底层文件对象，最多保留最近 5 个版本
+	s.pruneOldStaticVersions(ctx, appID)
 	return s.GetVersionByID(ctx, newID, true)
+}
+
+// selectStaticVersionsToPrune 从按 version_no DESC 排序的静态版本中筛出超出上限的旧版本，
+// 优先保护当前生效（IsActive=true）的版本，再按最新版本号补足至 maxKeep 条。
+func selectStaticVersionsToPrune(rows []*entity.AppStaticSites, maxKeep int) (toDelete []*entity.AppStaticSites, keptKeys map[string]struct{}) {
+	keptKeys = make(map[string]struct{})
+	if maxKeep <= 0 || len(rows) <= maxKeep {
+		for _, r := range rows {
+			for _, f := range parseManifest(r.ManifestJson) {
+				if f.StorageKey != "" {
+					keptKeys[f.StorageKey] = struct{}{}
+				}
+			}
+		}
+		return nil, keptKeys
+	}
+
+	keepIDs := make(map[int64]struct{}, maxKeep)
+	for _, r := range rows {
+		if r.IsActive {
+			keepIDs[r.Id] = struct{}{}
+			break
+		}
+	}
+	for _, r := range rows {
+		if len(keepIDs) >= maxKeep {
+			break
+		}
+		keepIDs[r.Id] = struct{}{}
+	}
+
+	for _, r := range rows {
+		if _, ok := keepIDs[r.Id]; ok {
+			for _, f := range parseManifest(r.ManifestJson) {
+				if f.StorageKey != "" {
+					keptKeys[f.StorageKey] = struct{}{}
+				}
+			}
+			continue
+		}
+		toDelete = append(toDelete, r)
+	}
+	return toDelete, keptKeys
+}
+
+func (s *Service) pruneOldStaticVersions(ctx context.Context, appID int64) {
+	var rows []*entity.AppStaticSites
+	if err := dao.AppStaticSites.Ctx(ctx).
+		Where(do.AppStaticSites{AppId: appID}).
+		OrderDesc(dao.AppStaticSites.Columns().VersionNo).
+		Scan(&rows); err != nil {
+		return
+	}
+	toDelete, keptKeys := selectStaticVersionsToPrune(rows, consts.MaxRetainedAppVersions)
+	if len(toDelete) == 0 {
+		return
+	}
+	store := artifact.DefaultStore()
+	delIDs := make([]int64, 0, len(toDelete))
+	for _, r := range toDelete {
+		delIDs = append(delIDs, r.Id)
+		for _, f := range parseManifest(r.ManifestJson) {
+			if f.StorageKey == "" {
+				continue
+			}
+			if _, stillUsed := keptKeys[f.StorageKey]; !stillUsed {
+				_ = store.Delete(ctx, f.StorageKey)
+			}
+		}
+	}
+	_, _ = dao.AppStaticSites.Ctx(ctx).WhereIn(dao.AppStaticSites.Columns().Id, delIDs).Delete()
 }
 
 // ListVersions 返回应用的所有静态版本列表（当前生效版本附带完整文件清单）。

@@ -227,7 +227,10 @@ onMounted(() => void loadVersions());
 
     <!-- 版本历史 -->
     <div class="deck-card p-4">
-      <h3 class="text-sm font-semibold mb-3">静态托管版本历史</h3>
+      <div class="flex items-center justify-between gap-2 mb-3">
+        <h3 class="text-sm font-semibold">静态托管版本历史</h3>
+        <span class="text-xs" style="color: var(--text-muted)">最多保留最近 5 个版本，超出自动清理</span>
+      </div>
       <div v-if="versions.length > 0" class="overflow-x-auto">
         <table class="deck-table w-full text-xs">
           <thead>

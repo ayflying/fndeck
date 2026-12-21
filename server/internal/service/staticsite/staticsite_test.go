@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 )
 
@@ -85,5 +86,32 @@ func TestResolveForGatewayUnifiedRouting(t *testing.T) {
 				t.Fatalf("path=%s 期望内容=%q 实际=%q", tc.reqPath, tc.wantBody, string(data))
 			}
 		})
+	}
+}
+
+func TestSelectStaticVersionsToPrune(t *testing.T) {
+	mk := func(id int64, ver int, active bool, key string) *entity.AppStaticSites {
+		return &entity.AppStaticSites{
+			Id:           id,
+			VersionNo:    ver,
+			IsActive:     active,
+			ManifestJson: `{"index.html":{"path":"index.html","storage_key":"` + key + `"}}`,
+		}
+	}
+	rows := []*entity.AppStaticSites{
+		mk(6, 6, false, "static/app_1/v6/index.html"),
+		mk(5, 5, false, "static/app_1/v5/index.html"),
+		mk(4, 4, false, "static/app_1/v4/index.html"),
+		mk(3, 3, false, "static/app_1/v3/index.html"),
+		mk(2, 2, false, "static/app_1/v2/index.html"),
+		mk(1, 1, true, "static/app_1/v1/index.html"),
+	}
+	// v1 处于活跃状态时必须保留，应清理超出上限的 v2
+	del, kept := selectStaticVersionsToPrune(rows, 5)
+	if len(del) != 1 || del[0].VersionNo != 2 {
+		t.Fatalf("期望清理 v2 并保护活跃 v1，实际待删=%+v", del)
+	}
+	if _, ok := kept["static/app_1/v1/index.html"]; !ok {
+		t.Fatalf("活跃版本 v1 的存储键应在 kept 中受保护")
 	}
 }

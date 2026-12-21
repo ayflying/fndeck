@@ -168,6 +168,18 @@ func (s *Service) ReadBundle(relPath string) ([]byte, error) {
 	return DefaultStore().Get(context.Background(), clean)
 }
 
+// DeleteBundle 按相对路径安全删除已落盘的代码包（自动适配本地目录或 S3 存储）。
+func (s *Service) DeleteBundle(ctx context.Context, relPath string) error {
+	if strings.TrimSpace(relPath) == "" {
+		return nil
+	}
+	clean, err := sanitizeRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	return DefaultStore().Delete(ctx, clean)
+}
+
 // ComputeDepsHash 对依赖清单去除多余空行与首尾空格后计算 SHA-256，确保不同格式等价命中缓存。
 func ComputeDepsHash(runtime, rawDeps string) string {
 	lines := strings.Split(strings.ReplaceAll(rawDeps, "\r\n", "\n"), "\n")

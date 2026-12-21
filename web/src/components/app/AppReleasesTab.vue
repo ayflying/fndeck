@@ -114,7 +114,7 @@ async function handleRollback(releaseId: number) {
       <div>
         <h2 class="text-sm font-semibold">发布版本历史</h2>
         <p class="text-xs" style="color: var(--text-muted)">
-          每次发版均保留不可变版本记录，支持一键秒级回滚
+          最多保留最近 5 个版本（超出自动清理旧版本与代码包），支持一键秒级回滚
         </p>
       </div>
       <button type="button" class="deck-btn deck-btn-primary" @click="openDeployModal">

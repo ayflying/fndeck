@@ -522,6 +522,7 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 		}
 	}
 
+	s.purgeAppReleaseArtifacts(ctx, appRec.Id)
 	_, err = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Delete()
 	if err != nil {
 		return nil, gerror.Wrap(err, "删除应用失败")
