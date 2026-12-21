@@ -50,30 +50,141 @@ const issuedResult = ref<{
 const deleteNodeTarget = ref<NodeItem | null>(null);
 const deletingNode = ref(false);
 
-const joinCommand = computed(() => {
+const joinManifestLabel = computed(() => {
+  if (!issuedResult.value) return '';
+  return issuedResult.value.driver_type === 'docker'
+    ? 'Docker Compose 编排配置 (docker-compose.yml)'
+    : 'Kubernetes 编排清单 (fndeck-agent.yaml)';
+});
+
+const joinManifestHint = computed(() => {
+  if (!issuedResult.value) return '';
+  return issuedResult.value.driver_type === 'docker'
+    ? '接入令牌已签发（仅展示一次）。可直接粘贴到容器编排工具部署，或保存为 docker-compose.yml 后执行 docker compose up -d：'
+    : '接入令牌已签发（仅展示一次）。可导入 K3s 编排平台部署，或保存为 fndeck-agent.yaml 后执行 kubectl apply -f fndeck-agent.yaml：';
+});
+
+const joinManifest = computed(() => {
   const r = issuedResult.value;
   if (!r) return '';
   const path = r.connect_path || '/agent/connect';
   const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`;
   if (r.driver_type === 'docker') {
+    const suffix = r.node_uid.slice(-6);
+    // Docker 驱动需挂载 /var/lib/fndeck 同路径宿主机目录，确保宿主机 Docker 可将代码包绑定进函数容器
     return [
-      `docker run -d --name fndeck-agent-${r.node_uid.slice(-6)} --restart unless-stopped \\`,
-      `  --network host \\`,
-      `  -v /var/run/docker.sock:/var/run/docker.sock \\`,
-      `  -e FNDECK_HUB_WS_URL="${wsUrl}" \\`,
-      `  -e FNDECK_AGENT_ID="${r.node_uid}" \\`,
-      `  -e FNDECK_AGENT_TOKEN="${r.agent_token}" \\`,
-      `  -e FNDECK_DRIVER="docker" \\`,
-      `  ayflying/fndeck-agent:latest`,
+      `services:`,
+      `  fndeck-agent:`,
+      `    image: ayflying/fndeck-agent:latest`,
+      `    container_name: fndeck-agent-${suffix}`,
+      `    restart: unless-stopped`,
+      `    network_mode: host`,
+      `    volumes:`,
+      `      - /var/run/docker.sock:/var/run/docker.sock`,
+      `      - /var/lib/fndeck:/var/lib/fndeck`,
+      `    environment:`,
+      `      TZ: Asia/Shanghai`,
+      `      FNDECK_DRIVER: "docker"`,
+      `      FNDECK_HUB_WS_URL: "${wsUrl}"`,
+      `      FNDECK_NODE_UID: "${r.node_uid}"`,
+      `      FNDECK_AGENT_TOKEN: "${r.agent_token}"`,
+      `      FNDECK_WORK_DIR: "/var/lib/fndeck"`,
     ].join('\n');
   }
   return [
-    `# 在目标 K3s 集群配置 Secret 并部署 server/manifest/deploy/k3s-agent.yaml`,
-    `kubectl -n fndeck-system create secret generic fndeck-agent-credentials \\`,
-    `  --from-literal=FNDECK_HUB_WS_URL="${wsUrl}" \\`,
-    `  --from-literal=FNDECK_AGENT_ID="${r.node_uid}" \\`,
-    `  --from-literal=FNDECK_AGENT_TOKEN="${r.agent_token}" \\`,
-    `  --dry-run=client -o yaml | kubectl apply -f -`,
+    `apiVersion: v1`,
+    `kind: Namespace`,
+    `metadata:`,
+    `  name: fndeck-system`,
+    `---`,
+    `apiVersion: v1`,
+    `kind: ServiceAccount`,
+    `metadata:`,
+    `  name: fndeck-agent`,
+    `  namespace: fndeck-system`,
+    `---`,
+    `apiVersion: rbac.authorization.k8s.io/v1`,
+    `kind: ClusterRole`,
+    `metadata:`,
+    `  name: fndeck-agent-role`,
+    `rules:`,
+    `  - apiGroups: [""]`,
+    `    resources: ["namespaces", "resourcequotas", "limitranges", "pods", "pods/log"]`,
+    `    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]`,
+    `  - apiGroups: ["networking.k8s.io"]`,
+    `    resources: ["networkpolicies"]`,
+    `    verbs: ["get", "list", "create", "update", "patch"]`,
+    `  - apiGroups: ["serving.knative.dev"]`,
+    `    resources: ["services"]`,
+    `    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]`,
+    `---`,
+    `apiVersion: rbac.authorization.k8s.io/v1`,
+    `kind: ClusterRoleBinding`,
+    `metadata:`,
+    `  name: fndeck-agent-binding`,
+    `roleRef:`,
+    `  apiGroup: rbac.authorization.k8s.io`,
+    `  kind: ClusterRole`,
+    `  name: fndeck-agent-role`,
+    `subjects:`,
+    `  - kind: ServiceAccount`,
+    `    name: fndeck-agent`,
+    `    namespace: fndeck-system`,
+    `---`,
+    `apiVersion: v1`,
+    `kind: Secret`,
+    `metadata:`,
+    `  name: fndeck-agent-secret`,
+    `  namespace: fndeck-system`,
+    `type: Opaque`,
+    `stringData:`,
+    `  hub_ws_url: "${wsUrl}"`,
+    `  node_uid: "${r.node_uid}"`,
+    `  agent_token: "${r.agent_token}"`,
+    `---`,
+    `apiVersion: apps/v1`,
+    `kind: Deployment`,
+    `metadata:`,
+    `  name: fndeck-agent`,
+    `  namespace: fndeck-system`,
+    `spec:`,
+    `  replicas: 1`,
+    `  selector:`,
+    `    matchLabels:`,
+    `      app: fndeck-agent`,
+    `  template:`,
+    `    metadata:`,
+    `      labels:`,
+    `        app: fndeck-agent`,
+    `    spec:`,
+    `      serviceAccountName: fndeck-agent`,
+    `      containers:`,
+    `        - name: agent`,
+    `          image: ayflying/fndeck-agent:latest`,
+    `          env:`,
+    `            - name: FNDECK_DRIVER`,
+    `              value: "k3s-knative"`,
+    `            - name: FNDECK_HUB_WS_URL`,
+    `              valueFrom:`,
+    `                secretKeyRef:`,
+    `                  name: fndeck-agent-secret`,
+    `                  key: hub_ws_url`,
+    `            - name: FNDECK_NODE_UID`,
+    `              valueFrom:`,
+    `                secretKeyRef:`,
+    `                  name: fndeck-agent-secret`,
+    `                  key: node_uid`,
+    `            - name: FNDECK_AGENT_TOKEN`,
+    `              valueFrom:`,
+    `                secretKeyRef:`,
+    `                  name: fndeck-agent-secret`,
+    `                  key: agent_token`,
+    `            - name: FNDECK_KOURIER_ADDR`,
+    `              value: "kourier-internal.kourier-system.svc.cluster.local:80"`,
+    `          resources:`,
+    `            limits:`,
+    `              cpu: "200m"`,
+    `              memory: "128Mi"`,
   ].join('\n');
 });
 
@@ -145,7 +256,7 @@ async function issueJoinToken() {
       node_name: joinForm.name.trim(),
       direct_ingress_url: joinForm.direct_ingress_url.trim() || undefined,
     });
-    toast.success('已签发节点接入令牌，请复制命令执行');
+    toast.success('已签发节点接入令牌，请复制编排配置部署');
     await loadData();
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '签发接入令牌失败');
@@ -227,7 +338,7 @@ onMounted(() => void loadData());
       <EmptyState
         v-if="!loading && nodes.length === 0"
         title="暂未接入任何计算节点"
-        description="超管可点击右上角「接入新节点」签发令牌并一键运行 Agent 容器"
+        description="超管可点击右上角「接入新节点」签发令牌并复制编排配置部署 Agent"
       />
       <div v-else class="deck-table-wrap">
         <table class="deck-table">
@@ -311,9 +422,9 @@ onMounted(() => void loadData());
     >
       <div v-if="issuedResult" class="flex flex-col gap-3">
         <p class="text-xs" style="color: var(--ok)">
-          接入令牌已签发（仅展示一次）。请在目标服务器执行以下命令启动 Agent：
+          {{ joinManifestHint }}
         </p>
-        <CopyBlock label="一键接入启动命令" :content="joinCommand" />
+        <CopyBlock :label="joinManifestLabel" :content="joinManifest" />
       </div>
 
       <div v-else class="flex flex-col gap-3.5">
@@ -351,7 +462,7 @@ onMounted(() => void loadData());
           :disabled="issuing"
           @click="issueJoinToken"
         >
-          {{ issuing ? '签发中...' : '生成接入命令' }}
+          {{ issuing ? '签发中...' : '生成接入编排' }}
         </button>
       </template>
     </BaseModal>

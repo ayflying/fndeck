@@ -34,7 +34,8 @@ func main() {
 	)
 
 	flag.StringVar(&hubWSURL, "hub", os.Getenv("FNDECK_HUB_WS_URL"), "Hub WebSocket 隧道地址（如 wss://fn.example.com/agent/connect）")
-	flag.StringVar(&nodeUID, "node-id", os.Getenv("FNDECK_NODE_UID"), "节点唯一标识（X-Agent-ID）")
+	// 规范环境变量为 FNDECK_NODE_UID，同时兼容旧版控制台生成的 FNDECK_AGENT_ID
+	flag.StringVar(&nodeUID, "node-id", firstEnv("FNDECK_NODE_UID", "FNDECK_AGENT_ID"), "节点唯一标识（X-Agent-ID）")
 	flag.StringVar(&agentToken, "token", os.Getenv("FNDECK_AGENT_TOKEN"), "节点持久认证令牌（X-Agent-Token）")
 	flag.StringVar(&driverType, "driver", envOr("FNDECK_DRIVER", consts.DriverDocker), "驱动类型：docker 或 k3s-knative")
 	flag.StringVar(&dockerSock, "docker-sock", envOr("FNDECK_DOCKER_SOCK", "/var/run/docker.sock"), "Docker Socket 路径或 HTTP 地址")
@@ -124,4 +125,13 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
 }

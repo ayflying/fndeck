@@ -65,7 +65,7 @@ async function handleCopy() {
       </button>
     </div>
     <pre
-      class="p-3 m-0 text-xs font-mono-num overflow-x-auto leading-relaxed whitespace-pre-wrap break-all"
+      class="p-3 m-0 text-xs font-mono-num overflow-x-auto overflow-y-auto max-h-96 leading-relaxed whitespace-pre-wrap break-all"
       style="color: var(--text-primary)"
     >{{ content }}</pre>
   </div>
