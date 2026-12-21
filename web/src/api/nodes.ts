@@ -19,6 +19,7 @@ export function getComputeNodeDetailApi(id: number, minutes = 60) {
 }
 
 export function upsertPoolApi(payload: {
+  id?: number;
   slug: string;
   name: string;
   driver_type: string;
@@ -31,6 +32,12 @@ export function upsertPoolApi(payload: {
   return requestApi<{ pool: NodePoolItem }>('/api/v1/admin/node-pools', {
     method: 'POST',
     body: payload,
+  });
+}
+
+export function deletePoolApi(id: number) {
+  return requestApi<{ deleted: boolean }>(`/api/v1/admin/node-pools/${id}`, {
+    method: 'DELETE',
   });
 }
 

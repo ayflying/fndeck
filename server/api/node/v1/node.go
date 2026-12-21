@@ -37,6 +37,7 @@ type NodeItem struct {
 // UpsertPoolReq 创建或更新节点池请求（仅 super_admin）。
 type UpsertPoolReq struct {
 	g.Meta             `path:"/admin/node-pools" method:"post" tags:"节点管理" summary:"创建或更新节点池"`
+	Id                 int64   `json:"id"                                                                                dc:"可选：编辑已有节点池时传入主键 ID（支持原地修改 slug 而不新增）"`
 	Slug               string  `json:"slug"                  v:"required|length:2,32|regex:^[a-z0-9][a-z0-9-]*[a-z0-9]$" dc:"节点池短名"`
 	Name               string  `json:"name"                  v:"required|length:1,64"                                    dc:"节点池名称"`
 	DriverType         string  `json:"driver_type"           v:"required|in:k3s-knative,docker"                          dc:"驱动类型"`
@@ -50,6 +51,17 @@ type UpsertPoolReq struct {
 // UpsertPoolRes 创建或更新节点池响应。
 type UpsertPoolRes struct {
 	Pool NodePoolItem `json:"pool" dc:"节点池信息"`
+}
+
+// DeletePoolReq 删除空计算节点池请求（仅 super_admin，池下仍有节点或应用时拒绝）。
+type DeletePoolReq struct {
+	g.Meta `path:"/admin/node-pools/{id}" method:"delete" tags:"节点管理" summary:"删除空计算节点池"`
+	Id     int64 `in:"path" v:"required|min:1" dc:"节点池主键 ID"`
+}
+
+// DeletePoolRes 删除计算节点池响应。
+type DeletePoolRes struct {
+	Deleted bool `json:"deleted"`
 }
 
 // IssueBootstrapTokenReq 签发 Agent 接入令牌请求（仅 super_admin）。

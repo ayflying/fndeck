@@ -136,6 +136,8 @@ func (d *Driver) HandleDataContainerUp(ctx context.Context, spec tunnel.DataCont
 	_ = json.Unmarshal(raw, &createResp)
 
 	if err = d.startContainer(ctx, spec.ContainerName); err != nil {
+		// 启动失败（如宿主机端口冲突）时立刻回滚清理刚创建的空壳容器，避免留下 created 残留
+		_ = d.removeDataContainerIfExists(context.Background(), spec.ContainerName)
 		return nil, gerror.Wrapf(err, "启动托管数据容器 %s 失败", spec.ContainerName)
 	}
 	return &tunnel.DataContainerUpResult{

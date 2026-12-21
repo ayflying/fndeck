@@ -67,9 +67,37 @@ func (s *Service) UpsertPool(ctx context.Context, req *v1.UpsertPoolReq) (*v1.Up
 	}
 
 	var existing *entity.NodePools
-	err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: slug}).Scan(&existing)
-	if err != nil {
-		return nil, gerror.Wrap(err, "查询节点池失败")
+	if req.Id > 0 {
+		err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Id: req.Id}).Scan(&existing)
+		if err != nil {
+			return nil, gerror.Wrap(err, "查询节点池失败")
+		}
+		if existing == nil {
+			return nil, gerror.NewCode(gcode.CodeNotFound, "目标计算节点池不存在")
+		}
+		// 若修改了 slug，校验新标识不被其他池占用
+		if existing.Slug != slug {
+			var conflict *entity.NodePools
+			if cErr := dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: slug}).Scan(&conflict); cErr != nil {
+				return nil, gerror.Wrap(cErr, "校验节点池标识唯一性失败")
+			}
+			if conflict != nil && conflict.Id != existing.Id {
+				return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "节点池标识 %q 已被其他节点池使用，请更换", slug)
+			}
+		}
+		// 池内已存在节点或应用时，禁止更改底层驱动类型避免调度失配
+		if existing.DriverType != req.DriverType {
+			nodeCount, _ := dao.Nodes.Ctx(ctx).Where(do.Nodes{PoolId: existing.Id}).Count()
+			appCount, _ := dao.Apps.Ctx(ctx).Where(do.Apps{PoolId: existing.Id}).Count()
+			if nodeCount > 0 || appCount > 0 {
+				return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "该节点池已有 %d 台节点、%d 个应用，不支持直接切换底层驱动类型", nodeCount, appCount)
+			}
+		}
+	} else {
+		err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: slug}).Scan(&existing)
+		if err != nil {
+			return nil, gerror.Wrap(err, "查询节点池失败")
+		}
 	}
 
 	var poolId int64
@@ -89,6 +117,7 @@ func (s *Service) UpsertPool(ctx context.Context, req *v1.UpsertPoolReq) (*v1.Up
 		_, err = dao.NodePools.Ctx(ctx).
 			Where(do.NodePools{Id: existing.Id}).
 			Data(do.NodePools{
+				Slug:               slug,
 				Name:               name,
 				DriverType:         req.DriverType,
 				Visibility:         req.Visibility,
@@ -120,6 +149,46 @@ func (s *Service) UpsertPool(ctx context.Context, req *v1.UpsertPoolReq) (*v1.Up
 			DefaultRedisPoolId: req.DefaultRedisPoolId,
 		},
 	}, nil
+}
+
+// DeletePool 删除空的异构计算节点池（仅平台 super_admin 可操作；池下仍有节点或绑定应用时拒绝）。
+func (s *Service) DeletePool(ctx context.Context, poolID int64) (*v1.DeletePoolRes, error) {
+	authUser, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !authUser.IsSuperAdmin() || !authUser.HasScope(consts.ScopeAdminWrite) {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "仅平台超级管理员可删除节点池")
+	}
+	var pool *entity.NodePools
+	if err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Id: poolID}).Scan(&pool); err != nil {
+		return nil, gerror.Wrap(err, "查询节点池失败")
+	}
+	if pool == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "节点池不存在")
+	}
+	nodeCount, err := dao.Nodes.Ctx(ctx).Where(do.Nodes{PoolId: pool.Id}).Count()
+	if err != nil {
+		return nil, gerror.Wrap(err, "校验节点池成员数失败")
+	}
+	if nodeCount > 0 {
+		return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "该计算池下仍有 %d 台计算节点，请先将节点迁移到其他池或移除后再删除", nodeCount)
+	}
+	appCount, err := dao.Apps.Ctx(ctx).Where(do.Apps{PoolId: pool.Id}).Count()
+	if err != nil {
+		return nil, gerror.Wrap(err, "校验节点池绑定应用失败")
+	}
+	if appCount > 0 {
+		return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "该计算池仍绑定 %d 个应用，请先迁移或删除相关应用后再删除", appCount)
+	}
+	if _, err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Id: pool.Id}).Delete(); err != nil {
+		return nil, gerror.Wrap(err, "删除计算节点池失败")
+	}
+	audit.Record(ctx, "pool.delete", "pool", pool.Slug, map[string]any{
+		"pool_id": pool.Id,
+		"name":    pool.Name,
+	})
+	return &v1.DeletePoolRes{Deleted: true}, nil
 }
 
 // IssueBootstrapToken 为目标节点池签发新的 Agent 唯一标识与持久认证令牌。

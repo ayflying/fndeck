@@ -17,6 +17,7 @@ import {
 import type { DataNodeItem, DataPoolItem, NodeItem, NodePoolItem } from '@/types/api';
 import {
   deleteNodeApi,
+  deletePoolApi,
   getNodeBootstrapTokenApi,
   issueBootstrapTokenApi,
   listNodesApi,
@@ -73,6 +74,7 @@ const redisNodes = computed(() => dataNodes.value.filter((n) => n.engine_type ==
 // 新建/编辑计算节点池弹框
 const poolOpen = ref(false);
 const savingPool = ref(false);
+const editingPoolId = ref<number>(0);
 const poolForm = reactive({
   slug: '',
   name: '',
@@ -81,6 +83,10 @@ const poolForm = reactive({
   default_pg_pool_id: 0,
   default_redis_pool_id: 0,
 });
+
+// 删除计算节点池确认弹框
+const deletePoolTarget = ref<NodePoolItem | null>(null);
+const deletingPool = ref(false);
 
 // 签发 / 再次查看接入编排弹框
 const joinOpen = ref(false);
@@ -158,6 +164,7 @@ async function loadData() {
 
 function openPoolModal(p?: NodePoolItem) {
   if (p) {
+    editingPoolId.value = p.id;
     poolForm.slug = p.slug;
     poolForm.name = p.name;
     poolForm.driver_type = p.driver_type;
@@ -165,6 +172,7 @@ function openPoolModal(p?: NodePoolItem) {
     poolForm.default_pg_pool_id = p.default_pg_pool_id || 0;
     poolForm.default_redis_pool_id = p.default_redis_pool_id || 0;
   } else {
+    editingPoolId.value = 0;
     poolForm.slug = '';
     poolForm.name = '';
     poolForm.driver_type = 'k3s-knative';
@@ -179,6 +187,7 @@ async function savePool() {
   savingPool.value = true;
   try {
     await upsertPoolApi({
+      id: editingPoolId.value || undefined,
       slug: poolForm.slug.trim(),
       name: poolForm.name.trim(),
       driver_type: poolForm.driver_type,
@@ -186,13 +195,28 @@ async function savePool() {
       default_pg_pool_id: Number(poolForm.default_pg_pool_id) || 0,
       default_redis_pool_id: Number(poolForm.default_redis_pool_id) || 0,
     });
-    toast.success('节点池已保存');
+    toast.success(editingPoolId.value ? '计算节点池已更新' : '计算节点池已创建');
     poolOpen.value = false;
     await loadData();
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '保存节点池失败');
   } finally {
     savingPool.value = false;
+  }
+}
+
+async function confirmDeletePool() {
+  if (!deletePoolTarget.value) return;
+  deletingPool.value = true;
+  try {
+    await deletePoolApi(deletePoolTarget.value.id);
+    toast.success(`已删除计算节点池 ${deletePoolTarget.value.name}`);
+    deletePoolTarget.value = null;
+    await loadData();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '删除节点池失败');
+  } finally {
+    deletingPool.value = false;
   }
 }
 
@@ -400,8 +424,16 @@ onMounted(() => void loadData());
               在线 <b>{{ p.online_nodes }}</b> / {{ p.total_nodes }}
             </span>
           </div>
-          <div v-if="isSuperAdmin" class="flex justify-end pt-1">
+          <div v-if="isSuperAdmin" class="flex justify-end gap-1.5 pt-1">
             <button type="button" class="deck-btn deck-btn-sm" @click="openPoolModal(p)">编辑池</button>
+            <button
+              type="button"
+              class="deck-btn deck-btn-sm deck-btn-danger !px-2"
+              title="删除空计算节点池"
+              @click="deletePoolTarget = p"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
       </section>
@@ -529,7 +561,12 @@ onMounted(() => void loadData());
     />
 
     <!-- 新建/编辑计算节点池弹框 -->
-    <BaseModal :open="poolOpen" title="创建 / 编辑计算节点池" width="sm" @close="poolOpen = false">
+    <BaseModal
+      :open="poolOpen"
+      :title="editingPoolId ? '编辑计算节点池' : '新建计算节点池'"
+      width="sm"
+      @close="poolOpen = false"
+    >
       <div class="flex flex-col gap-3.5">
         <FormField label="节点池标识 (slug)" required>
           <input v-model="poolForm.slug" class="deck-input font-mono-num" placeholder="k3s-pool" />
@@ -692,6 +729,16 @@ onMounted(() => void loadData());
         </button>
       </template>
     </BaseModal>
+
+    <ConfirmModal
+      :open="!!deletePoolTarget"
+      title="确认删除计算节点池"
+      :message="`确定删除计算节点池 ${deletePoolTarget?.name || ''}（${deletePoolTarget?.slug || ''}）吗？池下仍有节点或绑定应用时将拒绝删除。`"
+      confirm-text="确认删除"
+      :loading="deletingPool"
+      @close="deletePoolTarget = null"
+      @confirm="confirmDeletePool"
+    />
 
     <ConfirmModal
       :open="!!deleteNodeTarget"

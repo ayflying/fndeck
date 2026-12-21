@@ -12,6 +12,7 @@ import (
 
 type INodeV1 interface {
 	UpsertPool(ctx context.Context, req *v1.UpsertPoolReq) (res *v1.UpsertPoolRes, err error)
+	DeletePool(ctx context.Context, req *v1.DeletePoolReq) (res *v1.DeletePoolRes, err error)
 	IssueBootstrapToken(ctx context.Context, req *v1.IssueBootstrapTokenReq) (res *v1.IssueBootstrapTokenRes, err error)
 	UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (res *v1.UpdateNodeRes, err error)
 	GetBootstrapToken(ctx context.Context, req *v1.GetBootstrapTokenReq) (res *v1.GetBootstrapTokenRes, err error)
