@@ -302,6 +302,7 @@ onMounted(() => {
           <FormField v-if="createForm.mode === 'code'" label="代码运行时" required>
             <select v-model="createForm.runtime" class="deck-select">
               <option value="node">Node.js</option>
+              <option value="bun">Bun (JS/TS)</option>
               <option value="python">Python</option>
             </select>
           </FormField>

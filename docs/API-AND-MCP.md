@@ -72,7 +72,7 @@
 
 | 方法 | 路径 | 说明 | 权限要求 |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/apps` | 创建迷你应用（指定名称、运行轨道 `code`/`image`、运行时 `node`/`python`、节点池、访问模式、是否开启 PG Schema） | `developer+` |
+| `POST` | `/apps` | 创建迷你应用（指定名称、运行轨道 `code`/`image`、运行时 `node`/`bun`/`python`、节点池、访问模式、是否开启 PG Schema） | `developer+` |
 | `GET` | `/apps` | 列出空间内应用、公网 URL、状态与当前副本数 | `viewer+` |
 | `GET` | `/apps/{app}` | 查看应用详情、版本历史、配额与存储连接状态 | `viewer+` |
 | `PATCH` | `/apps/{app}` | 修改扩缩容策略、访问控制、**后期补开独立 PG Schema（`enable_postgres: true`）**或**切换目标节点池（一键迁移）** | `developer+` |
@@ -133,7 +133,7 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | 工具名 | 必填参数 | 可选参数 | 返回关键字段 |
 | :--- | :--- | :--- | :--- |
 | `list_nodes` | 无 | `workspace` | 有权使用的节点池列表、驱动类型、在线节点数、剩余配额 |
-| `create_app` | `name`, `mode`(`code`/`image`), `pool` | `runtime`(`node`/`python`), `auth_mode`(`public`/`token`), `enable_postgres`, `min_scale`, `max_scale` | `app_id`, `url`, `data_enabled`, `postgres_enabled` |
+| `create_app` | `name`, `mode`(`code`/`image`), `pool` | `runtime`(`node`/`bun`/`python`), `auth_mode`(`public`/`token`), `enable_postgres`, `min_scale`, `max_scale` | `app_id`, `url`, `data_enabled`, `postgres_enabled` |
 | `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`） |
 | `deploy_code` | `app`, `files`(文件路径→内容映射) | `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码直接兼容主流无服务器函数与 FastAPI / Flask 等标准写法） |
 | `deploy_image` | `app`, `image` | `port`(默认 `8080`), `command`, `note` | `release_id`, `status`, `url` |

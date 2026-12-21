@@ -3,6 +3,8 @@ package docker
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/ayflying/fndeck/server/internal/consts"
 )
 
 func TestExtractContainerIDFromProcText(t *testing.T) {
@@ -38,5 +40,21 @@ func TestToHostPathForNamedVolume(t *testing.T) {
 	in := filepath.Join("/var/lib/fndeck", "apps", "app-1-v1")
 	if dSame.toHostPath(in) != in {
 		t.Fatalf("same hostWorkDir should keep path unchanged")
+	}
+}
+
+func TestResolveCodeRuntimeImage(t *testing.T) {
+	if got := resolveCodeRuntimeImage(consts.RuntimeNode); got != defaultNodeImage {
+		t.Fatalf("node 默认镜像不符: %s", got)
+	}
+	if got := resolveCodeRuntimeImage(consts.RuntimeBun); got != defaultBunImage {
+		t.Fatalf("bun 默认镜像不符: %s", got)
+	}
+	if got := resolveCodeRuntimeImage(consts.RuntimePython); got != defaultPythonImage {
+		t.Fatalf("python 默认镜像不符: %s", got)
+	}
+	t.Setenv("FNDECK_RUNTIME_BUN_IMAGE", "ghcr.io/custom/fndeck-runtime-bun:1.0.0")
+	if got := resolveCodeRuntimeImage(consts.RuntimeBun); got != "ghcr.io/custom/fndeck-runtime-bun:1.0.0" {
+		t.Fatalf("bun 自定义镜像覆盖未生效: %s", got)
 	}
 }

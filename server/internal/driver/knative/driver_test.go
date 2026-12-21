@@ -52,3 +52,13 @@ func TestBuildKnativeServiceManifest(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveKnativeRuntimeImage(t *testing.T) {
+	if got := resolveCodeRuntimeImage(consts.RuntimeBun); got != "ayflying/fndeck-runtime-bun:latest" {
+		t.Fatalf("Knative bun 默认镜像不符: %s", got)
+	}
+	t.Setenv("FNDECK_RUNTIME_BUN_IMAGE", "ghcr.io/custom/fndeck-runtime-bun:test")
+	if got := resolveCodeRuntimeImage(consts.RuntimeBun); got != "ghcr.io/custom/fndeck-runtime-bun:test" {
+		t.Fatalf("Knative bun 镜像环境变量覆盖未生效: %s", got)
+	}
+}

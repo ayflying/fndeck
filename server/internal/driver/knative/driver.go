@@ -111,11 +111,7 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 
 	imageRef := spec.ImageRef
 	if spec.Mode == consts.AppModeCode {
-		if spec.Runtime == consts.RuntimeNode {
-			imageRef = envOrDefault("FNDECK_RUNTIME_NODE_IMAGE", "ayflying/fndeck-runtime-node:latest")
-		} else {
-			imageRef = envOrDefault("FNDECK_RUNTIME_PYTHON_IMAGE", "ayflying/fndeck-runtime-python:latest")
-		}
+		imageRef = resolveCodeRuntimeImage(spec.Runtime)
 	}
 
 	ksvc := BuildKnativeServiceManifest(ns, spec, imageRef)
@@ -474,6 +470,17 @@ func workspaceNamespace(wsSlug string) string {
 
 func knativeServiceName(appSlug string) string {
 	return "fn-" + strings.ToLower(strings.TrimSpace(appSlug))
+}
+
+func resolveCodeRuntimeImage(rt string) string {
+	switch rt {
+	case consts.RuntimeNode:
+		return envOrDefault("FNDECK_RUNTIME_NODE_IMAGE", "ayflying/fndeck-runtime-node:latest")
+	case consts.RuntimeBun:
+		return envOrDefault("FNDECK_RUNTIME_BUN_IMAGE", "ayflying/fndeck-runtime-bun:latest")
+	default:
+		return envOrDefault("FNDECK_RUNTIME_PYTHON_IMAGE", "ayflying/fndeck-runtime-python:latest")
+	}
 }
 
 func envOrDefault(key, fallback string) string {

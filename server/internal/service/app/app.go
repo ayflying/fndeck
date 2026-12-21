@@ -72,7 +72,7 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	}
 
 	if req.Mode == consts.AppModeCode && req.Runtime == "" {
-		return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码热加载轨道必须指定 runtime（node 或 python）")
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码热加载轨道必须指定 runtime（node、bun 或 python）")
 	}
 
 	var effPolicy *policy.EffectivePolicy

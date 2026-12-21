@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 
 const PORT = Number(process.env.PORT || 8080);
 const ENTRY = process.env.FNDECK_ENTRY_POINT || 'index.js';
+const RUNTIME_TAG = typeof globalThis.Bun !== 'undefined' ? 'fndeck-bun' : 'fndeck-node';
 
 export async function prepareCodeDir() {
   const customDir = process.env.FNDECK_CODE_DIR;
@@ -225,7 +226,7 @@ export function createRuntimeServer(resolved) {
       enhanceVercelResponse(res);
       await resolved.fn(req, res);
     } catch (err) {
-      console.error('[fndeck-node] 请求处理异常:', err);
+      console.error(`[${RUNTIME_TAG}] 请求处理异常:`, err);
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: String(err?.message || err) }));
@@ -241,11 +242,11 @@ if (isDirectRun) {
     .then((resolved) => {
       const server = createRuntimeServer(resolved);
       server.listen(PORT, '0.0.0.0', () => {
-        console.log(`[fndeck-node] 运行时已就绪，监听 :${PORT}，入口=${ENTRY}，兼容模式=${resolved.kind}`);
+        console.log(`[${RUNTIME_TAG}] 运行时已就绪，监听 :${PORT}，入口=${ENTRY}，兼容模式=${resolved.kind}`);
       });
     })
     .catch((err) => {
-      console.error('[fndeck-node] 启动失败:', err);
+      console.error(`[${RUNTIME_TAG}] 启动失败:`, err);
       process.exit(1);
     });
 }

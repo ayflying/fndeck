@@ -40,9 +40,14 @@ const imageForm = reactive({
 
 function openDeployModal() {
   if (props.app.mode === 'code') {
-    codeForm.entry = props.app.runtime === 'python' ? 'main.py' : 'index.mjs';
     if (props.app.runtime === 'python') {
+      codeForm.entry = 'main.py';
       codeForm.code = `def handler(event, context):\n    return {"statusCode": 200, "body": {"ok": True}}\n`;
+    } else if (props.app.runtime === 'bun') {
+      codeForm.entry = 'index.ts';
+      codeForm.code = `export default {\n  async fetch(request: Request): Promise<Response> {\n    return Response.json({ ok: true, runtime: 'bun', url: request.url });\n  },\n};\n`;
+    } else {
+      codeForm.entry = 'index.mjs';
     }
     codeForm.note = '';
   } else {
@@ -55,7 +60,9 @@ async function submitDeploy() {
   deploying.value = true;
   try {
     if (props.app.mode === 'code') {
-      const entry = codeForm.entry.trim() || (props.app.runtime === 'python' ? 'main.py' : 'index.mjs');
+      const defaultEntry =
+        props.app.runtime === 'python' ? 'main.py' : props.app.runtime === 'bun' ? 'index.ts' : 'index.mjs';
+      const entry = codeForm.entry.trim() || defaultEntry;
       const res = await deployCodeApi(props.workspace, props.app.slug, {
         files: { [entry]: codeForm.code },
         entry,

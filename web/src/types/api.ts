@@ -265,7 +265,7 @@ export interface AppItem {
   slug: string;
   url: string;
   mode: 'code' | 'image' | string;
-  runtime: 'node' | 'python' | string;
+  runtime: 'node' | 'bun' | 'python' | string;
   auth_mode: 'public' | 'token' | string;
   enable_postgres: boolean;
   pg_schema_name: string;

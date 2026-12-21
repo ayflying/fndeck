@@ -158,6 +158,9 @@ jobs:
           - name: runtime-node
             context: runtimes/node
             file: runtimes/node/Dockerfile
+          - name: runtime-bun
+            context: runtimes
+            file: runtimes/bun/Dockerfile
           - name: runtime-python
             context: runtimes/python
             file: runtimes/python/Dockerfile

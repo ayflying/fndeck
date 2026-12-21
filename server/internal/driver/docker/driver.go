@@ -34,8 +34,20 @@ import (
 const (
 	defaultNetworkName = "fndeck-apps"
 	defaultNodeImage   = "ayflying/fndeck-runtime-node:latest"
+	defaultBunImage    = "ayflying/fndeck-runtime-bun:latest"
 	defaultPythonImage = "ayflying/fndeck-runtime-python:latest"
 )
+
+func resolveCodeRuntimeImage(rt string) string {
+	switch rt {
+	case consts.RuntimeNode:
+		return envOrDefault("FNDECK_RUNTIME_NODE_IMAGE", defaultNodeImage)
+	case consts.RuntimeBun:
+		return envOrDefault("FNDECK_RUNTIME_BUN_IMAGE", defaultBunImage)
+	default:
+		return envOrDefault("FNDECK_RUNTIME_PYTHON_IMAGE", defaultPythonImage)
+	}
+}
 
 type managedApp struct {
 	spec          tunnel.ReleaseSpec
@@ -272,11 +284,7 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 	)
 
 	if spec.Mode == consts.AppModeCode {
-		if spec.Runtime == consts.RuntimeNode {
-			imageRef = envOrDefault("FNDECK_RUNTIME_NODE_IMAGE", defaultNodeImage)
-		} else {
-			imageRef = envOrDefault("FNDECK_RUNTIME_PYTHON_IMAGE", defaultPythonImage)
-		}
+		imageRef = resolveCodeRuntimeImage(spec.Runtime)
 		codeDir = filepath.Join(d.workDir, "apps", fmt.Sprintf("app-%d-v%d", spec.AppID, spec.VersionNo))
 		if err := driver.DownloadAndExtractBundle(ctx, spec.ArtifactURL, spec.ArtifactSHA256, codeDir); err != nil {
 			return nil, err
@@ -519,7 +527,7 @@ func (d *Driver) createContainer(ctx context.Context, name, image string, spec t
 		binds = append(binds, d.toHostPath(codeDir)+":/app/code:ro")
 	}
 	if depsDir != "" {
-		if spec.Runtime == consts.RuntimeNode {
+		if spec.Runtime == consts.RuntimeNode || spec.Runtime == consts.RuntimeBun {
 			binds = append(binds, d.toHostPath(depsDir)+":/app/deps/node_modules:ro")
 		} else {
 			binds = append(binds, d.toHostPath(depsDir)+":/app/deps/site-packages:ro")
@@ -612,9 +620,12 @@ func (d *Driver) buildDepsLayer(ctx context.Context, image, rt, codeDir, depsDir
 		return "", err
 	}
 	var cmd []string
-	if rt == consts.RuntimeNode {
-		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && npm install --omit=dev --no-audit --no-fund && cp -r /tmp/node_modules/* /deps/"}
-	} else {
+	switch rt {
+	case consts.RuntimeNode:
+		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && npm install --omit=dev --no-audit --no-fund && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/* /deps/; fi"}
+	case consts.RuntimeBun:
+		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && bun install --production --no-save && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/* /deps/; fi"}
+	default:
 		cmd = []string{"sh", "-c", "pip install --no-cache-dir --target /deps -r /src/requirements.txt"}
 	}
 	builderName := fmt.Sprintf("fndeck-deps-%d", time.Now().UnixNano())

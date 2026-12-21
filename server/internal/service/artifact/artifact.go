@@ -71,7 +71,7 @@ func (s *Service) SaveCodeBundle(
 	depsHash := ""
 	if depsTrimmed != "" {
 		depsFileName := "requirements.txt"
-		if runtime == "node" {
+		if runtime == "node" || runtime == "bun" {
 			depsFileName = "package.json"
 		}
 		cleanFiles[depsFileName] = depsTrimmed + "\n"
@@ -80,12 +80,24 @@ func (s *Service) SaveCodeBundle(
 
 	entryFile := strings.TrimSpace(entry)
 	if entryFile == "" {
-		if runtime == "node" {
+		switch runtime {
+		case "bun":
+			entryFile = "index.ts"
+			if _, ok := cleanFiles["index.ts"]; !ok {
+				if _, ok := cleanFiles["index.mjs"]; ok {
+					entryFile = "index.mjs"
+				} else if _, ok := cleanFiles["index.js"]; ok {
+					entryFile = "index.js"
+				}
+			}
+		case "node":
 			entryFile = "index.js"
-			if _, ok := cleanFiles["index.ts"]; ok {
+			if _, ok := cleanFiles["index.mjs"]; ok {
+				entryFile = "index.mjs"
+			} else if _, ok := cleanFiles["index.ts"]; ok {
 				entryFile = "index.ts"
 			}
-		} else {
+		default:
 			entryFile = "main.py"
 		}
 	} else {

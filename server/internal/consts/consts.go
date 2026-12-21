@@ -70,6 +70,7 @@ const (
 	AppModeImage = "image"
 
 	RuntimeNode   = "node"
+	RuntimeBun    = "bun"
 	RuntimePython = "python"
 
 	AppAuthPublic = "public"

@@ -64,7 +64,7 @@ type CreateReq struct {
 	Slug           string       `json:"slug"            v:"required|length:2,32|regex:^[a-z0-9][a-z0-9-]*[a-z0-9]$" dc:"应用短名"`
 	PoolSlug       string       `json:"pool_slug"       v:"required|max-length:64"                            dc:"目标节点池 slug"`
 	Mode           string       `json:"mode"            v:"required|in:code,image"                            dc:"运行轨道（code / image）"`
-	Runtime        string       `json:"runtime"         v:"in:node,python,"                                   dc:"代码运行时（mode=code 必填）"`
+	Runtime        string       `json:"runtime"         v:"in:node,bun,python,"                               dc:"代码运行时（mode=code 必填：node / bun / python）"`
 	AuthMode       string       `json:"auth_mode"       v:"in:public,token,"                                  dc:"公网访问控制"`
 	EnablePostgres bool         `json:"enable_postgres"                                                       dc:"是否分配独立 PostgreSQL Schema"`
 	PgPoolSlug     string       `json:"pg_pool_slug"    v:"max-length:64"                                     dc:"可选：指定 PG 数据池标识（留空跟随计算池默认）"`
