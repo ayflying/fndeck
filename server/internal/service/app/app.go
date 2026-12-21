@@ -103,33 +103,15 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 
 	var pool *entity.NodePools
 	poolSlug := strings.TrimSpace(req.PoolSlug)
-	if poolSlug != "" {
-		err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: poolSlug}).Scan(&pool)
-		if err != nil {
-			return nil, gerror.Wrap(err, "查询目标节点池失败")
-		}
-		if pool == nil {
-			return nil, gerror.NewCode(gcode.CodeNotFound, "目标节点池不存在")
-		}
-	} else if req.Mode == consts.AppModeStatic {
-		// 纯静态应用无需计算节点，自动匹配首个可用节点池作为逻辑归属
-		var allPools []*entity.NodePools
-		_ = dao.NodePools.Ctx(ctx).OrderAsc(dao.NodePools.Columns().Id).Scan(&allPools)
-		var allowedPools map[int64]bool
-		if effPolicy != nil {
-			allowedPools = effPolicy.AllowedPoolIDs
-		}
-		for _, candidate := range allPools {
-			if svcNode.CanAccessPoolWithGroup(authUser, candidate, ws.Id, allowedPools) {
-				pool = candidate
-				break
-			}
-		}
-		if pool == nil {
-			return nil, gerror.NewCode(gcode.CodeValidationFailed, "系统尚未初始化任何可用节点池，请先创建至少一个节点池")
-		}
-	} else {
+	if poolSlug == "" {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "必须指定目标节点池 pool_slug")
+	}
+	err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: poolSlug}).Scan(&pool)
+	if err != nil {
+		return nil, gerror.Wrap(err, "查询目标节点池失败")
+	}
+	if pool == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "目标节点池不存在")
 	}
 	var allowedPools map[int64]bool
 	if effPolicy != nil {
@@ -186,10 +168,8 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	scaleBytes, _ := json.Marshal(scaleCfg)
 
 	var assignedNodeId any
-	if req.Mode != consts.AppModeStatic {
-		if selected, selErr := s.nodeSvc.SelectOnlineNode(ctx, pool.Id); selErr == nil && selected != nil {
-			assignedNodeId = selected.Id
-		}
+	if selected, selErr := s.nodeSvc.SelectOnlineNode(ctx, pool.Id); selErr == nil && selected != nil {
+		assignedNodeId = selected.Id
 	}
 
 	// 按优先级（显式指定数据池 -> 计算池默认亲和数据池 -> 平台默认数据池）选择独立 PG / Redis 数据节点

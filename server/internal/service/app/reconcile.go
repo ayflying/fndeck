@@ -67,9 +67,6 @@ func (s *Service) EnsureAppReady(ctx context.Context, ws *entity.Workspaces, app
 	if ws == nil || appRec == nil {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "应用上下文缺失")
 	}
-	if appRec.Mode == consts.AppModeStatic {
-		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "纯静态应用无需调度至算力节点")
-	}
 	if appRec.ActiveReleaseId <= 0 {
 		return nil, gerror.NewCode(gcode.CodeNotFound, "应用尚未发布任何活跃版本，无法自动拉起")
 	}
@@ -228,7 +225,7 @@ func (s *Service) ReconcileNodeOnConnect(ctx context.Context, nodeUID string) {
 	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
 	for _, a := range boundApps {
-		if a.Mode == consts.AppModeStatic || a.ActiveReleaseId <= 0 {
+		if a.ActiveReleaseId <= 0 {
 			continue
 		}
 		scaleCfg := parseScaleConfig(a.ScaleConfigJson, nodeRec.DriverType)

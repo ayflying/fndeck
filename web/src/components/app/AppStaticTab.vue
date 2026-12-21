@@ -149,13 +149,13 @@ onMounted(() => void loadVersions());
       <div class="space-y-1">
         <div class="flex items-center gap-2 text-sm font-semibold">
           <Globe class="size-4" />
-          <span>前端静态网页托管（{{ app.mode === 'static' ? '纯静态模式 · 零容器占用' : '与云函数同域混合模式' }}）</span>
+          <span>前端静态网页托管（{{ app.active_release_id > 0 ? '与云函数同域混合模式' : '纯静态直出模式 · 零容器占用' }}）</span>
         </div>
         <div class="text-xs" style="color: var(--text-muted)">
           {{
-            app.mode === 'static'
-              ? '所有公网访问路径均直接由网关返回静态文件，支持单页路由自动回退 index.html。'
-              : '非 /api/* 路径优先直出已发布的静态页面，/api/* 路径继续无缝透传后端云函数，免跨域配置。'
+            app.active_release_id > 0
+              ? '/api/* 路径无缝透传后端云函数；非 /api/* 路径优先直出静态文件，开启 SPA 回退时无扩展名路由自动回退 index.html，免跨域配置。'
+              : '当前尚未发布后端版本，所有公网访问均由网关零容器直出静态文件（支持 SPA 路由回退）；后续发布代码或镜像后将自动切换为同域混合模式。'
           }}
         </div>
       </div>

@@ -215,14 +215,15 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		}
 	}
 
-	// 2.2 前端静态网页托管优先匹配（纯静态应用 0 容器直出；混合应用非 /api/* 路径命中静态文件直接返回，未命中继续透传云函数）
+	// 2.2 前端静态网页托管优先匹配（未发后端版本时 0 容器直出；已发后端版本时 /api/* 透传云函数，非 /api/* 优先静态且支持 SPA 回退）
+	hasBackend := appRec.ActiveReleaseId > 0
 	if !peerVerified {
 		if reason := billing.DefaultMeter().CheckAllowed(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindFunction); reason != nil {
 			writeGatewayErr(r, reason.HTTPStatus, reason.Message)
 			return
 		}
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			if entry, data, hit := staticsite.New().ResolveForGateway(ctx, appRec.Id, appRec.Mode, r.URL.Path); hit {
+			if entry, data, hit := staticsite.New().ResolveForGateway(ctx, appRec.Id, hasBackend, r.URL.Path); hit {
 				staticStarted := time.Now()
 				r.Response.Header().Set("Content-Type", entry.ContentType)
 				r.Response.Header().Set("Cache-Control", "public, max-age=300")
@@ -245,8 +246,8 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 				return
 			}
 		}
-		if appRec.Mode == consts.AppModeStatic {
-			writeGatewayErr(r, http.StatusNotFound, "静态站点尚未发布或目标页面不存在")
+		if !hasBackend {
+			writeGatewayErr(r, http.StatusNotFound, "应用尚未发布后端版本，且目标静态页面不存在")
 			return
 		}
 	}

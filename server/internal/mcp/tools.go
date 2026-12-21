@@ -31,12 +31,12 @@ func toolDefinitions() []map[string]any {
 			"description": "在指定工作空间和节点池创建迷你应用，自动分配泛域名与内置轻量数据层",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"name", "mode"},
+				"required": []string{"name", "mode", "pool"},
 				"properties": map[string]any{
 					"workspace":       map[string]any{"type": "string", "description": "可选工作空间 slug（默认使用个人或 PAT 绑定空间）"},
 					"name":            map[string]any{"type": "string", "description": "应用短名（小写字母数字连字符）"},
-					"mode":            map[string]any{"type": "string", "enum": []string{"code", "image", "static"}},
-					"pool":            map[string]any{"type": "string", "description": "目标节点池 slug（code/image 必填，static 可省略）"},
+					"mode":            map[string]any{"type": "string", "enum": []string{"code", "image"}},
+					"pool":            map[string]any{"type": "string", "description": "目标节点池 slug"},
 					"runtime":         map[string]any{"type": "string", "enum": []string{"node", "python"}},
 					"auth_mode":       map[string]any{"type": "string", "enum": []string{"public", "token"}},
 					"enable_postgres": map[string]any{"type": "boolean"},
@@ -232,7 +232,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "deploy_static",
-			"description": "部署前端静态网页站点（支持纯静态应用及与云函数同域混合部署，非 /api/* 路径优先直出静态文件）",
+			"description": "部署前端静态网页站点（任意 code/image 应用均可直接零容器托管前端；发布后端版本后自动形成同域混合模式，/api/* 透传云函数，非 /api/* 优先直出静态文件并支持 SPA 回退）",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app", "files"},

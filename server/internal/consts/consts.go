@@ -66,9 +66,8 @@ const (
 
 // 应用运行轨道、运行时、访问控制与状态常量
 const (
-	AppModeCode   = "code"
-	AppModeImage  = "image"
-	AppModeStatic = "static"
+	AppModeCode  = "code"
+	AppModeImage = "image"
 
 	RuntimeNode   = "node"
 	RuntimePython = "python"

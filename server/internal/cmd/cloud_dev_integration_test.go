@@ -51,7 +51,7 @@ func buildTestStaticZipBase64(t *testing.T, files map[string]string) string {
 
 // TestCloudDevStorageStaticAndAlertsIntegration 端到端真库验证 M9 三大云开发能力：
 // 1. 应用级云存储：上传私有/公开文件、无签名拦截 403、短期签名直链下载 200、公开直链下载 200、删除；
-// 2. 前端静态网页托管：创建 static 纯静态应用（0 容器）、上传 dist.zip 自动剥离顶层目录、泛域名网关直出首页与 SPA 路由回退；
+// 2. 前端静态网页托管：创建常规 code 应用且不发后端版本（0 容器）、校验已移除 static 轨道、上传 dist.zip 自动剥离顶层目录、泛域名网关直出首页与 SPA 路由回退及未命中 404；
 // 3. 主动告警通知：配置 Webhook 渠道并指向真实本地 httptest 接收端，发送测试告警并核验收到真实请求体与审计落库。
 func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 	envPath := filepath.Join("..", "..", ".env")
@@ -119,13 +119,25 @@ func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 		t.Fatalf("初始化节点池失败: %v", err)
 	}
 
-	// 2. 创建纯静态应用（mode=static，省略 pool_slug 自动匹配，无在线节点也可部署和访问）
+	// 2. 验证已移除的 static 轨道被参数校验拒绝
+	code, _ = apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/workspaces/%s/apps", baseURL, ws), token, map[string]any{
+		"slug":      "bad-static",
+		"pool_slug": "default-pool",
+		"mode":      "static",
+	})
+	if code == http.StatusOK {
+		t.Fatalf("已移除的 static 轨道不应创建成功")
+	}
+
+	// 2.1 创建常规 code 应用（暂不发布后端代码、节点池也无在线节点，仍可零容器部署与访问静态网页）
 	code, raw = apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/workspaces/%s/apps", baseURL, ws), token, map[string]any{
-		"slug": "my-site",
-		"mode": "static",
+		"slug":      "my-site",
+		"pool_slug": "default-pool",
+		"mode":      "code",
+		"runtime":   "node",
 	})
 	if code != http.StatusOK {
-		t.Fatalf("创建纯静态应用失败 status=%d body=%s", code, string(raw))
+		t.Fatalf("创建应用失败 status=%d body=%s", code, string(raw))
 	}
 	var appEnv struct {
 		Data struct {
@@ -210,6 +222,18 @@ func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 	checkStaticReq("/", "fndeck static ok")
 	checkStaticReq("/assets/app.js", "static-js-ok")
 	checkStaticReq("/user/profile/123", "fndeck static ok") // SPA 回退命中 index.html
+
+	// 不存在的带扩展名静态资源在未发后端版本时应直接返回 404，而非尝试调度节点报 503
+	missReq, _ := http.NewRequest(http.MethodGet, baseURL+"/assets/missing.png", nil)
+	missReq.Host = fmt.Sprintf("my-site.%s.fn.local.test", ws)
+	missResp, err := http.DefaultClient.Do(missReq)
+	if err != nil {
+		t.Fatalf("访问不存在静态资源失败: %v", err)
+	}
+	_ = missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("未发后端且未命中静态文件时应返回 404，实际 %d", missResp.StatusCode)
+	}
 
 	// 5. 验证主动告警通知：起本地 Webhook 接收端 -> 创建渠道 -> 发送测试告警 -> 核验收到真实请求并落库历史
 	var receivedCnt atomic.Int32

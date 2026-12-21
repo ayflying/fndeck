@@ -254,9 +254,9 @@ func (s *Service) commitStaticVersion(ctx context.Context, appID, userID int64, 
 			return err
 		}
 		newID = id
-		// 若是纯静态模式应用，发布后状态自动置为 running
+		// 若应用尚未发布后端代码/镜像版本，发布静态站点后自动将状态置为 running（零容器纯静态托管）
 		var appRec *entity.Apps
-		if err = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Scan(&appRec); err == nil && appRec != nil && appRec.Mode == consts.AppModeStatic {
+		if err = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Scan(&appRec); err == nil && appRec != nil && appRec.ActiveReleaseId <= 0 {
 			_, _ = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Data(do.Apps{Status: consts.AppStatusRunning}).Update()
 		}
 		return nil
@@ -340,23 +340,29 @@ func (s *Service) ClearStaticSite(ctx context.Context, appID int64) error {
 	if _, err := dao.AppStaticSites.Ctx(ctx).Where(do.AppStaticSites{AppId: appID}).Delete(); err != nil {
 		return gerror.Wrap(err, "清理静态托管版本失败")
 	}
+	// 若应用也没有活跃的后端版本，清空静态站后恢复为 created 状态
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&appRec); err == nil && appRec != nil && appRec.ActiveReleaseId <= 0 {
+		_, _ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Data(do.Apps{Status: consts.AppStatusCreated}).Update()
+	}
 	InvalidateAppCache(appID)
 	return nil
 }
 
 // ResolveForGateway 根据请求路径在网关层匹配生效的静态文件；若未命中则返回 (nil, nil, false)。
 // 路由约定：
-//   - 混合模式（appMode != static）：/api/* 永不拦截，直接留给后端云函数；非 /api/* 优先匹配静态文件，未命中再透传给云函数；
-//   - 纯静态模式（appMode == static）：所有路径按静态解析，支持目录自动补 index.html 与 SPA 回退 index.html。
-func (s *Service) ResolveForGateway(ctx context.Context, appID int64, appMode, reqPath string) (*ManifestEntry, []byte, bool) {
+//   - 当应用已发布后端版本（hasBackend=true）时：/api 与 /api/* 永不拦截，直接透传后端云函数；
+//   - 其他路径（以及未发布后端版本的所有路径）优先匹配精确静态文件与目录 index.html；
+//   - 若开启 spa_fallback 且路径不含文件扩展名，则统一回退至根目录 index.html（兼容 Vue/React History 路由与 /api/* 混合部署）。
+func (s *Service) ResolveForGateway(ctx context.Context, appID int64, hasBackend bool, reqPath string) (*ManifestEntry, []byte, bool) {
 	snap := s.loadActiveSnapshot(ctx, appID)
 	if snap == nil || len(snap.Files) == 0 {
 		return nil, nil, false
 	}
 
 	cleanReq := path.Clean("/" + strings.TrimSpace(reqPath))
-	// 混合模式下 /api 与 /api/* 永远直通云函数后端
-	if appMode != consts.AppModeStatic && (cleanReq == "/api" || strings.HasPrefix(cleanReq, "/api/")) {
+	// 已发布后端版本时，/api 与 /api/* 永远直通云函数后端
+	if hasBackend && (cleanReq == "/api" || strings.HasPrefix(cleanReq, "/api/")) {
 		return nil, nil, false
 	}
 
@@ -368,11 +374,9 @@ func (s *Service) ResolveForGateway(ctx context.Context, appID int64, appMode, r
 		candidates = append(candidates, rel)
 		candidates = append(candidates, strings.TrimRight(rel, "/")+"/index.html")
 	}
-	// SPA 路由回退：仅对无文件扩展名的页面路由（且开启 spa_fallback）回退至根目录 index.html
+	// SPA 路由回退：对无文件扩展名的页面路由（且开启 spa_fallback）统一回退至根目录 index.html
 	if snap.SpaFallback && !strings.Contains(path.Base(rel), ".") {
-		if appMode == consts.AppModeStatic {
-			candidates = append(candidates, "index.html")
-		}
+		candidates = append(candidates, "index.html")
 	}
 
 	for _, c := range candidates {
