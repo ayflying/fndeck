@@ -2,6 +2,10 @@
 import { computed, reactive, ref } from 'vue';
 import {
   Activity,
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
   FileCode2,
   Pencil,
   Plus,
@@ -85,6 +89,31 @@ const composeForm = reactive({
   password: '',
 });
 const generatedCompose = ref<DataNodeComposeResult | null>(null);
+
+// 连接串默认明文显示，方便核对和微调；同时避免 type="password" 触发浏览器或密码管理器误弹窗遮挡
+const showDsn = ref(true);
+const showReadDsn = ref(true);
+const copiedDsn = ref(false);
+
+async function copyDsnValue() {
+  const val = nodeForm.dsn.trim();
+  if (!val) return;
+  try {
+    await navigator.clipboard.writeText(val);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  }
+  copiedDsn.value = true;
+  toast.success('连接串已复制');
+  window.setTimeout(() => {
+    copiedDsn.value = false;
+  }, 1500);
+}
 
 // 删除确认
 const deletePoolTarget = ref<DataPoolItem | null>(null);
@@ -176,6 +205,9 @@ function openCreateNodeModal(showCompose = false) {
   composeForm.maxMemoryMb = 512;
   composeForm.password = generateSafePassword(22);
   generatedCompose.value = null;
+  showDsn.value = true;
+  showReadDsn.value = true;
+  copiedDsn.value = false;
   composeHelperOpen.value = showCompose;
   if (showCompose) {
     regenerateCompose();
@@ -195,6 +227,9 @@ function openEditNodeModal(n: DataNodeItem) {
   nodeForm.status = n.status || 'online';
   composeHelperOpen.value = false;
   generatedCompose.value = null;
+  showDsn.value = true;
+  showReadDsn.value = true;
+  copiedDsn.value = false;
   nodeOpen.value = true;
 }
 
@@ -635,13 +670,39 @@ async function confirmDeleteNode() {
                 : '示例：redis://:pass@192.168.50.243:6380/0 或 redis://:pass@n1:6379,redis://:pass@n2:6379'
           "
         >
-          <input
-            v-model="nodeForm.dsn"
-            type="password"
-            autocomplete="off"
-            class="deck-input font-mono-num"
-            :placeholder="editingNode ? '已加密保存（留空不修改）' : ''"
-          />
+          <div class="flex items-center gap-1.5">
+            <input
+              v-model="nodeForm.dsn"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              data-bwignore="true"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              class="deck-input font-mono-num flex-1 min-w-0"
+              :class="{ 'dsn-masked': !showDsn }"
+              :placeholder="editingNode ? '已加密保存（留空不修改）' : ''"
+            />
+            <button
+              v-if="nodeForm.dsn"
+              type="button"
+              class="deck-btn deck-btn-sm !px-2.5 shrink-0"
+              :title="copiedDsn ? '已复制' : '复制连接串'"
+              @click="copyDsnValue"
+            >
+              <Check v-if="copiedDsn" class="w-3.5 h-3.5" style="color: var(--ok)" />
+              <Copy v-else class="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              class="deck-btn deck-btn-sm !px-2.5 shrink-0"
+              :title="showDsn ? '隐藏连接串' : '显示连接串'"
+              @click="showDsn = !showDsn"
+            >
+              <EyeOff v-if="showDsn" class="w-3.5 h-3.5" />
+              <Eye v-else class="w-3.5 h-3.5" />
+            </button>
+          </div>
         </FormField>
 
         <FormField
@@ -649,13 +710,29 @@ async function confirmDeleteNode() {
           label="可选：只读副本连接串（读写分离）"
           :hint="editingNode?.has_read_replica ? '已配置只读从库，留空保持不变' : '配置后应用的纯 SELECT SQL 查询将自动分流至只读从库'"
         >
-          <input
-            v-model="nodeForm.read_dsn"
-            type="password"
-            autocomplete="off"
-            class="deck-input font-mono-num"
-            placeholder="可选：postgres://user:pass@replica-host:5432/fndeck_apps?sslmode=disable"
-          />
+          <div class="flex items-center gap-1.5">
+            <input
+              v-model="nodeForm.read_dsn"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              data-bwignore="true"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              class="deck-input font-mono-num flex-1 min-w-0"
+              :class="{ 'dsn-masked': !showReadDsn }"
+              placeholder="可选：postgres://user:pass@replica-host:5432/fndeck_apps?sslmode=disable"
+            />
+            <button
+              type="button"
+              class="deck-btn deck-btn-sm !px-2.5 shrink-0"
+              :title="showReadDsn ? '隐藏只读连接串' : '显示只读连接串'"
+              @click="showReadDsn = !showReadDsn"
+            >
+              <EyeOff v-if="showReadDsn" class="w-3.5 h-3.5" />
+              <Eye v-else class="w-3.5 h-3.5" />
+            </button>
+          </div>
         </FormField>
 
         <label v-if="engineType === 'pg' && editingNode?.has_read_replica" class="flex items-center gap-2 text-xs cursor-pointer">
@@ -715,3 +792,10 @@ async function confirmDeleteNode() {
     />
   </div>
 </template>
+
+<style scoped>
+/* 使用 CSS 遮罩替代 type="password"，避免浏览器与密码管理器误弹窗遮挡连接串输入框 */
+.dsn-masked {
+  -webkit-text-security: disc;
+}
+</style>
