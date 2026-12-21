@@ -40,16 +40,18 @@ func TestParsePGConnectionDSNAndReplicaCompose(t *testing.T) {
 	for _, want := range []string{
 		`fndeck-fndeck_apps-replica:`,
 		`container_name: fndeck-fndeck_apps-replica`,
-		`PRIMARY_HOST: "10.7.122.184"`,
-		`PRIMARY_PORT: "5435"`,
 		`PGPASSWORD: "Secret123"`,
 		`"5436:5432"`,
-		`pg_basebackup`,
+		`pg_basebackup -h 10.7.122.184 -p 5435 -U fndeck_apps -D /var/lib/postgresql/data`,
+		`standby.signal`,
 		`hot_standby=on`,
 	} {
 		if !strings.Contains(res.ComposeYaml, want) {
 			t.Fatalf("PG 从库编排缺少关键配置 %q:\n%s", want, res.ComposeYaml)
 		}
+	}
+	if strings.Contains(res.ComposeYaml, "$") {
+		t.Fatalf("PG 从库编排不应包含易受 Compose 面板转义影响的 $ 符号:\n%s", res.ComposeYaml)
 	}
 }
 

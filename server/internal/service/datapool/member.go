@@ -206,8 +206,9 @@ func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string,
 	}
 	volName := strings.ReplaceAll(svcName, "-", "_") + "_data"
 
-	// 首次启动且数据目录为空时自动用 pg_basebackup 拉取主库全量快照并生成 standby.signal / primary_conninfo，
-	// 后续重启直接进入 hot_standby 只读流复制，零手工命令。
+	// 首次启动或数据目录不完整（缺少 postgresql.conf 或 standby.signal）时自动清空残缺文件，
+	// 用 pg_basebackup 拉取主库全量快照并生成 standby.signal / primary_conninfo。
+	// 全程使用绝对路径与显式参数（不依赖 $/$$ 环境变量展开），避免不同 Compose 面板转义差异导致路径错乱。
 	compose := strings.Join([]string{
 		"services:",
 		fmt.Sprintf("  %s:", svcName),
@@ -218,21 +219,18 @@ func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string,
 		fmt.Sprintf("      - \"%d:5432\"", port),
 		"    environment:",
 		"      TZ: Asia/Shanghai",
-		fmt.Sprintf("      PRIMARY_HOST: \"%s\"", pg.Host),
-		fmt.Sprintf("      PRIMARY_PORT: \"%d\"", pg.Port),
-		fmt.Sprintf("      PRIMARY_USER: \"%s\"", pg.User),
 		fmt.Sprintf("      PGPASSWORD: \"%s\"", escapeYAMLQuoted(pg.Password)),
 		"    entrypoint:",
 		"      - /bin/sh",
 		"      - -c",
 		"      - |",
 		"        set -e",
-		"        mkdir -p \"$$PGDATA\"",
-		"        chown -R postgres:postgres \"$$PGDATA\"",
-		"        chmod 700 \"$$PGDATA\"",
-		"        if [ ! -s \"$$PGDATA/PG_VERSION\" ]; then",
-		"          rm -rf \"$$PGDATA\"/*",
-		"          su-exec postgres pg_basebackup -h \"$$PRIMARY_HOST\" -p \"$$PRIMARY_PORT\" -U \"$$PRIMARY_USER\" -D \"$$PGDATA\" -Fp -Xs -P -R",
+		"        mkdir -p /var/lib/postgresql/data",
+		"        chown -R postgres:postgres /var/lib/postgresql/data",
+		"        chmod 700 /var/lib/postgresql/data",
+		"        if [ ! -s /var/lib/postgresql/data/postgresql.conf ] || [ ! -f /var/lib/postgresql/data/standby.signal ]; then",
+		"          find /var/lib/postgresql/data -mindepth 1 -delete",
+		fmt.Sprintf("          su-exec postgres pg_basebackup -h %s -p %d -U %s -D /var/lib/postgresql/data -Fp -Xs -P -R", pg.Host, pg.Port, pg.User),
 		"        fi",
 		"        exec docker-entrypoint.sh postgres -c hot_standby=on",
 		"    volumes:",
