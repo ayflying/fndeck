@@ -24,6 +24,12 @@ type ControlHandler interface {
 	CollectHeartbeat(ctx context.Context) HeartbeatPayload
 }
 
+// DataContainerHandler 为支持宿主机数据容器托管的可选扩展接口（一期由 Docker 驱动实现）。
+type DataContainerHandler interface {
+	HandleDataContainerUp(ctx context.Context, spec DataContainerSpec) (*DataContainerUpResult, error)
+	HandleDataContainerRemove(ctx context.Context, req DataContainerRemoveRequest) error
+}
+
 // AgentClient 负责在节点侧主动维护与 Hub 的加密长连接、断线指数退避重连与心跳上报。
 type AgentClient struct {
 	HubWSURL   string
@@ -202,6 +208,24 @@ func (c *AgentClient) handleControl(ctx context.Context, br *bufio.Reader, w io.
 		var req GetLogsRequest
 		if err = json.Unmarshal(env.Payload, &req); err == nil {
 			resObj, err = c.Handler.HandleGetLogs(ctx, req)
+		}
+	case CmdDataContainerUp:
+		if dh, ok := c.Handler.(DataContainerHandler); !ok {
+			err = gerror.New("当前算力节点驱动暂不支持托管数据容器（一期仅支持 docker 驱动节点）")
+		} else {
+			var spec DataContainerSpec
+			if err = json.Unmarshal(env.Payload, &spec); err == nil {
+				resObj, err = dh.HandleDataContainerUp(ctx, spec)
+			}
+		}
+	case CmdDataContainerRemove:
+		if dh, ok := c.Handler.(DataContainerHandler); !ok {
+			err = gerror.New("当前算力节点驱动暂不支持移除托管数据容器")
+		} else {
+			var req DataContainerRemoveRequest
+			if err = json.Unmarshal(env.Payload, &req); err == nil {
+				err = dh.HandleDataContainerRemove(ctx, req)
+			}
 		}
 	default:
 		err = gerror.New("未知控制指令：" + env.Command)

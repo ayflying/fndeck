@@ -17,6 +17,7 @@ import (
 	_ "github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 
+	v1 "github.com/ayflying/fndeck/server/api/datapool/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
@@ -26,7 +27,8 @@ import (
 )
 
 type nodeExtra struct {
-	MasterName string `json:"master_name,omitempty"`
+	MasterName     string                 `json:"master_name,omitempty"`
+	ManagedMembers []v1.ManagedMemberMeta `json:"managed_members,omitempty"`
 }
 
 type cachedAppRedisEntry struct {

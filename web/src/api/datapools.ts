@@ -3,7 +3,10 @@ import type {
   DataNodeItem,
   DataNodeJoinMemberRes,
   DataNodeMemberComposeRes,
+  DataNodeProvisionRes,
   DataNodeRemoveMemberRes,
+  DataNodeSwitchRoleRes,
+  DataNodeUpdateManagedRes,
   DataPoolItem,
 } from '@/types/api';
 import { requestApi } from './http';
@@ -71,8 +74,9 @@ export function updateDataNodeApi(
   });
 }
 
-export function deleteDataNodeApi(id: number) {
-  return requestApi<{ deleted: boolean }>(`/api/v1/admin/data-nodes/${id}`, {
+export function deleteDataNodeApi(id: number, stopContainer = false) {
+  const qs = stopContainer ? '?stop_container=true' : '';
+  return requestApi<{ deleted: boolean }>(`/api/v1/admin/data-nodes/${id}${qs}`, {
     method: 'DELETE',
   });
 }
@@ -132,9 +136,90 @@ export function removeDataNodeMemberApi(
   payload: {
     addr: string;
     role?: string;
+    stop_container?: boolean;
   },
 ) {
   return requestApi<DataNodeRemoveMemberRes>(`/api/v1/admin/data-nodes/${nodeId}/remove-member`, {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function switchDataNodeRoleApi(
+  nodeId: number,
+  payload: {
+    addr: string;
+    target_role: 'master' | 'replica';
+    target_master_addr?: string;
+  },
+) {
+  return requestApi<DataNodeSwitchRoleRes>(`/api/v1/admin/data-nodes/${nodeId}/switch-role`, {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function provisionDataNodeApi(payload: {
+  pool_slug: string;
+  name: string;
+  mode?: string;
+  agent_node_uid: string;
+  host: string;
+  port: number;
+  sentinel_port?: number;
+  master_name?: string;
+  image?: string;
+  db_name?: string;
+  max_connections?: number;
+  shared_buffers?: string;
+  max_memory_mb?: number;
+  max_memory_policy?: string;
+  append_only?: boolean;
+}) {
+  return requestApi<DataNodeProvisionRes>('/api/v1/admin/data-nodes/provision', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function provisionDataNodeMemberApi(
+  nodeId: number,
+  payload: {
+    agent_node_uid: string;
+    host: string;
+    port: number;
+    sentinel_port?: number;
+    role?: 'master' | 'replica';
+    image?: string;
+    max_memory_mb?: number;
+    max_memory_policy?: string;
+    append_only?: boolean;
+    member_name?: string;
+  },
+) {
+  return requestApi<DataNodeJoinMemberRes>(`/api/v1/admin/data-nodes/${nodeId}/provision-member`, {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function updateManagedDataNodeApi(
+  nodeId: number,
+  payload: {
+    target_addr?: string;
+    mode?: string;
+    port?: number;
+    sentinel_port?: number;
+    master_name?: string;
+    image?: string;
+    max_connections?: number;
+    shared_buffers?: string;
+    max_memory_mb?: number;
+    max_memory_policy?: string;
+    append_only?: boolean;
+  },
+) {
+  return requestApi<DataNodeUpdateManagedRes>(`/api/v1/admin/data-nodes/${nodeId}/update-managed`, {
     method: 'POST',
     body: payload,
   });

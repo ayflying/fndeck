@@ -120,6 +120,23 @@ func (d *monitoredDriver) CollectHeartbeat(ctx context.Context) tunnel.Heartbeat
 	return hb
 }
 
+// 透传托管数据容器控制能力，使 Docker 驱动的算力节点可直接承接 PG / Redis 容器自动部署与参数变更。
+func (d *monitoredDriver) HandleDataContainerUp(ctx context.Context, spec tunnel.DataContainerSpec) (*tunnel.DataContainerUpResult, error) {
+	dh, ok := d.ControlHandler.(tunnel.DataContainerHandler)
+	if !ok {
+		return nil, fmt.Errorf("当前算力节点驱动暂不支持托管数据容器")
+	}
+	return dh.HandleDataContainerUp(ctx, spec)
+}
+
+func (d *monitoredDriver) HandleDataContainerRemove(ctx context.Context, req tunnel.DataContainerRemoveRequest) error {
+	dh, ok := d.ControlHandler.(tunnel.DataContainerHandler)
+	if !ok {
+		return fmt.Errorf("当前算力节点驱动暂不支持移除托管数据容器")
+	}
+	return dh.HandleDataContainerRemove(ctx, req)
+}
+
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v

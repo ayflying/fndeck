@@ -1,0 +1,1057 @@
+package datapool
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/os/gtime"
+	"github.com/redis/go-redis/v9"
+
+	v1 "github.com/ayflying/fndeck/server/api/datapool/v1"
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/audit"
+	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+const (
+	defaultPGImage    = "postgres:16-alpine"
+	defaultRedisImage = "redis:7-alpine"
+)
+
+// ProvisionNode 通过在线 Docker 算力节点一键自动部署新建 PG 或 Redis 托管节点，
+// 自动生成强随机密码、下发托管容器、探测就绪并加密入库。
+func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (*v1.ProvisionNodeRes, error) {
+	if _, err := requireSuperAdmin(ctx); err != nil {
+		return nil, err
+	}
+	host, err := sanitizeMemberHost(req.Host)
+	if err != nil {
+		return nil, err
+	}
+	var pool *entity.DataPools
+	if err = dao.DataPools.Ctx(ctx).Where(do.DataPools{Slug: strings.TrimSpace(req.PoolSlug)}).Scan(&pool); err != nil || pool == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "目标数据池不存在")
+	}
+	agentNode, err := requireOnlineDockerAgent(ctx, req.AgentNodeUid)
+	if err != nil {
+		return nil, err
+	}
+
+	pwd := generateRandomSecret(22)
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = consts.DataModeStandalone
+	}
+	appendOnly := true
+	if req.AppendOnly != nil {
+		appendOnly = *req.AppendOnly
+	}
+
+	var (
+		dsn        string
+		masterName string
+		memberMeta v1.ManagedMemberMeta
+		probeNote  string
+	)
+
+	switch pool.EngineType {
+	case consts.DataEnginePG:
+		if mode != consts.DataModeStandalone && mode != consts.DataModePrimaryReplica {
+			mode = consts.DataModeStandalone
+		}
+		dbName := strings.TrimSpace(req.DbName)
+		if dbName == "" {
+			dbName = "fndeck_apps"
+		}
+		maxConn := req.MaxConnections
+		if maxConn <= 0 {
+			maxConn = 200
+		}
+		sharedBuf := sanitizePGSharedBuffers(req.SharedBuffers)
+		img := strings.TrimSpace(req.Image)
+		if img == "" {
+			img = defaultPGImage
+		}
+		containerName := "fndeck-" + safePGDBSlug(dbName)
+		if req.Port != 5435 {
+			containerName = fmt.Sprintf("fndeck-%s-%d", safePGDBSlug(dbName), req.Port)
+		}
+		volName := strings.ReplaceAll(containerName, "-", "_") + "_data"
+
+		memberMeta = v1.ManagedMemberMeta{
+			Addr:           net.JoinHostPort(host, strconv.Itoa(req.Port)),
+			AgentNodeUid:   agentNode.NodeUid,
+			AgentNodeName:  agentNode.Name,
+			ContainerName:  containerName,
+			VolumeName:     volName,
+			Host:           host,
+			Port:           req.Port,
+			Role:           "writer",
+			Image:          img,
+			MaxConnections: maxConn,
+			SharedBuffers:  sharedBuf,
+			DbName:         dbName,
+		}
+		spec := buildManagedPGPrimarySpec(memberMeta, pwd)
+		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
+			return nil, err
+		}
+		dsn = fmt.Sprintf("postgres://fndeck_apps:%s@%s:%d/%s?sslmode=disable", pwd, host, req.Port, dbName)
+		if waitErr := waitPGReady(ctx, dsn, false, 40*time.Second); waitErr != nil {
+			probeNote = "容器已启动，正在初始化（稍后点「探测」刷新状态）：" + truncateStr(waitErr.Error(), 120)
+		}
+
+	case consts.DataEngineRedis:
+		if mode == consts.DataModeCluster && req.Port > 55535 {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "Redis Cluster 端口需 <= 55535，以便留出 +10000 总线端口")
+		}
+		maxMem := req.MaxMemoryMb
+		if maxMem < 64 {
+			maxMem = 512
+		}
+		policy := sanitizeRedisPolicy(req.MaxMemoryPolicy)
+		img := strings.TrimSpace(req.Image)
+		if img == "" {
+			img = defaultRedisImage
+		}
+		baseSlug := safeMemberServiceName(req.Name, fmt.Sprintf("redis-%d", req.Port))
+		containerName := baseSlug
+		if !strings.HasPrefix(containerName, "fndeck-") {
+			containerName = "fndeck-" + containerName
+		}
+		volName := strings.ReplaceAll(containerName, "-", "_") + "_data"
+		sentPort := req.SentinelPort
+		if mode == consts.DataModeSentinel {
+			if sentPort <= 0 {
+				sentPort = 26380
+			}
+			masterName = strings.TrimSpace(req.MasterName)
+			if masterName == "" {
+				masterName = "mymaster"
+			}
+		}
+
+		memberMeta = v1.ManagedMemberMeta{
+			Addr:            net.JoinHostPort(host, strconv.Itoa(req.Port)),
+			AgentNodeUid:    agentNode.NodeUid,
+			AgentNodeName:   agentNode.Name,
+			ContainerName:   containerName,
+			VolumeName:      volName,
+			Host:            host,
+			Port:            req.Port,
+			SentinelPort:    sentPort,
+			Role:            "master",
+			Image:           img,
+			MaxMemoryMb:     maxMem,
+			MaxMemoryPolicy: policy,
+			AppendOnly:      appendOnly,
+		}
+		if mode == consts.DataModeSentinel {
+			memberMeta.SentinelAddr = net.JoinHostPort(host, strconv.Itoa(sentPort))
+			memberMeta.SentinelContainer = containerName + "-sentinel"
+		}
+
+		spec := buildManagedRedisSpec(mode, memberMeta, pwd, "", 0)
+		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
+			return nil, err
+		}
+		if mode == consts.DataModeSentinel {
+			sentSpec := buildManagedRedisSentinelSpec(memberMeta, pwd, masterName, host, req.Port)
+			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, sentSpec); err != nil {
+				return nil, err
+			}
+			dsn = fmt.Sprintf("redis://:%s@%s:%d", pwd, host, sentPort)
+		} else if mode == consts.DataModeCluster {
+			dsn = fmt.Sprintf("redis://:%s@%s:%d", pwd, host, req.Port)
+		} else {
+			dsn = fmt.Sprintf("redis://:%s@%s:%d/0", pwd, host, req.Port)
+		}
+		if waitErr := waitRedisReady(ctx, host, req.Port, pwd, 20*time.Second); waitErr != nil {
+			probeNote = "容器已启动，连通检测稍后生效：" + truncateStr(waitErr.Error(), 120)
+		}
+
+	default:
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "不支持的数据引擎类型")
+	}
+
+	dsnCipher, err := crypto.EncryptSecret(dsn)
+	if err != nil {
+		return nil, gerror.Wrap(err, "加密连接串失败")
+	}
+	extra := nodeExtra{
+		MasterName:     masterName,
+		ManagedMembers: []v1.ManagedMemberMeta{memberMeta},
+	}
+	extraBytes, _ := json.Marshal(extra)
+	preview := MaskEndpointPreview(pool.EngineType, dsn)
+	status := consts.NodeStatusOnline
+	lastErr := ""
+	if probeNote != "" {
+		lastErr = probeNote
+	}
+
+	id, err := dao.DataNodes.Ctx(ctx).Data(do.DataNodes{
+		PoolId:          pool.Id,
+		Name:            strings.TrimSpace(req.Name),
+		EngineType:      pool.EngineType,
+		Mode:            mode,
+		DsnCipher:       dsnCipher,
+		ExtraJson:       string(extraBytes),
+		EndpointPreview: preview,
+		Status:          status,
+		LastCheckAt:     gtime.Now(),
+		LastError:       lastErr,
+	}).InsertAndGetId()
+	if err != nil {
+		return nil, gerror.Wrap(err, "写入托管数据节点记录失败")
+	}
+
+	var created *entity.DataNodes
+	_ = dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: id}).Scan(&created)
+	InvalidateCache(id)
+	clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(id, 10))
+	audit.Record(ctx, "datanode.provision", "data_node", created.Name, map[string]any{
+		"node_id":        id,
+		"agent_node_uid": agentNode.NodeUid,
+		"engine_type":    pool.EngineType,
+		"mode":           mode,
+		"endpoint":       preview,
+	})
+
+	msg := fmt.Sprintf("已在算力节点「%s」自动部署 %s 容器并入池", agentNode.Name, memberMeta.ContainerName)
+	if probeNote != "" {
+		msg = probeNote
+	}
+	return &v1.ProvisionNodeRes{
+		Node:    toDataNodeItem(created, pool.Slug, 0),
+		Message: msg,
+	}, nil
+}
+
+// ProvisionMember 通过在线 Docker 算力节点一键自动部署并并入新成员（PG 只读从库 / Redis 哨兵或 Cluster 成员）。
+func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberReq) (*v1.ProvisionMemberRes, error) {
+	if _, err := requireSuperAdmin(ctx); err != nil {
+		return nil, err
+	}
+	host, err := sanitizeMemberHost(req.Host)
+	if err != nil {
+		return nil, err
+	}
+	target, pool, plainDSN, err := loadNodeForExpansion(ctx, req.Id)
+	if err != nil {
+		return nil, err
+	}
+	agentNode, err := requireOnlineDockerAgent(ctx, req.AgentNodeUid)
+	if err != nil {
+		return nil, err
+	}
+
+	extra := parseNodeExtra(target.ExtraJson)
+	appendOnly := true
+	if req.AppendOnly != nil {
+		appendOnly = *req.AppendOnly
+	}
+
+	var (
+		newMeta v1.ManagedMemberMeta
+		joinMsg string
+	)
+
+	switch target.EngineType {
+	case consts.DataEnginePG:
+		pg, pErr := parsePGConnectionDSN(plainDSN)
+		if pErr != nil {
+			return nil, pErr
+		}
+		img := strings.TrimSpace(req.Image)
+		if img == "" {
+			img = defaultPGImage
+		}
+		defaultSvc := fmt.Sprintf("fndeck-%s-replica-%d", safePGDBSlug(pg.DBName), req.Port)
+		svcName := safeMemberServiceName(req.MemberName, defaultSvc)
+		if !strings.HasPrefix(svcName, "fndeck-") {
+			svcName = "fndeck-" + svcName
+		}
+		volName := strings.ReplaceAll(svcName, "-", "_") + "_data"
+		maxConn := 200
+		sharedBuf := "128MB"
+		if len(extra.ManagedMembers) > 0 {
+			if extra.ManagedMembers[0].MaxConnections > 0 {
+				maxConn = extra.ManagedMembers[0].MaxConnections
+			}
+			if extra.ManagedMembers[0].SharedBuffers != "" {
+				sharedBuf = extra.ManagedMembers[0].SharedBuffers
+			}
+		}
+
+		newMeta = v1.ManagedMemberMeta{
+			Addr:           net.JoinHostPort(host, strconv.Itoa(req.Port)),
+			AgentNodeUid:   agentNode.NodeUid,
+			AgentNodeName:  agentNode.Name,
+			ContainerName:  svcName,
+			VolumeName:     volName,
+			Host:           host,
+			Port:           req.Port,
+			Role:           "reader",
+			Image:          img,
+			MaxConnections: maxConn,
+			SharedBuffers:  sharedBuf,
+			DbName:         pg.DBName,
+		}
+		spec := buildManagedPGReplicaSpec(newMeta, pg)
+		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
+			return nil, err
+		}
+
+		// 等待 pg_basebackup 拉取完成并进入只读流复制（最多等待 90s）
+		readDSN := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, host, req.Port, pg.DBName, pg.SSLMode)
+		if waitErr := waitPGReady(ctx, readDSN, true, 90*time.Second); waitErr != nil {
+			return nil, gerror.Wrapf(waitErr, "从库容器 %s 已在节点「%s」启动，但等待只读流复制就绪超时，请稍后在「加从库」手动点一次「测试并并入集群」", svcName, agentNode.Name)
+		}
+		if joinMsg, err = joinPGReplica(ctx, target, plainDSN, host, req.Port); err != nil {
+			return nil, err
+		}
+
+	case consts.DataEngineRedis:
+		if target.Mode == consts.DataModeStandalone {
+			return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "单机模式 Redis 无法直接扩容成员；请先在「修改参数/模式」将其切换为哨兵或分片集群模式")
+		}
+		opts, oErr := redisclient.ParseUniversalOptions(plainDSN, extra.MasterName)
+		if oErr != nil {
+			return nil, oErr
+		}
+		img := strings.TrimSpace(req.Image)
+		if img == "" {
+			img = defaultRedisImage
+		}
+		maxMem := req.MaxMemoryMb
+		if maxMem < 64 {
+			maxMem = 512
+		}
+		policy := sanitizeRedisPolicy(req.MaxMemoryPolicy)
+		svcBase := safeMemberServiceName(req.MemberName, fmt.Sprintf("%s-n%d", target.Name, len(opts.Addrs)+1))
+		if !strings.HasPrefix(svcBase, "fndeck-") {
+			svcBase = "fndeck-" + svcBase
+		}
+		volName := strings.ReplaceAll(svcBase, "-", "_") + "_data"
+
+		if target.Mode == consts.DataModeSentinel {
+			sentPort := req.SentinelPort
+			if sentPort <= 0 {
+				sentPort = 26380
+			}
+			masterName := strings.TrimSpace(extra.MasterName)
+			if masterName == "" {
+				masterName = "mymaster"
+			}
+			primaryHost, primaryPort, mErr := resolveSentinelCurrentMaster(ctx, opts.Addrs, masterName)
+			if mErr != nil {
+				return nil, mErr
+			}
+			newMeta = v1.ManagedMemberMeta{
+				Addr:              net.JoinHostPort(host, strconv.Itoa(req.Port)),
+				SentinelAddr:      net.JoinHostPort(host, strconv.Itoa(sentPort)),
+				AgentNodeUid:      agentNode.NodeUid,
+				AgentNodeName:     agentNode.Name,
+				ContainerName:     svcBase,
+				SentinelContainer: svcBase + "-sentinel",
+				VolumeName:        volName,
+				Host:              host,
+				Port:              req.Port,
+				SentinelPort:      sentPort,
+				Role:              "replica",
+				Image:             img,
+				MaxMemoryMb:       maxMem,
+				MaxMemoryPolicy:   policy,
+				AppendOnly:        appendOnly,
+			}
+			dataSpec := buildManagedRedisSpec(consts.DataModeSentinel, newMeta, opts.Password, primaryHost, primaryPort)
+			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, dataSpec); err != nil {
+				return nil, err
+			}
+			sentSpec := buildManagedRedisSentinelSpec(newMeta, opts.Password, masterName, primaryHost, primaryPort)
+			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, sentSpec); err != nil {
+				return nil, err
+			}
+			if waitErr := waitRedisReady(ctx, host, req.Port, opts.Password, 20*time.Second); waitErr != nil {
+				return nil, gerror.Wrap(waitErr, "等待新从库就绪超时")
+			}
+			time.Sleep(1500 * time.Millisecond)
+			if joinMsg, err = joinRedisSentinelMember(ctx, target, plainDSN, host, req.Port, sentPort); err != nil {
+				return nil, err
+			}
+		} else {
+			if req.Port > 55535 {
+				return nil, gerror.NewCode(gcode.CodeValidationFailed, "Redis Cluster 端口需 <= 55535")
+			}
+			role := strings.TrimSpace(req.Role)
+			if role == "" {
+				role = "master"
+			}
+			newMeta = v1.ManagedMemberMeta{
+				Addr:            net.JoinHostPort(host, strconv.Itoa(req.Port)),
+				AgentNodeUid:    agentNode.NodeUid,
+				AgentNodeName:   agentNode.Name,
+				ContainerName:   svcBase,
+				VolumeName:      volName,
+				Host:            host,
+				Port:            req.Port,
+				Role:            role,
+				Image:           img,
+				MaxMemoryMb:     maxMem,
+				MaxMemoryPolicy: policy,
+				AppendOnly:      appendOnly,
+			}
+			spec := buildManagedRedisSpec(consts.DataModeCluster, newMeta, opts.Password, "", 0)
+			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
+				return nil, err
+			}
+			if waitErr := waitRedisReady(ctx, host, req.Port, opts.Password, 20*time.Second); waitErr != nil {
+				return nil, gerror.Wrap(waitErr, "等待新 Cluster 节点就绪超时")
+			}
+			if joinMsg, err = joinRedisClusterMember(ctx, target, plainDSN, host, req.Port, role); err != nil {
+				return nil, err
+			}
+		}
+
+	default:
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "不支持的数据引擎类型")
+	}
+
+	// 持久化新托管成员元数据（按 Addr/Role 去重更新）
+	extra.ManagedMembers = upsertManagedMember(extra.ManagedMembers, newMeta)
+	_ = saveNodeExtra(ctx, target.Id, extra)
+
+	InvalidateCache(target.Id)
+	clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(target.Id, 10))
+
+	var refreshed *entity.DataNodes
+	_ = dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: target.Id}).Scan(&refreshed)
+	pgBound, redisBound := countBoundAppsByDataNode(ctx)
+	bound := pgBound[target.Id]
+	if target.EngineType == consts.DataEngineRedis {
+		bound = redisBound[target.Id]
+	}
+
+	audit.Record(ctx, "datanode.provision_member", "data_node", target.Name, map[string]any{
+		"node_id":        target.Id,
+		"agent_node_uid": agentNode.NodeUid,
+		"member_addr":    newMeta.Addr,
+		"role":           newMeta.Role,
+	})
+	return &v1.ProvisionMemberRes{
+		Ok:      true,
+		Message: fmt.Sprintf("已在算力节点「%s」部署并入池：%s", agentNode.Name, joinMsg),
+		Node:    toDataNodeItem(refreshed, pool.Slug, bound),
+	}, nil
+}
+
+// UpdateManagedNode 在线修改算力托管 PG/Redis 的运行参数与部署模式（保留数据卷原地无损重建）。
+func (s *Service) UpdateManagedNode(ctx context.Context, req *v1.UpdateManagedNodeReq) (*v1.UpdateManagedNodeRes, error) {
+	if _, err := requireSuperAdmin(ctx); err != nil {
+		return nil, err
+	}
+	target, pool, plainDSN, err := loadNodeForExpansion(ctx, req.Id)
+	if err != nil {
+		return nil, err
+	}
+	extra := parseNodeExtra(target.ExtraJson)
+	if len(extra.ManagedMembers) == 0 {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "当前节点为手动/外部接入，无法自动修改容器参数；请前往外部编排或数据库控制台修改")
+	}
+
+	nextMode := strings.TrimSpace(req.Mode)
+	if nextMode == "" {
+		nextMode = target.Mode
+	}
+	targetAddr := strings.TrimSpace(req.TargetAddr)
+
+	var msg string
+	switch target.EngineType {
+	case consts.DataEnginePG:
+		msg, err = updateManagedPGNode(ctx, target, plainDSN, &extra, nextMode, targetAddr, req)
+	case consts.DataEngineRedis:
+		msg, err = updateManagedRedisNode(ctx, target, plainDSN, &extra, nextMode, targetAddr, req)
+	default:
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "不支持的数据引擎类型")
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	InvalidateCache(target.Id)
+	clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(target.Id, 10))
+
+	var refreshed *entity.DataNodes
+	_ = dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: target.Id}).Scan(&refreshed)
+	pgBound, redisBound := countBoundAppsByDataNode(ctx)
+	bound := pgBound[target.Id]
+	if target.EngineType == consts.DataEngineRedis {
+		bound = redisBound[target.Id]
+	}
+
+	audit.Record(ctx, "datanode.update_managed", "data_node", target.Name, map[string]any{
+		"node_id":   target.Id,
+		"next_mode": nextMode,
+		"message":   msg,
+	})
+	return &v1.UpdateManagedNodeRes{
+		Ok:      true,
+		Message: msg,
+		Node:    toDataNodeItem(refreshed, pool.Slug, bound),
+	}, nil
+}
+
+func updateManagedPGNode(ctx context.Context, target *entity.DataNodes, plainDSN string, extra *nodeExtra, nextMode, targetAddr string, req *v1.UpdateManagedNodeReq) (string, error) {
+	pg, err := parsePGConnectionDSN(plainDSN)
+	if err != nil {
+		return "", err
+	}
+
+	// 若主从显式降回单机模式，同步清理只读从库记录与托管从库容器（保留卷）
+	if target.Mode == consts.DataModePrimaryReplica && nextMode == consts.DataModeStandalone {
+		kept := make([]v1.ManagedMemberMeta, 0, len(extra.ManagedMembers))
+		for _, m := range extra.ManagedMembers {
+			if m.Role == "reader" {
+				_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.ContainerName, m.VolumeName, false)
+				continue
+			}
+			kept = append(kept, m)
+		}
+		extra.ManagedMembers = kept
+		_ = saveNodeExtra(ctx, target.Id, *extra)
+		_, _ = dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: target.Id}).Data(do.DataNodes{
+			Mode:          consts.DataModeStandalone,
+			ReadDsnCipher: "",
+			LastCheckAt:   gtime.Now(),
+		}).Update()
+	}
+
+	rebuilt := 0
+	nextWriteDSN := plainDSN
+	nextReadDSN := ""
+	if strings.TrimSpace(target.ReadDsnCipher) != "" {
+		nextReadDSN, _ = crypto.DecryptSecret(target.ReadDsnCipher)
+	}
+
+	for i := range extra.ManagedMembers {
+		m := &extra.ManagedMembers[i]
+		if targetAddr != "" && !strings.EqualFold(m.Addr, targetAddr) {
+			continue
+		}
+		if req.MaxConnections > 0 {
+			m.MaxConnections = req.MaxConnections
+		}
+		if strings.TrimSpace(req.SharedBuffers) != "" {
+			m.SharedBuffers = sanitizePGSharedBuffers(req.SharedBuffers)
+		}
+		if strings.TrimSpace(req.Image) != "" {
+			m.Image = strings.TrimSpace(req.Image)
+		}
+		if req.Port > 0 && (targetAddr != "" || len(extra.ManagedMembers) == 1 || m.Role == "writer") {
+			if targetAddr != "" || m.Role == "writer" {
+				m.Port = req.Port
+				m.Addr = net.JoinHostPort(m.Host, strconv.Itoa(m.Port))
+			}
+		}
+
+		var spec tunnel.DataContainerSpec
+		if m.Role == "reader" {
+			spec = buildManagedPGReplicaSpec(*m, pg)
+		} else {
+			spec = buildManagedPGPrimarySpec(*m, pg.Password)
+		}
+		if err = callAgentDataContainerUp(ctx, m.AgentNodeUid, spec); err != nil {
+			return "", gerror.Wrapf(err, "原地重建 PG 托管容器 %s 失败", m.ContainerName)
+		}
+		rebuilt++
+		if m.Role == "writer" {
+			nextWriteDSN = fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, m.Host, m.Port, pg.DBName, pg.SSLMode)
+		} else if m.Role == "reader" {
+			nextReadDSN = fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, m.Host, m.Port, pg.DBName, pg.SSLMode)
+		}
+	}
+
+	updateData := do.DataNodes{
+		Mode:        nextMode,
+		LastCheckAt: gtime.Now(),
+		LastError:   "",
+	}
+	if nextWriteDSN != plainDSN {
+		if c, cErr := crypto.EncryptSecret(nextWriteDSN); cErr == nil {
+			updateData.DsnCipher = c
+			updateData.EndpointPreview = MaskEndpointPreview(consts.DataEnginePG, nextWriteDSN)
+		}
+	}
+	if nextMode == consts.DataModePrimaryReplica && nextReadDSN != "" {
+		if c, cErr := crypto.EncryptSecret(nextReadDSN); cErr == nil {
+			updateData.ReadDsnCipher = c
+		}
+	}
+	eb, _ := json.Marshal(extra)
+	updateData.ExtraJson = string(eb)
+	if _, err = dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: target.Id}).Data(updateData).Update(); err != nil {
+		return "", gerror.Wrap(err, "保存 PG 托管变更失败")
+	}
+	return fmt.Sprintf("已原地更新 %d 个 PostgreSQL 托管容器（数据卷完整保留，当前模式：%s）", rebuilt, nextMode), nil
+}
+
+func updateManagedRedisNode(ctx context.Context, target *entity.DataNodes, plainDSN string, extra *nodeExtra, nextMode, targetAddr string, req *v1.UpdateManagedNodeReq) (string, error) {
+	opts, err := redisclient.ParseUniversalOptions(plainDSN, extra.MasterName)
+	if err != nil {
+		return "", err
+	}
+	modeChanged := nextMode != target.Mode
+	if modeChanged && len(extra.ManagedMembers) > 1 {
+		return "", gerror.NewCode(gcode.CodeBusinessValidationFailed,
+			"当前集群包含多个成员节点；切换运行模式（如集群转单机/哨兵）前请先移除多余成员，仅保留 1 台主节点后再切换")
+	}
+
+	if nextMode == consts.DataModeSentinel {
+		if strings.TrimSpace(req.MasterName) != "" {
+			extra.MasterName = strings.TrimSpace(req.MasterName)
+		}
+		if extra.MasterName == "" {
+			extra.MasterName = "mymaster"
+		}
+	}
+
+	// 记录旧哨兵容器，若从 sentinel 切出则需要停删哨兵容器
+	var primaryHost string
+	var primaryPort int
+	if nextMode == consts.DataModeSentinel && target.Mode == consts.DataModeSentinel {
+		primaryHost, primaryPort, _ = resolveSentinelCurrentMaster(ctx, opts.Addrs, extra.MasterName)
+	}
+
+	rebuilt := 0
+	newAddrs := make([]string, 0, len(extra.ManagedMembers))
+	for i := range extra.ManagedMembers {
+		m := &extra.ManagedMembers[i]
+		shouldUpdate := modeChanged || targetAddr == "" || strings.EqualFold(m.Addr, targetAddr) || strings.EqualFold(m.SentinelAddr, targetAddr)
+		if shouldUpdate {
+			if req.MaxMemoryMb >= 64 {
+				m.MaxMemoryMb = req.MaxMemoryMb
+			}
+			if strings.TrimSpace(req.MaxMemoryPolicy) != "" {
+				m.MaxMemoryPolicy = sanitizeRedisPolicy(req.MaxMemoryPolicy)
+			}
+			if req.AppendOnly != nil {
+				m.AppendOnly = *req.AppendOnly
+			}
+			if strings.TrimSpace(req.Image) != "" {
+				m.Image = strings.TrimSpace(req.Image)
+			}
+			if req.Port > 0 && (targetAddr != "" || len(extra.ManagedMembers) == 1) {
+				m.Port = req.Port
+				m.Addr = net.JoinHostPort(m.Host, strconv.Itoa(m.Port))
+			}
+			if nextMode == consts.DataModeCluster && m.Port > 55535 {
+				return "", gerror.NewCode(gcode.CodeValidationFailed, "切换为 Redis Cluster 模式时端口需 <= 55535（需映射 +10000 总线端口）")
+			}
+
+			// 若从 sentinel 切到 standalone / cluster，清理原哨兵容器
+			if target.Mode == consts.DataModeSentinel && nextMode != consts.DataModeSentinel && m.SentinelContainer != "" {
+				_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.SentinelContainer, "", false)
+				m.SentinelContainer = ""
+				m.SentinelAddr = ""
+				m.SentinelPort = 0
+			}
+
+			replHost, replPort := "", 0
+			if nextMode == consts.DataModeSentinel && m.Role == "replica" && primaryHost != "" {
+				replHost, replPort = primaryHost, primaryPort
+			}
+			spec := buildManagedRedisSpec(nextMode, *m, opts.Password, replHost, replPort)
+			if err = callAgentDataContainerUp(ctx, m.AgentNodeUid, spec); err != nil {
+				return "", gerror.Wrapf(err, "原地重建 Redis 托管容器 %s 失败", m.ContainerName)
+			}
+
+			if nextMode == consts.DataModeSentinel {
+				if req.SentinelPort > 0 {
+					m.SentinelPort = req.SentinelPort
+				}
+				if m.SentinelPort <= 0 {
+					m.SentinelPort = 26380
+				}
+				if m.SentinelContainer == "" {
+					m.SentinelContainer = m.ContainerName + "-sentinel"
+				}
+				m.SentinelAddr = net.JoinHostPort(m.Host, strconv.Itoa(m.SentinelPort))
+				pHost, pPort := m.Host, m.Port
+				if primaryHost != "" && m.Role == "replica" {
+					pHost, pPort = primaryHost, primaryPort
+				}
+				sentSpec := buildManagedRedisSentinelSpec(*m, opts.Password, extra.MasterName, pHost, pPort)
+				if err = callAgentDataContainerUp(ctx, m.AgentNodeUid, sentSpec); err != nil {
+					return "", gerror.Wrapf(err, "拉起哨兵容器 %s 失败", m.SentinelContainer)
+				}
+			}
+			rebuilt++
+		}
+
+		// 汇总最新连接串入口地址
+		if nextMode == consts.DataModeSentinel {
+			newAddrs = append(newAddrs, formatRedisMemberURI(opts.Username, opts.Password, m.Host, m.SentinelPort, opts.TLSConfig != nil))
+		} else if nextMode == consts.DataModeCluster {
+			newAddrs = append(newAddrs, formatRedisMemberURI(opts.Username, opts.Password, m.Host, m.Port, opts.TLSConfig != nil))
+		} else {
+			newAddrs = append(newAddrs, fmt.Sprintf("redis://:%s@%s:%d/0", opts.Password, m.Host, m.Port))
+		}
+	}
+
+	nextDSN := strings.Join(newAddrs, ",")
+	if len(newAddrs) == 0 {
+		nextDSN = plainDSN
+	}
+	cipher, err := crypto.EncryptSecret(nextDSN)
+	if err != nil {
+		return "", gerror.Wrap(err, "加密更新后的 Redis 连接串失败")
+	}
+	if nextMode != consts.DataModeSentinel {
+		extra.MasterName = ""
+	}
+	eb, _ := json.Marshal(extra)
+	if _, err = dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: target.Id}).Data(do.DataNodes{
+		Mode:            nextMode,
+		DsnCipher:       cipher,
+		EndpointPreview: MaskEndpointPreview(consts.DataEngineRedis, nextDSN),
+		ExtraJson:       string(eb),
+		Status:          consts.NodeStatusOnline,
+		LastCheckAt:     gtime.Now(),
+		LastError:       "",
+	}).Update(); err != nil {
+		return "", gerror.Wrap(err, "保存 Redis 托管变更失败")
+	}
+	if modeChanged {
+		return fmt.Sprintf("已保留数据卷并将 Redis 模式切换为 %s（重建 %d 个容器）", nextMode, rebuilt), nil
+	}
+	return fmt.Sprintf("已原地更新 %d 个 Redis 托管容器参数（数据卷完整保留）", rebuilt), nil
+}
+
+// ---------- 容器规格构造器与 Agent 隧道调用 ----------
+
+func buildManagedPGPrimarySpec(m v1.ManagedMemberMeta, pwd string) tunnel.DataContainerSpec {
+	maxConn := m.MaxConnections
+	if maxConn <= 0 {
+		maxConn = 200
+	}
+	sharedBuf := sanitizePGSharedBuffers(m.SharedBuffers)
+	// 零 $ 绝对路径启动脚本：自动放行 replication 权限并开启流复制与自定义参数
+	script := fmt.Sprintf(
+		`mkdir -p /docker-entrypoint-initdb.d
+printf '%%s\n' 'grep -q "host replication all all" "/var/lib/postgresql/data/pg_hba.conf" || echo "host replication all all scram-sha-256" >> "/var/lib/postgresql/data/pg_hba.conf"' > /docker-entrypoint-initdb.d/99-enable-repl.sh
+chmod +x /docker-entrypoint-initdb.d/99-enable-repl.sh
+if [ -f "/var/lib/postgresql/data/pg_hba.conf" ] && ! grep -q "host replication all all" "/var/lib/postgresql/data/pg_hba.conf"; then
+  echo "host replication all all scram-sha-256" >> "/var/lib/postgresql/data/pg_hba.conf"
+fi
+exec docker-entrypoint.sh postgres -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 -c hot_standby=on -c max_connections=%d -c shared_buffers=%s`,
+		maxConn, sharedBuf,
+	)
+	return tunnel.DataContainerSpec{
+		ContainerName: m.ContainerName,
+		Image:         m.Image,
+		VolumeName:    m.VolumeName,
+		MountPath:     "/var/lib/postgresql/data",
+		Ports:         []tunnel.DataPortBinding{{HostPort: m.Port, ContainerPort: 5432}},
+		Env: []string{
+			"TZ=Asia/Shanghai",
+			"POSTGRES_USER=fndeck_apps",
+			"POSTGRES_PASSWORD=" + pwd,
+			"POSTGRES_DB=" + m.DbName,
+		},
+		Entrypoint: []string{"/bin/sh", "-c", script},
+	}
+}
+
+func buildManagedPGReplicaSpec(m v1.ManagedMemberMeta, pg *parsedPGDSN) tunnel.DataContainerSpec {
+	maxConn := m.MaxConnections
+	if maxConn <= 0 {
+		maxConn = 200
+	}
+	sharedBuf := sanitizePGSharedBuffers(m.SharedBuffers)
+	script := fmt.Sprintf(
+		`set -e
+mkdir -p /var/lib/postgresql/data
+chown -R postgres:postgres /var/lib/postgresql/data
+chmod 700 /var/lib/postgresql/data
+if [ ! -s /var/lib/postgresql/data/postgresql.conf ] || [ ! -f /var/lib/postgresql/data/standby.signal ]; then
+  find /var/lib/postgresql/data -mindepth 1 -delete
+  su-exec postgres pg_basebackup -h %s -p %d -U %s -D /var/lib/postgresql/data -Fp -Xs -P -R
+fi
+exec docker-entrypoint.sh postgres -c hot_standby=on -c max_connections=%d -c shared_buffers=%s`,
+		pg.Host, pg.Port, pg.User, maxConn, sharedBuf,
+	)
+	return tunnel.DataContainerSpec{
+		ContainerName: m.ContainerName,
+		Image:         m.Image,
+		VolumeName:    m.VolumeName,
+		MountPath:     "/var/lib/postgresql/data",
+		Ports:         []tunnel.DataPortBinding{{HostPort: m.Port, ContainerPort: 5432}},
+		Env: []string{
+			"TZ=Asia/Shanghai",
+			"PGPASSWORD=" + pg.Password,
+		},
+		Entrypoint: []string{"/bin/sh", "-c", script},
+	}
+}
+
+func buildManagedRedisSpec(mode string, m v1.ManagedMemberMeta, pwd, replicaOfHost string, replicaOfPort int) tunnel.DataContainerSpec {
+	maxMem := m.MaxMemoryMb
+	if maxMem < 64 {
+		maxMem = 512
+	}
+	policy := sanitizeRedisPolicy(m.MaxMemoryPolicy)
+	aof := "yes"
+	if !m.AppendOnly {
+		aof = "no"
+	}
+	// 统一使用 --port <m.Port> 并映射 m.Port:m.Port，使 standalone ↔ sentinel ↔ cluster 切换无需改内部端口
+	cmd := []string{
+		"redis-server",
+		"--port", strconv.Itoa(m.Port),
+		"--appendonly", aof,
+		"--maxmemory", fmt.Sprintf("%dmb", maxMem),
+		"--maxmemory-policy", policy,
+	}
+	if pwd != "" {
+		cmd = append(cmd, "--requirepass", pwd, "--masterauth", pwd)
+	}
+	ports := []tunnel.DataPortBinding{{HostPort: m.Port, ContainerPort: m.Port}}
+
+	if mode == consts.DataModeCluster {
+		busPort := m.Port + 10000
+		ports = append(ports, tunnel.DataPortBinding{HostPort: busPort, ContainerPort: busPort})
+		cmd = append(cmd,
+			"--cluster-enabled", "yes",
+			"--cluster-config-file", "/data/nodes.conf",
+			"--cluster-node-timeout", "5000",
+			"--cluster-announce-ip", m.Host,
+			"--cluster-announce-port", strconv.Itoa(m.Port),
+			"--cluster-announce-bus-port", strconv.Itoa(busPort),
+		)
+	} else if mode == consts.DataModeSentinel {
+		cmd = append(cmd,
+			"--replica-announce-ip", m.Host,
+			"--replica-announce-port", strconv.Itoa(m.Port),
+		)
+		if replicaOfHost != "" && replicaOfPort > 0 {
+			cmd = append(cmd, "--replicaof", replicaOfHost, strconv.Itoa(replicaOfPort))
+		}
+	}
+
+	return tunnel.DataContainerSpec{
+		ContainerName: m.ContainerName,
+		Image:         m.Image,
+		VolumeName:    m.VolumeName,
+		MountPath:     "/data",
+		Ports:         ports,
+		Env:           []string{"TZ=Asia/Shanghai"},
+		Cmd:           cmd,
+		MemoryMB:      maxMem,
+	}
+}
+
+func buildManagedRedisSentinelSpec(m v1.ManagedMemberMeta, pwd, masterName, primaryHost string, primaryPort int) tunnel.DataContainerSpec {
+	sentPort := m.SentinelPort
+	if sentPort <= 0 {
+		sentPort = 26380
+	}
+	sentName := m.SentinelContainer
+	if sentName == "" {
+		sentName = m.ContainerName + "-sentinel"
+	}
+	sentVol := strings.ReplaceAll(sentName, "-", "_") + "_data"
+	authLine := ""
+	if pwd != "" {
+		authLine = fmt.Sprintf(`  echo "sentinel auth-pass %s %s" >> /data/sentinel.conf`, masterName, escapeShellDoubleQuote(pwd))
+	}
+	script := strings.Join([]string{
+		`if [ ! -f /data/sentinel.conf ]; then`,
+		fmt.Sprintf(`  echo "port %d" > /data/sentinel.conf`, sentPort),
+		fmt.Sprintf(`  echo "sentinel announce-ip %s" >> /data/sentinel.conf`, m.Host),
+		fmt.Sprintf(`  echo "sentinel announce-port %d" >> /data/sentinel.conf`, sentPort),
+		fmt.Sprintf(`  echo "sentinel monitor %s %s %d 2" >> /data/sentinel.conf`, masterName, primaryHost, primaryPort),
+		authLine,
+		fmt.Sprintf(`  echo "sentinel down-after-milliseconds %s 5000" >> /data/sentinel.conf`, masterName),
+		fmt.Sprintf(`  echo "sentinel failover-timeout %s 15000" >> /data/sentinel.conf`, masterName),
+		fmt.Sprintf(`  echo "sentinel parallel-syncs %s 1" >> /data/sentinel.conf`, masterName),
+		`fi`,
+		`exec redis-sentinel /data/sentinel.conf`,
+	}, "\n")
+	return tunnel.DataContainerSpec{
+		ContainerName: sentName,
+		Image:         m.Image,
+		VolumeName:    sentVol,
+		MountPath:     "/data",
+		Ports:         []tunnel.DataPortBinding{{HostPort: sentPort, ContainerPort: sentPort}},
+		Env:           []string{"TZ=Asia/Shanghai"},
+		Entrypoint:    []string{"/bin/sh", "-c", script},
+		MemoryMB:      128,
+	}
+}
+
+func requireOnlineDockerAgent(ctx context.Context, nodeUID string) (*entity.Nodes, error) {
+	uid := strings.TrimSpace(nodeUID)
+	if uid == "" {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "必须选择一台在线算力节点")
+	}
+	var node *entity.Nodes
+	if err := dao.Nodes.Ctx(ctx).Where(do.Nodes{NodeUid: uid}).Scan(&node); err != nil || node == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "指定的算力节点不存在")
+	}
+	if node.DriverType != consts.DriverDocker {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "算力自动部署数据节点一期仅支持 docker 驱动节点")
+	}
+	if !tunnel.DefaultHub().IsOnline(node.NodeUid) {
+		return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "算力节点「%s」当前离线，请确认 Agent 已连接后再试", node.Name)
+	}
+	return node, nil
+}
+
+func callAgentDataContainerUp(ctx context.Context, nodeUID string, spec tunnel.DataContainerSpec) error {
+	cCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	var res tunnel.DataContainerUpResult
+	if err := tunnel.DefaultHub().CallControl(cCtx, nodeUID, tunnel.CmdDataContainerUp, spec, &res); err != nil {
+		return gerror.Wrapf(err, "通知算力节点 %s 启动数据容器 %s 失败（若提示未知指令请先更新该节点的 fndeck-agent 至最新版）", nodeUID, spec.ContainerName)
+	}
+	return nil
+}
+
+func callAgentDataContainerRemove(ctx context.Context, nodeUID, containerName, volumeName string, removeVolume bool) error {
+	if strings.TrimSpace(nodeUID) == "" || strings.TrimSpace(containerName) == "" {
+		return nil
+	}
+	cCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return tunnel.DefaultHub().CallControl(cCtx, nodeUID, tunnel.CmdDataContainerRemove, tunnel.DataContainerRemoveRequest{
+		ContainerName: containerName,
+		VolumeName:    volumeName,
+		RemoveVolume:  removeVolume,
+	}, nil)
+}
+
+func waitPGReady(ctx context.Context, dsn string, expectRecovery bool, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		db, err := sql.Open("postgres", dsn)
+		if err == nil {
+			var inRec bool
+			err = db.QueryRowContext(pCtx, "SELECT pg_is_in_recovery()").Scan(&inRec)
+			_ = db.Close()
+			if err == nil && (!expectRecovery || inRec) {
+				cancel()
+				return nil
+			}
+		}
+		cancel()
+		if err != nil {
+			lastErr = err
+		}
+		time.Sleep(1500 * time.Millisecond)
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return gerror.New("等待 PostgreSQL 就绪超时")
+}
+
+func waitRedisReady(ctx context.Context, host string, port int, pwd string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	var lastErr error
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		rc := redis.NewClient(&redis.Options{Addr: addr, Password: pwd})
+		err := rc.Ping(pCtx).Err()
+		_ = rc.Close()
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		time.Sleep(800 * time.Millisecond)
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return gerror.New("等待 Redis 就绪超时")
+}
+
+func saveNodeExtra(ctx context.Context, nodeID int64, extra nodeExtra) error {
+	b, _ := json.Marshal(extra)
+	_, err := dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: nodeID}).Data(do.DataNodes{
+		ExtraJson: string(b),
+	}).Update()
+	return err
+}
+
+func upsertManagedMember(list []v1.ManagedMemberMeta, item v1.ManagedMemberMeta) []v1.ManagedMemberMeta {
+	for i := range list {
+		if strings.EqualFold(list[i].Addr, item.Addr) || (item.Role == "reader" && list[i].Role == "reader") {
+			list[i] = item
+			return list
+		}
+	}
+	return append(list, item)
+}
+
+func generateRandomSecret(length int) string {
+	const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+	buf := make([]byte, length)
+	_, _ = rand.Read(buf)
+	out := make([]byte, length)
+	for i := range buf {
+		out[i] = chars[int(buf[i])%len(chars)]
+	}
+	return string(out)
+}
+
+func sanitizeRedisPolicy(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "allkeys-lru", "volatile-lru", "allkeys-lfu", "volatile-lfu", "allkeys-random", "volatile-random", "volatile-ttl", "noeviction":
+		return strings.ToLower(strings.TrimSpace(p))
+	default:
+		return "allkeys-lru"
+	}
+}
+
+func sanitizePGSharedBuffers(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if s == "" {
+		return "128MB"
+	}
+	// 仅允许数字+单位（MB/GB），杜绝命令注入
+	for _, suffix := range []string{"MB", "GB"} {
+		if strings.HasSuffix(s, suffix) {
+			numPart := strings.TrimSuffix(s, suffix)
+			if n, err := strconv.Atoi(numPart); err == nil && n > 0 && n <= 65536 {
+				return strconv.Itoa(n) + suffix
+			}
+		}
+	}
+	return "128MB"
+}

@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Activity,
+  ArrowLeftRight,
   Cpu,
   Database,
   GitBranchPlus,
@@ -10,6 +11,7 @@ import {
   Layers,
   RefreshCw,
   Server,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-vue-next';
 import type { DataNodeDetailRes, DataNodeMemberDetail } from '@/types/api';
@@ -21,6 +23,8 @@ import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import DataNodeMemberModal from '@/components/nodes/DataNodeMemberModal.vue';
+import ManagedNodeConfigModal from '@/components/nodes/ManagedNodeConfigModal.vue';
+import SwitchRoleModal from '@/components/nodes/SwitchRoleModal.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -37,7 +41,12 @@ const selectedAddr = ref('');
 const memberModalOpen = ref(false);
 
 const removeTarget = ref<DataNodeMemberDetail | null>(null);
+const removeStopContainer = ref(true);
 const removing = ref(false);
+
+const switchRoleTarget = ref<DataNodeMemberDetail | null>(null);
+const configModalOpen = ref(false);
+const configTargetAddr = ref('');
 
 const selectedMember = computed<DataNodeMemberDetail | null>(() => {
   const list = detail.value?.members || [];
@@ -55,9 +64,31 @@ const canExpand = computed(() => {
   return n.engine_type === 'pg' || n.mode === 'sentinel' || n.mode === 'cluster';
 });
 
+function canSwitchRole(m: DataNodeMemberDetail) {
+  const n = detail.value?.node;
+  if (!n || !isSuperAdmin.value) return false;
+  return (
+    n.engine_type === 'redis' &&
+    n.mode === 'cluster' &&
+    m.status === 'online' &&
+    (m.role === 'master' || m.role === 'replica') &&
+    (detail.value?.members.length || 0) >= 2
+  );
+}
+
 function selectMember(addr: string) {
   selectedAddr.value = addr;
   void router.replace({ path: route.path, query: { member: addr } });
+}
+
+function openConfigModal(targetAddr = '') {
+  configTargetAddr.value = targetAddr;
+  configModalOpen.value = true;
+}
+
+function openRemoveConfirm(m: DataNodeMemberDetail) {
+  removeTarget.value = m;
+  removeStopContainer.value = !!m.managed;
 }
 
 function formatBytes(bytes: number) {
@@ -127,6 +158,7 @@ async function confirmRemoveMember() {
     const res = await removeDataNodeMemberApi(detail.value.node.id, {
       addr: removeTarget.value.addr,
       role: removeTarget.value.role,
+      stop_container: removeTarget.value.managed ? removeStopContainer.value : undefined,
     });
     toast.success(res.message || '成员已移除');
     removeTarget.value = null;
@@ -163,11 +195,35 @@ onMounted(() => void loadDetail());
     >
       <template #badges>
         <StatusBadge v-if="detail" :value="detail.node.status" />
+        <span
+          v-if="detail?.node.managed"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium"
+          style="background: var(--accent-soft); color: var(--accent)"
+        >
+          <Cpu class="w-3.5 h-3.5" />
+          算力托管
+        </span>
+        <span
+          v-else-if="detail"
+          class="inline-flex items-center px-2 py-0.5 rounded text-xs"
+          style="background: var(--bg-subtle); color: var(--text-muted); border: 1px solid var(--border-line)"
+        >
+          手动/外部接入
+        </span>
       </template>
       <template #actions>
         <button type="button" class="deck-btn" :disabled="loading" @click="loadDetail">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新指标
+        </button>
+        <button
+          v-if="isSuperAdmin && detail?.node.managed"
+          type="button"
+          class="deck-btn"
+          @click="openConfigModal('')"
+        >
+          <SlidersHorizontal class="w-3.5 h-3.5" />
+          修改参数 / 模式
         </button>
         <button
           v-if="isSuperAdmin && canExpand"
@@ -220,12 +276,20 @@ onMounted(() => void loadDetail());
                 @click="selectMember(m.addr)"
               >
                 <td class="font-mono-num text-xs font-medium">
-                  <div class="flex items-center gap-1.5">
+                  <div class="flex items-center gap-1.5 flex-wrap">
                     <span
                       class="inline-block w-1.5 h-1.5 rounded-full shrink-0"
                       :style="{ background: m.status === 'online' ? 'var(--ok)' : 'var(--danger)' }"
                     />
                     <span>{{ m.addr }}</span>
+                    <span
+                      v-if="m.managed"
+                      class="px-1.5 py-0.5 rounded text-[10px]"
+                      style="background: var(--accent-soft); color: var(--accent)"
+                      :title="m.container_name ? `容器：${m.container_name}` : '算力节点自动托管'"
+                    >
+                      {{ m.agent_node_name ? `算力·${m.agent_node_name}` : '托管' }}
+                    </span>
                   </div>
                   <div v-if="m.version" class="text-[11px] mt-0.5" style="color: var(--text-muted)">
                     {{ m.version }}
@@ -278,17 +342,41 @@ onMounted(() => void loadDetail());
                   {{ m.latency_ms }}ms
                 </td>
                 <td v-if="isSuperAdmin" @click.stop>
-                  <button
-                    v-if="m.removable"
-                    type="button"
-                    class="deck-btn deck-btn-sm deck-btn-danger !px-2"
-                    title="从集群单独移除此成员"
-                    @click="removeTarget = m"
-                  >
-                    <Trash2 class="w-3.5 h-3.5" />
-                    <span>移除</span>
-                  </button>
-                  <span v-else class="text-[11px]" style="color: var(--text-muted)">不可单删</span>
+                  <div class="inline-flex items-center gap-1.5 flex-wrap">
+                    <button
+                      v-if="m.managed"
+                      type="button"
+                      class="deck-btn deck-btn-sm !px-2"
+                      title="修改此托管成员运行参数或端口"
+                      @click="openConfigModal(m.addr)"
+                    >
+                      <SlidersHorizontal class="w-3.5 h-3.5" />
+                      <span>改参数</span>
+                    </button>
+                    <button
+                      v-if="canSwitchRole(m)"
+                      type="button"
+                      class="deck-btn deck-btn-sm !px-2"
+                      :title="m.role === 'master' ? '将 0 槽主分片在线切为从副本（副分片）' : '将从副本提升为主分片'"
+                      @click="switchRoleTarget = m"
+                    >
+                      <ArrowLeftRight class="w-3.5 h-3.5" />
+                      <span>{{ m.role === 'master' ? '转副分片' : '升主分片' }}</span>
+                    </button>
+                    <button
+                      v-if="m.removable"
+                      type="button"
+                      class="deck-btn deck-btn-sm deck-btn-danger !px-2"
+                      title="从集群单独移除此成员"
+                      @click="openRemoveConfirm(m)"
+                    >
+                      <Trash2 class="w-3.5 h-3.5" />
+                      <span>移除</span>
+                    </button>
+                    <span v-else-if="!m.managed && !canSwitchRole(m)" class="text-[11px]" style="color: var(--text-muted)">
+                      不可单删
+                    </span>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -495,6 +583,26 @@ onMounted(() => void loadDetail());
       @joined="loadDetail"
     />
 
+    <ManagedNodeConfigModal
+      v-if="detail"
+      :open="configModalOpen"
+      :node="detail.node"
+      :initial-target-addr="configTargetAddr"
+      @close="configModalOpen = false"
+      @updated="loadDetail"
+    />
+
+    <SwitchRoleModal
+      v-if="detail"
+      :open="!!switchRoleTarget"
+      :node-id="detail.node.id"
+      :node-name="detail.node.name"
+      :member="switchRoleTarget"
+      :all-members="detail.members"
+      @close="switchRoleTarget = null"
+      @switched="loadDetail"
+    />
+
     <ConfirmModal
       :open="!!removeTarget"
       title="确认移除集群成员"
@@ -503,6 +611,15 @@ onMounted(() => void loadDetail());
       :loading="removing"
       @close="removeTarget = null"
       @confirm="confirmRemoveMember"
-    />
+    >
+      <label
+        v-if="removeTarget?.managed"
+        class="mt-3 flex items-center gap-2 text-xs cursor-pointer rounded-md border px-3 py-2"
+        style="border-color: var(--border-line); background: var(--bg-subtle)"
+      >
+        <input v-model="removeStopContainer" type="checkbox" />
+        <span>同步停止并清理算力节点上的托管容器（保留持久化数据卷）</span>
+      </label>
+    </ConfirmModal>
   </div>
 </template>

@@ -25,8 +25,10 @@ const (
 	CmdHeartbeat    = "heartbeat"
 	CmdApplyRelease = "apply_release"
 	CmdDeleteApp    = "delete_app"
-	CmdGetLogs      = "get_logs"
-	CmdInspectApp   = "inspect_app"
+	CmdGetLogs            = "get_logs"
+	CmdInspectApp         = "inspect_app"
+	CmdDataContainerUp    = "data_container_up"
+	CmdDataContainerRemove = "data_container_remove"
 )
 
 // ControlEnvelope 表示控制流上的单次请求或响应消息。
@@ -97,6 +99,40 @@ type GetLogsRequest struct {
 // GetLogsResult 为 Agent 返回的日志行。
 type GetLogsResult struct {
 	Lines []string `json:"lines"`
+}
+
+// DataPortBinding 定义托管数据容器的宿主机到容器 TCP 端口映射。
+type DataPortBinding struct {
+	HostPort      int `json:"host_port"`
+	ContainerPort int `json:"container_port"`
+}
+
+// DataContainerSpec 为 Hub 下发给算力节点 Agent 的托管数据容器规格（仅限 PG / Redis 官方镜像与命名卷）。
+type DataContainerSpec struct {
+	ContainerName string            `json:"container_name"`
+	Image         string            `json:"image"`
+	VolumeName    string            `json:"volume_name"`
+	MountPath     string            `json:"mount_path"`
+	Ports         []DataPortBinding `json:"ports"`
+	Env           []string          `json:"env,omitempty"`
+	Entrypoint    []string          `json:"entrypoint,omitempty"`
+	Cmd           []string          `json:"cmd,omitempty"`
+	MemoryMB      int               `json:"memory_mb,omitempty"`
+}
+
+// DataContainerUpResult 为托管数据容器拉起或原地重建后的回执。
+type DataContainerUpResult struct {
+	ContainerID   string `json:"container_id"`
+	ContainerName string `json:"container_name"`
+	VolumeName    string `json:"volume_name"`
+	Status        string `json:"status"`
+}
+
+// DataContainerRemoveRequest 为 Hub 下发给 Agent 清理托管数据容器的请求（默认保留命名卷防误删数据）。
+type DataContainerRemoveRequest struct {
+	ContainerName string `json:"container_name"`
+	VolumeName    string `json:"volume_name,omitempty"`
+	RemoveVolume  bool   `json:"remove_volume,omitempty"`
 }
 
 // ProxyHeader 在 ProxyStream 首行以 JSON 换行写入，指明目标应用身份。

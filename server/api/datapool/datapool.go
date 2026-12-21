@@ -22,4 +22,8 @@ type IDatapoolV1 interface {
 	JoinMember(ctx context.Context, req *v1.JoinMemberReq) (res *v1.JoinMemberRes, err error)
 	DetailNode(ctx context.Context, req *v1.DetailNodeReq) (res *v1.DetailNodeRes, err error)
 	RemoveMember(ctx context.Context, req *v1.RemoveMemberReq) (res *v1.RemoveMemberRes, err error)
+	SwitchRole(ctx context.Context, req *v1.SwitchRoleReq) (res *v1.SwitchRoleRes, err error)
+	ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (res *v1.ProvisionNodeRes, err error)
+	ProvisionMember(ctx context.Context, req *v1.ProvisionMemberReq) (res *v1.ProvisionMemberRes, err error)
+	UpdateManagedNode(ctx context.Context, req *v1.UpdateManagedNodeReq) (res *v1.UpdateManagedNodeRes, err error)
 }

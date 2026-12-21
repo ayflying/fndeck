@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
-import { FileCode2, Link2, RefreshCw } from 'lucide-vue-next';
-import type { DataNodeItem, DataNodeMemberComposeRes } from '@/types/api';
-import { generateDataNodeMemberComposeApi, joinDataNodeMemberApi } from '@/api/datapools';
+import { Cpu, FileCode2, Link2, RefreshCw, Rocket } from 'lucide-vue-next';
+import type { DataNodeItem, DataNodeMemberComposeRes, NodeItem } from '@/types/api';
+import {
+  generateDataNodeMemberComposeApi,
+  joinDataNodeMemberApi,
+  provisionDataNodeMemberApi,
+} from '@/api/datapools';
+import { listNodesApi } from '@/api/nodes';
 import { useToast } from '@/composables/useToast';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
@@ -15,6 +20,8 @@ const props = defineProps<{
   candidates: DataNodeItem[];
   /** 预选中的集群 / 主库 ID */
   initialNodeId?: number | null;
+  /** 可选：外部已加载的算力节点列表（未传时打开自动拉取） */
+  computeNodes?: NodeItem[];
 }>();
 
 const emit = defineEmits<{
@@ -23,19 +30,32 @@ const emit = defineEmits<{
 }>();
 
 const toast = useToast();
+const deployWay = ref<'auto' | 'manual'>('auto');
+const fetchedNodes = ref<NodeItem[]>([]);
 const generating = ref(false);
 const joining = ref(false);
 const composeRes = ref<DataNodeMemberComposeRes | null>(null);
 
 const form = reactive({
   targetNodeId: 0,
+  agent_node_uid: '',
   host: '',
   port: 6380,
   sentinel_port: 26380,
   role: 'master' as 'master' | 'replica',
+  image: '',
   max_memory_mb: 512,
+  max_memory_policy: 'allkeys-lru',
+  append_only: true,
   member_name: '',
 });
+
+const allComputeNodes = computed<NodeItem[]>(() =>
+  props.computeNodes && props.computeNodes.length > 0 ? props.computeNodes : fetchedNodes.value,
+);
+const onlineDockerNodes = computed<NodeItem[]>(() =>
+  allComputeNodes.value.filter((n) => n.driver_type === 'docker' && n.status === 'online'),
+);
 
 const selectedNode = computed(() => props.candidates.find((n) => n.id === form.targetNodeId) || null);
 const isRedisSentinel = computed(() => props.engineType === 'redis' && selectedNode.value?.mode === 'sentinel');
@@ -49,30 +69,71 @@ const modalTitle = computed(() => {
   return name ? `向 ${name} 添加集群成员` : '添加 Redis 集群成员';
 });
 
+function pickDefaultAgentNode() {
+  const first = onlineDockerNodes.value[0];
+  if (first) {
+    form.agent_node_uid = first.node_uid;
+    if (first.client_ip) {
+      form.host = first.client_ip;
+    }
+    deployWay.value = 'auto';
+  } else {
+    form.agent_node_uid = '';
+    deployWay.value = 'manual';
+  }
+}
+
+async function ensureComputeNodesLoaded() {
+  if (props.computeNodes && props.computeNodes.length > 0) return;
+  try {
+    const res = await listNodesApi();
+    fetchedNodes.value = res.nodes || [];
+  } catch {
+    // 忽略加载失败，保留手动编排可用
+  }
+}
+
 function resetDefaultsForTarget(nodeId: number) {
   form.targetNodeId = nodeId;
   form.port = props.engineType === 'pg' ? 5436 : 6380;
   form.sentinel_port = 26380;
   form.role = props.engineType === 'pg' ? 'replica' : 'master';
+  form.image = '';
   form.max_memory_mb = 512;
+  form.max_memory_policy = 'allkeys-lru';
+  form.append_only = true;
   form.member_name = '';
   composeRes.value = null;
 }
 
 watch(
   () => [props.open, props.initialNodeId, props.candidates] as const,
-  ([isOpen, initId, list]) => {
+  async ([isOpen, initId, list]) => {
     if (!isOpen) return;
     const preferred = (initId && list.some((n) => n.id === initId) ? initId : list[0]?.id) || 0;
     resetDefaultsForTarget(preferred);
+    await ensureComputeNodesLoaded();
+    pickDefaultAgentNode();
   },
   { immediate: true },
+);
+
+watch(
+  () => form.agent_node_uid,
+  (uid) => {
+    if (!uid || deployWay.value !== 'auto') return;
+    const found = onlineDockerNodes.value.find((n) => n.node_uid === uid);
+    if (found?.client_ip) {
+      form.host = found.client_ip;
+    }
+  },
 );
 
 let autoRefreshTimer: number | null = null;
 
 watch(
   () => [
+    deployWay.value,
     form.targetNodeId,
     form.host,
     form.port,
@@ -82,12 +143,11 @@ watch(
     form.member_name,
   ],
   () => {
-    if (!props.open) return;
+    if (!props.open || deployWay.value !== 'manual') return;
     if (autoRefreshTimer) {
       window.clearTimeout(autoRefreshTimer);
       autoRefreshTimer = null;
     }
-    // 填了有效 IP 后自动防抖刷新编排，避免出现端口/IP 改了但编排还是旧值的情况
     if (!form.targetNodeId || !form.host.trim()) {
       composeRes.value = null;
       return;
@@ -129,6 +189,43 @@ async function handleGenerateCompose(silent = false) {
   }
 }
 
+async function handleProvisionAuto() {
+  if (!form.targetNodeId) {
+    toast.error('请先选择目标集群');
+    return;
+  }
+  if (!form.agent_node_uid) {
+    toast.error('请选择一台在线的 Docker 算力节点');
+    return;
+  }
+  if (!form.host.trim()) {
+    toast.error('请填写该算力节点对外可达的 IP 地址');
+    return;
+  }
+  joining.value = true;
+  try {
+    const res = await provisionDataNodeMemberApi(form.targetNodeId, {
+      agent_node_uid: form.agent_node_uid,
+      host: form.host.trim(),
+      port: Number(form.port),
+      sentinel_port: isRedisSentinel.value ? Number(form.sentinel_port) || 26380 : undefined,
+      role: isRedisCluster.value ? form.role : undefined,
+      image: form.image.trim() || undefined,
+      max_memory_mb: props.engineType === 'redis' ? Number(form.max_memory_mb) || 512 : undefined,
+      max_memory_policy: props.engineType === 'redis' ? form.max_memory_policy : undefined,
+      append_only: props.engineType === 'redis' ? form.append_only : undefined,
+      member_name: form.member_name.trim() || undefined,
+    });
+    toast.success(res.message || '已在算力节点自动部署并并入集群');
+    emit('joined');
+    emit('close');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '算力节点自动扩容失败');
+  } finally {
+    joining.value = false;
+  }
+}
+
 async function handleJoinMember() {
   if (!form.targetNodeId) {
     toast.error('请先选择要加入的目标集群');
@@ -161,11 +258,12 @@ async function handleJoinMember() {
   <BaseModal
     :open="open"
     :title="modalTitle"
-    subtitle="只需填写新机器 IP 与端口，系统自动复用原集群密码生成编排并自动并入连接串，全程零手填凭据"
+    subtitle="支持通过在线算力节点一键自动部署（托管，支持在线改参数）或手动复制 Compose 编排接入"
     width="lg"
     @close="emit('close')"
   >
     <div class="flex flex-col gap-3.5">
+      <!-- 目标集群摘要 -->
       <div
         v-if="selectedNode"
         class="rounded-md border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
@@ -186,13 +284,71 @@ async function handleJoinMember() {
         </span>
       </div>
 
+      <!-- 添加方式切换：算力自动部署 vs 手动编排 -->
+      <div
+        class="grid grid-cols-2 gap-2 p-1 rounded-lg border"
+        style="border-color: var(--border-line); background: var(--bg-subtle)"
+      >
+        <button
+          type="button"
+          class="flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium cursor-pointer transition-colors"
+          :style="
+            deployWay === 'auto'
+              ? { background: 'var(--bg-surface)', color: 'var(--accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
+              : { color: 'var(--text-secondary)' }
+          "
+          @click="deployWay = 'auto'"
+        >
+          <Cpu class="w-3.5 h-3.5" />
+          <span>算力节点自动部署（托管）</span>
+        </button>
+        <button
+          type="button"
+          class="flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium cursor-pointer transition-colors"
+          :style="
+            deployWay === 'manual'
+              ? { background: 'var(--bg-surface)', color: 'var(--accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
+              : { color: 'var(--text-secondary)' }
+          "
+          @click="deployWay = 'manual'"
+        >
+          <FileCode2 class="w-3.5 h-3.5" />
+          <span>手动粘贴 Compose 编排</span>
+        </button>
+      </div>
+
+      <!-- 方式 A：算力节点自动部署 -->
+      <template v-if="deployWay === 'auto'">
+        <div
+          v-if="onlineDockerNodes.length === 0"
+          class="rounded-md border px-3 py-2.5 text-xs"
+          style="border-color: var(--border-line); background: var(--bg-subtle); color: var(--text-muted)"
+        >
+          当前没有在线的 Docker 算力节点可用于自动托管部署；请先在「算力节点」页接入节点，或切换到右侧「手动粘贴 Compose 编排」。
+        </div>
+        <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <FormField label="选择目标算力节点" required hint="Hub 将通过加密隧道自动拉起带数据卷的官方容器">
+            <select v-model="form.agent_node_uid" class="deck-select">
+              <option v-for="cn in onlineDockerNodes" :key="cn.node_uid" :value="cn.node_uid">
+                {{ cn.name }}（{{ cn.client_ip || cn.node_uid }} · {{ cn.pool_slug }}）
+              </option>
+            </select>
+          </FormField>
+          <FormField label="宿主机对外可达 IP" required hint="默认带出节点隧道 IP，需与原主节点互通">
+            <input v-model="form.host" class="deck-input font-mono-num" placeholder="例如 10.7.166.87" />
+          </FormField>
+        </div>
+      </template>
+
+      <!-- 通用端口与角色参数 -->
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <FormField label="新成员服务器 IP" required hint="须填 Hub 与原集群可直连的内网/公网 IP">
-          <input
-            v-model="form.host"
-            class="deck-input font-mono-num"
-            placeholder="例如 192.168.50.243"
-          />
+        <FormField
+          v-if="deployWay === 'manual'"
+          label="新成员服务器 IP"
+          required
+          hint="须填 Hub 与原集群可直连的内网/公网 IP"
+        >
+          <input v-model="form.host" class="deck-input font-mono-num" placeholder="例如 192.168.50.243" />
         </FormField>
         <FormField :label="engineType === 'pg' ? '从库映射端口' : 'Redis 数据端口'" required>
           <input v-model.number="form.port" type="number" class="deck-input font-mono-num" />
@@ -206,47 +362,77 @@ async function handleJoinMember() {
             <option value="replica">从副本 (replica)</option>
           </select>
         </FormField>
-        <FormField v-else label="可选：容器名后缀">
-          <input v-model="form.member_name" class="deck-input font-mono-num" placeholder="如 pg-243-ro" />
-        </FormField>
-      </div>
-
-      <div v-if="engineType === 'redis'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <FormField label="内存上限 (MB)">
-          <input v-model.number="form.max_memory_mb" type="number" min="64" class="deck-input font-mono-num" />
-        </FormField>
         <FormField label="可选：容器名后缀">
           <input v-model="form.member_name" class="deck-input font-mono-num" placeholder="留空自动命名" />
         </FormField>
       </div>
 
-      <div class="flex items-center justify-between gap-2 pt-1">
-        <span class="text-xs" style="color: var(--text-muted)">
-          第 1 步：点右侧按钮自动复用原集群密码生成编排；贴到新机器启动后，再点左下角「测试并并入集群」。
-        </span>
-        <button
-          type="button"
-          class="deck-btn shrink-0"
-          :disabled="generating || !form.targetNodeId"
-          @click="handleGenerateCompose(false)"
-        >
-          <RefreshCw v-if="generating" class="w-3.5 h-3.5 animate-spin" />
-          <FileCode2 v-else class="w-3.5 h-3.5" />
-          {{ generating ? '生成中...' : composeRes ? '重新生成编排' : '生成新成员编排' }}
-        </button>
+      <!-- Redis 扩展参数 -->
+      <div v-if="engineType === 'redis'" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <FormField label="内存上限 (MB)">
+          <input v-model.number="form.max_memory_mb" type="number" min="64" class="deck-input font-mono-num" />
+        </FormField>
+        <FormField v-if="deployWay === 'auto'" label="内存淘汰策略">
+          <select v-model="form.max_memory_policy" class="deck-select">
+            <option value="allkeys-lru">allkeys-lru（推荐）</option>
+            <option value="volatile-lru">volatile-lru</option>
+            <option value="allkeys-lfu">allkeys-lfu</option>
+            <option value="noeviction">noeviction</option>
+          </select>
+        </FormField>
+        <FormField v-if="deployWay === 'auto'" label="AOF 持久化">
+          <label class="flex items-center gap-2 text-xs h-9 cursor-pointer">
+            <input v-model="form.append_only" type="checkbox" />
+            <span>{{ form.append_only ? '已开启 AOF' : '关闭 AOF' }}</span>
+          </label>
+        </FormField>
       </div>
 
-      <template v-if="composeRes">
-        <CopyBlock :label="composeRes.label" :content="composeRes.compose_yaml" />
-        <p class="text-[11px] leading-relaxed" style="color: var(--text-muted)">
-          {{ composeRes.summary }}（预览地址：<code class="font-mono-num">{{ composeRes.preview_addr }}</code>）
-        </p>
+      <!-- 手动模式：Compose 编排区 -->
+      <template v-if="deployWay === 'manual'">
+        <div class="flex items-center justify-between gap-2 pt-1">
+          <span class="text-xs" style="color: var(--text-muted)">
+            第 1 步：点右侧按钮自动复用原集群密码生成编排；贴到新机器启动后，再点右下角「测试并并入集群」。
+          </span>
+          <button
+            type="button"
+            class="deck-btn shrink-0"
+            :disabled="generating || !form.targetNodeId"
+            @click="handleGenerateCompose(false)"
+          >
+            <RefreshCw v-if="generating" class="w-3.5 h-3.5 animate-spin" />
+            <FileCode2 v-else class="w-3.5 h-3.5" />
+            {{ generating ? '生成中...' : composeRes ? '重新生成编排' : '生成新成员编排' }}
+          </button>
+        </div>
+
+        <template v-if="composeRes">
+          <CopyBlock :label="composeRes.label" :content="composeRes.compose_yaml" />
+          <p class="text-[11px] leading-relaxed" style="color: var(--text-muted)">
+            {{ composeRes.summary }}（预览地址：<code class="font-mono-num">{{ composeRes.preview_addr }}</code>）
+          </p>
+        </template>
       </template>
+
+      <p v-else class="text-[11px] leading-relaxed" style="color: var(--text-muted)">
+        提示：点击下方按钮后，Hub 会复用原集群统一密码自动在所选算力节点创建容器与独立持久化卷，等待流复制/集群握手就绪后自动并入（首次拉取镜像可能耗时 15~45 秒）。
+      </p>
     </div>
 
     <template #footer>
-      <button type="button" class="deck-btn" @click="emit('close')">取消</button>
+      <button type="button" class="deck-btn" :disabled="joining" @click="emit('close')">取消</button>
       <button
+        v-if="deployWay === 'auto'"
+        type="button"
+        class="deck-btn deck-btn-primary"
+        :disabled="joining || !form.targetNodeId || onlineDockerNodes.length === 0"
+        @click="handleProvisionAuto"
+      >
+        <Rocket class="w-3.5 h-3.5" />
+        {{ joining ? '正在算力节点部署并并入...' : '一键自动部署并并入集群' }}
+      </button>
+      <button
+        v-else
         type="button"
         class="deck-btn deck-btn-primary"
         :disabled="joining || !form.targetNodeId"

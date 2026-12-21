@@ -65,6 +65,29 @@ export interface DataNodeMemberSummary {
   role: string;
   role_label: string;
   removable: boolean;
+  managed?: boolean;
+  agent_node_name?: string;
+}
+
+export interface ManagedMemberMeta {
+  addr: string;
+  sentinel_addr?: string;
+  agent_node_uid: string;
+  agent_node_name?: string;
+  container_name: string;
+  sentinel_container?: string;
+  volume_name: string;
+  host: string;
+  port: number;
+  sentinel_port?: number;
+  role: string;
+  image?: string;
+  max_memory_mb?: number;
+  max_memory_policy?: string;
+  append_only?: boolean;
+  max_connections?: number;
+  shared_buffers?: string;
+  db_name?: string;
 }
 
 export interface DataNodeItem {
@@ -82,6 +105,8 @@ export interface DataNodeItem {
   bound_apps: number;
   last_check_at: string;
   last_error: string;
+  managed?: boolean;
+  managed_members?: ManagedMemberMeta[];
   members?: DataNodeMemberSummary[];
 }
 
@@ -101,6 +126,10 @@ export interface DataNodeMemberDetail {
   latency_ms: number;
   version: string;
   removable: boolean;
+  managed?: boolean;
+  agent_node_uid?: string;
+  agent_node_name?: string;
+  container_name?: string;
   slots: string;
   cpu_percent: number;
   cpu_source: 'redis_process' | 'host_agent' | string;
@@ -154,6 +183,23 @@ export interface DataNodeMemberComposeRes {
 }
 
 export interface DataNodeJoinMemberRes {
+  ok: boolean;
+  message: string;
+  node: DataNodeItem;
+}
+
+export interface DataNodeSwitchRoleRes {
+  ok: boolean;
+  message: string;
+  node: DataNodeItem;
+}
+
+export interface DataNodeProvisionRes {
+  node: DataNodeItem;
+  message: string;
+}
+
+export interface DataNodeUpdateManagedRes {
   ok: boolean;
   message: string;
   node: DataNodeItem;

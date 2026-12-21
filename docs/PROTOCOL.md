@@ -48,6 +48,8 @@
 | `ProxyRequest` | 承接 Hub 隧道转发来的业务 HTTP/WebSocket 请求（触发冷启动唤醒后转发） |
 | `StreamLogs` | 按行数或实时流式返回该应用的标准输出/错误日志与装包日志 |
 | `InspectStatus` | 返回应用当前状态（`sleeping` / `starting` / `running` / `error`）、活跃实例数与最近错误 |
+| `data.container_up` | 算力节点托管数据容器启动/原地无损重建（供 PG / Redis 托管池在线改参数与切换单机/哨兵/集群模式，严格保留持久化命名卷） |
+| `data.container_remove` | 停止并清理算力节点上的托管 PG / Redis 数据容器（默认保留持久化数据卷防误删） |
 
 ---
 

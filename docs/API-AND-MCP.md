@@ -58,7 +58,11 @@
 | `POST` | `/api/v1/admin/data-nodes/{id}/member-compose` | 自动复用已有 PG 主库或 Redis 哨兵/分片集群的加密凭据与主节点信息，生成新成员的 `docker-compose.yml` 编排 | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/{id}/join-member` | 实时探测新启动的集群成员（执行 PG 只读流复制校验、Redis 哨兵核验或 Cluster 自动 `CLUSTER MEET`/分槽/副本挂载），并自动合并写入原节点连接串 | `super_admin` |
 | `GET` | `/api/v1/data-nodes/{id}/detail` | 并发采集 PG / Redis 集群各真实成员的实时状态、角色/槽位、CPU（Redis 进程 CPU 或关联同机算力节点宿主机 CPU）、内存/连接、复制延迟、PG 活跃会话及绑定应用空间占用 | `viewer+` |
-| `POST` | `/api/v1/admin/data-nodes/{id}/remove-member` | 从已有 PG 主从或 Redis 哨兵/分片集群单独移除指定成员（PG 自动切回单机；Redis Cluster 自动校验无持有槽位并执行 `CLUSTER FORGET` 后从入口剔除） | `super_admin` |
+| `POST` | `/api/v1/admin/data-nodes/{id}/remove-member` | 从已有 PG 主从或 Redis 哨兵/分片集群单独移除指定成员（支持 `stop_container=true` 同步清理算力托管容器并保留数据卷；PG 自动切回单机；Redis Cluster 校验无持有槽位并执行 `CLUSTER FORGET` 后从入口剔除） | `super_admin` |
+| `POST` | `/api/v1/admin/data-nodes/{id}/switch-role` | 在线切换 Redis Cluster 指定成员角色（0 槽位主分片通过 `CLUSTER REPLICATE` 秒切为从副本；从副本通过 `CLUSTER FAILOVER` 安全提升为主分片） | `super_admin` |
+| `POST` | `/api/v1/admin/data-nodes/provision` | 通过在线 Docker 算力节点一键自动部署并纳管 PG / Redis 托管节点（自动生成强密码、挂载独立数据卷、探测就绪并加密入池） | `super_admin` |
+| `POST` | `/api/v1/admin/data-nodes/{id}/provision-member` | 通过在线 Docker 算力节点一键自动扩容 PG 只读从库或 Redis 哨兵/分片集群新成员（复用原集群密码并自动完成流复制或 `CLUSTER MEET` 并入） | `super_admin` |
+| `POST` | `/api/v1/admin/data-nodes/{id}/update-managed` | 在线修改算力托管 PG / Redis 节点的运行参数（内存上限/淘汰策略/AOF/最大连接数/端口/镜像）及在线切换部署模式（如 `standalone` ↔ `sentinel` ↔ `cluster`，保留数据卷原地无损重建） | `super_admin` |
 
 ---
 

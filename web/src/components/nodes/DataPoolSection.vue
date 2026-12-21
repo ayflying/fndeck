@@ -4,18 +4,21 @@ import {
   Activity,
   Check,
   Copy,
+  Cpu,
   Eye,
   EyeOff,
   FileCode2,
   Plus,
   RefreshCw,
+  Rocket,
   Trash2,
 } from 'lucide-vue-next';
-import type { DataNodeItem, DataPoolItem } from '@/types/api';
+import type { DataNodeItem, DataPoolItem, NodeItem } from '@/types/api';
 import {
   createDataNodeApi,
   deleteDataNodeApi,
   deleteDataPoolApi,
+  provisionDataNodeApi,
   testDataNodeApi,
   updateDataNodeApi,
   upsertDataPoolApi,
@@ -34,11 +37,13 @@ import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 import DataNodeMemberModal from './DataNodeMemberModal.vue';
 import DataNodeTreeTable from './DataNodeTreeTable.vue';
+import ManagedNodeConfigModal from './ManagedNodeConfigModal.vue';
 
 const props = defineProps<{
   engineType: 'pg' | 'redis';
   pools: DataPoolItem[];
   nodes: DataNodeItem[];
+  computeNodes?: NodeItem[];
   loading: boolean;
   isSuperAdmin: boolean;
 }>();
@@ -50,6 +55,9 @@ const emit = defineEmits<{
 const toast = useToast();
 
 const engineLabel = computed(() => (props.engineType === 'pg' ? 'PostgreSQL' : 'Redis'));
+const onlineDockerNodes = computed<NodeItem[]>(() =>
+  (props.computeNodes || []).filter((n) => n.driver_type === 'docker' && n.status === 'online'),
+);
 
 // 新建/编辑数据池
 const poolOpen = ref(false);
@@ -69,6 +77,9 @@ const savingNode = ref(false);
 const testingNode = ref(false);
 const probingNodeId = ref<number | null>(null);
 const editingNode = ref<DataNodeItem | null>(null);
+// 新增方式：auto（算力节点自动部署托管） | manual（手动 Compose 编排或外置连接串）
+const createWay = ref<'auto' | 'manual'>('auto');
+
 const nodeForm = reactive({
   pool_slug: '',
   name: '',
@@ -80,7 +91,22 @@ const nodeForm = reactive({
   status: 'online',
 });
 
-// Compose 编排生成助手（位于节点弹框内，一键生成 docker-compose.yml 并回填 DSN）
+// 算力节点自动部署参数表单
+const autoForm = reactive({
+  agent_node_uid: '',
+  host: '',
+  port: 5435,
+  sentinel_port: 26380,
+  image: '',
+  db_name: 'fndeck_apps',
+  max_connections: 200,
+  shared_buffers: '128MB',
+  max_memory_mb: 512,
+  max_memory_policy: 'allkeys-lru',
+  append_only: true,
+});
+
+// Compose 编排生成助手（位于手动模式弹框内，一键生成 docker-compose.yml 并回填 DSN）
 const composeHelperOpen = ref(false);
 const composeForm = reactive({
   host: '',
@@ -92,13 +118,22 @@ const composeForm = reactive({
 });
 const generatedCompose = ref<DataNodeComposeResult | null>(null);
 
-// 向已有集群 / 主库扩容添加成员弹框（直接从列表行点入，无需手填已有密码与连接串）
+// 向已有集群 / 主库扩容添加成员弹框
 const memberModalOpen = ref(false);
 const memberTargetNodeId = ref<number | null>(null);
+
+// 托管节点在线修改参数/切换模式弹框
+const managedConfigNode = ref<DataNodeItem | null>(null);
+const managedConfigTargetAddr = ref('');
 
 function openMemberModal(nodeId: number) {
   memberTargetNodeId.value = nodeId;
   memberModalOpen.value = true;
+}
+
+function openManagedConfigModal(node: DataNodeItem, targetAddr?: string) {
+  managedConfigNode.value = node;
+  managedConfigTargetAddr.value = targetAddr || '';
 }
 
 function formatPgAutoNodeName(dbName: string) {
@@ -112,18 +147,15 @@ function formatPgAutoNodeName(dbName: string) {
   return `fndeck-${cleaned}`;
 }
 
-function nextDefaultNodeName() {
+function nextDefaultNodeName(dbName = 'fndeck_apps') {
   if (props.engineType === 'pg') {
-    return formatPgAutoNodeName(composeForm.dbName || 'fndeck_apps');
+    return formatPgAutoNodeName(dbName);
   }
   const nextNum = props.nodes.length + 1;
   return `redis-kv-${String(nextNum).padStart(2, '0')}`;
 }
 
-// 记录 PG 自动生成的节点名，便于修改数据库名时同步更新节点名（若用户手改了则不覆盖）
 const lastAutoPgName = ref('');
-
-// 连接串默认明文显示，方便核对和微调；同时避免 type="password" 触发浏览器或密码管理器误弹窗遮挡
 const showDsn = ref(true);
 const showReadDsn = ref(true);
 const copiedDsn = ref(false);
@@ -152,6 +184,7 @@ async function copyDsnValue() {
 const deletePoolTarget = ref<DataPoolItem | null>(null);
 const deletingPool = ref(false);
 const deleteNodeTarget = ref<DataNodeItem | null>(null);
+const deleteStopContainer = ref(true);
 const deletingNode = ref(false);
 
 const modeOptions = computed(() => {
@@ -208,17 +241,33 @@ async function savePool() {
   }
 }
 
-function openCreateNodeModal(showCompose = false) {
+function openCreateNodeModal(mode: 'auto' | 'compose' | 'dsn') {
   editingNode.value = null;
   nodeForm.pool_slug = props.pools[0]?.slug || '';
-  composeForm.host = location.hostname || '192.168.50.243';
-  composeForm.port = props.engineType === 'pg' ? 5435 : 6380;
+
+  const defaultHost = onlineDockerNodes.value[0]?.client_ip || location.hostname || '192.168.50.243';
+  const defaultPort = props.engineType === 'pg' ? 5435 : 6380;
+
+  autoForm.agent_node_uid = onlineDockerNodes.value[0]?.node_uid || '';
+  autoForm.host = defaultHost;
+  autoForm.port = defaultPort;
+  autoForm.sentinel_port = 26380;
+  autoForm.image = props.engineType === 'pg' ? 'postgres:16-alpine' : 'redis:7-alpine';
+  autoForm.db_name = 'fndeck_apps';
+  autoForm.max_connections = 200;
+  autoForm.shared_buffers = '128MB';
+  autoForm.max_memory_mb = 512;
+  autoForm.max_memory_policy = 'allkeys-lru';
+  autoForm.append_only = true;
+
+  composeForm.host = defaultHost;
+  composeForm.port = defaultPort;
   composeForm.sentinelPort = 26380;
   composeForm.dbName = 'fndeck_apps';
   composeForm.maxMemoryMb = 512;
   composeForm.password = generateSafePassword(22);
 
-  nodeForm.name = nextDefaultNodeName();
+  nodeForm.name = nextDefaultNodeName('fndeck_apps');
   lastAutoPgName.value = props.engineType === 'pg' ? nodeForm.name : '';
   nodeForm.mode = 'standalone';
   nodeForm.dsn = '';
@@ -231,8 +280,16 @@ function openCreateNodeModal(showCompose = false) {
   showDsn.value = true;
   showReadDsn.value = true;
   copiedDsn.value = false;
-  composeHelperOpen.value = showCompose;
-  if (showCompose) {
+
+  if (mode === 'auto' && onlineDockerNodes.value.length > 0) {
+    createWay.value = 'auto';
+    composeHelperOpen.value = false;
+  } else if (mode === 'dsn') {
+    createWay.value = 'manual';
+    composeHelperOpen.value = false;
+  } else {
+    createWay.value = 'manual';
+    composeHelperOpen.value = true;
     regenerateCompose();
   }
   nodeOpen.value = true;
@@ -240,6 +297,7 @@ function openCreateNodeModal(showCompose = false) {
 
 function openEditNodeModal(n: DataNodeItem) {
   editingNode.value = n;
+  createWay.value = 'manual';
   nodeForm.pool_slug = n.pool_slug;
   nodeForm.name = n.name;
   nodeForm.mode = n.mode || 'standalone';
@@ -254,6 +312,11 @@ function openEditNodeModal(n: DataNodeItem) {
   showReadDsn.value = true;
   copiedDsn.value = false;
   nodeOpen.value = true;
+}
+
+function openDeleteNodeModal(n: DataNodeItem) {
+  deleteNodeTarget.value = n;
+  deleteStopContainer.value = !!n.managed;
 }
 
 function regenerateCompose(newPassword = false) {
@@ -279,9 +342,21 @@ function regenerateCompose(newPassword = false) {
   nodeForm.dsn = res.dsn;
 }
 
-// PG 修改数据库名时，若节点名未手动改成其他值则同步跟随为 fndeck-<数据库名>
+// 切换算力节点时自动带出其 IP
 watch(
-  () => composeForm.dbName,
+  () => autoForm.agent_node_uid,
+  (uid) => {
+    if (!uid || !nodeOpen.value || editingNode.value) return;
+    const found = onlineDockerNodes.value.find((n) => n.node_uid === uid);
+    if (found?.client_ip) {
+      autoForm.host = found.client_ip;
+    }
+  },
+);
+
+// PG 修改数据库名时同步节点名（若未手动修改）
+watch(
+  () => (createWay.value === 'auto' ? autoForm.db_name : composeForm.dbName),
   (nextDb) => {
     if (props.engineType !== 'pg' || !nodeOpen.value || editingNode.value) return;
     const autoName = formatPgAutoNodeName(nextDb);
@@ -292,9 +367,9 @@ watch(
   },
 );
 
-// 切换部署形态或修改编排参数时，若编排助手处于展开状态则自动实时刷新编排与连接串（无需手动点刷新）
 watch(
   () => [
+    createWay.value,
     nodeForm.mode,
     nodeForm.name,
     nodeForm.master_name,
@@ -305,7 +380,7 @@ watch(
     composeForm.maxMemoryMb,
   ],
   () => {
-    if (nodeOpen.value && !editingNode.value && composeHelperOpen.value) {
+    if (nodeOpen.value && !editingNode.value && createWay.value === 'manual' && composeHelperOpen.value) {
       regenerateCompose(false);
     }
   },
@@ -369,6 +444,31 @@ async function saveNode() {
         status: nodeForm.status || undefined,
       });
       toast.success('数据节点配置已更新');
+    } else if (createWay.value === 'auto') {
+      const res = await provisionDataNodeApi({
+        pool_slug: nodeForm.pool_slug,
+        name: nodeForm.name.trim(),
+        mode: nodeForm.mode,
+        agent_node_uid: autoForm.agent_node_uid,
+        host: autoForm.host.trim(),
+        port: Number(autoForm.port),
+        sentinel_port:
+          props.engineType === 'redis' && nodeForm.mode === 'sentinel'
+            ? Number(autoForm.sentinel_port) || 26380
+            : undefined,
+        master_name:
+          props.engineType === 'redis' && nodeForm.mode === 'sentinel'
+            ? nodeForm.master_name.trim() || 'mymaster'
+            : undefined,
+        image: autoForm.image.trim() || undefined,
+        db_name: props.engineType === 'pg' ? autoForm.db_name.trim() || 'fndeck_apps' : undefined,
+        max_connections: props.engineType === 'pg' ? Number(autoForm.max_connections) || 200 : undefined,
+        shared_buffers: props.engineType === 'pg' ? autoForm.shared_buffers.trim() || '128MB' : undefined,
+        max_memory_mb: props.engineType === 'redis' ? Number(autoForm.max_memory_mb) || 512 : undefined,
+        max_memory_policy: props.engineType === 'redis' ? autoForm.max_memory_policy : undefined,
+        append_only: props.engineType === 'redis' ? autoForm.append_only : undefined,
+      });
+      toast.success(res.message || '已在算力节点自动部署并纳管入池');
     } else {
       await createDataNodeApi({
         pool_slug: nodeForm.pool_slug,
@@ -409,7 +509,10 @@ async function confirmDeleteNode() {
   if (!deleteNodeTarget.value) return;
   deletingNode.value = true;
   try {
-    await deleteDataNodeApi(deleteNodeTarget.value.id);
+    await deleteDataNodeApi(
+      deleteNodeTarget.value.id,
+      deleteNodeTarget.value.managed ? deleteStopContainer.value : false,
+    );
     toast.success(`已移除数据节点 ${deleteNodeTarget.value.name}`);
     deleteNodeTarget.value = null;
     emit('refresh');
@@ -432,8 +535,8 @@ async function confirmDeleteNode() {
         <p class="text-xs" style="color: var(--text-muted)">
           {{
             engineType === 'pg'
-              ? '专门承载用户应用的独立 PostgreSQL Schema，与 Hub 主库物理隔离；支持单机、主从读写分离或外部高可用 PG 集群接入，新建应用自动按池内最少应用数均衡落库。'
-              : '专门承载用户应用的 KV 缓存，与 Hub 系统 Redis（路由/限流/总线）物理隔离；原生支持单机、哨兵（Sentinel）与分片集群（Cluster）。'
+              ? '专门承载用户应用的独立 PostgreSQL Schema，与 Hub 主库物理隔离；支持在算力节点一键自动托管部署（支持在线改参数与切模式）或手动/外部接入。'
+              : '专门承载用户应用的 KV 缓存，与 Hub 系统 Redis 物理隔离；支持在算力节点一键自动托管部署（支持在线改参数与单机/哨兵/集群互切）或手动/外部接入。'
           }}
         </p>
       </div>
@@ -446,18 +549,18 @@ async function confirmDeleteNode() {
           type="button"
           class="deck-btn deck-btn-primary"
           :disabled="pools.length === 0"
-          title="按单机 / 哨兵 / 集群形态生成可直接部署的 docker-compose.yml 并接入"
-          @click="openCreateNodeModal(true)"
+          title="优先通过在线算力节点自动部署托管容器，也支持切换为手动 Compose 编排"
+          @click="openCreateNodeModal('auto')"
         >
-          <FileCode2 class="w-3.5 h-3.5" />
+          <Rocket class="w-3.5 h-3.5" />
           新建节点 / 集群
         </button>
         <button
           type="button"
           class="deck-btn"
           :disabled="pools.length === 0"
-          title="直接粘贴外部已有数据库或集群的连接串接入"
-          @click="openCreateNodeModal(false)"
+          title="直接粘贴外部已有数据库或云数据库集群的连接串接入"
+          @click="openCreateNodeModal('dsn')"
         >
           <Plus class="w-3.5 h-3.5" />
           手填连接串接入
@@ -523,7 +626,8 @@ async function confirmDeleteNode() {
       :probing-node-id="probingNodeId"
       @probe="handleProbeExistingNode"
       @edit="openEditNodeModal"
-      @delete="deleteNodeTarget = $event"
+      @config="openManagedConfigModal"
+      @delete="openDeleteNodeModal"
       @expand="openMemberModal"
       @refresh="emit('refresh')"
     />
@@ -574,15 +678,59 @@ async function confirmDeleteNode() {
       </template>
     </BaseModal>
 
-    <!-- 纳管/编辑数据节点弹框（内置一键 Compose 编排生成器） -->
+    <!-- 新建/编辑数据节点弹框（支持算力节点自动部署与手动编排/外置接入双模式） -->
     <BaseModal
       :open="nodeOpen"
-      :title="editingNode ? `编辑 ${engineLabel} 数据节点：${editingNode.name}` : `纳管 ${engineLabel} 数据节点`"
-      subtitle="连接串与密码使用 AES-256-GCM 加密存库且永不明文回显；支持先生成容器编排手动部署后再测试入池"
+      :title="editingNode ? `编辑 ${engineLabel} 数据节点：${editingNode.name}` : `新增 ${engineLabel} 数据节点 / 集群`"
+      :subtitle="
+        editingNode
+          ? editingNode.managed
+            ? '修改基础元数据或状态；如需修改端口/内存/连接数/切换单机与集群模式，请使用列表中的「改参数/模式」'
+            : '手动/外部接入节点的底层参数需前往宿主机或外部控制台修改，此处仅维护名称、状态与连接串'
+          : '算力节点自动部署支持后续在线修改参数与切换模式；外部云数据库或已有实例请选择手动接入'
+      "
       width="lg"
       @close="nodeOpen = false"
     >
       <div class="flex flex-col gap-3.5">
+        <!-- 新增方式切换 Tab -->
+        <div
+          v-if="!editingNode"
+          class="grid grid-cols-2 gap-2 p-1 rounded-lg border"
+          style="border-color: var(--border-line); background: var(--bg-subtle)"
+        >
+          <button
+            type="button"
+            class="flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium cursor-pointer transition-colors"
+            :style="
+              createWay === 'auto'
+                ? { background: 'var(--bg-surface)', color: 'var(--accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
+                : { color: 'var(--text-secondary)' }
+            "
+            @click="createWay = 'auto'"
+          >
+            <Cpu class="w-3.5 h-3.5" />
+            <span>算力节点自动部署（托管，可在线改参数/模式）</span>
+          </button>
+          <button
+            type="button"
+            class="flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium cursor-pointer transition-colors"
+            :style="
+              createWay === 'manual'
+                ? { background: 'var(--bg-surface)', color: 'var(--accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
+                : { color: 'var(--text-secondary)' }
+            "
+            @click="
+              createWay = 'manual';
+              if (composeHelperOpen && !generatedCompose) regenerateCompose();
+            "
+          >
+            <FileCode2 class="w-3.5 h-3.5" />
+            <span>手动部署 / 外部数据库接入</span>
+          </button>
+        </div>
+
+        <!-- 通用基础信息 -->
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <FormField label="归属数据池" required>
             <select v-model="nodeForm.pool_slug" class="deck-select">
@@ -590,7 +738,11 @@ async function confirmDeleteNode() {
             </select>
           </FormField>
           <FormField label="节点名称" required>
-            <input v-model="nodeForm.name" class="deck-input" :placeholder="engineType === 'pg' ? 'fndeck-fndeck_apps' : 'redis-kv-01'" />
+            <input
+              v-model="nodeForm.name"
+              class="deck-input"
+              :placeholder="engineType === 'pg' ? 'fndeck-fndeck_apps' : 'redis-kv-01'"
+            />
           </FormField>
           <FormField label="部署形态">
             <select v-model="nodeForm.mode" class="deck-select">
@@ -599,161 +751,247 @@ async function confirmDeleteNode() {
           </FormField>
         </div>
 
-        <!-- 一键生成容器编排助手（仅新增时展示，方便用户先手动起容器） -->
-        <div
-          v-if="!editingNode"
-          class="rounded-md border p-3 flex flex-col gap-3"
-          style="border-color: var(--border-line); background: var(--bg-subtle)"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-semibold flex items-center gap-1.5">
-              <FileCode2 class="w-4 h-4" style="color: var(--accent)" />
-              一键生成 {{ engineLabel }} 容器编排（docker-compose.yml）
-            </span>
-            <button
-              type="button"
-              class="deck-btn deck-btn-sm"
-              @click="
-                composeHelperOpen = !composeHelperOpen;
-                if (composeHelperOpen && !generatedCompose) regenerateCompose();
-              "
-            >
-              {{ composeHelperOpen ? '收起编排助手' : '展开生成编排' }}
-            </button>
+        <!-- 方式 A：算力节点自动部署表单 -->
+        <template v-if="!editingNode && createWay === 'auto'">
+          <div
+            v-if="onlineDockerNodes.length === 0"
+            class="rounded-md border px-3 py-3 text-xs"
+            style="border-color: var(--border-line); background: var(--bg-subtle); color: var(--text-muted)"
+          >
+            当前暂无在线的 Docker 算力节点，请先在「算力节点」页接入并上线 Docker 节点，或切换到右侧「手动部署 / 外部数据库接入」。
           </div>
-
-          <template v-if="composeHelperOpen">
-            <div class="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-              <FormField label="目标服务器 IP">
-                <input v-model="composeForm.host" class="deck-input font-mono-num" placeholder="192.168.50.243" />
+          <template v-else>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <FormField label="目标 Docker 算力节点" required hint="由该节点的 Agent 自动创建持久化容器">
+                <select v-model="autoForm.agent_node_uid" class="deck-select">
+                  <option v-for="cn in onlineDockerNodes" :key="cn.node_uid" :value="cn.node_uid">
+                    {{ cn.name }}（{{ cn.client_ip || cn.node_uid }}）
+                  </option>
+                </select>
               </FormField>
-              <FormField :label="engineType === 'redis' && nodeForm.mode === 'sentinel' ? 'Redis 主库端口' : '映射端口'">
-                <input v-model.number="composeForm.port" type="number" class="deck-input font-mono-num" />
+              <FormField label="对外可达宿主机 IP" required hint="Hub 及其他节点直连此 IP 访问数据库">
+                <input v-model="autoForm.host" class="deck-input font-mono-num" placeholder="10.7.107.102" />
               </FormField>
-              <FormField v-if="engineType === 'pg'" label="数据库名">
-                <input v-model="composeForm.dbName" class="deck-input font-mono-num" />
+              <FormField :label="engineType === 'pg' ? '映射端口' : 'Redis 数据端口'" required>
+                <input v-model.number="autoForm.port" type="number" min="1" max="65535" class="deck-input font-mono-num" />
               </FormField>
-              <FormField v-else-if="nodeForm.mode === 'sentinel'" label="哨兵映射端口">
-                <input v-model.number="composeForm.sentinelPort" type="number" class="deck-input font-mono-num" />
-              </FormField>
-              <FormField v-else label="内存上限 (MB)">
-                <input v-model.number="composeForm.maxMemoryMb" type="number" class="deck-input font-mono-num" />
-              </FormField>
-              <div class="flex items-end gap-1.5">
-                <button type="button" class="deck-btn deck-btn-sm w-full" @click="regenerateCompose(true)">
-                  <RefreshCw class="w-3.5 h-3.5" />
-                  重置密码
-                </button>
-              </div>
             </div>
-            <CopyBlock
-              v-if="generatedCompose"
-              :label="generatedCompose.label"
-              :content="generatedCompose.composeYaml"
-            />
-            <p class="text-[11px]" style="color: var(--text-muted)">
-              提示：{{ generatedCompose?.hint || '复制上方编排粘贴到目标服务器部署启动后，下方连接串已自动填好，直接点击「测试连通性」验证通过即可保存入池。' }}
+
+            <!-- PG 自动部署专项参数 -->
+            <div v-if="engineType === 'pg'" class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <FormField label="数据库名">
+                <input v-model="autoForm.db_name" class="deck-input font-mono-num" placeholder="fndeck_apps" />
+              </FormField>
+              <FormField label="最大连接数">
+                <input v-model.number="autoForm.max_connections" type="number" min="20" class="deck-input font-mono-num" />
+              </FormField>
+              <FormField label="shared_buffers">
+                <input v-model="autoForm.shared_buffers" class="deck-input font-mono-num" placeholder="128MB" />
+              </FormField>
+              <FormField label="容器镜像">
+                <input v-model="autoForm.image" class="deck-input font-mono-num" placeholder="postgres:16-alpine" />
+              </FormField>
+            </div>
+
+            <!-- Redis 自动部署专项参数 -->
+            <template v-else>
+              <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <FormField label="内存上限 (MB)">
+                  <input v-model.number="autoForm.max_memory_mb" type="number" min="64" class="deck-input font-mono-num" />
+                </FormField>
+                <FormField label="内存淘汰策略">
+                  <select v-model="autoForm.max_memory_policy" class="deck-select">
+                    <option value="allkeys-lru">allkeys-lru（推荐）</option>
+                    <option value="volatile-lru">volatile-lru</option>
+                    <option value="allkeys-lfu">allkeys-lfu</option>
+                    <option value="noeviction">noeviction</option>
+                  </select>
+                </FormField>
+                <FormField label="AOF 持久化">
+                  <label class="flex items-center gap-2 text-xs h-9 cursor-pointer">
+                    <input v-model="autoForm.append_only" type="checkbox" />
+                    <span>{{ autoForm.append_only ? '已开启 AOF' : '关闭 AOF' }}</span>
+                  </label>
+                </FormField>
+                <FormField label="容器镜像">
+                  <input v-model="autoForm.image" class="deck-input font-mono-num" placeholder="redis:7-alpine" />
+                </FormField>
+              </div>
+              <div v-if="nodeForm.mode === 'sentinel'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <FormField label="哨兵映射端口" hint="将自动伴随拉起哨兵监控容器">
+                  <input v-model.number="autoForm.sentinel_port" type="number" class="deck-input font-mono-num" />
+                </FormField>
+                <FormField label="哨兵 Master 名称">
+                  <input v-model="nodeForm.master_name" class="deck-input font-mono-num" placeholder="mymaster" />
+                </FormField>
+              </div>
+            </template>
+
+            <p class="text-[11px] leading-relaxed" style="color: var(--text-muted)">
+              系统将自动生成 22 位随机强密码并通过加密隧道下发给算力节点拉起容器、挂载独立数据卷、等待探测就绪后自动加密入池；后续可在列表或详情页一键修改运行参数及在线切换单机/集群模式。
             </p>
           </template>
-        </div>
+        </template>
 
-        <FormField
-          :label="engineType === 'pg' ? '主库连接串 (DSN)' : 'Redis 连接串（Cluster 模式用逗号分隔多节点）'"
-          :required="!editingNode"
-          :hint="
-            editingNode
-              ? '留空表示保持已加密保存的原连接串不变'
-              : engineType === 'pg'
-                ? '示例：postgres://user:pass@192.168.50.243:5435/fndeck_apps?sslmode=disable'
-                : '示例：redis://:pass@192.168.50.243:6380/0 或 redis://:pass@n1:6379,redis://:pass@n2:6379'
-          "
-        >
-          <div class="flex items-center gap-1.5">
-            <input
-              v-model="nodeForm.dsn"
-              type="text"
-              autocomplete="off"
-              spellcheck="false"
-              data-bwignore="true"
-              data-1p-ignore="true"
-              data-lpignore="true"
-              class="deck-input font-mono-num flex-1 min-w-0"
-              :class="{ 'dsn-masked': !showDsn }"
-              :placeholder="editingNode ? '已加密保存（留空不修改）' : ''"
-            />
-            <button
-              v-if="nodeForm.dsn"
-              type="button"
-              class="deck-btn deck-btn-sm !px-2.5 shrink-0"
-              :title="copiedDsn ? '已复制' : '复制连接串'"
-              @click="copyDsnValue"
-            >
-              <Check v-if="copiedDsn" class="w-3.5 h-3.5" style="color: var(--ok)" />
-              <Copy v-else class="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              class="deck-btn deck-btn-sm !px-2.5 shrink-0"
-              :title="showDsn ? '隐藏连接串' : '显示连接串'"
-              @click="showDsn = !showDsn"
-            >
-              <EyeOff v-if="showDsn" class="w-3.5 h-3.5" />
-              <Eye v-else class="w-3.5 h-3.5" />
-            </button>
+        <!-- 方式 B：手动 Compose 编排或外置连接串接入（及编辑模式） -->
+        <template v-else>
+          <!-- 一键生成容器编排助手（仅新增时展示） -->
+          <div
+            v-if="!editingNode"
+            class="rounded-md border p-3 flex flex-col gap-3"
+            style="border-color: var(--border-line); background: var(--bg-subtle)"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold flex items-center gap-1.5">
+                <FileCode2 class="w-4 h-4" style="color: var(--accent)" />
+                一键生成 {{ engineLabel }} 容器编排（docker-compose.yml）
+              </span>
+              <button
+                type="button"
+                class="deck-btn deck-btn-sm"
+                @click="
+                  composeHelperOpen = !composeHelperOpen;
+                  if (composeHelperOpen && !generatedCompose) regenerateCompose();
+                "
+              >
+                {{ composeHelperOpen ? '收起编排助手' : '展开生成编排' }}
+              </button>
+            </div>
+
+            <template v-if="composeHelperOpen">
+              <div class="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                <FormField label="目标服务器 IP">
+                  <input v-model="composeForm.host" class="deck-input font-mono-num" placeholder="192.168.50.243" />
+                </FormField>
+                <FormField :label="engineType === 'redis' && nodeForm.mode === 'sentinel' ? 'Redis 主库端口' : '映射端口'">
+                  <input v-model.number="composeForm.port" type="number" class="deck-input font-mono-num" />
+                </FormField>
+                <FormField v-if="engineType === 'pg'" label="数据库名">
+                  <input v-model="composeForm.dbName" class="deck-input font-mono-num" />
+                </FormField>
+                <FormField v-else-if="nodeForm.mode === 'sentinel'" label="哨兵映射端口">
+                  <input v-model.number="composeForm.sentinelPort" type="number" class="deck-input font-mono-num" />
+                </FormField>
+                <FormField v-else label="内存上限 (MB)">
+                  <input v-model.number="composeForm.maxMemoryMb" type="number" class="deck-input font-mono-num" />
+                </FormField>
+                <div class="flex items-end gap-1.5">
+                  <button type="button" class="deck-btn deck-btn-sm w-full" @click="regenerateCompose(true)">
+                    <RefreshCw class="w-3.5 h-3.5" />
+                    重置密码
+                  </button>
+                </div>
+              </div>
+              <CopyBlock
+                v-if="generatedCompose"
+                :label="generatedCompose.label"
+                :content="generatedCompose.composeYaml"
+              />
+              <p class="text-[11px]" style="color: var(--text-muted)">
+                提示：{{ generatedCompose?.hint || '复制上方编排粘贴到目标服务器部署启动后，下方连接串已自动填好，直接点击「测试连通性」验证通过即可保存入池。' }}
+              </p>
+            </template>
           </div>
-        </FormField>
 
-        <FormField
-          v-if="engineType === 'pg'"
-          label="可选：只读副本连接串（读写分离）"
-          :hint="editingNode?.has_read_replica ? '已配置只读从库，留空保持不变' : '配置后应用的纯 SELECT SQL 查询将自动分流至只读从库'"
-        >
-          <div class="flex items-center gap-1.5">
-            <input
-              v-model="nodeForm.read_dsn"
-              type="text"
-              autocomplete="off"
-              spellcheck="false"
-              data-bwignore="true"
-              data-1p-ignore="true"
-              data-lpignore="true"
-              class="deck-input font-mono-num flex-1 min-w-0"
-              :class="{ 'dsn-masked': !showReadDsn }"
-              placeholder="可选：postgres://user:pass@replica-host:5432/fndeck_apps?sslmode=disable"
-            />
-            <button
-              type="button"
-              class="deck-btn deck-btn-sm !px-2.5 shrink-0"
-              :title="showReadDsn ? '隐藏只读连接串' : '显示只读连接串'"
-              @click="showReadDsn = !showReadDsn"
-            >
-              <EyeOff v-if="showReadDsn" class="w-3.5 h-3.5" />
-              <Eye v-else class="w-3.5 h-3.5" />
-            </button>
+          <FormField
+            :label="engineType === 'pg' ? '主库连接串 (DSN)' : 'Redis 连接串（Cluster 模式用逗号分隔多节点）'"
+            :required="!editingNode"
+            :hint="
+              editingNode
+                ? '留空表示保持已加密保存的原连接串不变'
+                : engineType === 'pg'
+                  ? '示例：postgres://user:pass@192.168.50.243:5435/fndeck_apps?sslmode=disable'
+                  : '示例：redis://:pass@192.168.50.243:6380/0 或 redis://:pass@n1:6379,redis://:pass@n2:6379'
+            "
+          >
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model="nodeForm.dsn"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                data-bwignore="true"
+                data-1p-ignore="true"
+                data-lpignore="true"
+                class="deck-input font-mono-num flex-1 min-w-0"
+                :class="{ 'dsn-masked': !showDsn }"
+                :placeholder="editingNode ? '已加密保存（留空不修改）' : ''"
+              />
+              <button
+                v-if="nodeForm.dsn"
+                type="button"
+                class="deck-btn deck-btn-sm !px-2.5 shrink-0"
+                :title="copiedDsn ? '已复制' : '复制连接串'"
+                @click="copyDsnValue"
+              >
+                <Check v-if="copiedDsn" class="w-3.5 h-3.5" style="color: var(--ok)" />
+                <Copy v-else class="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                class="deck-btn deck-btn-sm !px-2.5 shrink-0"
+                :title="showDsn ? '隐藏连接串' : '显示连接串'"
+                @click="showDsn = !showDsn"
+              >
+                <EyeOff v-if="showDsn" class="w-3.5 h-3.5" />
+                <Eye v-else class="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </FormField>
+
+          <FormField
+            v-if="engineType === 'pg'"
+            label="可选：只读副本连接串（读写分离）"
+            :hint="editingNode?.has_read_replica ? '已配置只读从库，留空保持不变' : '配置后应用的纯 SELECT SQL 查询将自动分流至只读从库'"
+          >
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model="nodeForm.read_dsn"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                data-bwignore="true"
+                data-1p-ignore="true"
+                data-lpignore="true"
+                class="deck-input font-mono-num flex-1 min-w-0"
+                :class="{ 'dsn-masked': !showReadDsn }"
+                placeholder="可选：postgres://user:pass@replica-host:5432/fndeck_apps?sslmode=disable"
+              />
+              <button
+                type="button"
+                class="deck-btn deck-btn-sm !px-2.5 shrink-0"
+                :title="showReadDsn ? '隐藏只读连接串' : '显示只读连接串'"
+                @click="showReadDsn = !showReadDsn"
+              >
+                <EyeOff v-if="showReadDsn" class="w-3.5 h-3.5" />
+                <Eye v-else class="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </FormField>
+
+          <label v-if="engineType === 'pg' && editingNode?.has_read_replica" class="flex items-center gap-2 text-xs cursor-pointer">
+            <input v-model="nodeForm.clear_read_dsn" type="checkbox" />
+            <span>清除已配置的只读副本连接串</span>
+          </label>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <FormField v-if="engineType === 'redis' && nodeForm.mode === 'sentinel'" label="哨兵 Master 名称">
+              <input v-model="nodeForm.master_name" class="deck-input font-mono-num" placeholder="如 mymaster" />
+            </FormField>
+            <FormField v-if="editingNode" label="节点调度状态">
+              <select v-model="nodeForm.status" class="deck-select">
+                <option value="online">在线可分配 (online)</option>
+                <option value="draining">维护只读不再分配新应用 (draining)</option>
+                <option value="offline">离线停用 (offline)</option>
+              </select>
+            </FormField>
           </div>
-        </FormField>
-
-        <label v-if="engineType === 'pg' && editingNode?.has_read_replica" class="flex items-center gap-2 text-xs cursor-pointer">
-          <input v-model="nodeForm.clear_read_dsn" type="checkbox" />
-          <span>清除已配置的只读副本连接串</span>
-        </label>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <FormField v-if="engineType === 'redis' && nodeForm.mode === 'sentinel'" label="哨兵 Master 名称">
-            <input v-model="nodeForm.master_name" class="deck-input font-mono-num" placeholder="如 mymaster" />
-          </FormField>
-          <FormField v-if="editingNode" label="节点调度状态">
-            <select v-model="nodeForm.status" class="deck-select">
-              <option value="online">在线可分配 (online)</option>
-              <option value="draining">维护只读不再分配新应用 (draining)</option>
-              <option value="offline">离线停用 (offline)</option>
-            </select>
-          </FormField>
-        </div>
+        </template>
       </div>
 
       <template #footer>
         <button
+          v-if="editingNode || createWay === 'manual'"
           type="button"
           class="deck-btn mr-auto"
           :disabled="testingNode"
@@ -762,9 +1000,23 @@ async function confirmDeleteNode() {
           <Activity class="w-3.5 h-3.5" :class="{ 'animate-pulse': testingNode }" />
           {{ testingNode ? '探测中...' : '测试连通性' }}
         </button>
-        <button type="button" class="deck-btn" @click="nodeOpen = false">取消</button>
-        <button type="button" class="deck-btn deck-btn-primary" :disabled="savingNode" @click="saveNode">
-          {{ savingNode ? '保存中...' : '保存节点' }}
+        <button type="button" class="deck-btn" :disabled="savingNode" @click="nodeOpen = false">取消</button>
+        <button
+          type="button"
+          class="deck-btn deck-btn-primary"
+          :disabled="savingNode || (!editingNode && createWay === 'auto' && onlineDockerNodes.length === 0)"
+          @click="saveNode"
+        >
+          <Rocket v-if="!editingNode && createWay === 'auto'" class="w-3.5 h-3.5" />
+          {{
+            savingNode
+              ? !editingNode && createWay === 'auto'
+                ? '正在算力节点部署...'
+                : '保存中...'
+              : !editingNode && createWay === 'auto'
+                ? '一键自动部署并入池'
+                : '保存节点'
+          }}
         </button>
       </template>
     </BaseModal>
@@ -787,21 +1039,38 @@ async function confirmDeleteNode() {
       :loading="deletingNode"
       @close="deleteNodeTarget = null"
       @confirm="confirmDeleteNode"
-    />
+    >
+      <label
+        v-if="deleteNodeTarget?.managed"
+        class="mt-3 flex items-center gap-2 text-xs cursor-pointer rounded-md border px-3 py-2"
+        style="border-color: var(--border-line); background: var(--bg-subtle)"
+      >
+        <input v-model="deleteStopContainer" type="checkbox" />
+        <span>同步停止并清理算力节点上的所有托管容器（保留持久化数据卷）</span>
+      </label>
+    </ConfirmModal>
 
     <DataNodeMemberModal
       :open="memberModalOpen"
       :engine-type="engineType"
       :candidates="nodes"
       :initial-node-id="memberTargetNodeId"
+      :compute-nodes="computeNodes"
       @close="memberModalOpen = false"
       @joined="emit('refresh')"
+    />
+
+    <ManagedNodeConfigModal
+      :open="!!managedConfigNode"
+      :node="managedConfigNode"
+      :initial-target-addr="managedConfigTargetAddr"
+      @close="managedConfigNode = null"
+      @updated="emit('refresh')"
     />
   </div>
 </template>
 
 <style scoped>
-/* 使用 CSS 遮罩替代 type="password"，避免浏览器与密码管理器误弹窗遮挡连接串输入框 */
 .dsn-masked {
   -webkit-text-security: disc;
 }

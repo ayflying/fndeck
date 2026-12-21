@@ -149,6 +149,20 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 		members = inspectRedisMembers(ctx, target.Mode, strings.TrimSpace(plainDSN), extra.MasterName, hostIdx)
 	}
 
+	extra := parseNodeExtra(target.ExtraJson)
+	for i := range members {
+		if mm := findManagedMember(extra.ManagedMembers, members[i].Addr); mm != nil {
+			members[i].Managed = true
+			members[i].AgentNodeUid = mm.AgentNodeUid
+			members[i].AgentNodeName = mm.AgentNodeName
+			if members[i].Role == "sentinel" && mm.SentinelContainer != "" {
+				members[i].ContainerName = mm.SentinelContainer
+			} else {
+				members[i].ContainerName = mm.ContainerName
+			}
+		}
+	}
+
 	return &v1.DetailNodeRes{
 		Node:      toDataNodeItem(target, pool.Slug, len(boundApps)),
 		Members:   members,
@@ -181,6 +195,32 @@ func (s *Service) RemoveMember(ctx context.Context, req *v1.RemoveMemberReq) (*v
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	// 若该成员在托管列表中，清理元数据并按需通知对应算力节点停删容器（默认保留数据卷）
+	extra := parseNodeExtra(target.ExtraJson)
+	if len(extra.ManagedMembers) > 0 {
+		kept := make([]v1.ManagedMemberMeta, 0, len(extra.ManagedMembers))
+		removedManaged := false
+		for _, m := range extra.ManagedMembers {
+			match := strings.EqualFold(m.Addr, targetAddr) || strings.EqualFold(m.SentinelAddr, targetAddr) ||
+				(target.EngineType == consts.DataEnginePG && m.Role == "reader")
+			if match {
+				removedManaged = true
+				if req.StopContainer {
+					_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.ContainerName, m.VolumeName, false)
+					if m.SentinelContainer != "" {
+						_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.SentinelContainer, "", false)
+					}
+				}
+				continue
+			}
+			kept = append(kept, m)
+		}
+		if removedManaged {
+			extra.ManagedMembers = kept
+			_ = saveNodeExtra(ctx, target.Id, extra)
+		}
 	}
 
 	InvalidateCache(target.Id)
@@ -1058,4 +1098,17 @@ func round1(v float64) float64 {
 		return -1
 	}
 	return math.Round(v*10) / 10
+}
+
+func findManagedMember(list []v1.ManagedMemberMeta, addr string) *v1.ManagedMemberMeta {
+	key := strings.ToLower(strings.TrimSpace(addr))
+	if key == "" {
+		return nil
+	}
+	for i := range list {
+		if strings.EqualFold(list[i].Addr, key) || strings.EqualFold(list[i].SentinelAddr, key) {
+			return &list[i]
+		}
+	}
+	return nil
 }

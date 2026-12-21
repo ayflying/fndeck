@@ -2,11 +2,14 @@
 import { reactive, ref, watch } from 'vue';
 import {
   Activity,
+  ArrowLeftRight,
   ChevronDown,
   ChevronRight,
+  Cpu,
   ExternalLink,
   GitBranchPlus,
   Pencil,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-vue-next';
 import type { DataNodeDetailRes, DataNodeItem, DataNodeMemberDetail } from '@/types/api';
@@ -15,6 +18,7 @@ import { useToast } from '@/composables/useToast';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
+import SwitchRoleModal from './SwitchRoleModal.vue';
 
 const props = defineProps<{
   engineType: 'pg' | 'redis';
@@ -29,6 +33,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   probe: [node: DataNodeItem];
   edit: [node: DataNodeItem];
+  config: [node: DataNodeItem, targetAddr?: string];
   delete: [node: DataNodeItem];
   expand: [nodeId: number];
   refresh: [];
@@ -43,7 +48,11 @@ const detailMap = reactive<Record<number, DataNodeDetailRes>>({});
 
 // 移除单个成员确认弹窗
 const removeMemberCtx = ref<{ node: DataNodeItem; member: DataNodeMemberDetail } | null>(null);
+const removeStopContainer = ref(true);
 const removingMember = ref(false);
+
+// Redis Cluster 主从角色切换弹窗
+const switchRoleCtx = ref<{ node: DataNodeItem; member: DataNodeMemberDetail } | null>(null);
 
 function toggleCollapse(nodeId: number) {
   const next = !expandedMap[nodeId];
@@ -88,6 +97,17 @@ function cpuHint(m: DataNodeMemberDetail) {
   return '';
 }
 
+function canSwitchRole(n: DataNodeItem, m: DataNodeMemberDetail) {
+  return (
+    props.isSuperAdmin &&
+    n.engine_type === 'redis' &&
+    n.mode === 'cluster' &&
+    m.status === 'online' &&
+    (m.role === 'master' || m.role === 'replica') &&
+    membersForNode(n).length >= 2
+  );
+}
+
 /** 优先使用实时采集回来的成员列表，尚未返回时用静态摘要占位实现首屏秒开 */
 function membersForNode(n: DataNodeItem): DataNodeMemberDetail[] {
   const live = detailMap[n.id]?.members;
@@ -100,6 +120,8 @@ function membersForNode(n: DataNodeItem): DataNodeMemberDetail[] {
     latency_ms: 0,
     version: '',
     removable: m.removable,
+    managed: m.managed,
+    agent_node_name: m.agent_node_name,
     slots: '',
     cpu_percent: -1,
     cpu_source: '',
@@ -131,7 +153,10 @@ async function fetchSingleDetail(nodeId: number) {
 }
 
 watch(
-  () => props.nodes.map((n) => `${n.id}:${n.endpoint_preview}:${n.read_endpoint_preview || ''}:${n.status}`).join('|'),
+  () =>
+    props.nodes
+      .map((n) => `${n.id}:${n.mode}:${n.endpoint_preview}:${n.read_endpoint_preview || ''}:${n.status}`)
+      .join('|'),
   () => {
     // 仅刷新当前已被用户展开的集群详情，避免折叠状态下产生多余实时探测
     for (const n of props.nodes) {
@@ -142,6 +167,11 @@ watch(
   },
 );
 
+function openRemoveMember(node: DataNodeItem, member: DataNodeMemberDetail) {
+  removeMemberCtx.value = { node, member };
+  removeStopContainer.value = !!member.managed;
+}
+
 async function confirmRemoveMember() {
   const ctx = removeMemberCtx.value;
   if (!ctx) return;
@@ -150,6 +180,7 @@ async function confirmRemoveMember() {
     const res = await removeDataNodeMemberApi(ctx.node.id, {
       addr: ctx.member.addr,
       role: ctx.member.role,
+      stop_container: ctx.member.managed ? removeStopContainer.value : undefined,
     });
     toast.success(res.message || '成员已移除');
     removeMemberCtx.value = null;
@@ -159,6 +190,14 @@ async function confirmRemoveMember() {
   } finally {
     removingMember.value = false;
   }
+}
+
+function handleRoleSwitched() {
+  const nodeId = switchRoleCtx.value?.node.id;
+  if (nodeId) {
+    void fetchSingleDetail(nodeId);
+  }
+  emit('refresh');
 }
 </script>
 
@@ -174,7 +213,11 @@ async function confirmRemoveMember() {
     <EmptyState
       v-if="!loading && nodes.length === 0"
       :title="`暂未纳管任何 ${engineLabel} 数据节点`"
-      :description="hasPools ? '可点击「新建节点 / 集群」快速创建独立数据容器，或直接填入已有集群连接串接入' : '请先创建一个数据池，再向池内添加数据节点'"
+      :description="
+        hasPools
+          ? '可点击「新建节点 / 集群」在在线算力节点上一键自动部署，或使用 Compose 编排/外部连接串接入'
+          : '请先创建一个数据池，再向池内添加数据节点'
+      "
     />
 
     <div v-else class="deck-table-wrap">
@@ -195,7 +238,7 @@ async function confirmRemoveMember() {
             <!-- 父行：集群概览 -->
             <tr style="background: var(--bg-subtle)">
               <td class="font-medium">
-                <div class="flex items-center gap-1.5">
+                <div class="flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
                     class="p-0.5 rounded hover:opacity-80 cursor-pointer shrink-0"
@@ -213,6 +256,23 @@ async function confirmRemoveMember() {
                   >
                     {{ n.name }}
                   </RouterLink>
+                  <span
+                    v-if="n.managed"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    style="background: var(--accent-soft); color: var(--accent)"
+                    title="由算力节点自动部署托管，支持在线修改运行参数与切换单机/集群模式"
+                  >
+                    <Cpu class="w-3 h-3" />
+                    算力托管
+                  </span>
+                  <span
+                    v-else
+                    class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px]"
+                    style="background: var(--bg-surface); color: var(--text-muted); border: 1px solid var(--border-line)"
+                    title="手动 Compose 编排或外部连接串接入，参数需在宿主机/外部控制台修改"
+                  >
+                    手动/外部
+                  </span>
                   <span class="text-[11px] font-mono-num" style="color: var(--text-muted)">
                     ({{ membersForNode(n).length }} 实例)
                   </span>
@@ -249,10 +309,20 @@ async function confirmRemoveMember() {
                   </RouterLink>
                   <template v-if="isSuperAdmin">
                     <button
+                      v-if="n.managed"
+                      type="button"
+                      class="deck-btn deck-btn-sm !px-2"
+                      title="在线修改算力托管容器的运行参数或切换单机/集群模式"
+                      @click="emit('config', n)"
+                    >
+                      <SlidersHorizontal class="w-3.5 h-3.5" />
+                      <span>改参数/模式</span>
+                    </button>
+                    <button
                       v-if="engineType === 'pg' || n.mode === 'sentinel' || n.mode === 'cluster'"
                       type="button"
                       class="deck-btn deck-btn-sm !px-2"
-                      :title="engineType === 'pg' ? '复用此主库凭据快速添加只读从库' : '复用此集群密码快速扩容新成员节点'"
+                      :title="engineType === 'pg' ? '向此主库添加只读从库（支持算力自动部署或编排）' : '向此集群扩容新成员（支持算力自动部署或编排）'"
                       @click="emit('expand', n.id)"
                     >
                       <GitBranchPlus class="w-3.5 h-3.5" />
@@ -270,7 +340,7 @@ async function confirmRemoveMember() {
                     <button
                       type="button"
                       class="deck-btn deck-btn-sm !px-2"
-                      title="编辑数据节点"
+                      title="编辑名称、所属池、状态或连接串"
                       @click="emit('edit', n)"
                     >
                       <Pencil class="w-3.5 h-3.5" />
@@ -288,7 +358,7 @@ async function confirmRemoveMember() {
               </td>
             </tr>
 
-            <!-- 子行：展开的各成员实例（带树形连接线，可直达成员详情与单独移除） -->
+            <!-- 子行：展开的各成员实例（带树形连接线，可直达成员详情、角色切换与单独移除） -->
             <template v-if="isExpanded(n.id)">
               <tr
                 v-for="(m, idx) in membersForNode(n)"
@@ -296,7 +366,7 @@ async function confirmRemoveMember() {
                 class="text-xs"
               >
                 <td class="font-mono-num">
-                  <div class="flex items-center gap-2 pl-4">
+                  <div class="flex items-center gap-2 pl-4 flex-wrap">
                     <span class="select-none" style="color: var(--text-muted)">
                       {{ idx === membersForNode(n).length - 1 ? '└─' : '├─' }}
                     </span>
@@ -307,6 +377,14 @@ async function confirmRemoveMember() {
                     >
                       {{ m.addr }}
                     </RouterLink>
+                    <span
+                      v-if="m.managed"
+                      class="px-1.5 py-0.5 rounded text-[10px]"
+                      style="background: var(--accent-soft); color: var(--accent)"
+                      :title="m.container_name ? `托管容器：${m.container_name}` : '算力托管实例'"
+                    >
+                      {{ m.agent_node_name ? `算力·${m.agent_node_name}` : '托管' }}
+                    </span>
                     <span v-if="m.latency_ms > 0" class="text-[11px]" style="color: var(--text-muted)">
                       {{ m.latency_ms }}ms
                     </span>
@@ -347,11 +425,15 @@ async function confirmRemoveMember() {
                     <span v-else style="color: var(--text-muted)">-</span>
                   </template>
                 </td>
-                <td class="max-w-xs truncate" :style="{ color: m.error ? 'var(--danger)' : 'var(--text-muted)' }" :title="m.error || m.repl_state">
+                <td
+                  class="max-w-xs truncate"
+                  :style="{ color: m.error ? 'var(--danger)' : 'var(--text-muted)' }"
+                  :title="m.error || m.repl_state"
+                >
                   {{ m.error || m.repl_state || m.version || '-' }}
                 </td>
                 <td>
-                  <div class="inline-flex items-center gap-1.5">
+                  <div class="inline-flex items-center gap-1.5 flex-wrap">
                     <RouterLink
                       :to="{ path: `/nodes/${engineType}/${n.id}`, query: { member: m.addr } }"
                       class="deck-btn deck-btn-sm !px-2"
@@ -359,11 +441,21 @@ async function confirmRemoveMember() {
                       详情
                     </RouterLink>
                     <button
+                      v-if="canSwitchRole(n, m)"
+                      type="button"
+                      class="deck-btn deck-btn-sm !px-2"
+                      :title="m.role === 'master' ? '将此 0 槽主分片在线切换为从副本（副分片）' : '将此从副本提升为主分片'"
+                      @click="switchRoleCtx = { node: n, member: m }"
+                    >
+                      <ArrowLeftRight class="w-3 h-3" />
+                      <span>{{ m.role === 'master' ? '转副分片' : '升主分片' }}</span>
+                    </button>
+                    <button
                       v-if="isSuperAdmin && m.removable"
                       type="button"
                       class="deck-btn deck-btn-sm deck-btn-danger !px-2"
                       title="仅移除此成员，保留主库与其余成员"
-                      @click="removeMemberCtx = { node: n, member: m }"
+                      @click="openRemoveMember(n, m)"
                     >
                       <Trash2 class="w-3 h-3" />
                       <span>移除</span>
@@ -385,6 +477,25 @@ async function confirmRemoveMember() {
       :loading="removingMember"
       @close="removeMemberCtx = null"
       @confirm="confirmRemoveMember"
+    >
+      <label
+        v-if="removeMemberCtx?.member.managed"
+        class="mt-3 flex items-center gap-2 text-xs cursor-pointer rounded-md border px-3 py-2"
+        style="border-color: var(--border-line); background: var(--bg-subtle)"
+      >
+        <input v-model="removeStopContainer" type="checkbox" />
+        <span>同步停止并清理算力节点上的托管容器（保留持久化数据卷）</span>
+      </label>
+    </ConfirmModal>
+
+    <SwitchRoleModal
+      :open="!!switchRoleCtx"
+      :node-id="switchRoleCtx?.node.id || 0"
+      :node-name="switchRoleCtx?.node.name || ''"
+      :member="switchRoleCtx?.member || null"
+      :all-members="switchRoleCtx ? membersForNode(switchRoleCtx.node) : []"
+      @close="switchRoleCtx = null"
+      @switched="handleRoleSwitched"
     />
   </div>
 </template>

@@ -19,10 +19,34 @@ type DataPoolItem struct {
 
 // DataNodeMemberSummary 集群/主从节点的轻量成员条目（用于树形列表零阻塞展开）。
 type DataNodeMemberSummary struct {
-	Addr      string `json:"addr"       dc:"脱敏成员地址（host:port）"`
-	Role      string `json:"role"       dc:"成员角色（writer / reader / master / replica / sentinel）"`
-	RoleLabel string `json:"role_label" dc:"成员角色中文说明"`
-	Removable bool   `json:"removable"  dc:"是否支持单独移除此成员"`
+	Addr          string `json:"addr"            dc:"脱敏成员地址（host:port）"`
+	Role          string `json:"role"            dc:"成员角色（writer / reader / master / replica / sentinel）"`
+	RoleLabel     string `json:"role_label"      dc:"成员角色中文说明"`
+	Removable     bool   `json:"removable"       dc:"是否支持单独移除此成员"`
+	Managed       bool   `json:"managed"         dc:"是否由算力节点自动托管部署"`
+	AgentNodeName string `json:"agent_node_name" dc:"承载此成员的算力节点名称"`
+}
+
+// ManagedMemberMeta 算力节点自动托管的 PG/Redis 容器脱敏参数（供前端展示与在线修改，绝不含密码）。
+type ManagedMemberMeta struct {
+	Addr              string `json:"addr"               dc:"成员服务地址（host:port）"`
+	SentinelAddr      string `json:"sentinel_addr"      dc:"哨兵监听地址（仅 Redis Sentinel）"`
+	AgentNodeUid      string `json:"agent_node_uid"     dc:"托管所在算力节点 UID"`
+	AgentNodeName     string `json:"agent_node_name"    dc:"托管所在算力节点名称"`
+	ContainerName     string `json:"container_name"     dc:"数据容器名"`
+	SentinelContainer string `json:"sentinel_container" dc:"哨兵容器名（仅 Redis Sentinel）"`
+	VolumeName        string `json:"volume_name"        dc:"持久化数据卷名"`
+	Host              string `json:"host"               dc:"对外可达宿主机 IP"`
+	Port              int    `json:"port"               dc:"宿主机映射数据端口"`
+	SentinelPort      int    `json:"sentinel_port"      dc:"宿主机映射哨兵端口（仅 Redis Sentinel）"`
+	Role              string `json:"role"               dc:"成员角色（writer / reader / master / replica）"`
+	Image             string `json:"image"              dc:"容器镜像"`
+	MaxMemoryMb       int    `json:"max_memory_mb"      dc:"Redis 内存上限（MB）"`
+	MaxMemoryPolicy   string `json:"max_memory_policy"  dc:"Redis 内存淘汰策略"`
+	AppendOnly        bool   `json:"append_only"        dc:"Redis 是否开启 AOF 持久化"`
+	MaxConnections    int    `json:"max_connections"    dc:"PostgreSQL 最大连接数"`
+	SharedBuffers     string `json:"shared_buffers"     dc:"PostgreSQL shared_buffers 配置"`
+	DbName            string `json:"db_name"            dc:"PostgreSQL 数据库名"`
 }
 
 // DataNodeItem 数据节点实例概览（绝不回显明文连接串或密码，仅展示脱敏主机摘要）。
@@ -41,6 +65,8 @@ type DataNodeItem struct {
 	BoundApps           int                     `json:"bound_apps"            dc:"当前绑定在此节点上的应用数"`
 	LastCheckAt         string                  `json:"last_check_at"         dc:"最近一次连通性探测时间"`
 	LastError           string                  `json:"last_error"            dc:"最近探测失败原因"`
+	Managed             bool                    `json:"managed"               dc:"是否包含算力节点自动托管的容器实例"`
+	ManagedMembers      []ManagedMemberMeta     `json:"managed_members"       dc:"算力托管成员参数快照（用于在线修改参数与切换模式）"`
 	Members             []DataNodeMemberSummary `json:"members"               dc:"成员实例列表（用于树形展示与单独管理）"`
 }
 
@@ -123,8 +149,9 @@ type UpdateNodeRes struct {
 
 // DeleteNodeReq 移除未绑定应用的数据节点（仅 super_admin）。
 type DeleteNodeReq struct {
-	g.Meta `path:"/admin/data-nodes/{id}" method:"delete" tags:"数据池管理" summary:"移除数据节点"`
-	Id     int64 `in:"path" v:"required|min:1" dc:"数据节点 ID"`
+	g.Meta        `path:"/admin/data-nodes/{id}" method:"delete" tags:"数据池管理" summary:"移除数据节点"`
+	Id            int64 `in:"path"  v:"required|min:1" dc:"数据节点 ID"`
+	StopContainer bool  `in:"query" json:"stop_container" dc:"若为算力托管节点，是否同步停止并清理宿主机容器（默认保留数据卷）"`
 }
 
 // DeleteNodeRes 移除数据节点响应。
@@ -207,6 +234,10 @@ type DataNodeMemberDetail struct {
 	LatencyMs        int64             `json:"latency_ms"         dc:"实时探测延迟（毫秒）"`
 	Version          string            `json:"version"            dc:"引擎版本号"`
 	Removable        bool              `json:"removable"          dc:"是否允许单独从此集群移除"`
+	Managed          bool              `json:"managed"            dc:"是否由算力节点自动托管"`
+	AgentNodeUid     string            `json:"agent_node_uid"     dc:"承载该成员的算力节点 UID"`
+	AgentNodeName    string            `json:"agent_node_name"    dc:"承载该成员的算力节点名"`
+	ContainerName    string            `json:"container_name"     dc:"托管容器名"`
 	Slots            string            `json:"slots"              dc:"Redis Cluster 持有槽位区间"`
 	CpuPercent       float64           `json:"cpu_percent"        dc:"实时 CPU 百分比（-1 表示无数据）"`
 	CpuSource        string            `json:"cpu_source"         dc:"CPU 数据来源（redis_process / host_agent / 空）"`
@@ -254,14 +285,104 @@ type DetailNodeRes struct {
 
 // RemoveMemberReq 从已有 PG 主从或 Redis 哨兵/分片集群中单独移除指定成员（保留主库/其余节点）。
 type RemoveMemberReq struct {
-	g.Meta `path:"/admin/data-nodes/{id}/remove-member" method:"post" tags:"数据池管理" summary:"从已有数据集群单独移除成员"`
-	Id     int64  `in:"path"          v:"required|min:1"           dc:"数据节点/集群 ID"`
-	Addr   string `json:"addr"        v:"required|max-length:128"  dc:"待移除的成员地址（host:port）"`
-	Role   string `json:"role"        v:"max-length:32"            dc:"可选：成员角色（reader / master / replica / sentinel）"`
+	g.Meta        `path:"/admin/data-nodes/{id}/remove-member" method:"post" tags:"数据池管理" summary:"从已有数据集群单独移除成员"`
+	Id            int64  `in:"path"          v:"required|min:1"           dc:"数据节点/集群 ID"`
+	Addr          string `json:"addr"        v:"required|max-length:128"  dc:"待移除的成员地址（host:port）"`
+	Role          string `json:"role"        v:"max-length:32"            dc:"可选：成员角色（reader / master / replica / sentinel）"`
+	StopContainer bool   `json:"stop_container"                           dc:"若该成员由算力节点托管，是否同步停止并清理容器（保留数据卷）"`
 }
 
 // RemoveMemberRes 移除单个成员结果响应。
 type RemoveMemberRes struct {
+	Ok      bool         `json:"ok"`
+	Message string       `json:"message"`
+	Node    DataNodeItem `json:"node"`
+}
+
+// SwitchRoleReq 在线切换 Redis Cluster 成员角色（0 槽主分片转从副本，或从副本提升为主分片）。
+type SwitchRoleReq struct {
+	g.Meta           `path:"/admin/data-nodes/{id}/switch-role" method:"post" tags:"数据池管理" summary:"在线切换Redis Cluster成员主从角色"`
+	Id               int64  `in:"path"               v:"required|min:1"            dc:"数据节点/集群 ID"`
+	Addr             string `json:"addr"             v:"required|max-length:128"   dc:"待切换角色的成员地址（host:port）"`
+	TargetRole       string `json:"target_role"      v:"required|in:master,replica" dc:"目标角色（master / replica）"`
+	TargetMasterAddr string `json:"target_master_addr" v:"max-length:128"          dc:"转为从副本时指定跟随的主分片地址（留空自动选副本最少的主分片）"`
+}
+
+// SwitchRoleRes 角色切换响应。
+type SwitchRoleRes struct {
+	Ok      bool         `json:"ok"`
+	Message string       `json:"message"`
+	Node    DataNodeItem `json:"node"`
+}
+
+// ProvisionNodeReq 通过在线 Docker 算力节点一键自动部署新建 PG 或 Redis 托管节点/集群。
+type ProvisionNodeReq struct {
+	g.Meta          `path:"/admin/data-nodes/provision" method:"post" tags:"数据池管理" summary:"在算力节点自动部署并纳管数据节点"`
+	PoolSlug        string `json:"pool_slug"         v:"required|max-length:64"                          dc:"归属数据池标识"`
+	Name            string `json:"name"              v:"required|length:1,64"                            dc:"节点显示名称"`
+	Mode            string `json:"mode"              v:"in:,standalone,primary_replica,sentinel,cluster" dc:"初始部署形态"`
+	AgentNodeUid    string `json:"agent_node_uid"    v:"required|max-length:64"                          dc:"目标 Docker 算力节点 UID"`
+	Host            string `json:"host"              v:"required|max-length:128"                         dc:"对外可达宿主机 IP"`
+	Port            int    `json:"port"              v:"required|min:1|max:65535"                        dc:"宿主机映射数据端口"`
+	SentinelPort    int    `json:"sentinel_port"     v:"min:0|max:65535"                                 dc:"Redis 哨兵端口（仅 sentinel 模式，默认 26380）"`
+	MasterName      string `json:"master_name"       v:"max-length:64"                                   dc:"Redis 哨兵 Master 名（默认 mymaster）"`
+	Image           string `json:"image"             v:"max-length:200"                                  dc:"可选自定义镜像（默认 postgres:16-alpine / redis:7-alpine）"`
+	DbName          string `json:"db_name"           v:"max-length:64"                                   dc:"PG 数据库名（默认 fndeck_apps）"`
+	MaxConnections  int    `json:"max_connections"   v:"min:0|max:10000"                                 dc:"PG 最大连接数（默认 200）"`
+	SharedBuffers   string `json:"shared_buffers"    v:"max-length:32"                                   dc:"PG shared_buffers（默认 128MB）"`
+	MaxMemoryMb     int    `json:"max_memory_mb"     v:"min:0|max:131072"                                dc:"Redis 内存上限 MB（默认 512）"`
+	MaxMemoryPolicy string `json:"max_memory_policy" v:"max-length:32"                                   dc:"Redis 淘汰策略（默认 allkeys-lru）"`
+	AppendOnly      *bool  `json:"append_only"                                                           dc:"Redis 是否开启 AOF（默认 true）"`
+}
+
+// ProvisionNodeRes 算力节点自动部署响应。
+type ProvisionNodeRes struct {
+	Node    DataNodeItem `json:"node"`
+	Message string       `json:"message"`
+}
+
+// ProvisionMemberReq 通过在线 Docker 算力节点一键自动扩容 PG 只读从库或 Redis 集群新成员。
+type ProvisionMemberReq struct {
+	g.Meta          `path:"/admin/data-nodes/{id}/provision-member" method:"post" tags:"数据池管理" summary:"在算力节点自动部署并并入集群成员"`
+	Id              int64  `in:"path"                v:"required|min:1"             dc:"已有主节点/集群 ID"`
+	AgentNodeUid    string `json:"agent_node_uid"    v:"required|max-length:64"     dc:"目标 Docker 算力节点 UID"`
+	Host            string `json:"host"              v:"required|max-length:128"    dc:"新成员对外可达宿主机 IP"`
+	Port            int    `json:"port"              v:"required|min:1|max:65535"   dc:"宿主机映射数据端口"`
+	SentinelPort    int    `json:"sentinel_port"     v:"min:0|max:65535"            dc:"Redis 哨兵端口（仅 sentinel 模式）"`
+	Role            string `json:"role"              v:"in:,master,replica"         dc:"Redis Cluster 新成员角色（master / replica）"`
+	Image           string `json:"image"             v:"max-length:200"             dc:"可选自定义镜像"`
+	MaxMemoryMb     int    `json:"max_memory_mb"     v:"min:0|max:131072"           dc:"Redis 内存上限 MB"`
+	MaxMemoryPolicy string `json:"max_memory_policy" v:"max-length:32"              dc:"Redis 淘汰策略"`
+	AppendOnly      *bool  `json:"append_only"                                      dc:"Redis AOF 开关"`
+	MemberName      string `json:"member_name"       v:"max-length:64"              dc:"可选容器名后缀"`
+}
+
+// ProvisionMemberRes 算力节点自动扩容响应。
+type ProvisionMemberRes struct {
+	Ok      bool         `json:"ok"`
+	Message string       `json:"message"`
+	Node    DataNodeItem `json:"node"`
+}
+
+// UpdateManagedNodeReq 在线修改算力托管 PG/Redis 的运行参数与部署模式（保留数据卷原地热改或无损重建）。
+type UpdateManagedNodeReq struct {
+	g.Meta          `path:"/admin/data-nodes/{id}/update-managed" method:"post" tags:"数据池管理" summary:"在线修改托管数据节点参数与运行模式"`
+	Id              int64  `in:"path"                v:"required|min:1"                                  dc:"数据节点/集群 ID"`
+	TargetAddr      string `json:"target_addr"       v:"max-length:128"                                  dc:"可选：仅修改指定成员（留空修改主/全部托管成员）"`
+	Mode            string `json:"mode"              v:"in:,standalone,primary_replica,sentinel,cluster" dc:"可选：切换部署模式（如 standalone ↔ sentinel ↔ cluster）"`
+	Port            int    `json:"port"              v:"min:0|max:65535"                                 dc:"可选：修改数据映射端口（仅单成员修改时生效）"`
+	SentinelPort    int    `json:"sentinel_port"     v:"min:0|max:65535"                                 dc:"可选：修改或启用哨兵端口（默认 26380）"`
+	MasterName      string `json:"master_name"       v:"max-length:64"                                   dc:"可选：哨兵 Master 名称"`
+	Image           string `json:"image"             v:"max-length:200"                                  dc:"可选：更新容器镜像"`
+	MaxConnections  int    `json:"max_connections"   v:"min:0|max:10000"                                 dc:"PG 最大连接数"`
+	SharedBuffers   string `json:"shared_buffers"    v:"max-length:32"                                   dc:"PG shared_buffers"`
+	MaxMemoryMb     int    `json:"max_memory_mb"     v:"min:0|max:131072"                                dc:"Redis 内存上限 MB"`
+	MaxMemoryPolicy string `json:"max_memory_policy" v:"max-length:32"                                   dc:"Redis 内存淘汰策略"`
+	AppendOnly      *bool  `json:"append_only"                                                           dc:"Redis AOF 开关"`
+}
+
+// UpdateManagedNodeRes 修改托管节点参数/模式响应。
+type UpdateManagedNodeRes struct {
 	Ok      bool         `json:"ok"`
 	Message string       `json:"message"`
 	Node    DataNodeItem `json:"node"`

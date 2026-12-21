@@ -423,8 +423,8 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 	return &v1.UpdateNodeRes{Node: toDataNodeItem(refreshed, targetPool.Slug, bound)}, nil
 }
 
-// DeleteNode 移除未绑定任何应用的数据节点（仅 super_admin）。
-func (s *Service) DeleteNode(ctx context.Context, nodeID int64) error {
+// DeleteNode 移除未绑定任何应用的数据节点（仅 super_admin）；若为算力托管且 stopContainer=true 则同步停止宿主机容器（保留卷）。
+func (s *Service) DeleteNode(ctx context.Context, nodeID int64, stopContainer bool) error {
 	if _, err := requireSuperAdmin(ctx); err != nil {
 		return err
 	}
@@ -445,12 +445,21 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID int64) error {
 	if boundApps > 0 {
 		return gerror.NewCodef(gcode.CodeBusinessValidationFailed, "该数据节点仍绑定 %d 个应用，请先删除或迁移相关应用后再移除", boundApps)
 	}
+	if stopContainer {
+		extra := parseNodeExtra(target.ExtraJson)
+		for _, m := range extra.ManagedMembers {
+			_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.ContainerName, m.VolumeName, false)
+			if m.SentinelContainer != "" {
+				_ = callAgentDataContainerRemove(ctx, m.AgentNodeUid, m.SentinelContainer, "", false)
+			}
+		}
+	}
 	if _, err = dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: target.Id}).Delete(); err != nil {
 		return gerror.Wrap(err, "移除数据节点失败")
 	}
 	InvalidateCache(target.Id)
 	clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(target.Id, 10))
-	audit.Record(ctx, "datanode.delete", "data_node", target.Name, map[string]any{"node_id": target.Id})
+	audit.Record(ctx, "datanode.delete", "data_node", target.Name, map[string]any{"node_id": target.Id, "stop_container": stopContainer})
 	return nil
 }
 
@@ -657,6 +666,17 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 			readPreview = MaskEndpointPreview(n.EngineType, dec)
 		}
 	}
+	managedList := extra.ManagedMembers
+	if managedList == nil {
+		managedList = []v1.ManagedMemberMeta{}
+	}
+	members := extractMemberSummaries(n, plainDSN, readPlain)
+	for i := range members {
+		if mm := findManagedMember(managedList, members[i].Addr); mm != nil {
+			members[i].Managed = true
+			members[i].AgentNodeName = mm.AgentNodeName
+		}
+	}
 	return v1.DataNodeItem{
 		Id:                  n.Id,
 		PoolId:              n.PoolId,
@@ -672,7 +692,9 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 		BoundApps:           boundApps,
 		LastCheckAt:         lastCheck,
 		LastError:           n.LastError,
-		Members:             extractMemberSummaries(n, plainDSN, readPlain),
+		Managed:             len(managedList) > 0,
+		ManagedMembers:      managedList,
+		Members:             members,
 	}
 }
 
