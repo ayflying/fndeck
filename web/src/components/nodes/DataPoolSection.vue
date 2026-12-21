@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import {
   Activity,
   Check,
@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  GitBranchPlus,
   Pencil,
   Plus,
   RefreshCw,
@@ -33,6 +34,7 @@ import BaseModal from '@/components/ui/BaseModal.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
+import DataNodeMemberModal from './DataNodeMemberModal.vue';
 
 const props = defineProps<{
   engineType: 'pg' | 'redis';
@@ -84,11 +86,32 @@ const composeHelperOpen = ref(false);
 const composeForm = reactive({
   host: '',
   port: 5435,
+  sentinelPort: 26380,
   dbName: 'fndeck_apps',
   maxMemoryMb: 512,
   password: '',
 });
 const generatedCompose = ref<DataNodeComposeResult | null>(null);
+
+// 向已有集群 / 主库扩容添加成员弹框（无需手填已有密码与连接串）
+const memberModalOpen = ref(false);
+const memberTargetNodeId = ref<number | null>(null);
+const expandableNodes = computed(() =>
+  props.engineType === 'pg'
+    ? props.nodes
+    : props.nodes.filter((n) => n.mode === 'sentinel' || n.mode === 'cluster'),
+);
+
+function openMemberModal(nodeId?: number) {
+  memberTargetNodeId.value = nodeId ?? expandableNodes.value[0]?.id ?? null;
+  memberModalOpen.value = true;
+}
+
+function nextDefaultNodeName() {
+  const prefix = props.engineType === 'pg' ? 'pg-data-' : 'redis-kv-';
+  const nextNum = props.nodes.length + 1;
+  return `${prefix}${String(nextNum).padStart(2, '0')}`;
+}
 
 // 连接串默认明文显示，方便核对和微调；同时避免 type="password" 触发浏览器或密码管理器误弹窗遮挡
 const showDsn = ref(true);
@@ -191,7 +214,7 @@ async function savePool() {
 function openCreateNodeModal(showCompose = false) {
   editingNode.value = null;
   nodeForm.pool_slug = props.pools[0]?.slug || '';
-  nodeForm.name = props.engineType === 'pg' ? 'pg-data-01' : 'redis-kv-01';
+  nodeForm.name = nextDefaultNodeName();
   nodeForm.mode = 'standalone';
   nodeForm.dsn = '';
   nodeForm.read_dsn = '';
@@ -201,6 +224,7 @@ function openCreateNodeModal(showCompose = false) {
 
   composeForm.host = location.hostname || '192.168.50.243';
   composeForm.port = props.engineType === 'pg' ? 5435 : 6380;
+  composeForm.sentinelPort = 26380;
   composeForm.dbName = 'fndeck_apps';
   composeForm.maxMemoryMb = 512;
   composeForm.password = generateSafePassword(22);
@@ -237,11 +261,17 @@ function regenerateCompose(newPassword = false) {
   if (newPassword || !composeForm.password) {
     composeForm.password = generateSafePassword(22);
   }
+  if (props.engineType === 'redis' && nodeForm.mode === 'sentinel' && !nodeForm.master_name.trim()) {
+    nodeForm.master_name = 'mymaster';
+  }
   const res = buildDataNodeCompose({
     engineType: props.engineType,
+    mode: nodeForm.mode,
     nodeName: nodeForm.name,
     host: composeForm.host,
     port: Number(composeForm.port),
+    sentinelPort: Number(composeForm.sentinelPort) || 26380,
+    masterName: nodeForm.master_name.trim() || 'mymaster',
     password: composeForm.password,
     dbName: composeForm.dbName,
     maxMemoryMb: Number(composeForm.maxMemoryMb),
@@ -249,6 +279,25 @@ function regenerateCompose(newPassword = false) {
   generatedCompose.value = res;
   nodeForm.dsn = res.dsn;
 }
+
+// 切换部署形态或修改编排参数时，若编排助手处于展开状态则自动实时刷新编排与连接串
+watch(
+  () => [
+    nodeForm.mode,
+    nodeForm.name,
+    nodeForm.master_name,
+    composeForm.host,
+    composeForm.port,
+    composeForm.sentinelPort,
+    composeForm.dbName,
+    composeForm.maxMemoryMb,
+  ],
+  () => {
+    if (nodeOpen.value && !editingNode.value && composeHelperOpen.value) {
+      regenerateCompose(false);
+    }
+  },
+);
 
 async function handleTestFormConnection() {
   testingNode.value = true;
@@ -382,23 +431,34 @@ async function confirmDeleteNode() {
           新建{{ engineLabel }}池
         </button>
         <button
+          v-if="expandableNodes.length > 0"
           type="button"
           class="deck-btn"
-          :disabled="pools.length === 0"
-          title="生成可直接部署的 docker-compose.yml 并纳管新节点"
-          @click="openCreateNodeModal(true)"
+          :title="engineType === 'pg' ? '直接选择已有 PG 主库并生成只读从库编排' : '直接选择已有 Redis 集群自动复用密码扩容新节点'"
+          @click="openMemberModal()"
         >
-          <FileCode2 class="w-3.5 h-3.5" />
-          生成容器编排并接入
+          <GitBranchPlus class="w-3.5 h-3.5" />
+          {{ engineType === 'pg' ? '向已有主库加从库' : '向已有集群加成员' }}
         </button>
         <button
           type="button"
           class="deck-btn deck-btn-primary"
           :disabled="pools.length === 0"
+          title="按单机 / 哨兵 / 集群形态生成可直接部署的 docker-compose.yml 并接入"
+          @click="openCreateNodeModal(true)"
+        >
+          <FileCode2 class="w-3.5 h-3.5" />
+          新建节点 / 集群
+        </button>
+        <button
+          type="button"
+          class="deck-btn"
+          :disabled="pools.length === 0"
+          title="直接粘贴外部已有数据库或集群的连接串接入"
           @click="openCreateNodeModal(false)"
         >
           <Plus class="w-3.5 h-3.5" />
-          接入已有节点
+          手填连接串接入
         </button>
       </div>
     </div>
@@ -488,6 +548,9 @@ async function confirmDeleteNode() {
               </td>
               <td class="font-mono-num text-xs" style="color: var(--text-secondary)">
                 <div>{{ n.endpoint_preview }}</div>
+                <div v-if="n.read_endpoint_preview" class="text-[11px]" style="color: var(--ok)">
+                  只读从库：{{ n.read_endpoint_preview }}
+                </div>
                 <div v-if="n.last_error" class="text-[11px] truncate max-w-xs" style="color: var(--danger)">
                   {{ n.last_error }}
                 </div>
@@ -499,6 +562,16 @@ async function confirmDeleteNode() {
               </td>
               <td v-if="isSuperAdmin">
                 <div class="inline-flex items-center gap-1.5">
+                  <button
+                    v-if="engineType === 'pg' || n.mode === 'sentinel' || n.mode === 'cluster'"
+                    type="button"
+                    class="deck-btn deck-btn-sm !px-2"
+                    :title="engineType === 'pg' ? '复用此主库凭据快速添加只读从库' : '复用此集群密码快速扩容新成员节点'"
+                    @click="openMemberModal(n.id)"
+                  >
+                    <GitBranchPlus class="w-3.5 h-3.5" />
+                    <span>{{ engineType === 'pg' ? '加从库' : '加成员' }}</span>
+                  </button>
                   <button
                     type="button"
                     class="deck-btn deck-btn-sm !px-2"
@@ -632,19 +705,22 @@ async function confirmDeleteNode() {
               <FormField label="目标服务器 IP">
                 <input v-model="composeForm.host" class="deck-input font-mono-num" placeholder="192.168.50.243" />
               </FormField>
-              <FormField label="映射端口">
+              <FormField :label="engineType === 'redis' && nodeForm.mode === 'sentinel' ? 'Redis 主库端口' : '映射端口'">
                 <input v-model.number="composeForm.port" type="number" class="deck-input font-mono-num" />
               </FormField>
               <FormField v-if="engineType === 'pg'" label="数据库名">
                 <input v-model="composeForm.dbName" class="deck-input font-mono-num" />
               </FormField>
+              <FormField v-else-if="nodeForm.mode === 'sentinel'" label="哨兵映射端口">
+                <input v-model.number="composeForm.sentinelPort" type="number" class="deck-input font-mono-num" />
+              </FormField>
               <FormField v-else label="内存上限 (MB)">
                 <input v-model.number="composeForm.maxMemoryMb" type="number" class="deck-input font-mono-num" />
               </FormField>
               <div class="flex items-end gap-1.5">
-                <button type="button" class="deck-btn deck-btn-sm w-full" @click="regenerateCompose(false)">
+                <button type="button" class="deck-btn deck-btn-sm w-full" @click="regenerateCompose(true)">
                   <RefreshCw class="w-3.5 h-3.5" />
-                  刷新编排
+                  重置密码
                 </button>
               </div>
             </div>
@@ -654,7 +730,7 @@ async function confirmDeleteNode() {
               :content="generatedCompose.composeYaml"
             />
             <p class="text-[11px]" style="color: var(--text-muted)">
-              提示：复制上方编排粘贴到目标服务器部署启动后，下方连接串已自动填好，直接点击「测试连通性」验证通过即可保存入池。
+              提示：{{ generatedCompose?.hint || '复制上方编排粘贴到目标服务器部署启动后，下方连接串已自动填好，直接点击「测试连通性」验证通过即可保存入池。' }}
             </p>
           </template>
         </div>
@@ -789,6 +865,15 @@ async function confirmDeleteNode() {
       :loading="deletingNode"
       @close="deleteNodeTarget = null"
       @confirm="confirmDeleteNode"
+    />
+
+    <DataNodeMemberModal
+      :open="memberModalOpen"
+      :engine-type="engineType"
+      :candidates="expandableNodes"
+      :initial-node-id="memberTargetNodeId"
+      @close="memberModalOpen = false"
+      @joined="emit('refresh')"
     />
   </div>
 </template>

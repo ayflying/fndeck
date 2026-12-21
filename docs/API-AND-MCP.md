@@ -54,6 +54,8 @@
 | `POST/DELETE` | `/api/v1/admin/data-pools[/{id}]` | 创建/更新/删除 PG 或 Redis 数据资源池（支持可见策略与平台默认池标记） | `super_admin` |
 | `POST/PUT/DELETE` | `/api/v1/admin/data-nodes[/{id}]` | 纳管/更新/移除 PG 或 Redis 数据节点（支持单机、主从读写分离、Sentinel 哨兵、Cluster 集群，连接串加密存库） | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/test` | 实时探测新建连接串或已有数据节点的连通性与延迟，并自动刷新节点在线状态 | `super_admin` |
+| `POST` | `/api/v1/admin/data-nodes/{id}/member-compose` | 自动复用已有 PG 主库或 Redis 哨兵/分片集群的加密凭据与主节点信息，生成新成员的 `docker-compose.yml` 编排 | `super_admin` |
+| `POST` | `/api/v1/admin/data-nodes/{id}/join-member` | 实时探测新启动的集群成员（执行 PG 只读流复制校验、Redis 哨兵核验或 Cluster 自动 `CLUSTER MEET`/分槽/副本挂载），并自动合并写入原节点连接串 | `super_admin` |
 
 ---
 

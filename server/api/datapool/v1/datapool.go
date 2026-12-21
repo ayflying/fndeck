@@ -25,8 +25,9 @@ type DataNodeItem struct {
 	Name            string `json:"name"             dc:"节点名称"`
 	EngineType      string `json:"engine_type"      dc:"引擎类型（pg / redis）"`
 	Mode            string `json:"mode"             dc:"部署形态（standalone / primary_replica / sentinel / cluster）"`
-	EndpointPreview string `json:"endpoint_preview" dc:"脱敏后的主机端口摘要"`
-	HasReadReplica  bool   `json:"has_read_replica" dc:"是否已配置只读从库"`
+	EndpointPreview     string `json:"endpoint_preview"      dc:"脱敏后的主机端口摘要"`
+	ReadEndpointPreview string `json:"read_endpoint_preview" dc:"脱敏后的只读副本主机端口摘要（仅 PG 主从）"`
+	HasReadReplica      bool   `json:"has_read_replica"      dc:"是否已配置只读从库"`
 	MasterName      string `json:"master_name"      dc:"Redis 哨兵 Master 名称（仅 sentinel 模式）"`
 	Status          string `json:"status"           dc:"节点状态（online / offline / draining）"`
 	BoundApps       int    `json:"bound_apps"       dc:"当前绑定在此节点上的应用数"`
@@ -138,4 +139,43 @@ type TestNodeRes struct {
 	Ok        bool   `json:"ok"`
 	LatencyMs int64  `json:"latency_ms"`
 	Message   string `json:"message"`
+}
+
+// MemberComposeReq 为已有 PG 主库或 Redis 集群生成新成员的 docker-compose.yml（自动复用原密码与主节点配置）。
+type MemberComposeReq struct {
+	g.Meta       `path:"/admin/data-nodes/{id}/member-compose" method:"post" tags:"数据池管理" summary:"生成集群扩容成员容器编排"`
+	Id           int64  `in:"path"            v:"required|min:1"            dc:"已有主节点/集群 ID"`
+	Host         string `json:"host"          v:"required|max-length:128"   dc:"新成员目标服务器 IP"`
+	Port         int    `json:"port"          v:"min:0|max:65535"           dc:"新成员主服务映射端口（留空用默认值）"`
+	SentinelPort int    `json:"sentinel_port" v:"min:0|max:65535"           dc:"Redis 哨兵映射端口（仅 sentinel 模式，默认 26380）"`
+	Role         string `json:"role"          v:"in:,master,replica"        dc:"新成员角色（Redis Cluster 可选 master/replica）"`
+	MaxMemoryMb  int    `json:"max_memory_mb" v:"min:0|max:131072"          dc:"Redis 内存上限 MB（默认 512）"`
+	MemberName   string `json:"member_name"   v:"max-length:64"             dc:"可选：新成员容器名后缀"`
+}
+
+// MemberComposeRes 集群扩容成员编排响应。
+type MemberComposeRes struct {
+	ComposeYaml           string `json:"compose_yaml"            dc:"可直接粘贴到新机器部署的 docker-compose.yml"`
+	Label                 string `json:"label"                   dc:"编排标题"`
+	Summary               string `json:"summary"                 dc:"操作说明与自动并入提示"`
+	PreviewAddr           string `json:"preview_addr"            dc:"脱敏后的新成员预览地址"`
+	EffectivePort         int    `json:"effective_port"          dc:"实际采用的主服务端口"`
+	EffectiveSentinelPort int    `json:"effective_sentinel_port" dc:"实际采用的哨兵端口（仅 sentinel 模式）"`
+}
+
+// JoinMemberReq 探测新部署的集群成员并自动复用已有集群密码将其并入集群连接串。
+type JoinMemberReq struct {
+	g.Meta       `path:"/admin/data-nodes/{id}/join-member" method:"post" tags:"数据池管理" summary:"测试并自动并入已有数据集群"`
+	Id           int64  `in:"path"            v:"required|min:1"            dc:"已有主节点/集群 ID"`
+	Host         string `json:"host"          v:"required|max-length:128"   dc:"新成员服务器 IP"`
+	Port         int    `json:"port"          v:"required|min:1|max:65535"  dc:"新成员主服务端口"`
+	SentinelPort int    `json:"sentinel_port" v:"min:0|max:65535"           dc:"Redis 哨兵端口（仅 sentinel 模式，默认 26380）"`
+	Role         string `json:"role"          v:"in:,master,replica"        dc:"新成员角色（Redis Cluster 可选 master/replica）"`
+}
+
+// JoinMemberRes 并入已有集群结果响应。
+type JoinMemberRes struct {
+	Ok      bool         `json:"ok"`
+	Message string       `json:"message"`
+	Node    DataNodeItem `json:"node"`
 }

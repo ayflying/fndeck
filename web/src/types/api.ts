@@ -68,12 +68,28 @@ export interface DataNodeItem {
   engine_type: 'pg' | 'redis';
   mode: 'standalone' | 'primary_replica' | 'sentinel' | 'cluster' | string;
   endpoint_preview: string;
+  read_endpoint_preview?: string;
   has_read_replica: boolean;
   master_name: string;
   status: 'online' | 'offline' | 'draining' | string;
   bound_apps: number;
   last_check_at: string;
   last_error: string;
+}
+
+export interface DataNodeMemberComposeRes {
+  compose_yaml: string;
+  label: string;
+  summary: string;
+  preview_addr: string;
+  effective_port: number;
+  effective_sentinel_port: number;
+}
+
+export interface DataNodeJoinMemberRes {
+  ok: boolean;
+  message: string;
+  node: DataNodeItem;
 }
 
 export interface NodeItem {

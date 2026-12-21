@@ -123,6 +123,9 @@ func ProbeConnection(ctx context.Context, engineType, mode, dsn, readDsn, master
 		rc := redis.NewUniversalClient(opts)
 		defer rc.Close()
 		if err = rc.Ping(pCtx).Err(); err != nil {
+			if strings.Contains(strings.ToUpper(err.Error()), "CLUSTERDOWN") {
+				return time.Since(started).Milliseconds(), "", gerror.New("Redis Cluster 节点已连通但尚未完成 16384 槽位分配，请继续通过「+ 加成员」扩容至至少 3 个主节点（将自动分槽）")
+			}
 			return time.Since(started).Milliseconds(), "", gerror.Wrap(err, "Redis 连通性探测失败")
 		}
 		label := "单机"

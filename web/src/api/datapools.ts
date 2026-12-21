@@ -1,4 +1,9 @@
-import type { DataNodeItem, DataPoolItem } from '@/types/api';
+import type {
+  DataNodeItem,
+  DataNodeJoinMemberRes,
+  DataNodeMemberComposeRes,
+  DataPoolItem,
+} from '@/types/api';
 import { requestApi } from './http';
 
 export function listDataPoolsApi(params?: { engine_type?: 'pg' | 'redis'; workspace?: string }) {
@@ -79,6 +84,38 @@ export function testDataNodeApi(payload: {
   master_name?: string;
 }) {
   return requestApi<{ ok: boolean; latency_ms: number; message: string }>('/api/v1/admin/data-nodes/test', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function generateDataNodeMemberComposeApi(
+  nodeId: number,
+  payload: {
+    host: string;
+    port?: number;
+    sentinel_port?: number;
+    role?: 'master' | 'replica';
+    max_memory_mb?: number;
+    member_name?: string;
+  },
+) {
+  return requestApi<DataNodeMemberComposeRes>(`/api/v1/admin/data-nodes/${nodeId}/member-compose`, {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function joinDataNodeMemberApi(
+  nodeId: number,
+  payload: {
+    host: string;
+    port: number;
+    sentinel_port?: number;
+    role?: 'master' | 'replica';
+  },
+) {
+  return requestApi<DataNodeJoinMemberRes>(`/api/v1/admin/data-nodes/${nodeId}/join-member`, {
     method: 'POST',
     body: payload,
   });

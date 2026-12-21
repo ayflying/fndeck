@@ -18,4 +18,6 @@ type IDatapoolV1 interface {
 	UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (res *v1.UpdateNodeRes, err error)
 	DeleteNode(ctx context.Context, req *v1.DeleteNodeReq) (res *v1.DeleteNodeRes, err error)
 	TestNode(ctx context.Context, req *v1.TestNodeReq) (res *v1.TestNodeRes, err error)
+	MemberCompose(ctx context.Context, req *v1.MemberComposeReq) (res *v1.MemberComposeRes, err error)
+	JoinMember(ctx context.Context, req *v1.JoinMemberReq) (res *v1.JoinMemberRes, err error)
 }

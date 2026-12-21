@@ -644,20 +644,27 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 		lastCheck = n.LastCheckAt.Time.Format(time.RFC3339)
 	}
 	extra := parseNodeExtra(n.ExtraJson)
+	readPreview := ""
+	if strings.TrimSpace(n.ReadDsnCipher) != "" {
+		if dec, err := crypto.DecryptSecret(n.ReadDsnCipher); err == nil && strings.TrimSpace(dec) != "" {
+			readPreview = MaskEndpointPreview(n.EngineType, dec)
+		}
+	}
 	return v1.DataNodeItem{
-		Id:              n.Id,
-		PoolId:          n.PoolId,
-		PoolSlug:        poolSlug,
-		Name:            n.Name,
-		EngineType:      n.EngineType,
-		Mode:            n.Mode,
-		EndpointPreview: n.EndpointPreview,
-		HasReadReplica:  strings.TrimSpace(n.ReadDsnCipher) != "",
-		MasterName:      extra.MasterName,
-		Status:          n.Status,
-		BoundApps:       boundApps,
-		LastCheckAt:     lastCheck,
-		LastError:       n.LastError,
+		Id:                  n.Id,
+		PoolId:              n.PoolId,
+		PoolSlug:            poolSlug,
+		Name:                n.Name,
+		EngineType:          n.EngineType,
+		Mode:                n.Mode,
+		EndpointPreview:     n.EndpointPreview,
+		ReadEndpointPreview: readPreview,
+		HasReadReplica:      strings.TrimSpace(n.ReadDsnCipher) != "",
+		MasterName:          extra.MasterName,
+		Status:              n.Status,
+		BoundApps:           boundApps,
+		LastCheckAt:         lastCheck,
+		LastError:           n.LastError,
 	}
 }
 
