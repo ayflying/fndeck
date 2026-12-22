@@ -3,6 +3,7 @@ import type {
   AppDetailRes,
   AppDomainItem,
   AppItem,
+  AppMigrationItem,
   KVItem,
   ReleaseItem,
   RunCronRes,
@@ -67,6 +68,19 @@ export function deleteAppApi(ws: string, app: string) {
   return requestApi<{ deleted: boolean }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}`,
     { method: 'DELETE' },
+  );
+}
+
+export function migrateAppApi(ws: string, app: string, targetPoolSlug: string) {
+  return requestApi<{ migration: AppMigrationItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/migrate`,
+    { method: 'POST', body: { target_pool_slug: targetPoolSlug } },
+  );
+}
+
+export function listAppMigrationsApi(ws: string, app: string) {
+  return requestApi<{ active: AppMigrationItem | null; items: AppMigrationItem[] }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/migrations`,
   );
 }
 

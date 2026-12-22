@@ -324,6 +324,23 @@ func ListAllRedisClients(ctx context.Context) []redis.UniversalClient {
 	return res
 }
 
+// ResolveDefaultRedisNodeID 返回平台默认 Redis 数据池中当前首个在线节点 ID（0 表示未配置）。
+func ResolveDefaultRedisNodeID(ctx context.Context) int64 {
+	return resolveDefaultRedisNodeID(ctx)
+}
+
+// ResolveRedisEndpointKey 返回指定 Redis 数据节点归一化后的连接目标摘要（仅用于跨实例比对，不含密码）。
+func ResolveRedisEndpointKey(ctx context.Context, nodeID int64) string {
+	if nodeID <= 0 {
+		return ""
+	}
+	var rec *entity.DataNodes
+	if err := dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: nodeID, EngineType: consts.DataEngineRedis}).Scan(&rec); err != nil || rec == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(rec.EndpointPreview))
+}
+
 func resolveDefaultRedisNodeID(ctx context.Context) int64 {
 	now := time.Now()
 	defaultRedisMu.RLock()

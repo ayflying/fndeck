@@ -117,7 +117,7 @@ func (f *fakeAgentDriver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPa
 
 func cleanupAllTables(t *testing.T, ctx context.Context) {
 	t.Helper()
-	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE alert_events, alert_channels, app_static_sites, app_files, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, apps, nodes, node_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
+	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE app_migrations, alert_events, alert_channels, app_static_sites, app_files, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, apps, nodes, node_pools, data_nodes, data_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("清理全量测试表失败: %v", err)
 	}
@@ -425,12 +425,36 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("隧道穿透返回响应体不符合预期: %s", string(gwBody))
 	}
 
-	// 8. 一键迁移：将应用从 private-docker 迁到 public-k3s，验证新节点收到部署、旧节点收到清理
-	_, migRes := doJSON[appv1.UpdateRes](t, baseURL, http.MethodPatch, "/api/v1/workspaces/alice/apps/score-board", aliceJWT, map[string]any{
+	// 8. 跨节点池安全迁移：禁止通过旧 PATCH 直接改 pool_slug，统一走专用 POST /migrate 异步迁移并轮询直至完成
+	_, patchPoolRes := doJSON[appv1.UpdateRes](t, baseURL, http.MethodPatch, "/api/v1/workspaces/alice/apps/score-board", aliceJWT, map[string]any{
 		"pool_slug": "public-k3s",
 	})
-	if migRes.Code != 0 || migRes.Data.App.PoolSlug != "public-k3s" {
-		t.Fatalf("一键迁移节点池失败: %+v", migRes)
+	if patchPoolRes.Code == 0 {
+		t.Fatalf("PATCH /apps 不应允许直接切换 pool_slug，应引导使用专用迁移接口: %+v", patchPoolRes)
+	}
+	_, startMigRes := doJSON[appv1.MigrateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps/score-board/migrate", aliceJWT, map[string]any{
+		"target_pool_slug": "public-k3s",
+	})
+	if startMigRes.Code != 0 || startMigRes.Data.Migration.Id <= 0 {
+		t.Fatalf("发起跨节点池迁移失败: %+v", startMigRes)
+	}
+	migDeadline := time.Now().Add(15 * time.Second)
+	for {
+		_, listMigRes := doJSON[appv1.ListMigrationsRes](t, baseURL, http.MethodGet, "/api/v1/workspaces/alice/apps/score-board/migrations", aliceJWT, nil)
+		if listMigRes.Code == 0 && listMigRes.Data.Active == nil && len(listMigRes.Data.Items) > 0 {
+			if listMigRes.Data.Items[0].Status != consts.MigrationStatusSucceeded {
+				t.Fatalf("跨节点池迁移未成功: %+v", listMigRes.Data.Items[0])
+			}
+			break
+		}
+		if time.Now().After(migDeadline) {
+			t.Fatalf("等待跨节点池迁移完成超时")
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	_, detAfterMig := doJSON[appv1.DetailRes](t, baseURL, http.MethodGet, "/api/v1/workspaces/alice/apps/score-board", aliceJWT, nil)
+	if detAfterMig.Code != 0 || detAfterMig.Data.App.PoolSlug != "public-k3s" {
+		t.Fatalf("迁移完成后应用目标池校验失败: %+v", detAfterMig)
 	}
 	k3sFake.mu.Lock()
 	_, onK3s := k3sFake.lastSpecs[appID]
@@ -454,7 +478,7 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	if delRes.Code != 0 {
 		t.Fatalf("删除应用失败: %+v", delRes)
 	}
-	for _, tbl := range []string{"app_envs", "app_releases", "app_kv", "app_collection_items", "app_files", "app_static_sites", "app_domains", "app_crons", "billing_daily_limits"} {
+	for _, tbl := range []string{"app_envs", "app_releases", "app_migrations", "app_kv", "app_collection_items", "app_files", "app_static_sites", "app_domains", "app_crons", "billing_daily_limits"} {
 		left, qErr := g.DB().Ctx(ctx).Model(tbl).Where("app_id", appID).Count()
 		if qErr != nil {
 			t.Fatalf("校验清理后表 %s 失败: %v", tbl, qErr)

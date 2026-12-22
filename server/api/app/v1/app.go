@@ -459,3 +459,51 @@ type RunCronRes struct {
 	BodySample string      `json:"body_sample"`
 	Cron       AppCronItem `json:"cron"`
 }
+
+// ==================== 跨节点池异步迁移与状态追踪 ====================
+
+// AppMigrationItem 单次跨节点池迁移任务记录与进度快照。
+type AppMigrationItem struct {
+	Id                int64  `json:"id"`
+	AppId             int64  `json:"app_id"`
+	SourcePoolSlug    string `json:"source_pool_slug"`
+	TargetPoolSlug    string `json:"target_pool_slug"`
+	MigratePg         bool   `json:"migrate_pg"`
+	MigrateRedis      bool   `json:"migrate_redis"`
+	DataFrozen        bool   `json:"data_frozen"`
+	Status            string `json:"status"`
+	Stage             string `json:"stage"`
+	Progress          int    `json:"progress"`
+	RetryCount        int    `json:"retry_count"`
+	MaxRetries        int    `json:"max_retries"`
+	ErrorMessage      string `json:"error_message"`
+	LogsText          string `json:"logs_text"`
+	StartedAt         string `json:"started_at"`
+	FinishedAt        string `json:"finished_at"`
+}
+
+// MigrateReq 发起应用跨节点池异步迁移请求（自动解析目标 PG/Redis 数据节点，无需人工指定）。
+type MigrateReq struct {
+	g.Meta         `path:"/workspaces/{ws}/apps/{app}/migrate" method:"post" tags:"应用管理" summary:"发起应用跨节点池迁移"`
+	Ws             string `in:"path" v:"required"                 dc:"工作空间 slug"`
+	App            string `in:"path" v:"required"                 dc:"应用 slug"`
+	TargetPoolSlug string `json:"target_pool_slug" v:"required|max-length:64" dc:"目标算力节点池 slug"`
+}
+
+// MigrateRes 发起跨节点池迁移响应（返回异步任务记录供前端轮询进度）。
+type MigrateRes struct {
+	Migration AppMigrationItem `json:"migration"`
+}
+
+// ListMigrationsReq 查询应用最近的跨节点池迁移记录与实时进度。
+type ListMigrationsReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/migrations" method:"get" tags:"应用管理" summary:"查询应用迁移任务记录与进度"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+}
+
+// ListMigrationsRes 应用迁移任务列表响应。
+type ListMigrationsRes struct {
+	Active *AppMigrationItem  `json:"active"`
+	Items  []AppMigrationItem `json:"items"`
+}

@@ -35,4 +35,6 @@ type IAppV1 interface {
 	UpdateCron(ctx context.Context, req *v1.UpdateCronReq) (res *v1.UpdateCronRes, err error)
 	DeleteCron(ctx context.Context, req *v1.DeleteCronReq) (res *v1.DeleteCronRes, err error)
 	RunCron(ctx context.Context, req *v1.RunCronReq) (res *v1.RunCronRes, err error)
+	Migrate(ctx context.Context, req *v1.MigrateReq) (res *v1.MigrateRes, err error)
+	ListMigrations(ctx context.Context, req *v1.ListMigrationsReq) (res *v1.ListMigrationsRes, err error)
 }

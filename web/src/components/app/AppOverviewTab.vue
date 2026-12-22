@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import type { AppItem, NodePoolItem } from '@/types/api';
 import { updateAppApi } from '@/api/apps';
 import { useToast } from '@/composables/useToast';
@@ -23,8 +23,14 @@ const saving = ref(false);
 const enablingPG = ref(false);
 const rotatedAccessToken = ref('');
 
+const isMigrating = computed(() => props.app.status === 'migrating');
+const currentPoolLabel = computed(() => {
+  const matched = props.pools.find((p) => p.slug === props.app.pool_slug);
+  if (matched) return `${matched.name} (${matched.driver_type})`;
+  return `${props.app.pool_slug} (${props.app.driver_type})`;
+});
+
 const form = reactive({
-  pool_slug: '',
   auth_mode: 'public',
   rate_limit_qps: 20,
   min_scale: 0,
@@ -37,7 +43,6 @@ const form = reactive({
 });
 
 function syncFromApp(a: AppItem) {
-  form.pool_slug = a.pool_slug;
   form.auth_mode = a.auth_mode;
   form.rate_limit_qps = a.rate_limit_qps || 20;
   form.min_scale = a.scale_config?.min_scale ?? 0;
@@ -58,10 +63,10 @@ watch(
 );
 
 async function saveConfig() {
+  if (isMigrating.value) return;
   saving.value = true;
   try {
     const res = await updateAppApi(props.workspace, props.app.slug, {
-      pool_slug: form.pool_slug,
       auth_mode: form.auth_mode,
       rate_limit_qps: Number(form.rate_limit_qps),
       scale_config: {
@@ -87,6 +92,7 @@ async function saveConfig() {
 }
 
 async function enablePostgresNow() {
+  if (isMigrating.value) return;
   enablingPG.value = true;
   try {
     await updateAppApi(props.workspace, props.app.slug, { enable_postgres: true });
@@ -109,28 +115,28 @@ async function enablePostgresNow() {
     <!-- 左侧：调度、扩缩容与资源护栏 -->
     <div class="deck-panel p-5 xl:col-span-8 flex flex-col gap-4">
       <div>
-        <h2 class="text-sm font-semibold">运行配置、扩缩容与跨池迁移</h2>
+        <h2 class="text-sm font-semibold">运行配置与扩缩容护栏</h2>
         <p class="text-xs mt-0.5" style="color: var(--text-muted)">
-          修改目标节点池即可实现 Docker 单机池 ↔ K3s 弹性池一键平滑迁移，域名与内置数据保持不变
+          配置公网访问控制、网关限流与实例扩缩容上限；如需切换调度节点池，请点击页面右上角「迁移节点池」按钮安全执行
         </p>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <FormField label="调度节点池（切换即一键迁移）">
-          <select v-model="form.pool_slug" class="deck-select">
-            <option v-for="p in pools" :key="p.id" :value="p.slug">
-              {{ p.name }} ({{ p.driver_type }})
-            </option>
-          </select>
-        </FormField>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <FormField label="公网访问控制">
-          <select v-model="form.auth_mode" class="deck-select">
+          <select v-model="form.auth_mode" class="deck-select" :disabled="isMigrating">
             <option value="public">公开访问 (public)</option>
             <option value="token">令牌访问 (token)</option>
           </select>
         </FormField>
         <FormField label="网关 QPS 限流上限">
-          <input v-model.number="form.rate_limit_qps" type="number" min="1" max="5000" class="deck-input font-mono-num" />
+          <input
+            v-model.number="form.rate_limit_qps"
+            type="number"
+            min="1"
+            max="5000"
+            class="deck-input font-mono-num"
+            :disabled="isMigrating"
+          />
         </FormField>
       </div>
 
@@ -168,8 +174,8 @@ async function enablePostgresNow() {
       />
 
       <div class="flex justify-end pt-2 border-t" style="border-color: var(--border-line)">
-        <button type="button" class="deck-btn deck-btn-primary" :disabled="saving" @click="saveConfig">
-          {{ saving ? '保存中...' : '保存运行配置' }}
+        <button type="button" class="deck-btn deck-btn-primary" :disabled="saving || isMigrating" @click="saveConfig">
+          {{ isMigrating ? '应用迁移锁定中...' : saving ? '保存中...' : '保存运行配置' }}
         </button>
       </div>
     </div>
@@ -182,6 +188,10 @@ async function enablePostgresNow() {
           <div class="flex justify-between gap-2">
             <span style="color: var(--text-muted)">访问地址</span>
             <CopyBlock :content="app.url" inline />
+          </div>
+          <div class="flex justify-between gap-2">
+            <span style="color: var(--text-muted)">调度节点池</span>
+            <span class="font-mono-num">{{ currentPoolLabel }}</span>
           </div>
           <div class="flex justify-between gap-2">
             <span style="color: var(--text-muted)">运行轨道</span>
@@ -225,10 +235,10 @@ async function enablePostgresNow() {
           <button
             type="button"
             class="deck-btn deck-btn-primary w-full"
-            :disabled="enablingPG"
+            :disabled="enablingPG || isMigrating"
             @click="enablePostgresNow"
           >
-            {{ enablingPG ? '开通中...' : '一键开通独立 PostgreSQL' }}
+            {{ isMigrating ? '应用迁移锁定中...' : enablingPG ? '开通中...' : '一键开通独立 PostgreSQL' }}
           </button>
         </template>
       </div>

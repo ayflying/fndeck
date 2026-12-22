@@ -78,9 +78,25 @@ const (
 
 	AppStatusCreated   = "created"
 	AppStatusDeploying = "deploying"
+	AppStatusMigrating = "migrating"
 	AppStatusSleeping  = "sleeping"
 	AppStatusRunning   = "running"
 	AppStatusError     = "error"
+
+	// 跨节点池异步迁移任务状态与执行阶段常量
+	MigrationStatusRunning    = "running"
+	MigrationStatusSucceeded  = "succeeded"
+	MigrationStatusRolledBack = "rolled_back"
+	MigrationStatusFailed     = "failed"
+
+	MigrationStagePreflight    = "preflight"
+	MigrationStageMigratePG    = "migrate_pg"
+	MigrationStageMigrateRedis = "migrate_redis"
+	MigrationStageDeployTarget = "deploy_target"
+	MigrationStageCutover      = "cutover"
+	MigrationStageCleanup      = "cleanup"
+	MigrationStageRollingBack  = "rolling_back"
+	MigrationStageDone         = "done"
 
 	ReleaseStatusPending      = "pending"
 	ReleaseStatusBuildingDeps = "building_deps"

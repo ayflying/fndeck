@@ -16,6 +16,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
+	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
@@ -84,6 +85,9 @@ func (s *Service) EnsureAppReady(ctx context.Context, ws *entity.Workspaces, app
 		}
 		if freshApp.ActiveReleaseId <= 0 {
 			return nil, gerror.NewCode(gcode.CodeNotFound, "应用尚未发布活跃版本")
+		}
+		if migrationguard.IsAppMigratingStatus(freshApp.Status) {
+			return nil, migrationguard.ErrAppMigrating()
 		}
 		var rel *entity.AppReleases
 		if err := dao.AppReleases.Ctx(recCtx).Where(do.AppReleases{Id: freshApp.ActiveReleaseId}).Scan(&rel); err != nil || rel == nil {
@@ -225,7 +229,7 @@ func (s *Service) ReconcileNodeOnConnect(ctx context.Context, nodeUID string) {
 	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
 	for _, a := range boundApps {
-		if a.ActiveReleaseId <= 0 {
+		if a.ActiveReleaseId <= 0 || migrationguard.IsAppMigratingStatus(a.Status) {
 			continue
 		}
 		scaleCfg := parseScaleConfig(a.ScaleConfigJson, nodeRec.DriverType)

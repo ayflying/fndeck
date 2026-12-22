@@ -36,6 +36,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/datapool"
 	"github.com/ayflying/fndeck/server/internal/service/domaintls"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
+	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
@@ -187,6 +188,10 @@ func registerClusterHandlers(gw *gateway.Gateway) {
 		nodeID, _ := strconv.ParseInt(strings.TrimSpace(rawNodeID), 10, 64)
 		datapool.InvalidateCache(nodeID)
 	})
+	clusterbus.RegisterHandler(clusterbus.TopicMigrationInvalidate, func(_ context.Context, rawAppID string) {
+		appID, _ := strconv.ParseInt(strings.TrimSpace(rawAppID), 10, 64)
+		migrationguard.InvalidateLocal(appID)
+	})
 }
 
 var (
@@ -203,6 +208,8 @@ var (
 			cronsched.Start(ctx)
 			// 启动个人账号按量计费调度引擎（常驻巡检 + 存储采样 + 小时出账）
 			billing.Start(ctx)
+			// 启动时自动回退并解锁因上次 Hub 重启/异常退出而中断的跨节点池迁移任务
+			svcApp.New().RecoverInterruptedMigrations(ctx)
 			// 启动异常错误率主动告警巡检
 			alert.StartMonitor(ctx)
 			s := g.Server()

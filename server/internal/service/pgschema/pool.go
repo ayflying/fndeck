@@ -155,6 +155,11 @@ func extractHostAndDB(pgDsnCipher string) string {
 	return hostAndDBOfDSN(plain)
 }
 
+// HostAndDBOfDSN 提取 PostgreSQL 连接串的规范化 host/dbname 标识，用于跨节点池迁移判断是否跨物理实例。
+func HostAndDBOfDSN(dsn string) string {
+	return hostAndDBOfDSN(dsn)
+}
+
 func hostAndDBOfDSN(dsn string) string {
 	u, err := url.Parse(strings.TrimSpace(dsn))
 	if err != nil || u.Host == "" {

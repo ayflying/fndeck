@@ -9,6 +9,7 @@ import (
 
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
+	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 )
 
 // AppDataAuth 校验迷你应用通过 FNDECK_DATA_TOKEN 调用内置数据 API 的身份，
@@ -26,6 +27,12 @@ func (s *Service) AppDataAuth(r *ghttp.Request) {
 		return
 	}
 	r.SetCtx(appdata.WithDataAppID(r.Context(), appID))
+
+	// 跨节点池数据搬迁冻结窗口保护：仅在搬迁 PG/Redis 时返回 503，防止迁移期间脏写导致数据不一致
+	if migrationguard.IsAppDataFrozen(r.Context(), appID) {
+		writeErrorJSON(r, http.StatusServiceUnavailable, http.StatusServiceUnavailable, migrationguard.MsgDataFrozen)
+		return
+	}
 
 	// 判定当前数据请求属于读操作（RU）还是写操作（WU）
 	rawBody := r.GetBody()

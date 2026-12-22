@@ -22,6 +22,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
@@ -188,6 +189,13 @@ func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
 
 func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appRec *entity.Apps) {
 	ctx := r.Context()
+
+	// 0. 跨节点池数据搬迁冻结窗口拦截（纯算力迁移不冻结可保持零停机；涉及 PG/Redis 搬迁时短暂返回 503 保数据完整）
+	if migrationguard.IsAppMigratingStatus(appRec.Status) && migrationguard.IsAppDataFrozen(ctx, appRec.Id) {
+		r.Response.Header().Set("Retry-After", "5")
+		writeGatewayErr(r, http.StatusServiceUnavailable, migrationguard.MsgDataFrozen)
+		return
+	}
 
 	// 1. 网关入口 QPS 限流保护（仅对通过 HMAC 校验的跨副本转发跳过二次限流，防外部伪造 Header 绕过）
 	peerVerified := false

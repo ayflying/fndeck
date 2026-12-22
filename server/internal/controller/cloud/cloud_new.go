@@ -8,10 +8,12 @@ import (
 	"github.com/gogf/gf/v2/errors/gerror"
 
 	"github.com/ayflying/fndeck/server/api/cloud"
+	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/appstorage"
+	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
 )
@@ -44,6 +46,10 @@ func (c *ControllerV1) resolveApp(ctx context.Context, wsSlug, appSlug, minRole,
 	}
 	if appRec == nil {
 		return nil, nil, gerror.NewCode(gcode.CodeNotFound, "目标应用不存在")
+	}
+	// 跨节点池迁移期间拦截云存储与静态托管的变更操作，只读查询正常放行
+	if migrationguard.IsAppMigratingStatus(appRec.Status) && consts.WorkspaceRoleRank(minRole) >= consts.WorkspaceRoleRank(consts.WorkspaceRoleDev) {
+		return nil, nil, migrationguard.ErrAppMigrating()
 	}
 	return ws, appRec, nil
 }

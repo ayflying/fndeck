@@ -8,13 +8,13 @@ const props = defineProps<{
 
 const tone = computed(() => {
   const v = (props.value || '').toLowerCase();
-  if (['online', 'running', 'active', 'ok', 'redis', 's3', 'cluster', 'enabled', '1'].includes(v)) {
+  if (['online', 'running', 'active', 'ok', 'redis', 's3', 'cluster', 'enabled', '1', 'succeeded'].includes(v)) {
     return { bg: 'var(--ok-soft)', color: 'var(--ok)' };
   }
-  if (['sleeping', 'pending', 'building_deps', 'draining', 'deploying', 'whitelist', 'created'].includes(v)) {
+  if (['sleeping', 'pending', 'building_deps', 'draining', 'deploying', 'migrating', 'whitelist', 'created'].includes(v)) {
     return { bg: 'var(--warn-soft)', color: 'var(--warn)' };
   }
-  if (['offline', 'error', 'failed', 'revoked', 'overdue', 'frozen'].includes(v)) {
+  if (['offline', 'error', 'failed', 'revoked', 'overdue', 'frozen', 'rolled_back'].includes(v)) {
     return { bg: 'var(--danger-soft)', color: 'var(--danger)' };
   }
   if (['k3s-knative', 'super_admin', 'workspace_owner', 'public'].includes(v)) {
@@ -35,6 +35,9 @@ const displayText = computed(() => {
     sleeping: '休眠中',
     created: '已创建',
     deploying: '发布中',
+    migrating: '迁移中',
+    succeeded: '已成功',
+    rolled_back: '已自动回退',
     error: '异常',
     active: '生效中',
     superseded: '已替换',

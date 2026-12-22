@@ -50,9 +50,10 @@ func (s *Service) purgeAppAllResources(ctx context.Context, ws *entity.Workspace
 		}
 	}
 
-	// 4. 清理历史发版代码包对象与 app_releases 记录
+	// 4. 清理历史发版代码包对象、app_releases 与迁移审计记录
 	s.purgeAppReleaseArtifacts(ctx, appID)
 	_, _ = dao.AppReleases.Ctx(ctx).Where(do.AppReleases{AppId: appID}).Delete()
+	_, _ = dao.AppMigrations.Ctx(ctx).Where(do.AppMigrations{AppId: appID}).Delete()
 
 	// 5. 清理加密环境变量（含 FNDECK_DATA_TOKEN）
 	_, _ = dao.AppEnvs.Ctx(ctx).Where(do.AppEnvs{AppId: appID}).Delete()

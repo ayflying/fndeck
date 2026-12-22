@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { RefreshCw, Trash2 } from 'lucide-vue-next';
-import type { AppDetailRes, NodePoolItem } from '@/types/api';
-import { deleteAppApi, getAppDetailApi } from '@/api/apps';
+import { ArrowRightLeft, Loader2, RefreshCw, Trash2 } from 'lucide-vue-next';
+import type { AppDetailRes, AppMigrationItem, NodePoolItem } from '@/types/api';
+import { deleteAppApi, getAppDetailApi, listAppMigrationsApi } from '@/api/apps';
 import { listNodesApi } from '@/api/nodes';
 import { fetchDashboardApi } from '@/api/dashboard';
 import { useSession } from '@/composables/useSession';
@@ -21,6 +21,7 @@ import AppKVTab from '@/components/app/AppKVTab.vue';
 import AppSQLTab from '@/components/app/AppSQLTab.vue';
 import AppFilesTab from '@/components/app/AppFilesTab.vue';
 import AppStaticTab from '@/components/app/AppStaticTab.vue';
+import AppMigrateModal from '@/components/app/AppMigrateModal.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -37,6 +38,16 @@ const loading = ref(false);
 const deleteOpen = ref(false);
 const deleting = ref(false);
 
+const migrateOpen = ref(false);
+const activeMigration = ref<AppMigrationItem | null>(null);
+const recentMigrations = ref<AppMigrationItem[]>([]);
+let migPollTimer: ReturnType<typeof setInterval> | null = null;
+let lastTrackedMigId = 0;
+
+const isMigrating = computed(
+  () => detail.value?.app.status === 'migrating' || activeMigration.value?.status === 'running',
+);
+
 const tabs = [
   { key: 'overview', label: '总览与配置' },
   { key: 'releases', label: '发版与版本' },
@@ -50,18 +61,79 @@ const tabs = [
   { key: 'sql', label: '数据 · SQL' },
 ] as const;
 
-async function loadDetail() {
+function stopMigrationPolling() {
+  if (migPollTimer) {
+    clearInterval(migPollTimer);
+    migPollTimer = null;
+  }
+}
+
+function startMigrationPolling() {
+  if (migPollTimer) return;
+  migPollTimer = setInterval(() => {
+    void pollMigrationStatus();
+  }, 2000);
+}
+
+async function pollMigrationStatus() {
+  if (!currentWorkspace.value || !appSlug.value) return;
+  try {
+    const res = await listAppMigrationsApi(currentWorkspace.value, appSlug.value);
+    activeMigration.value = res.active;
+    recentMigrations.value = res.items || [];
+
+    if (res.active) {
+      lastTrackedMigId = res.active.id;
+      startMigrationPolling();
+      return;
+    }
+
+    stopMigrationPolling();
+    // 刚结束的迁移任务触发一次详情刷新与结果提示
+    if (lastTrackedMigId > 0) {
+      const finished = recentMigrations.value.find((m) => m.id === lastTrackedMigId);
+      lastTrackedMigId = 0;
+      if (finished) {
+        if (finished.status === 'succeeded') {
+          toast.success(`应用已成功迁移至节点池 ${finished.target_pool_slug}`);
+        } else if (finished.status === 'rolled_back') {
+          toast.error(`迁移失败已自动回退：${finished.error_message || '源数据保持完好'}`);
+        }
+      }
+      await loadDetail(true);
+    }
+  } catch {
+    // 静默容错，等待下个轮询周期重试
+  }
+}
+
+async function loadDetail(skipMigFetch = false) {
   if (!currentWorkspace.value || !appSlug.value) return;
   loading.value = true;
   try {
-    const [det, nodeRes, dash] = await Promise.all([
+    const [det, nodeRes, dash, migRes] = await Promise.all([
       getAppDetailApi(currentWorkspace.value, appSlug.value),
       listNodesApi(currentWorkspace.value),
       fetchDashboardApi(currentWorkspace.value, 15).catch(() => null),
+      skipMigFetch
+        ? Promise.resolve(null)
+        : listAppMigrationsApi(currentWorkspace.value, appSlug.value).catch(() => null),
     ]);
     detail.value = det;
     pools.value = nodeRes.pools || [];
     otlpExternalUrlTpl.value = dash?.otlp_external_url_tpl || '';
+    if (migRes) {
+      activeMigration.value = migRes.active;
+      recentMigrations.value = migRes.items || [];
+      if (migRes.active) {
+        lastTrackedMigId = migRes.active.id;
+        startMigrationPolling();
+      } else if (det.app.status === 'migrating') {
+        startMigrationPolling();
+      } else {
+        stopMigrationPolling();
+      }
+    }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '加载应用详情失败');
   } finally {
@@ -69,8 +141,20 @@ async function loadDetail() {
   }
 }
 
+function handleMigrationStarted(mig: AppMigrationItem) {
+  activeMigration.value = mig;
+  lastTrackedMigId = mig.id;
+  if (detail.value) {
+    detail.value = {
+      ...detail.value,
+      app: { ...detail.value.app, status: 'migrating' },
+    };
+  }
+  startMigrationPolling();
+}
+
 async function handleDelete() {
-  if (!currentWorkspace.value || !appSlug.value) return;
+  if (!currentWorkspace.value || !appSlug.value || isMigrating.value) return;
   deleting.value = true;
   try {
     await deleteAppApi(currentWorkspace.value, appSlug.value);
@@ -84,8 +168,15 @@ async function handleDelete() {
   }
 }
 
-watch([currentWorkspace, appSlug], () => void loadDetail());
+watch([currentWorkspace, appSlug], () => {
+  stopMigrationPolling();
+  lastTrackedMigId = 0;
+  activeMigration.value = null;
+  recentMigrations.value = [];
+  void loadDetail();
+});
 onMounted(() => void loadDetail());
+onUnmounted(() => stopMigrationPolling());
 </script>
 
 <template>
@@ -100,18 +191,66 @@ onMounted(() => void loadDetail());
         <StatusBadge v-if="detail" :value="detail.app.driver_type" />
       </template>
       <template #actions>
-        <button type="button" class="deck-btn" :disabled="loading" @click="loadDetail">
+        <button type="button" class="deck-btn" :disabled="loading" @click="loadDetail()">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
         </button>
-        <button type="button" class="deck-btn deck-btn-danger" @click="deleteOpen = true">
+        <button
+          type="button"
+          class="deck-btn"
+          :disabled="!detail"
+          @click="migrateOpen = true"
+        >
+          <Loader2 v-if="isMigrating" class="w-3.5 h-3.5 animate-spin" style="color: var(--warn)" />
+          <ArrowRightLeft v-else class="w-3.5 h-3.5" />
+          {{ isMigrating ? `迁移中 ${activeMigration?.progress ?? 0}%` : '迁移节点池' }}
+        </button>
+        <button
+          type="button"
+          class="deck-btn deck-btn-danger"
+          :disabled="isMigrating"
+          :title="isMigrating ? '应用正在迁移中，禁止删除' : ''"
+          @click="deleteOpen = true"
+        >
           <Trash2 class="w-3.5 h-3.5" />
           删除应用
         </button>
       </template>
     </PageHeader>
 
-    <!-- 整页顶部 6 标签导航 -->
+    <!-- 跨节点池迁移进行中的全局顶部锁定与进度条幅 -->
+    <div
+      v-if="isMigrating"
+      class="deck-panel p-4 border flex flex-col gap-2.5"
+      style="border-color: var(--warn); background: var(--warn-soft)"
+    >
+      <div class="flex items-center justify-between gap-3 flex-wrap">
+        <div class="flex items-center gap-2 text-xs font-semibold" style="color: var(--warn)">
+          <Loader2 class="w-4 h-4 animate-spin" />
+          <span>
+            正在自动跨节点池迁移
+            <template v-if="activeMigration">
+              （{{ activeMigration.source_pool_slug }} → {{ activeMigration.target_pool_slug }} · {{ activeMigration.progress }}%）
+            </template>
+            — 迁移期间已锁定所有变更操作，出错将自动重试或回退，不丢失用户数据
+          </span>
+        </div>
+        <button type="button" class="deck-btn text-xs py-1 px-2.5" @click="migrateOpen = true">
+          查看实时进度与日志
+        </button>
+      </div>
+      <div class="w-full h-1.5 rounded-full overflow-hidden" style="background: rgba(0, 0, 0, 0.08)">
+        <div
+          class="h-full rounded-full transition-all duration-500"
+          :style="{
+            width: `${Math.max(5, Math.min(100, activeMigration?.progress ?? 10))}%`,
+            background: 'var(--warn)',
+          }"
+        />
+      </div>
+    </div>
+
+    <!-- 整页顶部标签导航 -->
     <div
       class="w-full flex items-center gap-1 border-b overflow-x-auto"
       style="border-color: var(--border-line)"
@@ -138,20 +277,20 @@ onMounted(() => void loadDetail());
         :workspace="currentWorkspace"
         :app="detail.app"
         :pools="pools"
-        @updated="loadDetail"
+        @updated="loadDetail()"
       />
       <AppReleasesTab
         v-else-if="activeTab === 'releases'"
         :workspace="currentWorkspace"
         :app="detail.app"
         :releases="detail.releases"
-        @updated="loadDetail"
+        @updated="loadDetail()"
       />
       <AppStaticTab
         v-else-if="activeTab === 'static'"
         :workspace="currentWorkspace"
         :app="detail.app"
-        @updated="loadDetail"
+        @updated="loadDetail()"
       />
       <AppFilesTab
         v-else-if="activeTab === 'files'"
@@ -163,7 +302,7 @@ onMounted(() => void loadDetail());
         :workspace="currentWorkspace"
         :app-slug="detail.app.slug"
         :env-keys="detail.env_keys"
-        @updated="loadDetail"
+        @updated="loadDetail()"
       />
       <AppDomainsTab
         v-else-if="activeTab === 'domains'"
@@ -190,9 +329,21 @@ onMounted(() => void loadDetail());
         v-else-if="activeTab === 'sql'"
         :workspace="currentWorkspace"
         :app="detail.app"
-        @updated="loadDetail"
+        @updated="loadDetail()"
       />
     </template>
+
+    <AppMigrateModal
+      v-if="detail"
+      :open="migrateOpen"
+      :workspace="currentWorkspace"
+      :app="detail.app"
+      :pools="pools"
+      :active-migration="activeMigration"
+      :recent-migrations="recentMigrations"
+      @close="migrateOpen = false"
+      @started="handleMigrationStarted"
+    />
 
     <ConfirmModal
       :open="deleteOpen"

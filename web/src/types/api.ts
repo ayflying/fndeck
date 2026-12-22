@@ -298,6 +298,34 @@ export interface AppDetailRes {
   env_keys: string[];
 }
 
+export interface AppMigrationItem {
+  id: number;
+  app_id: number;
+  source_pool_slug: string;
+  target_pool_slug: string;
+  migrate_pg: boolean;
+  migrate_redis: boolean;
+  data_frozen: boolean;
+  status: 'running' | 'succeeded' | 'rolled_back' | 'failed' | string;
+  stage:
+    | 'preflight'
+    | 'migrate_pg'
+    | 'migrate_redis'
+    | 'deploy_target'
+    | 'cutover'
+    | 'cleanup'
+    | 'rolling_back'
+    | 'done'
+    | string;
+  progress: number;
+  retry_count: number;
+  max_retries: number;
+  error_message: string;
+  logs_text: string;
+  started_at: string;
+  finished_at: string;
+}
+
 export interface KVItem {
   key: string;
   value: unknown;

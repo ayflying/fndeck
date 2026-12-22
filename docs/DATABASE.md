@@ -257,6 +257,16 @@
 
 ---
 
+### 九、跨节点池迁移任务域（`000009` 已迁移落地）
+
+为支撑应用跨算力节点池的安全全量数据迁移、自动重试、失败自动回退与 Hub 重启自愈，新增 1 张核心任务表：
+- `app_migrations`（应用跨节点池迁移任务与进度审计表）：
+  - 记录源/目标算力池与节点（`source_pool_id`/`target_pool_id`/`source_node_id`/`target_node_id`）、自动解析的源/目标 PG 与 Redis 数据节点（`source_pg_node_id`/`target_pg_node_id`/`source_redis_node_id`/`target_redis_node_id`）、迁移前状态与扩缩容配置快照（`source_status`/`source_scale_config_json`）。
+  - 记录数据搬迁标志（`migrate_pg`/`migrate_redis`）、短暂维护冻结标志（`data_frozen`，纯算力迁移为 `false` 保持零停机）、执行状态机（`status`：`running`/`succeeded`/`rolled_back`/`failed`；`stage`：`preflight`/`migrate_pg`/`migrate_redis`/`deploy_target`/`cutover`/`cleanup`/`rolling_back`/`done`）、进度百分比（`progress`）、自动重试计数（`retry_count`/`max_retries`）与完整时间线日志（`logs_text`）。
+  - 通过部分唯一索引 `uk_app_migrations_running ON app_migrations (app_id) WHERE status = 'running'` 在数据库层杜绝同一应用并发发起多次迁移。
+
+---
+
 ## 3. 迁移升级与代码生成工作流
 
 每次修改主数据库结构时，严格执行以下固定步骤：

@@ -20,6 +20,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/alert"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
+	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
@@ -148,6 +149,13 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 	}
 	if appRec.AssignedNodeId <= 0 {
 		res.Error = "应用尚未分配可用执行节点"
+		persistCronResult(ctx, cronRec.Id, res)
+		return res
+	}
+	// 应用处于跨池迁移状态时暂停触发定时任务，避免迁移期间产生并发写冲突
+	if migrationguard.IsAppMigratingStatus(appRec.Status) {
+		res.StatusCode = http.StatusServiceUnavailable
+		res.Error = migrationguard.MsgDataFrozen
 		persistCronResult(ctx, cronRec.Id, res)
 		return res
 	}

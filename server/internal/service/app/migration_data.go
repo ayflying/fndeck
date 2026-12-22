@@ -1,0 +1,179 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/ayflying/fndeck/server/internal/service/appdata"
+	svcDataPool "github.com/ayflying/fndeck/server/internal/service/datapool"
+	"github.com/ayflying/fndeck/server/internal/service/pgschema"
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
+)
+
+func appRedisKVPrefix(appID int64) string {
+	return fmt.Sprintf("fnd:kv:{app:%d}:", appID)
+}
+
+// resolvePGAdminDSNByNodeID 返回指定 PG 数据节点的管理写连接串；nodeID==0 时回落到应用主库/多实例环境 DSN。
+func resolvePGAdminDSNByNodeID(ctx context.Context, appID, pgNodeID int64) (string, error) {
+	if pgNodeID > 0 {
+		writeDSN, _, ok := svcDataPool.ResolvePGNodeDSNs(ctx, pgNodeID)
+		if !ok || strings.TrimSpace(writeDSN) == "" {
+			return "", gerror.Newf("无法解密 PG 数据节点(id=%d)连接串", pgNodeID)
+		}
+		return writeDSN, nil
+	}
+	return pgschema.SelectAdminDSNForApp(appID)
+}
+
+// resolveRedisClientByEffectiveNodeID 返回指定 Redis 数据节点对应的客户端；nodeID==0 时回落到平台默认池或系统 Redis。
+func resolveRedisClientByEffectiveNodeID(ctx context.Context, redisNodeID int64) redis.UniversalClient {
+	if redisNodeID > 0 {
+		return svcDataPool.ResolveRedisClientByNodeID(ctx, redisNodeID)
+	}
+	if defID := svcDataPool.ResolveDefaultRedisNodeID(ctx); defID > 0 {
+		if rc := svcDataPool.ResolveRedisClientByNodeID(ctx, defID); rc != nil {
+			return rc
+		}
+	}
+	return redisclient.Default()
+}
+
+// shouldMigrateRedisKV 判断本次迁移是否需要跨实例搬迁 Redis KV 数据。
+// 若平台当前 KV 后端为 PostgreSQL（app_kv 表在 Hub 主库），或源/目标指向同一 Redis 实例，则无需搬迁。
+func shouldMigrateRedisKV(ctx context.Context, srcNodeID, dstNodeID int64) (bool, int64, int64) {
+	if appdata.DefaultKVStore().Backend() != appdata.KVBackendRedis {
+		return false, srcNodeID, dstNodeID
+	}
+	effSrc := srcNodeID
+	if effSrc <= 0 {
+		effSrc = svcDataPool.ResolveDefaultRedisNodeID(ctx)
+	}
+	effDst := dstNodeID
+	if effDst <= 0 {
+		effDst = svcDataPool.ResolveDefaultRedisNodeID(ctx)
+	}
+	if effSrc == effDst {
+		return false, effSrc, effDst
+	}
+	// 若两个节点记录实际指向相同 Redis Endpoint 也跳过搬迁，避免误删自身键
+	srcEP := svcDataPool.ResolveRedisEndpointKey(ctx, effSrc)
+	dstEP := svcDataPool.ResolveRedisEndpointKey(ctx, effDst)
+	if srcEP != "" && dstEP != "" && srcEP == dstEP {
+		return false, effSrc, effDst
+	}
+	return true, effSrc, effDst
+}
+
+// copyRedisAppKV 将指定应用在源 Redis 中的全部 KV 键（含精确剩余 PTTL）批量搬迁至目标 Redis，并校验目标键数一致性。
+func copyRedisAppKV(ctx context.Context, srcRDB, dstRDB redis.UniversalClient, appID int64, onProgress func(string)) (int, error) {
+	if srcRDB == nil || dstRDB == nil {
+		return 0, gerror.New("源或目标 Redis 客户端未初始化，无法执行 KV 搬迁")
+	}
+	pattern := appRedisKVPrefix(appID) + "*"
+	keys, err := redisclient.ScanKeys(ctx, srcRDB, pattern, 0, 2000)
+	if err != nil {
+		return 0, gerror.Wrap(err, "扫描源 Redis KV 键列表失败")
+	}
+	if len(keys) == 0 {
+		if onProgress != nil {
+			onProgress("源 Redis 中该应用无 KV 键，跳过搬迁")
+		}
+		return 0, nil
+	}
+	if onProgress != nil {
+		onProgress(fmt.Sprintf("源 Redis 共扫描到 %d 个 KV 键，开始批量搬迁与 TTL 同步", len(keys)))
+	}
+
+	const batchSize = 100
+	copied := 0
+	for i := 0; i < len(keys); i += batchSize {
+		end := i + batchSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		batch := keys[i:end]
+
+		readPipe := srcRDB.Pipeline()
+		getCmds := make([]*redis.StringCmd, len(batch))
+		ttlCmds := make([]*redis.DurationCmd, len(batch))
+		for j, k := range batch {
+			getCmds[j] = readPipe.Get(ctx, k)
+			ttlCmds[j] = readPipe.PTTL(ctx, k)
+		}
+		if _, err = readPipe.Exec(ctx); err != nil && err != redis.Nil {
+			return copied, gerror.Wrap(err, "批量读取源 Redis KV 失败")
+		}
+
+		writePipe := dstRDB.Pipeline()
+		batchWrites := 0
+		for j, k := range batch {
+			raw, gErr := getCmds[j].Bytes()
+			if gErr == redis.Nil {
+				// 扫描期间已自然过期的键安全跳过
+				continue
+			}
+			if gErr != nil {
+				return copied, gerror.Wrapf(gErr, "读取源 Redis 键 %s 失败", k)
+			}
+			pttl := ttlCmds[j].Val()
+			// PTTL == -2 表示键已过期消失；-1 表示永不过期；>0 为剩余毫秒数
+			if pttl == -2*time.Millisecond {
+				continue
+			}
+			var exp time.Duration
+			if pttl > 0 {
+				exp = pttl
+			}
+			writePipe.Set(ctx, k, raw, exp)
+			batchWrites++
+		}
+		if batchWrites > 0 {
+			if _, err = writePipe.Exec(ctx); err != nil {
+				return copied, gerror.Wrap(err, "批量写入目标 Redis KV 失败")
+			}
+			copied += batchWrites
+		}
+	}
+
+	// 严格核验目标 Redis 键数量是否与实际搬迁数量匹配
+	dstKeys, err := redisclient.ScanKeys(ctx, dstRDB, pattern, 0, 2000)
+	if err != nil {
+		return copied, gerror.Wrap(err, "校验目标 Redis KV 键数量失败")
+	}
+	if len(dstKeys) < copied {
+		return copied, gerror.Newf("目标 Redis KV 键数校验不足：预期至少 %d 个，实际 %d 个", copied, len(dstKeys))
+	}
+	if onProgress != nil {
+		onProgress(fmt.Sprintf("Redis KV 搬迁与一致性校验通过（共 %d 个键）", copied))
+	}
+	return copied, nil
+}
+
+// purgeRedisAppKVOnClient 清理指定 Redis 实例上某应用的全部 KV 键（用于重试前清理残片、回退清理目标或切流后清理源实例）。
+func purgeRedisAppKVOnClient(ctx context.Context, rdb redis.UniversalClient, appID int64) error {
+	if rdb == nil || appID <= 0 {
+		return nil
+	}
+	pattern := appRedisKVPrefix(appID) + "*"
+	keys, err := redisclient.ScanKeys(ctx, rdb, pattern, 0, 2000)
+	if err != nil {
+		return gerror.Wrap(err, "扫描待清理 Redis KV 键失败")
+	}
+	const batchSize = 200
+	for i := 0; i < len(keys); i += batchSize {
+		end := i + batchSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		if err = rdb.Unlink(ctx, keys[i:end]...).Err(); err != nil {
+			return gerror.Wrap(err, "批量移除 Redis KV 键失败")
+		}
+	}
+	return nil
+}

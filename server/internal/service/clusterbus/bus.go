@@ -27,6 +27,7 @@ const (
 	TopicStaticInvalidateApp   = "static.invalidate_app"
 	TopicDomainInvalidate      = "domain.invalidate"
 	TopicDataPoolInvalidate    = "datapool.invalidate"
+	TopicMigrationInvalidate   = "migration.invalidate"
 )
 
 // HandlerFunc 定义收到远端副本事件广播后的回调函数。

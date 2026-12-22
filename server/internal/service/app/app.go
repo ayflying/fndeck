@@ -22,6 +22,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	svcDataPool "github.com/ayflying/fndeck/server/internal/service/datapool"
+	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 	"github.com/ayflying/fndeck/server/internal/service/policy"
@@ -342,7 +343,7 @@ func (s *Service) UsageOverview(ctx context.Context, req *v1.UsageOverviewReq) (
 	return &v1.UsageOverviewRes{Overview: *overview}, nil
 }
 
-// Update 更新应用配置，并支持通过切换 pool_slug 实现跨节点池（如 Docker 池 → K3s 弹性池）一键迁移。
+// Update 更新应用扩缩容、访问控制与补开独立 PG Schema 配置（跨节点池迁移统一由 StartMigration 独立异步执行）。
 func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes, error) {
 	ws, appRec, pool, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleDev, consts.ScopeAppsWrite)
 	if err != nil {
@@ -353,14 +354,17 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		return nil, err
 	}
 
+	// 跨节点池切换涉及全量数据搬迁、自动重试与失败回退，禁止通过配置保存接口直接修改，统一引导至专用迁移入口
+	if targetSlug := strings.TrimSpace(req.PoolSlug); targetSlug != "" && targetSlug != pool.Slug {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "跨节点池迁移请使用右上角「迁移节点池」按钮或 POST /migrate 专用接口")
+	}
+
 	var (
 		updateData       = do.Apps{}
 		hasUpdateFields  bool
 		newPool          = pool
 		plainAccessToken string
-		migrating        bool
 		pgEnabledNow     bool
-		oldNodeUID       string
 	)
 
 	var effPolicy *policy.EffectivePolicy
@@ -379,36 +383,6 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 			return nil, err
 		}
 		pgEnabledNow = true
-	}
-
-	if targetSlug := strings.TrimSpace(req.PoolSlug); targetSlug != "" && targetSlug != pool.Slug {
-		var targetPool *entity.NodePools
-		err = dao.NodePools.Ctx(ctx).Where(do.NodePools{Slug: targetSlug}).Scan(&targetPool)
-		if err != nil {
-			return nil, gerror.Wrap(err, "查询迁移目标节点池失败")
-		}
-		if targetPool == nil {
-			return nil, gerror.NewCode(gcode.CodeNotFound, "迁移目标节点池不存在")
-		}
-		var allowedPools map[int64]bool
-		if effPolicy != nil {
-			allowedPools = effPolicy.AllowedPoolIDs
-		}
-		if !svcNode.CanAccessPoolWithGroup(authUser, targetPool, ws.Id, allowedPools) {
-			return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前账号或工作空间无权迁移至该节点池")
-		}
-		if appRec.AssignedNodeId > 0 {
-			if oldNode := s.getNodeByID(ctx, appRec.AssignedNodeId); oldNode != nil {
-				oldNodeUID = oldNode.NodeUid
-			}
-		}
-		newPool = targetPool
-		updateData.PoolId = targetPool.Id
-		hasUpdateFields = true
-		if selected, selErr := s.nodeSvc.SelectOnlineNode(ctx, targetPool.Id); selErr == nil && selected != nil {
-			updateData.AssignedNodeId = selected.Id
-		}
-		migrating = true
 	}
 
 	if req.AuthMode != "" && req.AuthMode != appRec.AuthMode {
@@ -430,13 +404,8 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		hasUpdateFields = true
 	}
 
-	if req.ScaleConfig != nil || migrating {
-		curScale := parseScaleConfig(appRec.ScaleConfigJson, newPool.DriverType)
-		if req.ScaleConfig != nil {
-			curScale = normalizeScaleConfig(req.ScaleConfig, newPool.DriverType)
-		} else {
-			curScale = normalizeScaleConfig(&curScale, newPool.DriverType)
-		}
+	if req.ScaleConfig != nil {
+		curScale := normalizeScaleConfig(req.ScaleConfig, newPool.DriverType)
 		if effPolicy != nil {
 			if err = validateScaleAgainstPolicy(req.ScaleConfig, &curScale, effPolicy); err != nil {
 				return nil, err
@@ -457,37 +426,20 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 	var refreshed *entity.Apps
 	_ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Scan(&refreshed)
 
-	// 若发生了节点池迁移或刚补开独立 PG 且已有生效版本，重新下发并通知旧节点清理
-	if (migrating || pgEnabledNow) && refreshed.ActiveReleaseId > 0 {
+	// 若刚补开独立 PG 且已有生效版本，重新下发以注入 DATABASE_URL
+	if pgEnabledNow && refreshed.ActiveReleaseId > 0 {
 		var rel *entity.AppReleases
 		_ = dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: refreshed.ActiveReleaseId}).Scan(&rel)
 		if rel != nil {
 			_, _ = s.dispatchReleaseToNode(ctx, ws, refreshed, rel)
 		}
-		if migrating && oldNodeUID != "" {
-			if s.hub.IsOnline(oldNodeUID) {
-				_ = s.hub.CallControl(ctx, oldNodeUID, tunnel.CmdDeleteApp, tunnel.DeleteAppRequest{
-					AppID:         refreshed.Id,
-					WorkspaceSlug: ws.Slug,
-					AppSlug:       refreshed.Slug,
-				}, nil)
-				s.hub.UnmarkAppHosted(oldNodeUID, refreshed.Id)
-			} else {
-				recordStaleCleanup(oldNodeUID, staleAppCleanup{
-					AppID:         refreshed.Id,
-					WorkspaceSlug: ws.Slug,
-					AppSlug:       refreshed.Slug,
-				})
-			}
-		}
 	}
 
 	audit.Record(ctx, "app.update", "app", ws.Slug+"/"+refreshed.Slug, map[string]any{
-		"pool_slug":       newPool.Slug,
-		"migrating":       migrating,
-		"pg_enabled_now":  pgEnabledNow,
-		"auth_mode":       refreshed.AuthMode,
-		"rate_limit_qps":  refreshed.RateLimitQps,
+		"pool_slug":      newPool.Slug,
+		"pg_enabled_now": pgEnabledNow,
+		"auth_mode":      refreshed.AuthMode,
+		"rate_limit_qps": refreshed.RateLimitQps,
 	})
 
 	return &v1.UpdateRes{
@@ -663,6 +615,10 @@ func (s *Service) resolveApp(ctx context.Context, wsSlug, appSlug, minRole, scop
 	}
 	if appRec == nil {
 		return nil, nil, nil, gerror.NewCode(gcode.CodeNotFound, "应用不存在")
+	}
+	// 跨节点池迁移锁定保护：迁移期间放行只读查询（Viewer），统一拦截所有控制面写操作（Developer/Owner）
+	if migrationguard.IsAppMigratingStatus(appRec.Status) && consts.WorkspaceRoleRank(minRole) >= consts.WorkspaceRoleRank(consts.WorkspaceRoleDev) {
+		return nil, nil, nil, migrationguard.ErrAppMigrating()
 	}
 	var pool *entity.NodePools
 	_ = dao.NodePools.Ctx(ctx).Where(do.NodePools{Id: appRec.PoolId}).Scan(&pool)
