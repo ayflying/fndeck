@@ -18,9 +18,13 @@ import (
 // 仅校验 HMAC 签名、有效期、应用归属与压缩包格式，不走全局 JWT/PAT 中间件，方便 AI 在本地终端用 curl/PowerShell 直传大目录。
 func registerDeployUploadRoutes(s *ghttp.Server, artifactSvc *artifact.Service) {
 	handler := func(r *ghttp.Request) {
-		uploadID := strings.TrimSpace(r.Get("uploadId").String())
-		appID, _ := strconv.ParseInt(strings.TrimSpace(r.Get("app_id").String()), 10, 64)
-		target := strings.TrimSpace(r.Get("target").String())
+		// 严禁调用 r.Get(...)：curl --data-binary 默认带 Content-Type: application/x-www-form-urlencoded，
+		// GoFrame 的 r.Get 会触发 ParseForm 把二进制压缩包体当表单解析并因 0x3b(';') 直接 500 报错；
+		// 必须仅从路由参数与 URL Query 读取元数据，保持原始二进制请求体完全不被触碰。
+		uploadID := strings.TrimSpace(r.GetRouter("uploadId").String())
+		query := r.Request.URL.Query()
+		appID, _ := strconv.ParseInt(strings.TrimSpace(query.Get("app_id")), 10, 64)
+		target := strings.TrimSpace(query.Get("target"))
 
 		// 读体前先验签，避免非法请求消耗内存与带宽
 		if _, err := artifact.VerifyUploadID(appID, target, uploadID); err != nil {

@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/gogf/gf/v2/frame/g"
 
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 )
@@ -86,4 +89,55 @@ func TestReadUploadedArchiveBodyRawAndMultipart(t *testing.T) {
 		t.Fatalf("解压校验失败: files=%v err=%v", files, err)
 	}
 	svc.DeleteUploadedArchive(context.Background(), rel)
+}
+
+func TestDeployUploadRouteWithFormUrlEncodedBinaryBody(t *testing.T) {
+	// 回归测试：curl -X PUT --data-binary 默认携带 Content-Type: application/x-www-form-urlencoded，
+	// 当压缩包二进制内容包含 ';' (0x3b) 字节时，路由绝不能触发 ParseForm 导致 500 报错。
+	t.Setenv("FNDECK_ARTIFACT_DIR", t.TempDir())
+	t.Setenv("FNDECK_JWT_SECRET", "cmd-route-binary-secret")
+	artifact.ResetDefaultStore()
+	defer artifact.ResetDefaultStore()
+
+	s := g.Server(fmt.Sprintf("test-upload-route-%d", time.Now().UnixNano()))
+	s.SetAddr("127.0.0.1:0")
+	s.SetDumpRouterMap(false)
+	s.SetAccessLogEnabled(false)
+	registerDeployUploadRoutes(s, artifact.New())
+	if err := s.Start(); err != nil {
+		t.Fatalf("启动测试 HTTP 服务失败: %v", err)
+	}
+	defer func() { _ = s.Shutdown() }()
+
+	ticket, err := artifact.IssueUploadTicket(5, artifact.UploadTargetStatic, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipRaw := makeTinyZip(t, "dist/app.js", "console.log('a;b;c;d;e');;;;")
+	req, err := http.NewRequest(
+		http.MethodPut,
+		fmt.Sprintf("http://127.0.0.1:%d/internal/deploy-uploads/%s?app_id=5&target=static", s.GetListenedPort(), ticket.UploadID),
+		bytes.NewReader(zipRaw),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("发送上传请求失败: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("带 form-urlencoded 头直传含分号二进制压缩包应返回 200，实际=%d", resp.StatusCode)
+	}
+	loaded, rel, err := artifact.New().LoadUploadedArchive(context.Background(), 5, artifact.UploadTargetStatic, ticket.UploadID)
+	if err != nil {
+		t.Fatalf("读取已上传归档失败: %v", err)
+	}
+	defer artifact.New().DeleteUploadedArchive(context.Background(), rel)
+	if !bytes.Equal(loaded, zipRaw) {
+		t.Fatalf("落盘归档字节与上传原文不一致: got=%d want=%d", len(loaded), len(zipRaw))
+	}
 }
