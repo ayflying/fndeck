@@ -309,13 +309,7 @@ func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.
 	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel)
 
 	artifactURL := ""
-	var artifactData []byte
 	if rel.ArtifactPath != "" {
-		// 通过已建立的 Hub↔Agent WebSocket/yamux 控制流直接传包，避免 Agent
-		// 访问 Hub 容器网络地址失败；保留 URL 作为旧 Agent 的兼容回退。
-		if data, readErr := s.artifactSvc.ReadBundle(rel.ArtifactPath); readErr == nil {
-			artifactData = data
-		}
 		exp, sig := artifact.SignDownloadPath(rel.ArtifactPath, 30*time.Minute)
 		hubInternalURL := artifactDownloadBaseURL()
 		artifactURL = fmt.Sprintf("%s/internal/artifacts/download?path=%s&expires=%d&sig=%s",
@@ -332,7 +326,6 @@ func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.
 		Runtime:        appRec.Runtime,
 		ArtifactURL:    artifactURL,
 		ArtifactSHA256: strings.TrimSpace(rel.ArtifactSha256),
-		ArtifactData:   artifactData,
 		DepsHash:       strings.TrimSpace(rel.DepsHash),
 		EntryPoint:     rel.EntryPoint,
 		ImageRef:       rel.ImageRef,
@@ -380,23 +373,26 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 	return res
 }
 
-// artifactDownloadBaseURL 返回 Agent 和应用容器都能访问的 Hub 地址。
-// 代码包会由远端节点主动下载，因此不能使用 FNDECK_HUB_INTERNAL_URL：该变量
-// 可能是仅存在于 Hub 容器网络内的 "http://hub:8000"。只接受显式公网地址，
-// 或由泛域名生成的 HTTPS 地址，避免把不可达主机名下发给节点。
+// artifactDownloadBaseURL 返回 Agent、Knative 与应用容器访问 Hub 的基准 HTTP 地址。
+// 优先级：显式可直连内网/P2P 地址（FNDECK_HUB_INTERNAL_URL，排除仅容器网络有效的 hub 别名）
+// 或公网入口（FNDECK_HUB_PUBLIC_URL / FNDECK_PUBLIC_URL）> 按 FNDECK_PUBLIC_SCHEME 拼接的泛域名。
+// 注意：Docker Agent 侧还会优先基于自身已连通的 FNDECK_HUB_WS_URL 推导直连 HTTP 地址，绕开慢速公网转发。
 func artifactDownloadBaseURL() string {
+	// 若显式配置了可跨主机直连的 P2P/内网地址（如 http://10.7.122.184:18000），优先走内网避免绕行公网转发
+	if base := safeHubInternalURL(os.Getenv("FNDECK_HUB_INTERNAL_URL")); base != "" {
+		return base
+	}
 	for _, key := range []string{"FNDECK_HUB_PUBLIC_URL", "FNDECK_PUBLIC_URL"} {
 		if base := safeHubURL(os.Getenv(key)); base != "" {
 			return base
 		}
 	}
-	// 测试环境可能只提供本机监听地址；生产环境的内部地址若为 hub
-	// 等容器别名则必须拒绝，避免再次下发 Agent 无法解析的 URL。
-	if base := safeHubInternalURL(os.Getenv("FNDECK_HUB_INTERNAL_URL")); base != "" {
-		return base
-	}
 	if domain := strings.TrimSpace(os.Getenv("FNDECK_BASE_DOMAIN")); domain != "" {
-		return "https://" + strings.TrimRight(domain, "/")
+		scheme := strings.ToLower(strings.TrimSpace(os.Getenv("FNDECK_PUBLIC_SCHEME")))
+		if scheme != "http" && scheme != "https" {
+			scheme = "https"
+		}
+		return scheme + "://" + strings.TrimRight(domain, "/")
 	}
 	return "http://127.0.0.1:8000"
 }

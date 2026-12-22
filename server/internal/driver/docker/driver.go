@@ -64,6 +64,7 @@ type Driver struct {
 	socketPath  string
 	workDir     string
 	hostWorkDir string // 供宿主机 Docker 挂载给函数容器的真实源路径（自动适配命名储存卷与宿主机绑定目录）
+	hubWSURL    string // Agent 自身连接 Hub 的 WebSocket 地址，用于推导同链路最优直连 HTTP 下载地址
 	httpClient  *http.Client
 	apiBase     string
 
@@ -77,6 +78,7 @@ type Driver struct {
 type Config struct {
 	SocketPath string // Unix socket 路径（如 /var/run/docker.sock）或 http://127.0.0.1:2375
 	WorkDir    string // 代码包与依赖缓存宿主机目录（如 /var/lib/fndeck）
+	HubWSURL   string // 可选：Agent 连接 Hub 的 WebSocket 地址（优先走 P2P/本机 HTTP 直连拉包）
 }
 
 // New 创建纯 Docker 驱动实例。
@@ -111,6 +113,7 @@ func New(cfg Config) *Driver {
 		socketPath:  sock,
 		workDir:     workDir,
 		hostWorkDir: workDir,
+		hubWSURL:    strings.TrimSpace(cfg.HubWSURL),
 		httpClient:  &http.Client{Transport: transport, Timeout: 60 * time.Second},
 		apiBase:     apiBase,
 		apps:        make(map[int64]*managedApp),
@@ -288,19 +291,10 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 	if spec.Mode == consts.AppModeCode {
 		imageRef = resolveCodeRuntimeImage(spec.Runtime)
 		codeDir = filepath.Join(d.workDir, "apps", fmt.Sprintf("app-%d-v%d", spec.AppID, spec.VersionNo))
-		// Hub 已通过同一条 yamux 控制流携带代码包时优先解包直传数据。
-		// 不能先等待 HTTP 下载超时：该等待会耗尽控制流上下文，导致后续
-		// Docker 创建也被取消，表现为“读取 Agent 控制回执失败”。
-		var err error
-		if len(spec.ArtifactData) > 0 {
-			err = driver.ExtractBundleBytes(spec.ArtifactData, spec.ArtifactSHA256, codeDir)
-			if err == nil {
-				buildLogs.WriteString("已使用 WebSocket/yamux 直传代码包\n")
-			}
-		} else {
-			err = driver.DownloadAndExtractBundle(ctx, spec.ArtifactURL, spec.ArtifactSHA256, codeDir)
-		}
-		if err != nil {
+		// 优先基于 Agent 自身已连通的 HubWSURL 推导直连 HTTP 下载地址（如 P2P 内网 IP 或本机回环），
+		// 走独立 HTTP 连接流式拉取与校验，既绕开慢速 FRP 公网转发，也不占用 WS 控制隧道带宽。
+		downloadURL := driver.ResolveArtifactDownloadURL(d.hubWSURL, spec.ArtifactURL)
+		if err := driver.DownloadAndExtractBundle(ctx, downloadURL, spec.ArtifactSHA256, codeDir); err != nil {
 			return nil, err
 		}
 		buildLogs.WriteString("代码包下载并校验解压完成\n")

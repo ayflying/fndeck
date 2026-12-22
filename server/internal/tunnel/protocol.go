@@ -57,11 +57,8 @@ type ReleaseSpec struct {
 	VersionNo      int    `json:"version_no"`
 	Mode           string `json:"mode"`
 	Runtime        string `json:"runtime"`
-	ArtifactURL    string `json:"artifact_url"`
-	ArtifactSHA256 string `json:"artifact_sha256"`
-	// ArtifactData 是 Hub 通过 Agent 已建立的 WebSocket/yamux 控制流直接下发的 gzip 包。
-	// 优先使用该字段，避免节点必须解析 Hub 容器网络内的下载地址。
-	ArtifactData   []byte            `json:"artifact_data,omitempty"`
+	ArtifactURL    string            `json:"artifact_url"`
+	ArtifactSHA256 string            `json:"artifact_sha256"`
 	DepsHash       string            `json:"deps_hash"`
 	EntryPoint     string            `json:"entry_point"`
 	ImageRef       string            `json:"image_ref"`

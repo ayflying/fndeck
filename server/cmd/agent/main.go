@@ -63,6 +63,7 @@ func main() {
 		drv = dockerDriver.New(dockerDriver.Config{
 			SocketPath: dockerSock,
 			WorkDir:    workDir,
+			HubWSURL:   hubWSURL,
 		})
 	case consts.DriverK3sKnative:
 		drv, err = knativeDriver.New(knativeDriver.Config{

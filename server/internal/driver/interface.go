@@ -3,7 +3,6 @@ package driver
 
 import (
 	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -11,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +29,49 @@ type RuntimeDriver interface {
 	Stop(ctx context.Context) error
 }
 
-// DownloadAndExtractBundle 从 Hub 签名地址下载代码包、校验 SHA-256 并安全解压到目标目录。
+const maxBundleBytes = 64 << 20 // 单代码包最大 64MB
+
+// ResolveArtifactDownloadURL 结合 Agent 自身已连通的 HubWSURL（如 ws://10.7.122.184:18000/agent/connect
+// 或 ws://127.0.0.1:18000/agent/connect）改写 Hub 内部签名下载地址，使每个算力节点都自动走各自到 Hub
+// 最快的 P2P/本机直连 HTTP 链路，无需绕行公网转发域名，也不受 Hub 容器内网别名配置影响；
+// 若目标不是 Hub 内部下载路径（例如外部 S3 预签名直链），则保持原 URL 不变。
+func ResolveArtifactDownloadURL(hubWSURL, artifactURL string) string {
+	rawArtifact := strings.TrimSpace(artifactURL)
+	rawWS := strings.TrimSpace(hubWSURL)
+	if rawArtifact == "" || rawWS == "" {
+		return rawArtifact
+	}
+	au, err := url.Parse(rawArtifact)
+	if err != nil || !strings.HasSuffix(strings.TrimRight(au.Path, "/"), "/internal/artifacts/download") {
+		return rawArtifact
+	}
+	wu, err := url.Parse(rawWS)
+	if err != nil || wu.Host == "" {
+		return rawArtifact
+	}
+	scheme := strings.ToLower(wu.Scheme)
+	switch scheme {
+	case "ws":
+		scheme = "http"
+	case "wss":
+		scheme = "https"
+	case "http", "https":
+	default:
+		return rawArtifact
+	}
+	basePath := strings.TrimRight(wu.Path, "/")
+	basePath = strings.TrimSuffix(basePath, "/agent/connect")
+	resolved := &url.URL{
+		Scheme:   scheme,
+		Host:     wu.Host,
+		Path:     basePath + "/internal/artifacts/download",
+		RawQuery: au.RawQuery,
+	}
+	return resolved.String()
+}
+
+// DownloadAndExtractBundle 通过独立 HTTP 连接流式下载代码包至临时文件，边下边校验 SHA-256 后安全解压。
+// 相比将代码包塞入 WebSocket 控制流，避免 Base64 膨胀、整包常驻内存以及大包阻塞隧道心跳与业务转发。
 func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, destDir string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, artifactURL, nil)
 	if err != nil {
@@ -45,15 +87,34 @@ func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, des
 		return gerror.Newf("下载代码包返回异常状态码：%d", resp.StatusCode)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20)) // 限制单代码包最大 64MB
+	tmpFile, err := os.CreateTemp("", "fndeck-bundle-*.tar.gz")
 	if err != nil {
-		return gerror.Wrap(err, "读取代码包响应失败")
+		return gerror.Wrap(err, "创建代码包临时文件失败")
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	hasher := sha256.New()
+	written, err := io.Copy(tmpFile, io.TeeReader(io.LimitReader(resp.Body, maxBundleBytes+1), hasher))
+	if err != nil {
+		return gerror.Wrap(err, "流式写入代码包失败")
+	}
+	if written == 0 {
+		return gerror.New("下载到的代码包为空")
+	}
+	if written > maxBundleBytes {
+		return gerror.Newf("代码包超过单包上限（最大 %d MB）", maxBundleBytes/(1024*1024))
 	}
 	if expectedSHA != "" {
-		sum := sha256.Sum256(raw)
-		if !strings.EqualFold(hex.EncodeToString(sum[:]), expectedSHA) {
+		if !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), expectedSHA) {
 			return gerror.New("代码包 SHA-256 校验失败，拒绝解压执行")
 		}
+	}
+	if _, err = tmpFile.Seek(0, io.SeekStart); err != nil {
+		return gerror.Wrap(err, "重置代码包读取位置失败")
 	}
 
 	if err = os.RemoveAll(destDir); err != nil {
@@ -63,7 +124,7 @@ func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, des
 		return gerror.Wrap(err, "创建代码目录失败")
 	}
 
-	gzr, err := gzip.NewReader(bytes.NewReader(raw))
+	gzr, err := gzip.NewReader(tmpFile)
 	if err != nil {
 		return gerror.Wrap(err, "解压 gzip 代码包失败")
 	}
@@ -79,11 +140,11 @@ func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, des
 		if nextErr != nil {
 			return gerror.Wrap(nextErr, "解析 tar 代码包失败")
 		}
-		target := filepath.Join(cleanRoot, filepath.FromSlash(hdr.Name))
+		target := filepath.Join(cleanRoot, filepath.FromSlash(filepath.Clean(hdr.Name)))
 		if !strings.HasPrefix(filepath.Clean(target), cleanRoot+string(os.PathSeparator)) && filepath.Clean(target) != cleanRoot {
 			return gerror.New("代码包包含越界路径：" + hdr.Name)
 		}
-		if hdr.Typeflag == tar.TypeDir {
+		if hdr.Typeflag == tar.TypeDir || hdr.FileInfo().IsDir() {
 			if err = os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
@@ -96,65 +157,7 @@ func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, des
 		if openErr != nil {
 			return openErr
 		}
-		_, copyErr := io.Copy(f, io.LimitReader(tr, 16<<20))
-		_ = f.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-	}
-	return nil
-}
-
-// ExtractBundleBytes 校验并解压 Hub 通过 WebSocket 控制流直接传来的 gzip 代码包。
-func ExtractBundleBytes(raw []byte, expectedSHA, destDir string) error {
-	if len(raw) == 0 {
-		return gerror.New("代码包为空")
-	}
-	if expectedSHA != "" {
-		sum := sha256.Sum256(raw)
-		if !strings.EqualFold(hex.EncodeToString(sum[:]), expectedSHA) {
-			return gerror.New("代码包 SHA-256 校验失败，拒绝解压执行")
-		}
-	}
-	if err := os.RemoveAll(destDir); err != nil {
-		return gerror.Wrap(err, "清理旧代码目录失败")
-	}
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return gerror.Wrap(err, "创建代码目录失败")
-	}
-	gzr, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
-		return gerror.Wrap(err, "解压 gzip 代码包失败")
-	}
-	defer gzr.Close()
-	tr := tar.NewReader(gzr)
-	cleanRoot := filepath.Clean(destDir)
-	for {
-		hdr, nextErr := tr.Next()
-		if nextErr == io.EOF {
-			break
-		}
-		if nextErr != nil {
-			return gerror.Wrap(nextErr, "解析 tar 代码包失败")
-		}
-		target := filepath.Join(destDir, filepath.Clean(hdr.Name))
-		if target != cleanRoot && !strings.HasPrefix(target, cleanRoot+string(os.PathSeparator)) {
-			return gerror.New("代码包包含越界路径，拒绝解压")
-		}
-		if hdr.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(f, io.LimitReader(tr, 64<<20))
+		_, copyErr := io.Copy(f, io.LimitReader(tr, maxBundleBytes))
 		closeErr := f.Close()
 		if copyErr != nil {
 			return copyErr
