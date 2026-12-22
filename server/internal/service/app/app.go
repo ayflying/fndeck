@@ -16,8 +16,6 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
-	"github.com/ayflying/fndeck/server/internal/service/appdata"
-	"github.com/ayflying/fndeck/server/internal/service/appstorage"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
@@ -27,7 +25,6 @@ import (
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 	"github.com/ayflying/fndeck/server/internal/service/policy"
-	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -499,7 +496,8 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 	}, nil
 }
 
-// Delete 删除应用（仅 workspace_owner 或 super_admin 可操作），按 keep_data 决定是否回收内置数据与 PG Schema。
+// Delete 彻底销毁应用（仅 workspace_owner 或 super_admin 可操作），默认自动清理容器、KV、
+// 独立 PostgreSQL Schema/角色、云存储、静态托管、环境变量、域名证书、定时任务与残留锁/缓存。
 func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes, error) {
 	ws, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleOwner, consts.ScopeAppsWrite)
 	if err != nil {
@@ -525,24 +523,15 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 		}
 	}
 
-	if !req.KeepData {
-		_ = appdata.DefaultKVStore().PurgeApp(ctx, appRec.Id)
-		_, _ = dao.AppKv.Ctx(ctx).Where(do.AppKv{AppId: appRec.Id}).Delete()
-		_, _ = dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{AppId: appRec.Id}).Delete()
-		_ = appstorage.New().PurgeAppFiles(ctx, appRec.Id)
-		_ = staticsite.New().ClearStaticSite(ctx, appRec.Id)
-		if appRec.EnablePostgres && appRec.PgSchemaName != "" {
-			_ = s.pgSchemaSvc.DropWithNodeID(ctx, ws.Id, appRec.Id, appRec.PgSchemaName, appRec.PgNodeId, appRec.PgDsnCipher)
-		}
-	}
+	// 无论调用方是否传参，销毁应用一律彻底清理关联数据与残留锁/缓存，避免产生孤儿垃圾
+	s.purgeAppAllResources(ctx, ws, appRec)
 
-	s.purgeAppReleaseArtifacts(ctx, appRec.Id)
 	_, err = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Delete()
 	if err != nil {
 		return nil, gerror.Wrap(err, "删除应用失败")
 	}
 	audit.Record(ctx, "app.delete", "app", ws.Slug+"/"+appRec.Slug, map[string]any{
-		"keep_data": req.KeepData,
+		"purged_all": true,
 	})
 	return &v1.DeleteRes{Deleted: true}, nil
 }

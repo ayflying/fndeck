@@ -77,7 +77,7 @@
 | `GET` | `/apps/{app}` | 查看应用详情、版本历史、配额与存储连接状态 | `viewer+` |
 | `GET` | `/apps/{app}/usage-overview` | 查询应用自然月与今日的四栏资源概况（云函数、云数据库、内置云存储、前端网页托管）及生效防刷上限 | `viewer+` |
 | `PATCH` | `/apps/{app}` | 修改扩缩容策略、访问控制、**后期补开独立 PG Schema（`enable_postgres: true`）**或**切换目标节点池（一键迁移）** | `developer+` |
-| `DELETE` | `/apps/{app}` | 销毁应用（支持参数 `keep_data=true/false`） | `workspace_owner` |
+| `DELETE` | `/apps/{app}` | 彻底销毁应用并自动回收容器、代码包、KV、独立 PG Schema/角色、云存储、静态托管、环境变量、域名证书、定时任务与残留锁/缓存 | `workspace_owner` |
 | `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单，触发热加载发版 | `developer+` |
 | `POST` | `/apps/{app}/releases/image` | 提交自定义镜像地址与启动参数发版（需开启对应权限） | `developer+` |
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |

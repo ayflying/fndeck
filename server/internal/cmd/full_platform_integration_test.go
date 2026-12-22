@@ -442,16 +442,29 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("迁移联动异常: onK3s=%v removedFromDocker=%v", onK3s, removedFromDocker)
 	}
 
-	// 9. 通过 REST API 回滚与销毁应用（keep_data=false 同步清理独立 PG Schema）
+	// 9. 通过 REST API 回滚与销毁应用（默认自动彻底清理全部关联数据与独立 PG Schema/角色）
 	_, rbRes := doJSON[appv1.RollbackRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps/score-board/rollback", aliceJWT, map[string]any{})
 	if rbRes.Code != 0 {
 		t.Fatalf("回滚应用失败: %+v", rbRes)
 	}
 
-	// 关闭租户连接后删除应用，确认独立 Schema 被干净回收
+	// 关闭租户连接后直接调用 DELETE（不传 keep_data），验证全部关联表与独立 Schema/角色均无残留
 	_ = tenantDB.Close()
-	_, delRes := doJSON[appv1.DeleteRes](t, baseURL, http.MethodDelete, "/api/v1/workspaces/alice/apps/score-board?keep_data=false", aliceJWT, nil)
+	_, delRes := doJSON[appv1.DeleteRes](t, baseURL, http.MethodDelete, "/api/v1/workspaces/alice/apps/score-board", aliceJWT, nil)
 	if delRes.Code != 0 {
 		t.Fatalf("删除应用失败: %+v", delRes)
+	}
+	for _, tbl := range []string{"app_envs", "app_releases", "app_kv", "app_collection_items", "app_files", "app_static_sites", "app_domains", "app_crons", "billing_daily_limits"} {
+		left, qErr := g.DB().Ctx(ctx).Model(tbl).Where("app_id", appID).Count()
+		if qErr != nil {
+			t.Fatalf("校验清理后表 %s 失败: %v", tbl, qErr)
+		}
+		if left != 0 {
+			t.Fatalf("销毁应用后表 %s 仍残留 %d 条记录", tbl, left)
+		}
+	}
+	schemaVal, qErr := g.DB().GetValue(ctx, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", pgSchemaName)
+	if qErr != nil || schemaVal.Int() != 0 {
+		t.Fatalf("销毁应用后独立 PG Schema %s 未被清理: count=%v err=%v", pgSchemaName, schemaVal, qErr)
 	}
 }

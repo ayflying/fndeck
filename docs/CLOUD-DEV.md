@@ -10,7 +10,7 @@
 ### 1.1 能力定位与存储隔离
 - 为每个应用提供独立的业务文件存储命名空间，用于存放图片、表单附件、导出的文档或生成式媒体产物。
 - 底层统一复用平台既有 `ArtifactStore` 抽象（配置 S3 兼容对象存储时直连对象存储，未配置时透明降级至 Hub 本地持久化卷），对象键严格隔离为：`files/app_<app_id>/<normalized_path>`，入口强制过滤 `..`、空段与非法控制字符，杜绝目录穿越与跨应用串读。
-- 文件元数据持久化在 PostgreSQL `app_files` 表中，支持毫秒级前缀列举、精确统计应用总存储占用（自动并入 [BILLING.md](BILLING.md) 的 `db_storage_bytes` 计费采样）、删除应用（`keep_data=false`）时联动清理对象文件。
+- 文件元数据持久化在 PostgreSQL `app_files` 表中，支持毫秒级前缀列举、精确统计应用总存储占用（自动并入 [BILLING.md](BILLING.md) 的 `db_storage_bytes` 计费采样）、删除应用时自动联动清理全部对象文件。
 
 ### 1.2 三类访问入口
 1. **运行期数据接口（`/data/v1/files`，使用 `FNDECK_DATA_TOKEN` 鉴权）**：

@@ -199,6 +199,18 @@ func (m *Meter) GetAppStorageBytes(appID int64) int64 {
 	return v
 }
 
+// PurgeAppCache 在应用销毁后清理该应用在计费采集器中的元数据与容量缓存，防止残留内存占用。
+func (m *Meter) PurgeAppCache(appID int64) {
+	if appID <= 0 {
+		return
+	}
+	m.cacheMu.Lock()
+	delete(m.appMetaCache, appID)
+	delete(m.storageCache, appID)
+	delete(m.capacityCache, appID)
+	m.cacheMu.Unlock()
+}
+
 // ResolveAppOwnerMeta 查询并短期缓存应用的结算归属（所有者、工作空间、节点池与内存规格）。
 func (m *Meter) ResolveAppOwnerMeta(ctx context.Context, appID int64) (*AppOwnerMeta, error) {
 	now := time.Now()

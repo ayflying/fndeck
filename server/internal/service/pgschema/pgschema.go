@@ -141,9 +141,12 @@ func (s *Service) DropWithNodeID(ctx context.Context, workspaceId, appId int64, 
 	if err != nil {
 		return err
 	}
+	// 先尽力终止该专属角色残留的活动连接并清理其拥有对象，防止 DROP SCHEMA/ROLE 因锁或依赖对象失败
+	_, _ = sqlDB.ExecContext(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()`, roleName)
 	if _, err = sqlDB.ExecContext(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schemaName)); err != nil {
 		return gerror.Wrap(err, "删除应用独立 Schema 失败")
 	}
+	_, _ = sqlDB.ExecContext(ctx, fmt.Sprintf(`DROP OWNED BY %s CASCADE`, roleName))
 	if _, err = sqlDB.ExecContext(ctx, fmt.Sprintf(`DROP ROLE IF EXISTS %s`, roleName)); err != nil {
 		return gerror.Wrap(err, "删除应用专属数据库角色失败")
 	}

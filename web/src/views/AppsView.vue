@@ -43,7 +43,6 @@ const createForm = reactive({
 
 // 删除确认弹框
 const deleteTarget = ref<AppItem | null>(null);
-const keepDataOnDelete = ref(false);
 const deleting = ref(false);
 
 const filteredApps = computed(() => {
@@ -144,7 +143,7 @@ async function confirmDelete() {
   if (!deleteTarget.value || !currentWorkspace.value) return;
   deleting.value = true;
   try {
-    await deleteAppApi(currentWorkspace.value, deleteTarget.value.slug, keepDataOnDelete.value);
+    await deleteAppApi(currentWorkspace.value, deleteTarget.value.slug);
     toast.success(`已删除应用 ${deleteTarget.value.slug}`);
     deleteTarget.value = null;
     await loadData();
@@ -272,7 +271,7 @@ onMounted(() => {
                     type="button"
                     class="deck-btn deck-btn-sm deck-btn-danger !px-2"
                     title="删除应用"
-                    @click="deleteTarget = item; keepDataOnDelete = false"
+                    @click="deleteTarget = item"
                   >
                     <Trash2 class="w-3.5 h-3.5" />
                   </button>
@@ -390,10 +389,9 @@ onMounted(() => {
       @close="deleteTarget = null"
       @confirm="confirmDelete"
     >
-      <label class="mt-3 flex items-center gap-2 text-xs cursor-pointer">
-        <input v-model="keepDataOnDelete" type="checkbox" />
-        <span>保留该应用的 KV 与 PostgreSQL Schema 数据（不勾选将一并彻底清理）</span>
-      </label>
+      <p class="mt-2.5 text-xs leading-relaxed" style="color: var(--text-muted)">
+        销毁后将自动彻底清理该应用的容器、代码包、KV、独立 PostgreSQL 数据库、云存储、静态托管、环境变量、自定义域名、定时任务与残留锁/缓存，操作不可恢复。
+      </p>
     </ConfirmModal>
   </div>
 </template>

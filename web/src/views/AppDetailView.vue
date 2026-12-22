@@ -35,7 +35,6 @@ const otlpExternalUrlTpl = ref('');
 const loading = ref(false);
 
 const deleteOpen = ref(false);
-const keepData = ref(false);
 const deleting = ref(false);
 
 const tabs = [
@@ -74,7 +73,7 @@ async function handleDelete() {
   if (!currentWorkspace.value || !appSlug.value) return;
   deleting.value = true;
   try {
-    await deleteAppApi(currentWorkspace.value, appSlug.value, keepData.value);
+    await deleteAppApi(currentWorkspace.value, appSlug.value);
     toast.success(`应用 ${appSlug.value} 已销毁`);
     deleteOpen.value = false;
     void router.push('/apps');
@@ -105,7 +104,7 @@ onMounted(() => void loadDetail());
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
         </button>
-        <button type="button" class="deck-btn deck-btn-danger" @click="deleteOpen = true; keepData = false">
+        <button type="button" class="deck-btn deck-btn-danger" @click="deleteOpen = true">
           <Trash2 class="w-3.5 h-3.5" />
           删除应用
         </button>
@@ -204,10 +203,9 @@ onMounted(() => void loadDetail());
       @close="deleteOpen = false"
       @confirm="handleDelete"
     >
-      <label class="mt-3 flex items-center gap-2 text-xs cursor-pointer">
-        <input v-model="keepData" type="checkbox" />
-        <span>保留 KV 与 PostgreSQL Schema 数据</span>
-      </label>
+      <p class="mt-2.5 text-xs leading-relaxed" style="color: var(--text-muted)">
+        销毁后将自动彻底清理该应用的容器、代码包、KV、独立 PostgreSQL 数据库、云存储、静态托管、环境变量、自定义域名、定时任务与残留锁/缓存，操作不可恢复。
+      </p>
     </ConfirmModal>
   </div>
 </template>

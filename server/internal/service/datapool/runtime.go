@@ -178,6 +178,16 @@ func InvalidateCache(nodeID int64) {
 	defaultRedisMu.Unlock()
 }
 
+// InvalidateAppCache 精准清理单个应用的 Redis 数据节点路由缓存（用于应用销毁时释放残留缓存项）。
+func InvalidateAppCache(appID int64) {
+	if appID <= 0 {
+		return
+	}
+	rtMu.Lock()
+	delete(appRedisCache, appID)
+	rtMu.Unlock()
+}
+
 // ResolvePGNodeDSNs 按数据节点 ID 读取并解密 PG 主库（与可选只读从库）管理连接串。
 func ResolvePGNodeDSNs(ctx context.Context, nodeID int64) (writeDSN, readDSN string, ok bool) {
 	if nodeID <= 0 {

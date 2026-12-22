@@ -63,9 +63,9 @@ export function updateAppApi(
   );
 }
 
-export function deleteAppApi(ws: string, app: string, keepData: boolean) {
+export function deleteAppApi(ws: string, app: string) {
   return requestApi<{ deleted: boolean }>(
-    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}?keep_data=${keepData}`,
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}`,
     { method: 'DELETE' },
   );
 }

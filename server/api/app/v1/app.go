@@ -134,12 +134,12 @@ type UpdateRes struct {
 	AccessToken string  `json:"access_token" dc:"切换为 token 模式时一次性生成的新访问令牌"`
 }
 
-// DeleteReq 删除应用请求。
+// DeleteReq 删除应用请求（默认彻底清理该应用全部关联数据、对象存储、独立 PG 与残留锁/缓存）。
 type DeleteReq struct {
-	g.Meta   `path:"/workspaces/{ws}/apps/{app}" method:"delete" tags:"应用管理" summary:"删除应用"`
+	g.Meta   `path:"/workspaces/{ws}/apps/{app}" method:"delete" tags:"应用管理" summary:"销毁应用并彻底清理关联数据"`
 	Ws       string `in:"path"  v:"required" dc:"工作空间 slug"`
 	App      string `in:"path"  v:"required" dc:"应用 slug"`
-	KeepData bool   `in:"query" json:"keep_data" dc:"是否保留内置 KV 与 PG Schema 数据"`
+	KeepData bool   `in:"query" json:"keep_data" dc:"已废弃（向后兼容保留入参，销毁应用一律彻底清理全部数据）"`
 }
 
 // DeleteRes 删除应用响应。
