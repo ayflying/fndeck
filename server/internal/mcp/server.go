@@ -1,11 +1,12 @@
 // Package mcp 实现面向 AI 客户端的标准 JSON-RPC 2.0 MCP（模型上下文协议）Streamable HTTP 服务。
-// 全部 11 个核心工具严格复用 Hub 内部 service 层与 RBAC/PAT 鉴权门禁，确保与 REST API 行为 100% 一致。
+// 全部 12 个核心工具严格复用 Hub 内部 service 层与 RBAC/PAT 鉴权门禁，确保与 REST API 行为 100% 一致。
 package mcp
 
 import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/gogf/gf/v2/net/ghttp"
@@ -17,8 +18,11 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
 )
+
+type ctxKeyPublicBaseURL struct{}
 
 // Server 承接 /mcp 端点的 JSON-RPC 2.0 请求。
 type Server struct {
@@ -117,7 +121,8 @@ func (s *Server) HandleHTTP(r *ghttp.Request) {
 			})
 			return
 		}
-		out, err := s.executeTool(r.Context(), callParams.Name, callParams.Arguments)
+		callCtx := context.WithValue(r.Context(), ctxKeyPublicBaseURL{}, resolveRequestPublicBaseURL(r.Request))
+		out, err := s.executeTool(callCtx, callParams.Name, callParams.Arguments)
 		if err != nil {
 			writeRPC(r, rpcResponse{
 				JSONRPC: "2.0",
@@ -182,4 +187,38 @@ func (s *Server) resolveWorkspaceSlug(ctx context.Context, provided string) (str
 func writeRPC(r *ghttp.Request, resp rpcResponse) {
 	r.Response.Header().Set("Content-Type", "application/json; charset=utf-8")
 	r.Response.WriteJson(resp)
+}
+
+// resolveRequestPublicBaseURL 推导外部客户端可达的 Hub 基地址（供 prepare_deploy_upload 拼装上传直链）。
+// 优先级：显式环境变量 FNDECK_PUBLIC_URL > 当前 HTTP 请求 Host/协议头 > 系统配置默认域名。
+func resolveRequestPublicBaseURL(req *http.Request) string {
+	if envURL := strings.TrimRight(strings.TrimSpace(os.Getenv("FNDECK_PUBLIC_URL")), "/"); envURL != "" {
+		return envURL
+	}
+	if req != nil && strings.TrimSpace(req.Host) != "" {
+		scheme := strings.TrimSpace(req.Header.Get("X-Forwarded-Proto"))
+		if idx := strings.IndexByte(scheme, ','); idx > 0 {
+			scheme = strings.TrimSpace(scheme[:idx])
+		}
+		if scheme == "" {
+			if req.TLS != nil {
+				scheme = "https"
+			} else if strings.HasPrefix(strings.ToLower(req.Host), "127.0.0.1") || strings.HasPrefix(strings.ToLower(req.Host), "localhost") {
+				scheme = "http"
+			} else {
+				scheme = sysconfig.PublicScheme()
+			}
+		}
+		return strings.TrimRight(scheme+"://"+strings.TrimSpace(req.Host), "/")
+	}
+	return sysconfig.PublicScheme() + "://" + sysconfig.DefaultDomain()
+}
+
+func publicBaseURLFromContext(ctx context.Context) string {
+	if ctx != nil {
+		if v, ok := ctx.Value(ctxKeyPublicBaseURL{}).(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimRight(strings.TrimSpace(v), "/")
+		}
+	}
+	return resolveRequestPublicBaseURL(nil)
 }

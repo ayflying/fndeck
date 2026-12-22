@@ -147,12 +147,13 @@ type DeleteRes struct {
 	Deleted bool `json:"deleted" dc:"是否删除成功"`
 }
 
-// DeployCodeReq 热加载代码轨道发布请求。
+// DeployCodeReq 热加载代码轨道发布请求（files 内联映射与 upload_id 短效直传压缩包二选一）。
 type DeployCodeReq struct {
 	g.Meta       `path:"/workspaces/{ws}/apps/{app}/releases/code" method:"post" tags:"应用发版" summary:"上传代码包并热加载发布"`
 	Ws           string            `in:"path" v:"required" dc:"工作空间 slug"`
 	App          string            `in:"path" v:"required" dc:"应用 slug"`
-	Files        map[string]string `json:"files"        v:"required" dc:"相对文件路径到文本源码内容的映射"`
+	Files        map[string]string `json:"files"                     dc:"相对文件路径到文本源码内容的映射（小体量代码直接内联）"`
+	UploadId     string            `json:"upload_id"                 dc:"可选：通过 prepare_deploy_upload 直传 .tar.gz/.zip 后获得的短效上传凭证 ID（与 files 二选一）"`
 	Dependencies string            `json:"dependencies"              dc:"可选：package.json 或 requirements.txt 原文"`
 	Entry        string            `json:"entry"                     dc:"可选：入口文件路径（默认 index.js 或 main.py）"`
 	Note         string            `json:"note"         v:"max-length:255" dc:"发布备注"`

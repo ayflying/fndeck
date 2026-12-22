@@ -180,6 +180,27 @@ func (s *Service) DeployZip(ctx context.Context, appID, userID int64, zipBytes [
 	return s.commitStaticVersion(ctx, appID, userID, rawMap, spaFallback, note)
 }
 
+// DeployArchive 解压 .tar.gz 或 .zip 前端构建产物归档并发布为新静态版本（自动剥离单层顶层目录如 dist/），
+// 供短效上传通道（upload_id）与直传归档复用，支持大体积前端与任意二进制资源无损上线。
+func (s *Service) DeployArchive(ctx context.Context, appID, userID int64, archiveBytes []byte, spaFallback bool, note string) (*SiteVersionView, error) {
+	extracted, err := artifact.ExtractArchiveFiles(archiveBytes, true, "")
+	if err != nil {
+		return nil, err
+	}
+	rawMap := make(map[string][]byte, len(extracted))
+	for rel, data := range extracted {
+		cleanPath, pErr := appstorage.NormalizeFilePath(rel)
+		if pErr != nil {
+			return nil, pErr
+		}
+		rawMap[cleanPath] = data
+	}
+	if len(rawMap) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "压缩包中未包含有效静态文件")
+	}
+	return s.commitStaticVersion(ctx, appID, userID, rawMap, spaFallback, note)
+}
+
 func (s *Service) commitStaticVersion(ctx context.Context, appID, userID int64, rawMap map[string][]byte, spaFallback bool, note string) (*SiteVersionView, error) {
 	if len(rawMap) > MaxStaticFileCount {
 		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "静态站点文件数超过上限（最多 %d 个）", MaxStaticFileCount)

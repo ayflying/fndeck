@@ -230,7 +230,7 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 			writeGatewayErr(r, reason.HTTPStatus, reason.Message)
 			return
 		}
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !isWebSocketUpgradeRequest(r.Request) {
 			if entry, data, hit := staticsite.New().ResolveForGateway(ctx, appRec.Id, hasBackend, r.URL.Path); hit {
 				staticStarted := time.Now()
 				r.Response.Header().Set("Content-Type", entry.ContentType)
@@ -482,4 +482,13 @@ func writeGatewayErr(r *ghttp.Request, status int, msg string) {
 		Code:    gcode.CodeOperationFailed.Code(),
 		Message: msg,
 	})
+}
+
+// isWebSocketUpgradeRequest 识别 RFC 6455 WebSocket 升级握手请求，
+// 确保前后端混合托管开启 SPA 回退时，GET /ws 等实时长连接升级请求绝不被静态 index.html 拦截。
+func isWebSocketUpgradeRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
 }

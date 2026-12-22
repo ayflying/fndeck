@@ -56,15 +56,29 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "deploy_code",
-			"description": "上传热加载源码文件与可选依赖清单，生成新版本并秒级上线。直接兼容主流云函数与 WebSocket 标准写法（Node/Bun：export default { fetch(req, envOrServer, ctx), websocket?: { open, message, close } }，支持在 fetch 中通过 ctx.upgrade(req, { data }) 或 server.upgrade(req, { data }) 显式升级 WebSocket 并透传初始上下文；亦兼容 Vercel (req,res) / AWS Lambda handler / 腾讯云 SCF main_handler，其中 Bun 原生免编译运行 TypeScript；Python：FastAPI / Flask app / AWS Lambda handler / 腾讯云 SCF main_handler / GCF main），无需私有框架封装。",
+			"name":        "prepare_deploy_upload",
+			"description": "为大体积代码目录、压缩构建产物（>20KB）或含二进制资源的前端 dist 签发一次性短效直传 URL（支持 .tar.gz / .zip，最大 64MB，有效期 10 分钟、用完即焚、不暴露长期 PAT）。拿到 upload_url 与 upload_id 后，在本地终端一行命令打包直传，再将 upload_id 传给 deploy_code 或 deploy_static 完成发布，彻底避免模型逐字转录压缩代码。",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"app", "files"},
+				"required": []string{"app", "target"},
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string", "description": "可选工作空间 slug"},
+					"app":       map[string]any{"type": "string", "description": "目标应用 slug"},
+					"target":    map[string]any{"type": "string", "enum": []string{"code", "static"}, "description": "上传用途：code 用于 deploy_code（后端云函数代码），static 用于 deploy_static（前端静态站点产物）"},
+				},
+			},
+		},
+		{
+			"name":        "deploy_code",
+			"description": "发布热加载后端代码并秒级上线。支持两种提交方式（二选一）：① 小体量源码（<20KB）直接传 files；② 大体量目录/打包产物请先调 prepare_deploy_upload(target=\"code\") 直传 .tar.gz/.zip 后传 upload_id（归档内含 package.json/requirements.txt 时自动识别依赖）。前后端混合项目建议前端构建产物走 deploy_static（零容器直出，/api/* 与 WebSocket Upgrade 自动穿透后端）、后端逻辑走 deploy_code。源码兼容 Bun/Node 标准 export default { fetch(req, envOrServer, ctx), websocket?: { open, message, close } }（支持 ctx.upgrade(req, { data }) 或 server.upgrade(req, { data })）、Vercel (req,res)、AWS Lambda / SCF 与 Python FastAPI / Flask。",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"app"},
 				"properties": map[string]any{
 					"workspace":    map[string]any{"type": "string"},
 					"app":          map[string]any{"type": "string"},
-					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "小体量源码相对路径到文本内容映射（与 upload_id 二选一）"},
+					"upload_id":    map[string]any{"type": "string", "description": "通过 prepare_deploy_upload(target=\"code\") 上传归档后获得的短效上传 ID（大体积推荐，与 files 二选一）"},
 					"dependencies": map[string]any{"type": "string"},
 					"entry":        map[string]any{"type": "string"},
 					"note":         map[string]any{"type": "string"},
@@ -170,14 +184,15 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "deploy_static",
-			"description": "部署前端静态网页站点（任意 code/image 应用均可直接零容器托管前端；发布后端版本后自动形成同域混合模式，/api/* 透传云函数，非 /api/* 优先直出静态文件并支持 SPA 回退）",
+			"description": "部署前端静态网页站点（任意 code/image 应用均可零容器托管前端；与后端云函数同域混合部署时，/api/* 与 WebSocket Upgrade 握手自动透传后端，其余路径优先直出静态文件并支持 SPA 回退）。支持两种方式（二选一）：① 少量文本静态页直接传 files；② 前端构建产物目录（如 dist/、含压缩 JS/CSS 或图片/WASM 二进制）请先调 prepare_deploy_upload(target=\"static\") 直传 .tar.gz/.zip 后传 upload_id。",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"app", "files"},
+				"required": []string{"app"},
 				"properties": map[string]any{
 					"workspace":    map[string]any{"type": "string"},
 					"app":          map[string]any{"type": "string"},
-					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "相对路径到文本或 base64: 前缀二进制映射"},
+					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "相对路径到文本或 base64: 前缀二进制映射（与 upload_id 二选一）"},
+					"upload_id":    map[string]any{"type": "string", "description": "通过 prepare_deploy_upload(target=\"static\") 上传归档后获得的短效上传 ID（构建产物推荐，与 files 二选一）"},
 					"spa_fallback": map[string]any{"type": "boolean", "description": "未命中路径是否回退至 index.html（默认 true）"},
 					"note":         map[string]any{"type": "string"},
 				},
@@ -254,11 +269,15 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return s.appSvc.List(ctx, &appv1.ListReq{Ws: ws})
 
+	case "prepare_deploy_upload":
+		return s.handlePrepareDeployUpload(ctx, rawArgs)
+
 	case "deploy_code":
 		var args struct {
 			Workspace    string            `json:"workspace"`
 			App          string            `json:"app"`
 			Files        map[string]string `json:"files"`
+			UploadId     string            `json:"upload_id"`
 			Dependencies string            `json:"dependencies"`
 			Entry        string            `json:"entry"`
 			Note         string            `json:"note"`
@@ -274,6 +293,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			Ws:           ws,
 			App:          args.App,
 			Files:        args.Files,
+			UploadId:     args.UploadId,
 			Dependencies: args.Dependencies,
 			Entry:        args.Entry,
 			Note:         args.Note,

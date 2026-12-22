@@ -1,0 +1,412 @@
+package artifact
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+)
+
+const (
+	// UploadTargetCode 表示待上传归档用于热加载代码轨道（deploy_code）。
+	UploadTargetCode = "code"
+	// UploadTargetStatic 表示待上传归档用于前端静态网页托管（deploy_static）。
+	UploadTargetStatic = "static"
+
+	// DefaultUploadTTL 默认一次性上传凭证有效期（10 分钟）。
+	DefaultUploadTTL = 10 * time.Minute
+	// MaxUploadArchiveBytes 单次直传压缩包体积上限（64MB，与节点侧拉包上限对齐）。
+	MaxUploadArchiveBytes = 64 << 20
+	// MaxExtractFileCount 压缩包解压后允许的最大文件数（防压缩炸弹）。
+	MaxExtractFileCount = 2000
+	// MaxExtractTotalBytes 压缩包解压后允许的最大总字节数（100MB）。
+	MaxExtractTotalBytes = 100 << 20
+)
+
+// UploadTicket 描述一次短效打包上传凭证（无状态 HMAC 自包含签名，天然兼容多副本 Hub 集群）。
+type UploadTicket struct {
+	UploadID  string    // 自包含签名标识：upl_<hex>.<expires>.<sig>
+	AppID     int64     // 绑定的目标应用 ID（严禁跨应用消费）
+	Target    string    // 目标类型：code 或 static
+	RelPath   string    // 制品存储内的临时对象路径
+	ExpiresAt time.Time // 凭证过期时间
+}
+
+// UploadReceipt 描述归档上传成功后的校验回执。
+type UploadReceipt struct {
+	UploadID  string `json:"upload_id"`
+	Target    string `json:"target"`
+	Format    string `json:"format"`
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
+}
+
+// NormalizeUploadTarget 校验并归一化上传目标类型（仅支持 code / static）。
+func NormalizeUploadTarget(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case UploadTargetCode:
+		return UploadTargetCode, nil
+	case UploadTargetStatic:
+		return UploadTargetStatic, nil
+	default:
+		return "", gerror.NewCode(gcode.CodeValidationFailed, "target 仅支持 code（后端代码）或 static（前端静态产物）")
+	}
+}
+
+// IssueUploadTicket 为指定应用签发短效一次性归档上传凭证（无需落库，支持多副本任意节点校验）。
+func IssueUploadTicket(appID int64, target string, ttl time.Duration) (*UploadTicket, error) {
+	if appID <= 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "无效的应用 ID")
+	}
+	normTarget, err := NormalizeUploadTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	if ttl <= 0 {
+		ttl = DefaultUploadTTL
+	}
+	randBytes := make([]byte, 12)
+	if _, err = rand.Read(randBytes); err != nil {
+		return nil, gerror.Wrap(err, "生成上传凭证随机标识失败")
+	}
+	idPart := "upl_" + hex.EncodeToString(randBytes)
+	expiresAt := time.Now().Add(ttl).UTC().Truncate(time.Second)
+	expiresUnix := expiresAt.Unix()
+	sig := computeUploadHMAC(appID, normTarget, idPart, expiresUnix)
+
+	uploadID := fmt.Sprintf("%s.%d.%s", idPart, expiresUnix, sig)
+	return &UploadTicket{
+		UploadID:  uploadID,
+		AppID:     appID,
+		Target:    normTarget,
+		RelPath:   buildUploadRelPath(appID, normTarget, idPart),
+		ExpiresAt: expiresAt,
+	}, nil
+}
+
+// VerifyUploadID 严格校验 upload_id 的格式、有效期、应用归属与目标类型，防止跨应用越权或目录穿越。
+func VerifyUploadID(appID int64, target, uploadID string) (string, error) {
+	if appID <= 0 {
+		return "", gerror.NewCode(gcode.CodeValidationFailed, "无效的应用 ID")
+	}
+	normTarget, err := NormalizeUploadTarget(target)
+	if err != nil {
+		return "", err
+	}
+	parts := strings.Split(strings.TrimSpace(uploadID), ".")
+	if len(parts) != 3 {
+		return "", gerror.NewCode(gcode.CodeNotAuthorized, "上传凭证 upload_id 格式无效")
+	}
+	idPart, expRaw, sig := parts[0], parts[1], parts[2]
+	if !isValidUploadIDPart(idPart) || sig == "" {
+		return "", gerror.NewCode(gcode.CodeNotAuthorized, "上传凭证 upload_id 格式非法")
+	}
+	expires, err := strconv.ParseInt(expRaw, 10, 64)
+	if err != nil || expires < time.Now().Unix() {
+		return "", gerror.NewCode(gcode.CodeNotAuthorized, "上传凭证已过期，请重新调用 prepare_deploy_upload 获取新上传链接")
+	}
+	expected := computeUploadHMAC(appID, normTarget, idPart, expires)
+	if !hmac.Equal([]byte(expected), []byte(sig)) {
+		return "", gerror.NewCode(gcode.CodeNotAuthorized, "上传凭证签名校验失败（请确认与目标应用及 target 匹配）")
+	}
+	return buildUploadRelPath(appID, normTarget, idPart), nil
+}
+
+// DetectArchiveFormat 通过文件头魔数识别上传压缩包格式（tar.gz 或 zip）。
+func DetectArchiveFormat(raw []byte) (string, error) {
+	if len(raw) < 4 {
+		return "", gerror.NewCode(gcode.CodeValidationFailed, "上传内容过短，请上传有效的 .tar.gz 或 .zip 压缩包")
+	}
+	if raw[0] == 0x1f && raw[1] == 0x8b {
+		return "tar.gz", nil
+	}
+	if raw[0] == 'P' && raw[1] == 'K' && (raw[2] == 0x03 || raw[2] == 0x05 || raw[2] == 0x07) {
+		return "zip", nil
+	}
+	return "", gerror.NewCode(gcode.CodeValidationFailed, "仅支持 .tar.gz（gzip）或 .zip 压缩包，请勿直接上传未压缩的普通文本文件")
+}
+
+// SaveUploadedArchive 校验并保存客户端通过短效上传链接提交的压缩包字节流。
+func (s *Service) SaveUploadedArchive(ctx context.Context, appID int64, target, uploadID string, raw []byte) (*UploadReceipt, error) {
+	relPath, err := VerifyUploadID(appID, target, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "上传压缩包不能为空")
+	}
+	if int64(len(raw)) > MaxUploadArchiveBytes {
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "上传压缩包超过单次上限（最大 %d MB）", MaxUploadArchiveBytes/(1024*1024))
+	}
+	format, err := DetectArchiveFormat(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err = DefaultStore().Put(ctx, relPath, raw); err != nil {
+		return nil, gerror.Wrap(err, "写入临时上传压缩包失败")
+	}
+	sum := sha256.Sum256(raw)
+	normTarget, _ := NormalizeUploadTarget(target)
+	return &UploadReceipt{
+		UploadID:  strings.TrimSpace(uploadID),
+		Target:    normTarget,
+		Format:    format,
+		SizeBytes: int64(len(raw)),
+		SHA256:    hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+// LoadUploadedArchive 校验 upload_id 并读取先前已上传的压缩包原始字节，同时返回便于发布完成后焚毁的临时路径。
+func (s *Service) LoadUploadedArchive(ctx context.Context, appID int64, target, uploadID string) ([]byte, string, error) {
+	relPath, err := VerifyUploadID(appID, target, uploadID)
+	if err != nil {
+		return nil, "", err
+	}
+	raw, err := DefaultStore().Get(ctx, relPath)
+	if err != nil {
+		return nil, "", gerror.NewCode(gcode.CodeNotFound, "未找到对应的上传归档，请确认已完成文件上传且未被重复消费")
+	}
+	return raw, relPath, nil
+}
+
+// DeleteUploadedArchive 发布完成后立即清理临时上传归档，避免对象存储或本地磁盘残留垃圾。
+func (s *Service) DeleteUploadedArchive(ctx context.Context, relPath string) {
+	if strings.TrimSpace(relPath) == "" {
+		return
+	}
+	_ = DefaultStore().Delete(ctx, relPath)
+}
+
+// ExtractArchiveFiles 安全解压 .tar.gz 或 .zip 归档为“规范化相对路径 → 原始字节”映射。
+// 参数说明：
+//   - stripCommonTopDir 为 true 时，若全部有效文件均位于同一个顶层目录（如 dist/ 或 server/）下，自动剥离该层目录；
+//   - preservePrefix 非空时（例如用户显式指定 entry="src/index.ts"），若共同顶层目录恰好与 preservePrefix 首段重合则保留该目录，避免破坏入口相对路径。
+func ExtractArchiveFiles(raw []byte, stripCommonTopDir bool, preservePrefix string) (map[string][]byte, error) {
+	format, err := DetectArchiveFormat(raw)
+	if err != nil {
+		return nil, err
+	}
+	var entries map[string][]byte
+	switch format {
+	case "zip":
+		entries, err = extractZipBytes(raw)
+	case "tar.gz":
+		entries, err = extractTarGzBytes(raw)
+	default:
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "不支持的压缩包格式："+format)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "压缩包中未包含任何有效文件")
+	}
+
+	// 可选自动剥离单一包裹顶层目录（如打包 dist/ 或 server/ 时常见的一层外壳目录）
+	if stripCommonTopDir {
+		paths := make([]string, 0, len(entries))
+		for p := range entries {
+			paths = append(paths, p)
+		}
+		if top := detectCommonArchiveTopDir(paths); top != "" && !shouldKeepTopDir(top, preservePrefix) {
+			stripped := make(map[string][]byte, len(entries))
+			for p, data := range entries {
+				rel := strings.TrimPrefix(p, top)
+				clean, cErr := sanitizeRelPath(rel)
+				if cErr != nil {
+					return nil, cErr
+				}
+				stripped[clean] = data
+			}
+			entries = stripped
+		}
+	}
+	return entries, nil
+}
+
+func extractZipBytes(raw []byte) (map[string][]byte, error) {
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "无法解析 zip 压缩包："+err.Error())
+	}
+	out := make(map[string][]byte, len(zr.File))
+	var totalBytes int64
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		// 拒绝符号链接，防止打包恶意软链逃逸
+		if f.Mode()&os.ModeSymlink != 0 {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "压缩包禁止包含符号链接："+f.Name)
+		}
+		normName := strings.TrimLeft(strings.ReplaceAll(f.Name, "\\", "/"), "/")
+		if shouldSkipArchiveEntry(normName) {
+			continue
+		}
+		cleanPath, cErr := sanitizeRelPath(normName)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if len(out) >= MaxExtractFileCount {
+			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "压缩包文件数超过上限（最多 %d 个）", MaxExtractFileCount)
+		}
+		rc, oErr := f.Open()
+		if oErr != nil {
+			return nil, gerror.Wrapf(oErr, "读取 zip 内文件 %q 失败", cleanPath)
+		}
+		data, rErr := io.ReadAll(io.LimitReader(rc, MaxExtractTotalBytes-totalBytes+1))
+		_ = rc.Close()
+		if rErr != nil {
+			return nil, gerror.Wrapf(rErr, "解压 zip 内文件 %q 失败", cleanPath)
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > MaxExtractTotalBytes {
+			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "压缩包解压后总体积超过上限（最大 %d MB）", MaxExtractTotalBytes/(1024*1024))
+		}
+		out[cleanPath] = data
+	}
+	return out, nil
+}
+
+func extractTarGzBytes(raw []byte) (map[string][]byte, error) {
+	gzr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "无法解析 gzip 压缩包："+err.Error())
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	out := make(map[string][]byte)
+	var totalBytes int64
+	for {
+		hdr, nextErr := tr.Next()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "解析 tar 归档失败："+nextErr.Error())
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir, tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+			continue
+		case tar.TypeSymlink, tar.TypeLink:
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "压缩包禁止包含符号链接或硬链接："+hdr.Name)
+		case tar.TypeReg, tar.TypeRegA:
+		default:
+			continue
+		}
+		normName := strings.TrimLeft(strings.ReplaceAll(hdr.Name, "\\", "/"), "/")
+		normName = strings.TrimPrefix(normName, "./")
+		if shouldSkipArchiveEntry(normName) {
+			continue
+		}
+		cleanPath, cErr := sanitizeRelPath(normName)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if len(out) >= MaxExtractFileCount {
+			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "压缩包文件数超过上限（最多 %d 个）", MaxExtractFileCount)
+		}
+		data, rErr := io.ReadAll(io.LimitReader(tr, MaxExtractTotalBytes-totalBytes+1))
+		if rErr != nil {
+			return nil, gerror.Wrapf(rErr, "解压 tar 内文件 %q 失败", cleanPath)
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > MaxExtractTotalBytes {
+			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "压缩包解压后总体积超过上限（最大 %d MB）", MaxExtractTotalBytes/(1024*1024))
+		}
+		out[cleanPath] = data
+	}
+	return out, nil
+}
+
+func shouldSkipArchiveEntry(normPath string) bool {
+	if normPath == "" || strings.HasSuffix(normPath, "/") {
+		return true
+	}
+	if strings.HasPrefix(normPath, "__MACOSX/") || strings.Contains(normPath, "/__MACOSX/") {
+		return true
+	}
+	base := normPath
+	if idx := strings.LastIndexByte(normPath, '/'); idx >= 0 {
+		base = normPath[idx+1:]
+	}
+	return base == ".DS_Store" || strings.HasPrefix(base, "._")
+}
+
+func detectCommonArchiveTopDir(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	var top string
+	for _, p := range paths {
+		idx := strings.IndexByte(p, '/')
+		if idx <= 0 {
+			return ""
+		}
+		dir := p[:idx+1]
+		if top == "" {
+			top = dir
+		} else if top != dir {
+			return ""
+		}
+	}
+	return top
+}
+
+func shouldKeepTopDir(topDir, preservePrefix string) bool {
+	p := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(preservePrefix), "\\", "/"), "/")
+	p = strings.TrimPrefix(p, "./")
+	if p == "" {
+		return false
+	}
+	return strings.HasPrefix(p, topDir)
+}
+
+func buildUploadRelPath(appID int64, target, idPart string) string {
+	return fmt.Sprintf("tmp-uploads/app-%d/%s/%s.pkg", appID, target, idPart)
+}
+
+func isValidUploadIDPart(s string) bool {
+	if !strings.HasPrefix(s, "upl_") || len(s) < 12 || len(s) > 64 {
+		return false
+	}
+	for i := 4; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func computeUploadHMAC(appID int64, target, idPart string, expires int64) string {
+	secret := strings.TrimSpace(os.Getenv("FNDECK_JWT_SECRET"))
+	if secret == "" {
+		secret = "fndeck-artifact-signing-fallback"
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("deploy-upload|"))
+	mac.Write([]byte(strconv.FormatInt(appID, 10)))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(target))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(idPart))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(strconv.FormatInt(expires, 10)))
+	return hex.EncodeToString(mac.Sum(nil))
+}

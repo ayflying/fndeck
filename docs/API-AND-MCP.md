@@ -80,7 +80,8 @@
 | `POST` | `/apps/{app}/migrate` | 发起应用跨节点池异步一键迁移（仅需传 `target_pool_slug`，系统自动匹配目标 PG/Redis 数据节点，迁移中锁定写操作，出错自动重试最多 3 次，重试耗尽自动回退且不丢失源数据） | `developer+` |
 | `GET` | `/apps/{app}/migrations` | 查询应用当前进行中的迁移任务实时进度/阶段日志以及历史迁移审计记录 | `viewer+` |
 | `DELETE` | `/apps/{app}` | 彻底销毁应用并自动回收容器、代码包、KV、独立 PG Schema/角色、云存储、静态托管、环境变量、域名证书、定时任务与残留锁/缓存 | `workspace_owner` |
-| `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单，触发热加载发版 | `developer+` |
+| `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单触发热加载发版（支持 `files` 内联映射或通过短效直传通道获得的 `upload_id`） | `developer+` |
+| `PUT/POST` | `/internal/deploy-uploads/{uploadId}` | 短效一次性部署归档直传入口（HMAC 签名校验、支持 `.tar.gz` / `.zip`、单包最大 64MB、无需长期 PAT、发布后即焚） | 签名直链 |
 | `POST` | `/apps/{app}/releases/image` | 提交自定义镜像地址与启动参数发版（需开启对应权限） | `developer+` |
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |
 | `PUT` | `/apps/{app}/env` | 批量新增/更新/删除加密环境变量（仅返回键名，不回显明文） | `developer+` |
@@ -131,21 +132,22 @@
 
 Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PAT 鉴权；同时 CLI 提供 `fndeckctl mcp stdio` 桥接本地 Stdio 模式）。
 
-### 5.1 11 个核心工具定义
+### 5.1 12 个核心工具定义
 
 | 工具名 | 必填参数 | 可选参数 | 返回关键字段 |
 | :--- | :--- | :--- | :--- |
 | `list_nodes` | 无 | `workspace` | 有权使用的节点池列表、驱动类型、在线节点数、剩余配额 |
 | `create_app` | `name`, `mode`(`code`/`image`), `pool` | `runtime`(`node`/`bun`/`python`), `auth_mode`(`public`/`token`), `enable_postgres`, `min_scale`, `max_scale` | `app_id`, `url`, `data_enabled`, `postgres_enabled` |
 | `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`） |
-| `deploy_code` | `app`, `files`(文件路径→内容映射) | `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码兼容主流无服务器函数、FastAPI / Flask 与原生 WebSocket `export default { fetch(req, envOrServer, ctx), websocket }` 标准写法，支持通过 `ctx.upgrade(req, { data })` 或 `server.upgrade(req, { data })` 在升级阶段鉴权与注入初始上下文） |
+| `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，用于大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 无损直传） |
+| `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码兼容主流无服务器函数、FastAPI / Flask 与原生 WebSocket `export default { fetch(req, envOrServer, ctx), websocket }` 标准写法，支持通过 `ctx.upgrade(req, { data })` 或 `server.upgrade(req, { data })` 在升级阶段鉴权与注入初始上下文） |
 | `deploy_image` | `app`, `image` | `port`(默认 `8080`), `command`, `note` | `release_id`, `status`, `url` |
 | `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除) | 无 | 已生效的键名列表（不回显密文值） |
 | `query_kv` | `app`, `action`(`list`/`get`/`set`/`delete`) | `key`, `prefix`, `value` | 对应 KV 结果（自动适配 Redis/PG 后端，方便 AI 联调验证） |
 | `query_app_sql` | `app`, `sql` | `params`(参数数组), `statements`(多语句事务批处理), `enable_postgres`(未开启时可自动补开) | `columns`, `rows`, `rows_affected`, `truncated`（方便 AI 直接在应用独立 Schema 建表、跑迁移与查库验收） |
 | `get_logs` | `app` | `lines`(默认 `100`), `type`(`runtime`/`build`) | 按时间排序的日志文本（已自动脱敏环境变量值） |
 | `manage_cron` | `app`, `action`(`list`/`create`/`update`/`delete`/`run`) | `cron_id`, `name`, `schedule`, `timezone`, `http_method`, `target_path`, `payload_json`, `enabled` | 定时任务配置或立即手动触发的状态码、耗时与响应体预览 |
-| `deploy_static` | `app`, `files`(相对路径→文本或 `base64:` 内容) | `spa_fallback`(默认 `true`), `note` | 前端静态网页托管版本号、文件总数与总字节数（支持零容器纯静态或与云函数同域一体） |
+| `deploy_static` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `spa_fallback`(默认 `true`), `note` | 前端静态网页托管版本号、文件总数与总字节数（零容器直出，混合部署时 `/api/*` 与 WebSocket `Upgrade` 握手自动透传后端） |
 
 > 高危或低频运维操作（销毁应用、版本回滚、自定义域名绑定与云存储文件管理）统一收敛到 Web 管理台与 REST API，不通过 MCP 暴露给 AI，降低上下文占用与误操作风险。
 

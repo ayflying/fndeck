@@ -119,6 +119,9 @@ func RegisterRoutes(s *ghttp.Server) {
 		r.Response.Write(raw)
 	})
 
+	// MCP / 大项目短效一次性部署归档直传入口（HMAC 签名校验，支持 .tar.gz 与 .zip）
+	registerDeployUploadRoutes(s, artifactSvc)
+
 	// 面向 AI 客户端的 MCP Streamable HTTP 端点（复用标准 Bearer JWT/PAT 认证）
 	s.Group("/mcp", func(group *ghttp.RouterGroup) {
 		group.Middleware(middlewareSvc.Auth)

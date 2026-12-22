@@ -37,9 +37,33 @@ func (s *Service) DeployCode(ctx context.Context, req *v1.DeployCodeReq) (*v1.De
 	}
 
 	nextVer := s.nextVersionNo(ctx, appRec.Id)
-	bundle, err := s.artifactSvc.SaveCodeBundle(appRec.Id, nextVer, appRec.Runtime, req.Files, req.Dependencies, req.Entry)
+	var (
+		bundle        *artifact.BundleResult
+		uploadRelPath string
+	)
+	if uid := strings.TrimSpace(req.UploadId); uid != "" {
+		rawArchive, relPath, loadErr := s.artifactSvc.LoadUploadedArchive(ctx, appRec.Id, artifact.UploadTargetCode, uid)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		uploadRelPath = relPath
+		extracted, extErr := artifact.ExtractArchiveFiles(rawArchive, true, req.Entry)
+		if extErr != nil {
+			return nil, extErr
+		}
+		bundle, err = s.artifactSvc.SaveCodeBundleBytes(appRec.Id, nextVer, appRec.Runtime, extracted, req.Dependencies, req.Entry)
+	} else {
+		if len(req.Files) == 0 {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "请提供 files 代码文件映射，或先调用 prepare_deploy_upload 上传归档后传入 upload_id")
+		}
+		bundle, err = s.artifactSvc.SaveCodeBundle(appRec.Id, nextVer, appRec.Runtime, req.Files, req.Dependencies, req.Entry)
+	}
 	if err != nil {
 		return nil, err
+	}
+	// 归档已安全提取并生成正式版本包，立即焚毁临时上传对象不留垃圾
+	if uploadRelPath != "" {
+		s.artifactSvc.DeleteUploadedArchive(ctx, uploadRelPath)
 	}
 
 	releaseID, err := dao.AppReleases.Ctx(ctx).Data(do.AppReleases{

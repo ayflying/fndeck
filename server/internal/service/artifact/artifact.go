@@ -43,7 +43,7 @@ func (s *Service) Backend() string {
 	return DefaultStore().Backend()
 }
 
-// SaveCodeBundle 将 AI/开发者提交的源码文件映射与可选依赖清单打包为确定性 tar.gz 归档并落盘。
+// SaveCodeBundle 将 AI/开发者提交的文本源码文件映射与可选依赖清单打包为确定性 tar.gz 归档并落盘。
 func (s *Service) SaveCodeBundle(
 	appId int64,
 	versionNo int,
@@ -55,9 +55,29 @@ func (s *Service) SaveCodeBundle(
 	if len(files) == 0 {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码文件映射不能为空")
 	}
+	rawFiles := make(map[string][]byte, len(files))
+	for k, v := range files {
+		rawFiles[k] = []byte(v)
+	}
+	return s.SaveCodeBundleBytes(appId, versionNo, runtime, rawFiles, dependencies, entry)
+}
+
+// SaveCodeBundleBytes 将任意字节文件映射（同时兼容文本源码与二进制资源，供内联 JSON 与压缩包直传共用）
+// 打包为确定性 tar.gz 归档并落盘；当未显式传 dependencies 时自动识别根目录 package.json / requirements.txt 计算依赖哈希。
+func (s *Service) SaveCodeBundleBytes(
+	appId int64,
+	versionNo int,
+	runtime string,
+	files map[string][]byte,
+	dependencies string,
+	entry string,
+) (*BundleResult, error) {
+	if len(files) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码文件映射不能为空")
+	}
 
 	// 规范化文件映射，校验路径防止目录穿越（.. 或绝对路径）
-	cleanFiles := make(map[string]string, len(files)+1)
+	cleanFiles := make(map[string][]byte, len(files)+1)
 	for rawPath, content := range files {
 		cleanPath, err := sanitizeRelPath(rawPath)
 		if err != nil {
@@ -66,16 +86,19 @@ func (s *Service) SaveCodeBundle(
 		cleanFiles[cleanPath] = content
 	}
 
-	// 处理可选依赖清单并计算规范化依赖哈希（同依赖清单命中节点缓存）
+	// 处理可选依赖清单并计算规范化依赖哈希（同依赖清单命中节点缓存）；
+	// 若未显式传 dependencies 但归档根目录已包含 package.json / requirements.txt，自动纳入依赖哈希。
+	depsFileName := "requirements.txt"
+	if runtime == "node" || runtime == "bun" {
+		depsFileName = "package.json"
+	}
 	depsTrimmed := strings.TrimSpace(dependencies)
 	depsHash := ""
 	if depsTrimmed != "" {
-		depsFileName := "requirements.txt"
-		if runtime == "node" || runtime == "bun" {
-			depsFileName = "package.json"
-		}
-		cleanFiles[depsFileName] = depsTrimmed + "\n"
+		cleanFiles[depsFileName] = []byte(depsTrimmed + "\n")
 		depsHash = ComputeDepsHash(runtime, depsTrimmed)
+	} else if existingDeps, ok := cleanFiles[depsFileName]; ok && len(bytes.TrimSpace(existingDeps)) > 0 {
+		depsHash = ComputeDepsHash(runtime, string(existingDeps))
 	}
 
 	entryFile := strings.TrimSpace(entry)
@@ -121,7 +144,7 @@ func (s *Service) SaveCodeBundle(
 	fixedTime := time.Unix(0, 0).UTC()
 
 	for _, name := range keys {
-		data := []byte(cleanFiles[name])
+		data := cleanFiles[name]
 		hdr := &tar.Header{
 			Name:    name,
 			Mode:    0o644,
