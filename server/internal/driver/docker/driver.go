@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gerror"
@@ -57,6 +58,7 @@ type managedApp struct {
 	hostPort      int
 	running       bool
 	lastActiveAt  time.Time
+	activeConns   int64 // 当前在途代理连接数（含长连接 WebSocket/SSE），大于 0 时禁止空闲回收休眠
 }
 
 // Driver 为纯 Docker 节点驱动实现。
@@ -484,11 +486,24 @@ func (d *Driver) HandleGetLogs(ctx context.Context, req tunnel.GetLogsRequest) (
 	}, nil
 }
 
-// HandleProxyStream 承接 Hub 隧道转发的业务请求：若容器休眠则经 singleflight 唤醒后透传流量。
+// HandleProxyStream 承接 Hub 隧道转发的业务请求：若容器休眠则经 singleflight 唤醒后透传流量，
+// 并在长连接（WebSocket / SSE）存活期间维护活跃连接计数，防止空闲回收误杀在线连接。
 func (d *Driver) HandleProxyStream(ctx context.Context, hdr tunnel.ProxyHeader, stream net.Conn, buffered io.Reader) error {
 	port, err := d.ensureRunning(ctx, hdr.AppID)
 	if err != nil {
 		return err
+	}
+	d.mu.RLock()
+	st := d.apps[hdr.AppID]
+	d.mu.RUnlock()
+	if st != nil {
+		atomic.AddInt64(&st.activeConns, 1)
+		defer func() {
+			atomic.AddInt64(&st.activeConns, -1)
+			d.mu.Lock()
+			st.lastActiveAt = time.Now()
+			d.mu.Unlock()
+		}()
 	}
 	upstream, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second)
 	if err != nil {
@@ -581,7 +596,7 @@ func (d *Driver) reapIdleContainers() {
 
 	d.mu.RLock()
 	for _, st := range d.apps {
-		if !st.running || st.spec.MinScale >= 1 {
+		if !st.running || st.spec.MinScale >= 1 || atomic.LoadInt64(&st.activeConns) > 0 {
 			continue
 		}
 		idleSec := st.spec.IdleTimeoutSec

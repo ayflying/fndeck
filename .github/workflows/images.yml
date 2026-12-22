@@ -134,7 +134,9 @@ jobs:
           pnpm run build
       - name: Run Node runtime compatibility tests
         working-directory: runtimes/node
-        run: node --test bootstrap.test.mjs
+        run: |
+          npm install --omit=dev --no-audit --no-fund
+          node --test bootstrap.test.mjs
 
   images:
     name: Image (fndeck-${{ matrix.name }})

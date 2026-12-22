@@ -625,6 +625,7 @@ func updateManagedPGNode(ctx context.Context, target *entity.DataNodes, plainDSN
 	}
 
 	rebuilt := 0
+	writerEndpointChanged := false
 	nextWriteDSN := plainDSN
 	nextReadDSN := ""
 	if strings.TrimSpace(target.ReadDsnCipher) != "" {
@@ -647,8 +648,12 @@ func updateManagedPGNode(ctx context.Context, target *entity.DataNodes, plainDSN
 		}
 		if (strings.TrimSpace(req.Host) != "" || req.Port > 0) && (targetAddr != "" || len(extra.ManagedMembers) == 1 || m.Role == "writer") {
 			if targetAddr != "" || m.Role == "writer" {
+				oldHost, oldPort := m.Host, m.Port
 				if _, _, epErr := applyManagedMemberEndpointUpdate(m, req.Host, req.Port); epErr != nil {
 					return "", epErr
+				}
+				if m.Role == "writer" && (m.Host != oldHost || m.Port != oldPort) {
+					writerEndpointChanged = true
 				}
 			}
 		}
@@ -669,6 +674,21 @@ func updateManagedPGNode(ctx context.Context, target *entity.DataNodes, plainDSN
 			nextWriteDSN = fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, m.Host, m.Port, pg.DBName, pg.SSLMode)
 		} else if m.Role == "reader" {
 			nextReadDSN = fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, m.Host, m.Port, pg.DBName, pg.SSLMode)
+		}
+	}
+
+	// 若主库地址或端口发生变更且只指定更新了主库成员，自动联动重建所有只读从库以同步新的 primary_conninfo，防止流复制断链
+	if writerEndpointChanged && targetAddr != "" && nextMode == consts.DataModePrimaryReplica {
+		for i := range extra.ManagedMembers {
+			m := &extra.ManagedMembers[i]
+			if m.Role != "reader" || strings.EqualFold(m.Addr, targetAddr) {
+				continue
+			}
+			spec := buildManagedPGReplicaSpec(*m, pg)
+			if err = callAgentDataContainerUp(ctx, m.AgentNodeUid, spec); err != nil {
+				return "", gerror.Wrapf(err, "主库端点变更后同步更新 PG 只读从库 %s 失败", m.ContainerName)
+			}
+			rebuilt++
 		}
 	}
 
@@ -956,6 +976,8 @@ func buildManagedPGReplicaSpec(m v1.ManagedMemberMeta, pg *parsedPGDSN) tunnel.D
 	}
 	sharedBuf := sanitizePGSharedBuffers(m.SharedBuffers)
 	mountPath, dataDir := pgImageLayout(m.Image)
+	// 始终通过命令行 -c primary_conninfo 覆盖 postgresql.auto.conf 中的旧连接串，确保主库改端口或换 IP 后从库无缝重连
+	primaryConnInfo := fmt.Sprintf("host=%s port=%d user=%s password=%s sslmode=prefer", pg.Host, pg.Port, pg.User, pg.Password)
 	script := fmt.Sprintf(
 		`set -e
 mkdir -p %s
@@ -965,8 +987,8 @@ if [ ! -s %s/postgresql.conf ] || [ ! -f %s/standby.signal ]; then
   find %s -mindepth 1 -delete
   su-exec postgres pg_basebackup -h %s -p %d -U %s -D %s -Fp --compress=server-gzip -Xs -c fast -P -R
 fi
-exec docker-entrypoint.sh postgres -c hot_standby=on -c max_connections=%d -c shared_buffers=%s`,
-		dataDir, dataDir, dataDir, dataDir, dataDir, dataDir, pg.Host, pg.Port, pg.User, dataDir, maxConn, sharedBuf,
+exec docker-entrypoint.sh postgres -c hot_standby=on -c max_connections=%d -c shared_buffers=%s -c "primary_conninfo=%s"`,
+		dataDir, dataDir, dataDir, dataDir, dataDir, dataDir, pg.Host, pg.Port, pg.User, dataDir, maxConn, sharedBuf, primaryConnInfo,
 	)
 	env := []string{
 		"TZ=Asia/Shanghai",

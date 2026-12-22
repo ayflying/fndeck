@@ -98,3 +98,61 @@ test('兼容腾讯云 SCF / 微信云开发标准：export const main_handler = 
     }
   );
 });
+
+test('原生支持 WebSocket（Bun/Node 统一 { fetch, websocket } 协议与房间广播）', async (t) => {
+  await runCase(
+    t,
+    'ws-app.mjs',
+    `export default {
+      fetch(req, server) {
+        const u = new URL(req.url);
+        if (u.pathname === '/ws') {
+          const room = u.searchParams.get('room') || 'lobby';
+          if (server.upgrade(req, { data: { room } })) return;
+          return new Response('Upgrade failed', { status: 400 });
+        }
+        if (u.pathname === '/ws-denied') {
+          return new Response('forbidden', { status: 403 });
+        }
+        return Response.json({ ok: true });
+      },
+      websocket: {
+        open(ws) {
+          ws.subscribe(ws.data.room);
+          ws.send(JSON.stringify({ type: 'joined', room: ws.data.room }));
+        },
+        message(ws, msg) {
+          ws.send(JSON.stringify({ type: 'echo', room: ws.data.room, msg }));
+        },
+      },
+    };`,
+    async (baseURL, kind) => {
+      assert.equal(kind, 'fetch');
+      const wsURL = baseURL.replace('http://', 'ws://') + '/ws?room=tank-1';
+      const received = [];
+      await new Promise((resolve, reject) => {
+        const client = new WebSocket(wsURL);
+        const timer = setTimeout(() => reject(new Error('WebSocket 超时')), 5000);
+        client.addEventListener('message', (ev) => {
+          const parsed = JSON.parse(String(ev.data));
+          received.push(parsed);
+          if (parsed.type === 'joined') {
+            client.send('fire!');
+          } else if (parsed.type === 'echo') {
+            clearTimeout(timer);
+            client.close();
+            resolve();
+          }
+        });
+        client.addEventListener('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+      assert.deepEqual(received, [
+        { type: 'joined', room: 'tank-1' },
+        { type: 'echo', room: 'tank-1', msg: 'fire!' },
+      ]);
+    }
+  );
+});

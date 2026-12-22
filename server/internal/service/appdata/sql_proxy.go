@@ -137,13 +137,42 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs+2000)*time.Millisecond)
 	defer cancel()
 
-	var txOpts *sql.TxOptions
-	if isReadReplica {
-		txOpts = &sql.TxOptions{ReadOnly: true}
+	beginIsolatedTx := func(db *sql.DB, readOnly bool) (*sql.Tx, error) {
+		var txOpts *sql.TxOptions
+		if readOnly {
+			txOpts = &sql.TxOptions{ReadOnly: true}
+		}
+		t, bErr := db.BeginTx(execCtx, txOpts)
+		if bErr != nil {
+			return nil, gerror.Wrap(bErr, "开启数据库事务失败")
+		}
+		// 事务内强制切低权限租户角色、锁死 Schema 与语句超时，事务结束自动复位
+		guardStmts := []string{
+			fmt.Sprintf("SET LOCAL ROLE %s", roleName),
+			fmt.Sprintf("SET LOCAL search_path TO %s", schemaName),
+			fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeoutMs),
+		}
+		for _, gs := range guardStmts {
+			if _, gErr := t.ExecContext(execCtx, gs); gErr != nil {
+				_ = t.Rollback()
+				return nil, gerror.Wrap(gErr, "初始化租户数据库隔离会话失败")
+			}
+		}
+		return t, nil
 	}
-	tx, err := sqlDB.BeginTx(execCtx, txOpts)
+
+	tx, err := beginIsolatedTx(sqlDB, isReadReplica)
+	if err != nil && isReadReplica {
+		// 若只读副本存在复制延迟（如刚建应用角色尚未同步）或短暂断联，自动回落至主库重试，避免业务读查询报 role does not exist
+		if primaryDB, _, pErr := pgschema.ResolveExecPoolWithNodeID(ctx, appRec.PgNodeId, appRec.PgDsnCipher, false); pErr == nil && primaryDB != nil {
+			if primaryTx, retryErr := beginIsolatedTx(primaryDB, false); retryErr == nil {
+				tx = primaryTx
+				err = nil
+			}
+		}
+	}
 	if err != nil {
-		return nil, gerror.Wrap(err, "开启数据库事务失败")
+		return nil, err
 	}
 	committed := false
 	defer func() {
@@ -151,18 +180,6 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 			_ = tx.Rollback()
 		}
 	}()
-
-	// 事务内强制切低权限租户角色、锁死 Schema 与语句超时，事务结束自动复位
-	guardStmts := []string{
-		fmt.Sprintf("SET LOCAL ROLE %s", roleName),
-		fmt.Sprintf("SET LOCAL search_path TO %s", schemaName),
-		fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeoutMs),
-	}
-	for _, gs := range guardStmts {
-		if _, err = tx.ExecContext(execCtx, gs); err != nil {
-			return nil, gerror.Wrap(err, "初始化租户数据库隔离会话失败")
-		}
-	}
 
 	maxRows := sqlMaxRows()
 	results := make([]v1.SQLQueryRes, 0, len(stmts))
