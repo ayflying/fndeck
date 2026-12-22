@@ -84,7 +84,7 @@ function handleLogout() {
 <template>
   <div class="w-full min-h-screen flex flex-col xl:flex-row" @keydown.esc="menuOpen = false">
     <aside
-      class="shell-sidebar xl:w-56 shrink-0 flex flex-col justify-between xl:sticky top-0 xl:min-h-dvh select-none"
+      class="shell-sidebar xl:fixed xl:inset-y-0 xl:left-0 xl:z-30 xl:w-56 shrink-0 flex flex-col justify-between xl:h-dvh select-none"
       style="background: var(--bg-sidebar); color: #e2e8f0"
     >
       <div class="flex flex-col min-h-0 overflow-y-auto">
@@ -167,7 +167,7 @@ function handleLogout() {
     </aside>
 
     <!-- 右侧全屏流式主工作区（零 max-width 限制） -->
-    <div class="flex-1 min-w-0 flex flex-col">
+    <div class="flex-1 min-w-0 flex flex-col xl:pl-56">
       <!-- 顶部工作空间选择与系统遥测状态带 -->
       <header
         class="shell-header min-h-14 lg:min-h-16 shrink-0 px-3 sm:px-6 lg:px-7 py-2 sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 border-b sticky top-0 z-20"
