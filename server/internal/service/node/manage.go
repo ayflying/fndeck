@@ -53,6 +53,7 @@ func savePendingBootstrapToken(ctx context.Context, nodeUID, agentToken string, 
 	if err != nil {
 		return gerror.Wrap(err, "保存节点暂存令牌失败")
 	}
+	defaultHeartbeatCoord.MarkBootstrapPending(nodeUID)
 	return nil
 }
 
@@ -73,13 +74,14 @@ func loadPendingBootstrapToken(ctx context.Context, nodeUID, expectedHash string
 }
 
 // clearPendingBootstrapToken 在节点首次成功上报心跳或被移除时清理暂存令牌密文，守住已上线凭据不回显红线。
-func clearPendingBootstrapToken(ctx context.Context, nodeUID string) {
+func clearPendingBootstrapToken(ctx context.Context, nodeUID string) error {
 	if strings.TrimSpace(nodeUID) == "" {
-		return
+		return nil
 	}
-	_, _ = dao.SystemSettings.Ctx(ctx).
+	_, err := dao.SystemSettings.Ctx(ctx).
 		Where(do.SystemSettings{SettingKey: pendingBootstrapKey(nodeUID)}).
 		Delete()
+	return err
 }
 
 // isNodePendingConnection 判断节点是否尚未成功接入过（无历史心跳且当前未在线）。

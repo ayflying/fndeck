@@ -8,7 +8,6 @@ import (
 	"strings"
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
-	"github.com/gogf/gf/v2/os/gtime"
 
 	v1 "github.com/ayflying/fndeck/server/api/node/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
@@ -20,7 +19,6 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/policy"
-	"github.com/ayflying/fndeck/server/internal/service/resourcehistory"
 	"github.com/ayflying/fndeck/server/internal/service/workspace"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -400,7 +398,8 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID int64) error {
 	if _, err = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: target.Id}).Delete(); err != nil {
 		return gerror.Wrap(err, "删除节点失败")
 	}
-	clearPendingBootstrapToken(ctx, target.NodeUid)
+	_ = clearPendingBootstrapToken(ctx, target.NodeUid)
+	defaultHeartbeatCoord.Delete(target.NodeUid)
 	audit.Record(ctx, "node.delete", "node", target.NodeUid, map[string]any{
 		"node_id":   target.Id,
 		"node_name": target.Name,
@@ -422,41 +421,14 @@ func (s *Service) VerifyAgentCredentials(ctx context.Context, nodeUID, agentToke
 	return nil
 }
 
-// OnAgentHeartbeat 同步更新节点的在线状态、架构、指标与心跳时间。
-func (s *Service) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb tunnel.HeartbeatPayload) {
-	now := gtime.Now()
-	data := do.Nodes{
-		Status:          consts.NodeStatusOnline,
-		LastHeartbeatAt: now,
-		// 无指标的心跳也要清空旧快照，避免旧值被误认为本次采样。
-		MetricsJson: "{}",
-	}
-	if hb.Arch != "" {
-		data.Arch = hb.Arch
-	}
-	if len(hb.Metrics) > 0 {
-		if raw, err := json.Marshal(hb.Metrics); err == nil {
-			data.MetricsJson = string(raw)
-		}
-	}
-	result, err := dao.Nodes.Ctx(ctx).Where(do.Nodes{NodeUid: nodeUID}).Data(data).Update()
-	if err == nil {
-		// 节点首次成功上报心跳后立即清理暂存令牌密文，杜绝已上线凭据二次回显
-		clearPendingBootstrapToken(ctx, nodeUID)
-		if len(hb.Metrics) > 0 {
-			if n, err := result.RowsAffected(); err == nil && n > 0 {
-				resourcehistory.Record(nodeUID, now.Unix(), hb.Metrics)
-			}
-		}
-	}
+// OnAgentHeartbeat 通过单节点防重入协调器更新节点的在线状态、架构、指标与心跳时间。
+func (s *Service) OnAgentHeartbeat(_ context.Context, nodeUID string, hb tunnel.HeartbeatPayload) {
+	defaultHeartbeatCoord.SubmitHeartbeat(nodeUID, hb)
 }
 
 // OnAgentDisconnect 在 Agent 断开长连接时将其标记为 offline，并异步派发节点掉线告警。
-func (s *Service) OnAgentDisconnect(ctx context.Context, nodeUID string) {
-	_, _ = dao.Nodes.Ctx(ctx).
-		Where(do.Nodes{NodeUid: nodeUID}).
-		Data(do.Nodes{Status: consts.NodeStatusOffline}).
-		Update()
+func (s *Service) OnAgentDisconnect(_ context.Context, nodeUID string) {
+	defaultHeartbeatCoord.SubmitOffline(nodeUID)
 	alert.DispatchAsync(alert.EventPayload{
 		UserID:     0,
 		EventType:  alert.EventNodeOffline,

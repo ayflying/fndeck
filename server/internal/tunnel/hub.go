@@ -336,13 +336,16 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 					h.mu.Unlock()
 					h.syncPeerReplicas(context.Background(), hb.AppReplicas)
 				}
-				if hbCb != nil {
-					hbCb(context.Background(), as.nodeUID, hb)
-				}
+				// 先回复心跳确认并释放 yamux 流，再执行主库状态落盘，
+				// 避免磁盘短暂抖动导致 Agent 心跳 5s 超时或流堆积。
 				_ = json.NewEncoder(st).Encode(ControlEnvelope{
 					ReqID:   env.ReqID,
 					Command: CmdHeartbeat,
 				})
+				_ = st.Close()
+				if hbCb != nil {
+					hbCb(context.Background(), as.nodeUID, hb)
+				}
 			}
 		}(stream)
 	}

@@ -17,6 +17,10 @@ database:
   default:
     type:                 "pgsql"
     link:                 "pgsql:fndeck:change_me@tcp(127.0.0.1:5432)/fndeck?sslmode=disable"
+    maxIdle:              10
+    maxOpen:              25
+    maxLifeTime:          "5m"
+    maxIdleTime:          "2m"
     createdAt:            "created_at"
     updatedAt:            "updated_at"
     deletedAt:            "deleted_at"
