@@ -202,10 +202,10 @@ onMounted(() => void loadOverview());
           :value-text="formatGBs(overview.fn_month_gbs)"
           :limit-text="
             activeLimits?.max_daily_gbs
-              ? `每日上限 ${formatGBs(activeLimits.max_daily_gbs)}`
+              ? `日限 ${formatGBs(activeLimits.max_daily_gbs)}`
               : overview.fn_month_idle_gbs > 0
-                ? `常驻保活 ${formatGBs(overview.fn_month_idle_gbs)}`
-                : '按量计费 · 不限额'
+                ? `常驻 ${formatGBs(overview.fn_month_idle_gbs)}`
+                : '按量 · 不限额'
           "
           :percent="pct(overview.fn_today_gbs, activeLimits?.max_daily_gbs || 0)"
         />
@@ -241,10 +241,10 @@ onMounted(() => void loadOverview());
           :value-text="formatBytes(overview.db_storage_bytes)"
           :limit-text="
             maxStorageBytes > 0
-              ? `总存储上限 ${formatMB(activeLimits!.max_storage_mb)}`
+              ? `上限 ${formatMB(activeLimits!.max_storage_mb)}`
               : app.enable_postgres
-                ? 'KV + 独立 PG · 按量'
-                : '内置 KV / 集合 · 按量'
+                ? 'KV + PG · 按量'
+                : 'KV / 集合 · 按量'
           "
           :percent="pct(totalCapacityBytes, maxStorageBytes)"
         />
@@ -312,8 +312,8 @@ onMounted(() => void loadOverview());
           :value-text="formatBytes(overview.static_bytes)"
           :limit-text="
             overview.static_file_count > 0
-              ? `生效 ${overview.static_file_count} 个静态文件`
-              : '尚未发布静态站点'
+              ? `生效 ${overview.static_file_count} 个文件`
+              : '暂未发布站点'
           "
           :percent="pct(overview.static_bytes, maxStorageBytes)"
         />

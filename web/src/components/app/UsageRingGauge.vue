@@ -14,7 +14,7 @@ const props = withDefaults(
   },
 );
 
-const radius = 58;
+const radius = 62;
 const circumference = 2 * Math.PI * radius;
 
 const clampedPercent = computed(() => {
@@ -41,26 +41,26 @@ const statusColor = computed(() => {
       {{ title }}
     </h3>
 
-    <div class="relative w-[144px] h-[144px] flex items-center justify-center">
-      <svg class="w-full h-full -rotate-90" viewBox="0 0 140 140" aria-hidden="true">
+    <div class="relative w-[164px] h-[164px] flex items-center justify-center">
+      <svg class="w-full h-full -rotate-90" viewBox="0 0 148 148" aria-hidden="true">
         <!-- 底层轨道圆环 -->
         <circle
-          cx="70"
-          cy="70"
+          cx="74"
+          cy="74"
           :r="radius"
           fill="none"
           stroke="var(--border-line)"
-          stroke-width="9"
+          stroke-width="8"
         />
         <!-- 实际占比圆弧（未设上限时保持干净底环，仅展示顶部状态点） -->
         <circle
           v-if="clampedPercent > 0"
-          cx="70"
-          cy="70"
+          cx="74"
+          cy="74"
           :r="radius"
           fill="none"
           :stroke="statusColor"
-          stroke-width="9"
+          stroke-width="8"
           stroke-linecap="round"
           :stroke-dasharray="circumference"
           :stroke-dashoffset="strokeOffset"
@@ -70,25 +70,28 @@ const statusColor = computed(() => {
 
       <!-- 顶部状态圆点 -->
       <span
-        class="w-2.5 h-2.5 rounded-full absolute top-[7px] left-1/2 -translate-x-1/2 ring-2"
+        class="w-2.5 h-2.5 rounded-full absolute top-[8px] left-1/2 -translate-x-1/2 ring-2"
         :style="{ background: statusColor, '--tw-ring-color': 'var(--bg-surface)' }"
       />
 
-      <!-- 中心数值区 -->
-      <div class="absolute inset-0 flex flex-col items-center justify-center px-4 text-center">
-        <span class="text-[11px]" style="color: var(--text-muted)">{{ caption }}</span>
-        <span
-          class="text-base font-semibold font-mono-num mt-0.5 leading-tight break-all"
-          style="color: var(--text-primary)"
-        >
-          {{ valueText }}
-        </span>
-        <span
-          class="text-[11px] font-mono-num mt-1 leading-tight"
-          style="color: var(--text-muted)"
-        >
-          {{ limitText }}
-        </span>
+      <!-- 中心数值区：严格限制在内切安全宽度内，防止文字越出圆环边框 -->
+      <div class="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
+        <div class="w-[106px] flex flex-col items-center">
+          <span class="text-[11px] leading-tight" style="color: var(--text-muted)">{{ caption }}</span>
+          <span
+            class="text-base font-semibold font-mono-num mt-0.5 leading-tight max-w-full truncate"
+            :title="valueText"
+            style="color: var(--text-primary)"
+          >
+            {{ valueText }}
+          </span>
+          <span
+            class="text-[10px] font-mono-num mt-1 leading-snug max-w-[96px] break-words"
+            style="color: var(--text-muted)"
+          >
+            {{ limitText }}
+          </span>
+        </div>
       </div>
     </div>
   </div>
