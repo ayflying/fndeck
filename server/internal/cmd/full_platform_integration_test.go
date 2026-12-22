@@ -266,7 +266,7 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatal("未获授权的节点历史不应可见")
 	}
 
-	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 11 工具闭环
+	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 12 工具闭环
 	_, patRes := doJSON[tokenv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/tokens", aliceJWT, map[string]any{
 		"name": "ai-agent", "workspace_slug": "alice", "scopes": []string{consts.ScopeAll},
 	})
@@ -278,8 +278,8 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	toolsResp := callMCP(t, baseURL, aiPAT, "tools/list", map[string]any{})
 	tools := toolsResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 11 {
-		t.Fatalf("MCP 工具数量应为 11，实际=%d", len(tools))
+	if len(tools) != 12 {
+		t.Fatalf("MCP 工具数量应为 12，实际=%d", len(tools))
 	}
 
 	// 通过 MCP create_app 创建开启独立 PG Schema 且 token 保护的应用
