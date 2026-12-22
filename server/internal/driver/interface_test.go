@@ -2,16 +2,22 @@ package driver
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/hashicorp/yamux"
 )
 
 func TestResolveArtifactDownloadURL(t *testing.T) {
@@ -93,5 +99,88 @@ func TestDownloadAndExtractBundleStreaming(t *testing.T) {
 
 	if err := DownloadAndExtractBundle(context.Background(), srv.URL+"/internal/artifacts/download?path=a", "deadbeef", dest); err == nil {
 		t.Fatalf("SHA-256 不匹配时必须拒绝解压")
+	}
+}
+
+func TestRelayBidirectionalPropagatesUpstreamCloseOverYamux(t *testing.T) {
+	// 模拟上游容器（遵循 RFC 6455 §7.1.1）：收到客户端 Close 帧后回发 Close 帧并立即关闭 TCP，
+	// 客户端则等待收到 Close 帧与服务端 TCP FIN 后再关闭自身连接，验证 yamux 代理转发不会双方互等死锁。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听测试 TCP 失败: %v", err)
+	}
+	defer ln.Close()
+
+	closeReq := []byte{0x88, 0x05, 0x03, 0xe8, 'b', 'y', 'e'}
+	closeAck := []byte{0x88, 0x05, 0x03, 0xe8, 'b', 'y', 'e'}
+
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, len(closeReq))
+		if _, readErr := io.ReadFull(conn, buf); readErr != nil {
+			return
+		}
+		_, _ = conn.Write(closeAck)
+	}()
+
+	cPipe, sPipe := net.Pipe()
+	clientSess, err := yamux.Client(cPipe, nil)
+	if err != nil {
+		t.Fatalf("创建 yamux 客户端失败: %v", err)
+	}
+	defer clientSess.Close()
+	serverSess, err := yamux.Server(sPipe, nil)
+	if err != nil {
+		t.Fatalf("创建 yamux 服务端失败: %v", err)
+	}
+	defer serverSess.Close()
+
+	relayDone := make(chan error, 1)
+	go func() {
+		st, accErr := serverSess.AcceptStream()
+		if accErr != nil {
+			relayDone <- accErr
+			return
+		}
+		defer st.Close()
+		upstream, dialErr := net.Dial("tcp", ln.Addr().String())
+		if dialErr != nil {
+			relayDone <- dialErr
+			return
+		}
+		relayDone <- RelayBidirectional(st, bufio.NewReader(st), upstream)
+	}()
+
+	clientStream, err := clientSess.OpenStream()
+	if err != nil {
+		t.Fatalf("打开 yamux 代理流失败: %v", err)
+	}
+	defer clientStream.Close()
+
+	if _, err = clientStream.Write(closeReq); err != nil {
+		t.Fatalf("发送 Close 帧失败: %v", err)
+	}
+
+	// 客户端不主动 Close，必须能完整读到 Close 回执并紧接着收到 EOF（flagFIN）
+	_ = clientStream.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got, err := io.ReadAll(clientStream)
+	if err != nil {
+		t.Fatalf("等待服务端 Close 回执与 FIN 失败（发生挂起或超时）: %v", err)
+	}
+	if !bytes.Equal(got, closeAck) {
+		t.Fatalf("收到回执字节不符: got=%x want=%x", got, closeAck)
+	}
+
+	select {
+	case rErr := <-relayDone:
+		if rErr != nil {
+			t.Fatalf("RelayBidirectional 返回错误: %v", rErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("RelayBidirectional 未在服务端关闭后及时退出，存在协程/连接计数泄漏风险")
 	}
 }

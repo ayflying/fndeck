@@ -369,11 +369,20 @@ func (h *Hub) IsOnline(nodeUID string) bool {
 
 // GetAppReplicas 返回最近心跳上报的应用副本数（本地未命中时回落读取共享 Redis）。
 func (h *Hub) GetAppReplicas(appID int64) int {
+	val, _ := h.LookupAppReplicas(appID)
+	return val
+}
+
+// LookupAppReplicas 返回应用副本数及是否已有实时运行态观测（区分“明确休眠为 0”与“刚重启尚未收到首次心跳”）。
+func (h *Hub) LookupAppReplicas(appID int64) (int, bool) {
+	if appID <= 0 {
+		return 0, false
+	}
 	h.mu.RLock()
 	val, ok := h.replicas[appID]
 	h.mu.RUnlock()
 	if ok {
-		return val
+		return val, true
 	}
 	if rc := redisclient.Default(); rc != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -381,11 +390,23 @@ func (h *Hub) GetAppReplicas(appID int64) int {
 		cancel()
 		if err == nil {
 			if n, convErr := strconv.Atoi(raw); convErr == nil {
-				return n
+				return n, true
 			}
 		}
 	}
-	return 0
+	return 0, false
+}
+
+// SetAppReplicasHint 在网关冷启动唤醒成功后立即写入运行副本提示，避免需等待下一次 10s 心跳才在列表中显示 running；
+// 后续 Agent 真实心跳上报（含空闲缩容回 0）会自然覆盖该提示值。
+func (h *Hub) SetAppReplicasHint(appID int64, replicas int) {
+	if appID <= 0 || replicas < 0 {
+		return
+	}
+	h.mu.Lock()
+	h.replicas[appID] = replicas
+	h.mu.Unlock()
+	h.syncPeerReplicas(context.Background(), map[int64]int{appID: replicas})
 }
 
 // CallControl 向目标在线 Agent 发送一次控制指令并同步等待 JSON 回执（本地无连接时自动跨副本转发）。

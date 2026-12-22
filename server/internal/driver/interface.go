@@ -170,6 +170,10 @@ func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, des
 }
 
 // RelayBidirectional 在代理流与上游目标 TCP 连接之间做全双工字节转发（天然兼容 HTTP/SSE/WebSocket）。
+// 设计边界（遵循 RFC 6455 §7.1.1 优雅关闭防死锁）：
+// 上游容器（如 Bun/Node WebSocket）在回发 Close 握手帧后会主动关闭 TCP，导致 upstream→client 方向立刻返回 EOF；
+// 此时必须同步向 clientConn 传递写半关闭（若不支持 CloseWrite 如 yamux.Stream，则直接 Close 有序下发 flagFIN），
+// 避免 Hub 反向代理与客户端一直等待服务端 FIN、同时 client→upstream 方向也在等客户端断连而造成双方死锁挂起。
 func RelayBidirectional(clientConn net.Conn, clientReader io.Reader, upstream net.Conn) error {
 	defer upstream.Close()
 	var wg sync.WaitGroup
@@ -178,13 +182,21 @@ func RelayBidirectional(clientConn net.Conn, clientReader io.Reader, upstream ne
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(upstream, clientReader)
-		if tc, ok := upstream.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(clientConn, upstream)
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = clientConn.Close()
+			// hashicorp/yamux 的 Close() 仅关闭本端写方向（下发 flagFIN），不会主动打断阻塞中的 Read()；
+			// 此时上游已完全结束响应，附带短暂读截止时间既允许对端正常回传 FIN，也防止弱网/半开连接导致另一协程与 activeConns 永久泄漏。
+			_ = clientConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		}
 	}()
 
 	wg.Wait()

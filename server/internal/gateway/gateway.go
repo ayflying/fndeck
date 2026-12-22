@@ -377,6 +377,10 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		Transport:     transport,
 		FlushInterval: -1, // 立即刷新，原生支持大模型 SSE 流式输出
 		ModifyResponse: func(resp *http.Response) error {
+			// 上游成功响应（含 HTTP 200 与 WebSocket 101 升级）即表明实例已唤醒运行，立即刷新副本数提示供 list_apps 实时反映 running 状态
+			if resp.StatusCode < http.StatusInternalServerError {
+				g.hub.SetAppReplicasHint(appRec.Id, 1)
+			}
 			telemetry.Default().RecordGatewayRequest(
 				ws.Slug, appRec.Slug, r.Method, r.URL.Path,
 				resp.StatusCode, float64(time.Since(startedAt).Microseconds())/1000.0,

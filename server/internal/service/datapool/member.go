@@ -650,7 +650,7 @@ func buildRedisClusterMemberCompose(target *entity.DataNodes, rawDSN, newHost st
 	return &v1.MemberComposeRes{
 		ComposeYaml:   strings.Join(lines, "\n"),
 		Label:         fmt.Sprintf("Redis Cluster 新%s编排（端口 %d / 总线 %d）", roleLabel, port, busPort),
-		Summary:       fmt.Sprintf("已自动复用原集群密码并配置集群总线端口 %d。启动后点击「测试并并入集群」，系统将自动执行 CLUSTER MEET 握手，凑齐 3 个主节点时自动分配全部 16384 槽。", busPort),
+		Summary:       fmt.Sprintf("已自动复用原集群密码并配置集群总线端口 %d。启动后点击「测试并并入集群」，系统将自动执行 CLUSTER MEET 握手，达到 2 个及以上主节点时自动均分全部 16384 槽生效（高可用故障转移建议 3 主）。", busPort),
 		PreviewAddr:   fmt.Sprintf("%s:%d（%s）", newHost, port, roleLabel),
 		EffectivePort: port,
 	}, nil
@@ -766,13 +766,13 @@ func joinRedisClusterMember(ctx context.Context, target *entity.DataNodes, rawDS
 			return "", gerror.Wrapf(err, "将 %s 挂载为主节点 %s 的从副本失败", newAddr, targetMaster.Addr)
 		}
 		actionMsg = fmt.Sprintf("已挂载为主分片 %s 的从副本", targetMaster.Addr)
-	} else if totalSlots == 0 && len(masters) >= 3 {
+	} else if totalSlots == 0 && len(masters) >= 2 {
 		if err = assignInitialClusterSlots(pCtx, masters, opts.Username, opts.Password); err != nil {
 			return "", gerror.Wrap(err, "集群节点已握手成功，但自动分配 16384 槽位失败")
 		}
 		actionMsg = fmt.Sprintf("已满 %d 个主节点并自动完成全部 16384 槽分配，集群已可读写", len(masters))
 	} else if totalSlots == 0 {
-		actionMsg = fmt.Sprintf("已完成 CLUSTER MEET 握手（当前 %d/3 个主节点，凑够 3 主后将自动分槽生效）", len(masters))
+		actionMsg = fmt.Sprintf("已完成 CLUSTER MEET 握手（当前 %d/2 个主节点，至少 2 主后将自动分槽生效）", len(masters))
 	} else {
 		actionMsg = fmt.Sprintf("新主分片已完成 CLUSTER MEET 入群（集群当前共 %d 个主节点，如需将旧槽迁移至新分片可执行 rebalance）", len(masters))
 	}

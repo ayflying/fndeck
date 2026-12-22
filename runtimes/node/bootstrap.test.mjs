@@ -156,3 +156,61 @@ test('原生支持 WebSocket（Bun/Node 统一 { fetch, websocket } 协议与房
     }
   );
 });
+
+test('支持在 fetch(req, env, ctx) 中通过 ctx.upgrade(req, { data }) 鉴权升级并优雅关闭 WebSocket', async (t) => {
+  await runCase(
+    t,
+    'ws-ctx.mjs',
+    `export default {
+      fetch(req, env, ctx) {
+        const u = new URL(req.url);
+        if (u.pathname === '/ws') {
+          const token = u.searchParams.get('token');
+          if (token !== 'secret-123') {
+            return new Response('unauthorized', { status: 401 });
+          }
+          if (ctx.upgrade(req, { data: { playerId: 'p-42' } })) return;
+          return new Response('Upgrade failed', { status: 400 });
+        }
+        return Response.json({ hasCtxUpgrade: typeof ctx.upgrade === 'function', hasEnv: Boolean(env) });
+      },
+      websocket: {
+        open(ws) {
+          ws.send(JSON.stringify({ type: 'auth_ok', playerId: ws.data.playerId }));
+        },
+        message(ws, msg) {
+          ws.send(JSON.stringify({ type: 'pong', msg, playerId: ws.data.playerId }));
+        },
+      },
+    };`,
+    async (baseURL, kind) => {
+      assert.equal(kind, 'fetch');
+      const httpRes = await fetch(`${baseURL}/check`);
+      assert.deepEqual(await httpRes.json(), { hasCtxUpgrade: true, hasEnv: true });
+
+      const wsURL = baseURL.replace('http://', 'ws://') + '/ws?token=secret-123';
+      const closeInfo = await new Promise((resolve, reject) => {
+        const client = new WebSocket(wsURL);
+        const timer = setTimeout(() => reject(new Error('ctx.upgrade WebSocket 超时')), 5000);
+        client.addEventListener('message', (ev) => {
+          const parsed = JSON.parse(String(ev.data));
+          if (parsed.type === 'auth_ok') {
+            assert.equal(parsed.playerId, 'p-42');
+            client.close(1000, 'bye');
+          }
+        });
+        client.addEventListener('close', (ev) => {
+          clearTimeout(timer);
+          resolve({ code: ev.code, reason: ev.reason, wasClean: ev.wasClean });
+        });
+        client.addEventListener('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+      assert.equal(closeInfo.code, 1000);
+      assert.equal(closeInfo.reason, 'bye');
+      assert.equal(closeInfo.wasClean, true);
+    }
+  );
+});

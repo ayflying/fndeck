@@ -57,7 +57,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "deploy_code",
-			"description": "上传热加载源码文件与可选依赖清单，生成新版本并秒级上线。直接兼容主流云函数标准写法（Node/Bun：Cloudflare Workers {fetch} / Vercel (req,res) / AWS Lambda handler / 腾讯云 SCF main_handler，其中 Bun 原生免编译运行 TypeScript；Python：FastAPI / Flask app / AWS Lambda handler / 腾讯云 SCF main_handler / GCF main），无需私有框架封装。",
+			"description": "上传热加载源码文件与可选依赖清单，生成新版本并秒级上线。直接兼容主流云函数与 WebSocket 标准写法（Node/Bun：export default { fetch(req, envOrServer, ctx), websocket?: { open, message, close } }，支持在 fetch 中通过 ctx.upgrade(req, { data }) 或 server.upgrade(req, { data }) 显式升级 WebSocket 并透传初始上下文；亦兼容 Vercel (req,res) / AWS Lambda handler / 腾讯云 SCF main_handler，其中 Bun 原生免编译运行 TypeScript；Python：FastAPI / Flask app / AWS Lambda handler / 腾讯云 SCF main_handler / GCF main），无需私有框架封装。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app", "files"},

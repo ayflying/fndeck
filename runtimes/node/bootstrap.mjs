@@ -332,7 +332,13 @@ export function createRuntimeServer(resolved) {
 
   async function getWebSocketServer() {
     if (!wssPromise) {
-      wssPromise = import('ws').then(({ WebSocketServer }) => new WebSocketServer({ noServer: true }));
+      wssPromise = import('ws').then((mod) => {
+        const WebSocketServer = mod.WebSocketServer || mod.default?.WebSocketServer || mod.Server || mod.default?.Server;
+        if (typeof WebSocketServer !== 'function') {
+          throw new Error('ws 模块缺少 WebSocketServer 构造函数');
+        }
+        return new WebSocketServer({ noServer: true });
+      });
     }
     return wssPromise;
   }
@@ -363,12 +369,19 @@ export function createRuntimeServer(resolved) {
           body: rawBody.length > 0 ? rawBody : undefined,
         });
         const bgTasks = [];
-        const ctx = { waitUntil: (p) => bgTasks.push(Promise.resolve(p)) };
+        const upgradeFn = () => false;
+        const publishFn = (topic, data) => topicHub.publish(topic, data);
+        const ctx = {
+          waitUntil: (p) => bgTasks.push(Promise.resolve(p)),
+          // 同步在 ctx 暴露 upgrade / publish，兼容 fetch(req, env, ctx) 写法（普通 HTTP 下返回 false）
+          upgrade: upgradeFn,
+          publish: publishFn,
+        };
         const envWithHelpers = {
           ...process.env,
           // 普通 HTTP 请求下调用 upgrade 返回 false（WebSocket 握手请求由下方 upgrade 事件承接）
-          upgrade: () => false,
-          publish: (topic, data) => topicHub.publish(topic, data),
+          upgrade: upgradeFn,
+          publish: publishFn,
         };
         const fetchRes = await resolved.fn(fetchReq, envWithHelpers, ctx);
         if (fetchRes) {
@@ -447,15 +460,22 @@ export function createRuntimeServer(resolved) {
         let upgradeRequested = false;
         let upgradeOpts = {};
         const bgTasks = [];
-        const ctx = { waitUntil: (p) => bgTasks.push(Promise.resolve(p)) };
+        const upgradeFn = (_request, opts = {}) => {
+          upgradeRequested = true;
+          upgradeOpts = opts || {};
+          return true;
+        };
+        const publishFn = (topic, data) => topicHub.publish(topic, data);
+        const ctx = {
+          waitUntil: (p) => bgTasks.push(Promise.resolve(p)),
+          // 同步在 ctx 透传 upgrade(req, { data }) 与 publish，方便标准 fetch(req, env, ctx) 签名直接完成鉴权与附带 ws.data
+          upgrade: upgradeFn,
+          publish: publishFn,
+        };
         const compatServer = {
           ...process.env,
-          upgrade: (_request, opts = {}) => {
-            upgradeRequested = true;
-            upgradeOpts = opts || {};
-            return true;
-          },
-          publish: (topic, data) => topicHub.publish(topic, data),
+          upgrade: upgradeFn,
+          publish: publishFn,
         };
 
         const fetchRes = await resolved.fn(fetchReq, compatServer, ctx);
@@ -557,8 +577,14 @@ export function startRuntimeServer(resolved, port = PORT, hostname = '0.0.0.0') 
         }
         try {
           const bgTasks = [];
-          const ctx = { waitUntil: (p) => bgTasks.push(Promise.resolve(p)) };
           const serverEnv = createBunServerEnvProxy(bunServer);
+          const ctx = {
+            waitUntil: (p) => bgTasks.push(Promise.resolve(p)),
+            // 同时在 ctx 与第 2 参数 serverEnv 透传 upgrade(req, { data }) 和 publish，
+            // 兼容 Bun 标准 fetch(req, server) 与 Workers 标准 fetch(req, env, ctx) 两种写法
+            upgrade: (request, opts) => bunServer.upgrade(request, opts),
+            publish: (topic, data, compress) => bunServer.publish(topic, data, compress),
+          };
           const result = await resolved.fn(req, serverEnv, ctx);
           if (bgTasks.length > 0) void Promise.allSettled(bgTasks);
           // Bun 原生升级 WebSocket 成功后 fetch 应返回 undefined

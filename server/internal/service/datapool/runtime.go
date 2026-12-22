@@ -126,7 +126,7 @@ func ProbeConnection(ctx context.Context, engineType, mode, dsn, readDsn, master
 		defer rc.Close()
 		if err = rc.Ping(pCtx).Err(); err != nil {
 			if strings.Contains(strings.ToUpper(err.Error()), "CLUSTERDOWN") {
-				return time.Since(started).Milliseconds(), "", gerror.New("Redis Cluster 节点已连通但尚未完成 16384 槽位分配，请继续通过「+ 加成员」扩容至至少 3 个主节点（将自动分槽）")
+				return time.Since(started).Milliseconds(), "", gerror.New("Redis Cluster 节点已连通但尚未完成 16384 槽位分配，请继续通过「+ 加成员」加入主节点以自动分槽")
 			}
 			return time.Since(started).Milliseconds(), "", gerror.Wrap(err, "Redis 连通性探测失败")
 		}
@@ -134,6 +134,21 @@ func ProbeConnection(ctx context.Context, engineType, mode, dsn, readDsn, master
 		if opts.MasterName != "" || mode == consts.DataModeSentinel {
 			label = "哨兵"
 		} else if len(opts.Addrs) > 1 || mode == consts.DataModeCluster {
+			// Cluster 模式下 PING 可能在 0 槽位时依然返回 PONG，必须核验 cluster_state 与已分配槽位数，防止将未分槽集群误判为可用
+			probeClient := redis.NewClient(&redis.Options{
+				Addr:      opts.Addrs[0],
+				Username:  opts.Username,
+				Password:  opts.Password,
+				TLSConfig: opts.TLSConfig,
+			})
+			cInfo, cErr := probeClient.ClusterInfo(pCtx).Result()
+			_ = probeClient.Close()
+			if cErr != nil {
+				return time.Since(started).Milliseconds(), "", gerror.Wrap(cErr, "Redis Cluster 拓扑状态探测失败")
+			}
+			if !strings.Contains(cInfo, "cluster_state:ok") {
+				return time.Since(started).Milliseconds(), "", gerror.New("Redis Cluster 节点已连通但 cluster_state 非 ok（可能尚未完成 16384 槽位分配或部分分片离线）")
+			}
 			label = fmt.Sprintf("集群(%d节点)", len(opts.Addrs))
 		}
 		return time.Since(started).Milliseconds(), fmt.Sprintf("Redis %s连通性验证通过", label), nil

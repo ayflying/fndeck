@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -29,11 +30,15 @@ func ScanKeys(ctx context.Context, rc redis.UniversalClient, pattern string, max
 
 	if cc, ok := rc.(*redis.ClusterClient); ok {
 		var (
-			mu      sync.Mutex
-			seen    = make(map[string]struct{})
-			matched []string
+			mu          sync.Mutex
+			seen        = make(map[string]struct{})
+			matched     []string
+			masterCount int
 		)
 		err := cc.ForEachMaster(ctx, func(mCtx context.Context, master *redis.Client) error {
+			mu.Lock()
+			masterCount++
+			mu.Unlock()
 			keys, scanErr := scanSingleNode(mCtx, master, pattern, maxKeys, maxRoundsPerNode)
 			if scanErr != nil {
 				return scanErr
@@ -54,6 +59,11 @@ func ScanKeys(ctx context.Context, rc redis.UniversalClient, pattern string, max
 		})
 		if err != nil {
 			return nil, err
+		}
+		// 集群尚未完成分槽或全部主节点不可达时 ForEachMaster 不会遍历任何节点且返回 nil，
+		// 显式报错避免 list 假装返回空数组而 set/get 报 cluster has no nodes 的矛盾行为。
+		if masterCount == 0 {
+			return nil, gerror.New("redis: cluster has no nodes（集群尚未分配哈希槽或所有主节点不可达）")
 		}
 		return matched, nil
 	}
