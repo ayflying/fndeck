@@ -237,12 +237,12 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 					ws.Slug, appRec.Slug, r.Method, r.URL.Path,
 					http.StatusOK, float64(time.Since(staticStarted).Microseconds())/1000.0,
 				)
-				billing.DefaultMeter().RecordFunctionUsage(ctx, &billing.AppOwnerMeta{
+				billing.DefaultMeter().RecordStaticUsage(ctx, &billing.AppOwnerMeta{
 					AppID:       appRec.Id,
 					WorkspaceID: ws.Id,
 					OwnerUserID: ws.OwnerUserId,
 					PoolID:      appRec.PoolId,
-				}, 1, 0, 0, written)
+				}, 1, written)
 				return
 			}
 		}

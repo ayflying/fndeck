@@ -17,7 +17,7 @@ var (
 	reGFRequired   = regexp.MustCompile(`(?i)^the\s+([a-z0-9_.-]+)\s+field\s+is\s+required`)
 	reGFMinMax     = regexp.MustCompile(`(?i)^the\s+([a-z0-9_.-]+)\s+value\s+.*?(?:must be|between|at least|at most|length)`)
 	reGFRegex      = regexp.MustCompile(`(?i)^the\s+([a-z0-9_.-]+)\s+value\s+.*?(?:regex|format)`)
-	reGFIn         = regexp.MustCompile(`(?i)^the\s+([a-z0-9_.-]+)\s+value\s+.*?must be in`)
+	reGFIn         = regexp.MustCompile(`(?i)^the\s+([a-z0-9_.-]+)\s+value\s+.*?(?:must be in|is not in acceptable range)`)
 )
 
 // Friendly 将任意 Go error 格式化为清晰易懂的中文提示。
@@ -142,6 +142,9 @@ func translateKnownError(s string) string {
 	case strings.Contains(low, "node is not empty") || strings.Contains(low, "slot") && strings.Contains(low, "not empty"):
 		return "该 Redis 节点仍包含数据或槽位，请清空数据或迁槽后再操作"
 
+	case strings.Contains(low, "cluster has no nodes"):
+		return "Redis 集群暂无可用主节点或尚未完成 16384 槽位分配，请检查集群是否已凑齐至少 3 个主节点并完成入群"
+
 	// --- PostgreSQL ---
 	case strings.Contains(low, "password authentication failed"):
 		return "PostgreSQL 账号或密码认证失败，请核对连接凭据"
@@ -232,11 +235,12 @@ func translateGoFrameValidation(s string) string {
 	if m := reGFRequired.FindStringSubmatch(s); len(m) == 2 {
 		return fmt.Sprintf("必填参数「%s」不能为空", m[1])
 	}
-	if m := reGFIn.FindStringSubmatch(s); len(m) == 2 {
-		return fmt.Sprintf("参数「%s」取值不在允许范围内", m[1])
-	}
+	// 注意：GoFrame 的 regex 报错文本包含 "must be in regex ..."，必须优先于 reGFIn 匹配，避免被误译为枚举范围错误
 	if m := reGFRegex.FindStringSubmatch(s); len(m) == 2 {
 		return fmt.Sprintf("参数「%s」格式不符合要求（标识仅支持小写字母、数字和短横线）", m[1])
+	}
+	if m := reGFIn.FindStringSubmatch(s); len(m) == 2 {
+		return fmt.Sprintf("参数「%s」取值不在允许范围内", m[1])
 	}
 	if m := reGFMinMax.FindStringSubmatch(s); len(m) == 2 {
 		return fmt.Sprintf("参数「%s」长度或数值超出允许范围", m[1])

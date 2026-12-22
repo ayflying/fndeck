@@ -75,7 +75,7 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 		r.Response.Write(data)
 
 		if ownerMeta != nil {
-			meter.RecordFunctionUsage(ctx, ownerMeta, 1, 0, 0, int64(len(data)))
+			meter.RecordStorageDownload(ctx, appID, 1, int64(len(data)))
 		}
 	})
 
@@ -122,6 +122,7 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 				r.Response.WriteJson(g.Map{"code": 400, "message": err.Error()})
 				return
 			}
+			billing.DefaultMeter().RecordStorageUpload(r.Context(), appID, 1)
 			r.Response.WriteJson(g.Map{"code": 0, "message": "", "data": g.Map{"file": item}})
 		})
 
@@ -142,6 +143,7 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			r.Response.Header().Set("Content-Type", meta.ContentType)
 			r.Response.WriteHeader(http.StatusOK)
 			r.Response.Write(data)
+			billing.DefaultMeter().RecordStorageDownload(r.Context(), appID, 1, int64(len(data)))
 		})
 
 		// 为私有文件签发短期下载链接：POST /data/v1/files/sign

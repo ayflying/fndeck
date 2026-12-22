@@ -121,3 +121,64 @@ func TestMeterMemoryAccumulationAndDailyLimits(t *testing.T) {
 		t.Fatalf("超出存储容量上限应拦截数据写操作: %+v", r)
 	}
 }
+
+func TestSplitStorageAndStaticMetering(t *testing.T) {
+	t.Setenv("FNDECK_REDIS_URL", "")
+	t.Setenv("FNDECK_REDIS_ADDRS", "")
+	redisclient.Reset()
+	t.Cleanup(redisclient.Reset)
+
+	ctx := context.Background()
+	m := NewMeter()
+	meta := &AppOwnerMeta{
+		AppID:       202,
+		WorkspaceID: 10,
+		OwnerUserID: 7,
+		PoolID:      2,
+		MemoryMB:    256,
+	}
+	now := time.Now()
+	m.recordDeltaMemory(formatHourKey(now), formatDayKey(now), meta, UsageMetrics{
+		FnInvocations:      2,
+		FnGBs:              0.5,
+		FnEgressBytes:      1024,
+		StorageUploadOps:   3,
+		StorageDownloadOps: 5,
+		StorageEgressBytes: 2048,
+		StaticRequests:     8,
+		StaticEgressBytes:  4096,
+	})
+	m.SetAppCapacity(202, AppCapacitySnapshot{
+		DBBytes:      1000,
+		StorageBytes: 2000,
+		StaticBytes:  3000,
+	})
+
+	snap := m.SnapshotHourUsages(ctx, now)
+	if len(snap) != 1 {
+		t.Fatalf("期望 1 条小时快照，got=%d", len(snap))
+	}
+	u := snap[0]
+	if u.FnInvocations != 2 || u.StorageUploadOps != 3 || u.StorageDownloadOps != 5 || u.StorageEgressBytes != 2048 || u.StaticRequests != 8 || u.StaticEgressBytes != 4096 {
+		t.Fatalf("分域计量数据异常: %+v", u)
+	}
+
+	capSnap := m.GetAppCapacity(202)
+	if capSnap.DBBytes != 1000 || capSnap.StorageBytes != 2000 || capSnap.StaticBytes != 3000 || m.GetAppStorageBytes(202) != 6000 {
+		t.Fatalf("分域存储容量缓存异常: cap=%+v total=%d", capSnap, m.GetAppStorageBytes(202))
+	}
+
+	// 验证总出网流量（云函数 + 云存储 + 静态托管）受每日出网上限统一保护
+	today := m.GetTodayUsage(ctx, 7, 202)
+	if today.StorageUploadOps != 3 || today.StaticRequests != 8 {
+		t.Fatalf("今日分域用量异常: %+v", today)
+	}
+	egressRule := &entity.BillingDailyLimits{
+		Enabled:          true,
+		MaxDailyEgressMb: 1,
+	}
+	today.StaticEgressBytes = 2 * 1024 * 1024
+	if r := CheckDailyRule(egressRule, today, CheckKindFunction); r == nil || r.Code != "DAILY_LIMIT_EXCEEDED:fn_egress" {
+		t.Fatalf("静态出网超每日上限时应触发限流拦截: %+v", r)
+	}
+}

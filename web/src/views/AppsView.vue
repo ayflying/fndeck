@@ -88,12 +88,33 @@ function openCreateModal() {
   createOpen.value = true;
 }
 
+const SLUG_RE = /^[a-z0-9][a-z0-9-]*[a-z0-9]$/;
+
+const slugError = computed(() => {
+  const s = createForm.slug.trim();
+  if (!s) return '';
+  if (s.length < 2 || s.length > 32) return '应用短名需为 2~32 位字符';
+  if (!SLUG_RE.test(s)) return '仅支持小写字母、数字和短横线，且不能以短横线开头或结尾';
+  return '';
+});
+
+function handleSlugInput(e: Event) {
+  const target = e.target as HTMLInputElement;
+  createForm.slug = target.value.toLowerCase();
+}
+
 async function handleCreate() {
   if (!currentWorkspace.value) return;
+  const normalizedSlug = createForm.slug.trim().toLowerCase();
+  createForm.slug = normalizedSlug;
+  if (!SLUG_RE.test(normalizedSlug) || normalizedSlug.length < 2 || normalizedSlug.length > 32) {
+    toast.error('应用短名（slug）仅支持 2~32 位小写字母、数字和短横线，且不能以短横线开头或结尾');
+    return;
+  }
   creating.value = true;
   try {
     const res = await createAppApi(currentWorkspace.value, {
-      slug: createForm.slug.trim(),
+      slug: normalizedSlug,
       pool_slug: createForm.pool_slug,
       mode: createForm.mode,
       runtime: createForm.mode === 'code' ? createForm.runtime : '',
@@ -280,8 +301,19 @@ onMounted(() => {
 
       <form v-else class="flex flex-col gap-3.5" @submit.prevent="handleCreate">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          <FormField label="应用短名 (slug)" required hint="小写字母、数字、连字符，2~32 位">
-            <input v-model="createForm.slug" class="deck-input font-mono-num" required placeholder="score-board" />
+          <FormField
+            label="应用短名 (slug)"
+            required
+            :hint="slugError ? '' : '仅支持小写字母、数字、短横线（2~32 位，输入大写将自动转小写）'"
+            :error="slugError"
+          >
+            <input
+              :value="createForm.slug"
+              class="deck-input font-mono-num"
+              required
+              placeholder="score-board"
+              @input="handleSlugInput"
+            />
           </FormField>
           <FormField label="目标节点池" required>
             <select v-model="createForm.pool_slug" class="deck-select" required>

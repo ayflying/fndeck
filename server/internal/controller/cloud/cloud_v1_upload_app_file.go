@@ -11,6 +11,7 @@ import (
 	v1 "github.com/ayflying/fndeck/server/api/cloud/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 )
 
 func (c *ControllerV1) UploadAppFile(ctx context.Context, req *v1.UploadAppFileReq) (res *v1.UploadAppFileRes, err error) {
@@ -36,6 +37,7 @@ func (c *ControllerV1) UploadAppFile(ctx context.Context, req *v1.UploadAppFileR
 	if err != nil {
 		return nil, err
 	}
+	billing.DefaultMeter().RecordStorageUpload(ctx, appRec.Id, 1)
 	audit.Record(ctx, "app.file.upload", "app_file", ws.Slug+"/"+appRec.Slug+"/"+item.FilePath, map[string]any{
 		"size_bytes": item.SizeBytes,
 		"is_public":  item.IsPublic,

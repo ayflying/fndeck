@@ -147,6 +147,48 @@ export interface BillingSettleResult {
   skipped_already: boolean;
 }
 
+export interface AppUsageLimits {
+  scope: 'app' | 'account' | 'none' | string;
+  enabled: boolean;
+  max_daily_gbs: number;
+  max_daily_invocations: number;
+  max_daily_egress_mb: number;
+  max_daily_ru: number;
+  max_daily_wu: number;
+  max_storage_mb: number;
+}
+
+export interface AppUsageOverview {
+  app_id: number;
+  period_start: string;
+  period_end: string;
+  today_date: string;
+  fn_month_gbs: number;
+  fn_month_idle_gbs: number;
+  fn_month_invocations: number;
+  fn_month_egress_bytes: number;
+  fn_today_gbs: number;
+  fn_today_invocations: number;
+  fn_today_egress_bytes: number;
+  db_storage_bytes: number;
+  db_today_ru: number;
+  db_today_wu: number;
+  db_month_ru: number;
+  db_month_wu: number;
+  storage_bytes: number;
+  storage_file_count: number;
+  storage_month_upload_ops: number;
+  storage_month_download_ops: number;
+  storage_month_egress_bytes: number;
+  static_bytes: number;
+  static_file_count: number;
+  static_month_requests: number;
+  static_month_egress_bytes: number;
+  month_cost_micro: number;
+  billing_enabled: boolean;
+  limits: AppUsageLimits;
+}
+
 export const MICRO_PER_YUAN = 1_000_000;
 
 export function formatMicroYuan(micro: number, decimals = 4): string {

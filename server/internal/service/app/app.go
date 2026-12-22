@@ -20,6 +20,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/appstorage"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	svcDataPool "github.com/ayflying/fndeck/server/internal/service/datapool"
@@ -329,6 +330,19 @@ func (s *Service) Detail(ctx context.Context, req *v1.DetailReq) (*v1.DetailRes,
 		Releases: relItems,
 		EnvKeys:  envKeys,
 	}, nil
+}
+
+// UsageOverview 返回指定应用当前自然月与今日的四栏资源概况（云函数、云数据库、内置云存储、前端网页托管）。
+func (s *Service) UsageOverview(ctx context.Context, req *v1.UsageOverviewReq) (*v1.UsageOverviewRes, error) {
+	ws, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleViewer, consts.ScopeAppsRead)
+	if err != nil {
+		return nil, err
+	}
+	overview, err := billing.New().GetAppUsageOverview(ctx, appRec, ws.OwnerUserId)
+	if err != nil {
+		return nil, err
+	}
+	return &v1.UsageOverviewRes{Overview: *overview}, nil
 }
 
 // Update 更新应用配置，并支持通过切换 pool_slug 实现跨节点池（如 Docker 池 → K3s 弹性池）一键迁移。

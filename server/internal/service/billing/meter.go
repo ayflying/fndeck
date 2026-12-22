@@ -46,14 +46,31 @@ type HourAppUsage struct {
 	UsageMetrics
 }
 
+// AppCapacitySnapshot 记录单个应用按三大存储域拆分的当前实时占用字节数。
+type AppCapacitySnapshot struct {
+	DBBytes      int64 `json:"db_bytes"`
+	StorageBytes int64 `json:"storage_bytes"`
+	StaticBytes  int64 `json:"static_bytes"`
+}
+
+// TotalBytes 返回该应用三大存储域合计占用字节数（用于统一存储上限校验）。
+func (c AppCapacitySnapshot) TotalBytes() int64 {
+	return c.DBBytes + c.StorageBytes + c.StaticBytes
+}
+
 // TodayUsageSnapshot 返回今日累计用量（用于每日上限校验与控制台进度展示）。
 type TodayUsageSnapshot struct {
-	FnInvocations  int64   `json:"fn_invocations"`
-	FnGBs          float64 `json:"fn_gbs"`
-	FnEgressBytes  int64   `json:"fn_egress_bytes"`
-	DBRU           int64   `json:"db_ru"`
-	DBWU           int64   `json:"db_wu"`
-	DBStorageBytes int64   `json:"db_storage_bytes"`
+	FnInvocations      int64   `json:"fn_invocations"`
+	FnGBs              float64 `json:"fn_gbs"`
+	FnEgressBytes      int64   `json:"fn_egress_bytes"`
+	DBRU               int64   `json:"db_ru"`
+	DBWU               int64   `json:"db_wu"`
+	DBStorageBytes     int64   `json:"db_storage_bytes"`
+	StorageUploadOps   int64   `json:"storage_upload_ops"`
+	StorageDownloadOps int64   `json:"storage_download_ops"`
+	StorageEgressBytes int64   `json:"storage_egress_bytes"`
+	StaticRequests     int64   `json:"static_requests"`
+	StaticEgressBytes  int64   `json:"static_egress_bytes"`
 }
 
 // Meter 负责高性能实时采集（Redis 优先、无 Redis 降级进程内存）以及欠费/每日上限拦截。
@@ -65,11 +82,12 @@ type Meter struct {
 	memDailyA map[string]map[int64]*TodayUsageSnapshot
 
 	// 轻量短期缓存（5 秒 TTL），避免高并发请求反复穿透 PostgreSQL
-	cacheMu      sync.RWMutex
-	appMetaCache map[int64]*AppOwnerMeta
-	acctCache    map[int64]*cachedAccountState
-	limitCache   map[string]*cachedLimitRule // "<userID>:<appID>"
-	storageCache map[int64]int64             // appID -> 最近一次采样的存储字节数
+	cacheMu       sync.RWMutex
+	appMetaCache  map[int64]*AppOwnerMeta
+	acctCache     map[int64]*cachedAccountState
+	limitCache    map[string]*cachedLimitRule // "<userID>:<appID>"
+	storageCache  map[int64]int64             // appID -> 最近一次采样的总存储字节数
+	capacityCache map[int64]AppCapacitySnapshot
 }
 
 type cachedAccountState struct {
@@ -99,13 +117,14 @@ func DefaultMeter() *Meter {
 // NewMeter 创建独立计费采集器（单元测试可直接实例化，不污染全局状态）。
 func NewMeter() *Meter {
 	return &Meter{
-		memHourly:    make(map[string]map[int64]*HourAppUsage),
-		memDailyU:    make(map[string]map[int64]*TodayUsageSnapshot),
-		memDailyA:    make(map[string]map[int64]*TodayUsageSnapshot),
-		appMetaCache: make(map[int64]*AppOwnerMeta),
-		acctCache:    make(map[int64]*cachedAccountState),
-		limitCache:   make(map[string]*cachedLimitRule),
-		storageCache: make(map[int64]int64),
+		memHourly:     make(map[string]map[int64]*HourAppUsage),
+		memDailyU:     make(map[string]map[int64]*TodayUsageSnapshot),
+		memDailyA:     make(map[string]map[int64]*TodayUsageSnapshot),
+		appMetaCache:  make(map[int64]*AppOwnerMeta),
+		acctCache:     make(map[int64]*cachedAccountState),
+		limitCache:    make(map[string]*cachedLimitRule),
+		storageCache:  make(map[int64]int64),
+		capacityCache: make(map[int64]AppCapacitySnapshot),
 	}
 }
 
@@ -128,14 +147,48 @@ func (m *Meter) InvalidateUserCache(userID int64) {
 	clusterbus.Publish(context.Background(), clusterbus.TopicBillingInvalidateUser, strconv.FormatInt(userID, 10))
 }
 
-// SetAppStorageBytes 更新后台巡检采样到的应用存储占用字节数。
+// SetAppStorageBytes 更新后台巡检采样到的应用总存储占用字节数（兼容单测与历史调用）。
 func (m *Meter) SetAppStorageBytes(appID, bytes int64) {
 	if appID <= 0 || bytes < 0 {
 		return
 	}
 	m.cacheMu.Lock()
 	m.storageCache[appID] = bytes
+	if cur, ok := m.capacityCache[appID]; !ok || cur.TotalBytes() == 0 {
+		m.capacityCache[appID] = AppCapacitySnapshot{DBBytes: bytes}
+	}
 	m.cacheMu.Unlock()
+}
+
+// SetAppCapacity 更新应用分域存储容量缓存（数据库 + 云存储 + 前端静态托管），并同步刷新总存储缓存。
+func (m *Meter) SetAppCapacity(appID int64, capSnap AppCapacitySnapshot) {
+	if appID <= 0 {
+		return
+	}
+	if capSnap.DBBytes < 0 {
+		capSnap.DBBytes = 0
+	}
+	if capSnap.StorageBytes < 0 {
+		capSnap.StorageBytes = 0
+	}
+	if capSnap.StaticBytes < 0 {
+		capSnap.StaticBytes = 0
+	}
+	m.cacheMu.Lock()
+	m.capacityCache[appID] = capSnap
+	m.storageCache[appID] = capSnap.TotalBytes()
+	m.cacheMu.Unlock()
+}
+
+// GetAppCapacity 获取应用最近一次采样到的分域存储容量快照。
+func (m *Meter) GetAppCapacity(appID int64) AppCapacitySnapshot {
+	m.cacheMu.RLock()
+	capSnap, ok := m.capacityCache[appID]
+	if !ok {
+		capSnap = AppCapacitySnapshot{DBBytes: m.storageCache[appID]}
+	}
+	m.cacheMu.RUnlock()
+	return capSnap
 }
 
 // GetAppStorageBytes 获取应用最近一次采样到的存储占用字节数。
@@ -214,6 +267,55 @@ func (m *Meter) RecordDataUsage(ctx context.Context, appID, ru, wu int64) {
 	})
 }
 
+// RecordStorageUpload 记录应用云存储上传请求次数（涵盖运行期 /data/v1/files 与控制台上传）。
+func (m *Meter) RecordStorageUpload(ctx context.Context, appID, ops int64) {
+	if appID <= 0 || ops <= 0 {
+		return
+	}
+	if !CurrentConfig().Enabled {
+		return
+	}
+	meta, err := m.ResolveAppOwnerMeta(ctx, appID)
+	if err != nil || meta == nil {
+		return
+	}
+	m.recordDelta(ctx, time.Now(), meta, UsageMetrics{
+		StorageUploadOps: ops,
+	})
+}
+
+// RecordStorageDownload 记录应用云存储下载请求次数与独立出网流量（涵盖公开/签名直链与运行期下载）。
+func (m *Meter) RecordStorageDownload(ctx context.Context, appID, ops, egressBytes int64) {
+	if appID <= 0 || (ops <= 0 && egressBytes <= 0) {
+		return
+	}
+	if !CurrentConfig().Enabled {
+		return
+	}
+	meta, err := m.ResolveAppOwnerMeta(ctx, appID)
+	if err != nil || meta == nil {
+		return
+	}
+	m.recordDelta(ctx, time.Now(), meta, UsageMetrics{
+		StorageDownloadOps: ops,
+		StorageEgressBytes: egressBytes,
+	})
+}
+
+// RecordStaticUsage 记录前端静态网页托管的请求次数与独立出网流量（不再与云函数调用/流量混算）。
+func (m *Meter) RecordStaticUsage(ctx context.Context, meta *AppOwnerMeta, requests, egressBytes int64) {
+	if meta == nil || meta.AppID <= 0 || meta.OwnerUserID <= 0 || (requests <= 0 && egressBytes <= 0) {
+		return
+	}
+	if !CurrentConfig().Enabled {
+		return
+	}
+	m.recordDelta(ctx, time.Now(), meta, UsageMetrics{
+		StaticRequests:    requests,
+		StaticEgressBytes: egressBytes,
+	})
+}
+
 func (m *Meter) recordDelta(ctx context.Context, now time.Time, meta *AppOwnerMeta, delta UsageMetrics) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -256,6 +358,11 @@ func (m *Meter) recordDeltaMemory(hourKey, dayKey string, meta *AppOwnerMeta, de
 	item.FnEgressBytes += delta.FnEgressBytes
 	item.DBRU += delta.DBRU
 	item.DBWU += delta.DBWU
+	item.StorageUploadOps += delta.StorageUploadOps
+	item.StorageDownloadOps += delta.StorageDownloadOps
+	item.StorageEgressBytes += delta.StorageEgressBytes
+	item.StaticRequests += delta.StaticRequests
+	item.StaticEgressBytes += delta.StaticEgressBytes
 
 	addDaily := func(bucket map[string]map[int64]*TodayUsageSnapshot, id int64) {
 		dMap, exists := bucket[dayKey]
@@ -273,6 +380,11 @@ func (m *Meter) recordDeltaMemory(hourKey, dayKey string, meta *AppOwnerMeta, de
 		cur.FnEgressBytes += delta.FnEgressBytes
 		cur.DBRU += delta.DBRU
 		cur.DBWU += delta.DBWU
+		cur.StorageUploadOps += delta.StorageUploadOps
+		cur.StorageDownloadOps += delta.StorageDownloadOps
+		cur.StorageEgressBytes += delta.StorageEgressBytes
+		cur.StaticRequests += delta.StaticRequests
+		cur.StaticEgressBytes += delta.StaticEgressBytes
 	}
 	addDaily(m.memDailyU, meta.OwnerUserID)
 	addDaily(m.memDailyA, meta.AppID)
@@ -345,6 +457,31 @@ func (m *Meter) recordDeltaRedis(ctx context.Context, rdb redis.UniversalClient,
 		pipe.HIncrBy(ctx, dUserKey, "db_wu", delta.DBWU)
 		pipe.HIncrBy(ctx, dAppKey, "db_wu", delta.DBWU)
 	}
+	if delta.StorageUploadOps != 0 {
+		pipe.HIncrBy(ctx, hAppKey, "storage_upload_ops", delta.StorageUploadOps)
+		pipe.HIncrBy(ctx, dUserKey, "storage_upload_ops", delta.StorageUploadOps)
+		pipe.HIncrBy(ctx, dAppKey, "storage_upload_ops", delta.StorageUploadOps)
+	}
+	if delta.StorageDownloadOps != 0 {
+		pipe.HIncrBy(ctx, hAppKey, "storage_download_ops", delta.StorageDownloadOps)
+		pipe.HIncrBy(ctx, dUserKey, "storage_download_ops", delta.StorageDownloadOps)
+		pipe.HIncrBy(ctx, dAppKey, "storage_download_ops", delta.StorageDownloadOps)
+	}
+	if delta.StorageEgressBytes != 0 {
+		pipe.HIncrBy(ctx, hAppKey, "storage_egress_bytes", delta.StorageEgressBytes)
+		pipe.HIncrBy(ctx, dUserKey, "storage_egress_bytes", delta.StorageEgressBytes)
+		pipe.HIncrBy(ctx, dAppKey, "storage_egress_bytes", delta.StorageEgressBytes)
+	}
+	if delta.StaticRequests != 0 {
+		pipe.HIncrBy(ctx, hAppKey, "static_requests", delta.StaticRequests)
+		pipe.HIncrBy(ctx, dUserKey, "static_requests", delta.StaticRequests)
+		pipe.HIncrBy(ctx, dAppKey, "static_requests", delta.StaticRequests)
+	}
+	if delta.StaticEgressBytes != 0 {
+		pipe.HIncrBy(ctx, hAppKey, "static_egress_bytes", delta.StaticEgressBytes)
+		pipe.HIncrBy(ctx, dUserKey, "static_egress_bytes", delta.StaticEgressBytes)
+		pipe.HIncrBy(ctx, dAppKey, "static_egress_bytes", delta.StaticEgressBytes)
+	}
 	pipe.Expire(ctx, hAppKey, 48*time.Hour)
 	pipe.Expire(ctx, dUserKey, 48*time.Hour)
 	pipe.Expire(ctx, dAppKey, 48*time.Hour)
@@ -397,12 +534,17 @@ func (m *Meter) snapshotHourRedis(ctx context.Context, rdb redis.UniversalClient
 			AppID:       appID,
 			PoolID:      parseInt64(vals["pool_id"]),
 			UsageMetrics: UsageMetrics{
-				FnInvocations: parseInt64(vals["fn_invocations"]),
-				FnGBs:         parseFloat64(vals["fn_gbs"]),
-				FnIdleGBs:     parseFloat64(vals["fn_idle_gbs"]),
-				FnEgressBytes: parseInt64(vals["fn_egress_bytes"]),
-				DBRU:          parseInt64(vals["db_ru"]),
-				DBWU:          parseInt64(vals["db_wu"]),
+				FnInvocations:      parseInt64(vals["fn_invocations"]),
+				FnGBs:              parseFloat64(vals["fn_gbs"]),
+				FnIdleGBs:          parseFloat64(vals["fn_idle_gbs"]),
+				FnEgressBytes:      parseInt64(vals["fn_egress_bytes"]),
+				DBRU:               parseInt64(vals["db_ru"]),
+				DBWU:               parseInt64(vals["db_wu"]),
+				StorageUploadOps:   parseInt64(vals["storage_upload_ops"]),
+				StorageDownloadOps: parseInt64(vals["storage_download_ops"]),
+				StorageEgressBytes: parseInt64(vals["storage_egress_bytes"]),
+				StaticRequests:     parseInt64(vals["static_requests"]),
+				StaticEgressBytes:  parseInt64(vals["static_egress_bytes"]),
 			},
 		}
 		out = append(out, item)
@@ -428,6 +570,11 @@ func (m *Meter) GetTodayUsage(ctx context.Context, userID, appID int64) TodayUsa
 			snap.FnEgressBytes = parseInt64(vals["fn_egress_bytes"])
 			snap.DBRU = parseInt64(vals["db_ru"])
 			snap.DBWU = parseInt64(vals["db_wu"])
+			snap.StorageUploadOps = parseInt64(vals["storage_upload_ops"])
+			snap.StorageDownloadOps = parseInt64(vals["storage_download_ops"])
+			snap.StorageEgressBytes = parseInt64(vals["storage_egress_bytes"])
+			snap.StaticRequests = parseInt64(vals["static_requests"])
+			snap.StaticEgressBytes = parseInt64(vals["static_egress_bytes"])
 		}
 	} else {
 		m.mu.RLock()
@@ -562,11 +709,12 @@ func checkRuleAgainstUsage(rule *entity.BillingDailyLimits, usage TodayUsageSnap
 				Message:    fmt.Sprintf("已达到%s今日云函数资源使用量上限（%.2f GBs），次日零点自动重置", scopeLabel, rule.MaxDailyGbs),
 			}
 		}
-		if rule.MaxDailyEgressMb > 0 && usage.FnEgressBytes >= rule.MaxDailyEgressMb*1024*1024 {
+		totalEgress := usage.FnEgressBytes + usage.StorageEgressBytes + usage.StaticEgressBytes
+		if rule.MaxDailyEgressMb > 0 && totalEgress >= rule.MaxDailyEgressMb*1024*1024 {
 			return &BlockReason{
 				HTTPStatus: http.StatusTooManyRequests,
 				Code:       "DAILY_LIMIT_EXCEEDED:fn_egress",
-				Message:    fmt.Sprintf("已达到%s今日云函数出网流量上限（%d MB），次日零点自动重置", scopeLabel, rule.MaxDailyEgressMb),
+				Message:    fmt.Sprintf("已达到%s今日出网流量上限（%d MB），次日零点自动重置", scopeLabel, rule.MaxDailyEgressMb),
 			}
 		}
 	case CheckKindDataRead:

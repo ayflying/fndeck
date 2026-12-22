@@ -9,6 +9,7 @@ import type {
   ScaleConfig,
   SQLQueryRes,
 } from '@/types/api';
+import type { AppUsageOverview } from '@/types/billing';
 import { requestApi } from './http';
 
 export function listAppsApi(ws: string) {
@@ -18,6 +19,12 @@ export function listAppsApi(ws: string) {
 export function getAppDetailApi(ws: string, app: string) {
   return requestApi<AppDetailRes>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}`,
+  );
+}
+
+export function getAppUsageOverviewApi(ws: string, app: string) {
+  return requestApi<{ overview: AppUsageOverview }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/usage-overview`,
   );
 }
 

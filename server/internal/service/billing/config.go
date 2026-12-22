@@ -55,15 +55,22 @@ type Config struct {
 	PoolMultipliers        map[string]float64 `json:"pool_multipliers"`          // 按节点池 ID（字符串键）配置费率倍率，缺省为 1.0，免费池可设 0
 }
 
-// UsageMetrics 表示单个应用在某一时间桶内的 7 项核心资源用量。
+// UsageMetrics 表示单个应用在某一时间桶内的完整资源用量（云函数 + 内置数据层 + 云存储 + 前端静态托管）。
 type UsageMetrics struct {
-	FnInvocations  int64   `json:"fn_invocations"`
-	FnGBs          float64 `json:"fn_gbs"`
-	FnIdleGBs      float64 `json:"fn_idle_gbs"`
-	FnEgressBytes  int64   `json:"fn_egress_bytes"`
-	DBStorageBytes int64   `json:"db_storage_bytes"`
-	DBRU           int64   `json:"db_ru"`
-	DBWU           int64   `json:"db_wu"`
+	FnInvocations      int64   `json:"fn_invocations"`
+	FnGBs              float64 `json:"fn_gbs"`
+	FnIdleGBs          float64 `json:"fn_idle_gbs"`
+	FnEgressBytes      int64   `json:"fn_egress_bytes"`
+	DBStorageBytes     int64   `json:"db_storage_bytes"`
+	DBRU               int64   `json:"db_ru"`
+	DBWU               int64   `json:"db_wu"`
+	StorageBytes       int64   `json:"storage_bytes"`
+	StorageUploadOps   int64   `json:"storage_upload_ops"`
+	StorageDownloadOps int64   `json:"storage_download_ops"`
+	StorageEgressBytes int64   `json:"storage_egress_bytes"`
+	StaticBytes        int64   `json:"static_bytes"`
+	StaticRequests     int64   `json:"static_requests"`
+	StaticEgressBytes  int64   `json:"static_egress_bytes"`
 }
 
 // CostBreakdown 表示按量计价拆分后的费用结果（微元）。
@@ -178,12 +185,13 @@ func CalculateHourlyCost(u UsageMetrics, cfg Config, poolMultiplier float64) Cos
 		billableGBs = cfg.MinHourlyGBs
 	}
 
+	totalEgressBytes := u.FnEgressBytes + u.StorageEgressBytes + u.StaticEgressBytes
 	fnYuan := (billableGBs*cfg.FnGBsPriceYuan +
 		u.FnIdleGBs*cfg.FnIdleGBsPriceYuan +
 		(float64(u.FnInvocations)/10000.0)*cfg.FnInvocPricePer10kYuan +
-		(float64(u.FnEgressBytes)/bytesPerGB)*cfg.FnEgressPricePerGBYuan) * poolMultiplier
+		(float64(totalEgressBytes)/bytesPerGB)*cfg.FnEgressPricePerGBYuan) * poolMultiplier
 
-	storageGB := float64(u.DBStorageBytes) / bytesPerGB
+	storageGB := float64(u.DBStorageBytes+u.StorageBytes+u.StaticBytes) / bytesPerGB
 	dbYuan := (storageGB/24.0)*cfg.DBStoragePriceGBDay +
 		(float64(u.DBRU)/10000.0)*cfg.DBRUPricePer10kYuan +
 		(float64(u.DBWU)/10000.0)*cfg.DBWUPricePer10kYuan

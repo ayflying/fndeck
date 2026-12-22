@@ -212,13 +212,16 @@ func aggregateUsageRows(rows []*entity.BillingUsageHourly, gran string, start, e
 	appMap := make(map[int64]*UsageAppBreakdown)
 
 	for _, r := range rows {
+		rowEgress := r.FnEgressBytes + r.StorageEgressBytes + r.StaticEgressBytes
+		rowStorage := r.DbStorageBytes + r.StorageBytes + r.StaticBytes
+
 		report.TotalCostMicro += r.CostTotalMicro
 		report.CostFnMicro += r.CostFnMicro
 		report.CostDBMicro += r.CostDbMicro
 		report.TotalInvoc += r.FnInvocations
 		report.TotalGBs += r.FnGbs
 		report.TotalIdleGBs += r.FnIdleGbs
-		report.TotalEgress += r.FnEgressBytes
+		report.TotalEgress += rowEgress
 		report.TotalRU += r.DbRu
 		report.TotalWU += r.DbWu
 
@@ -231,9 +234,9 @@ func aggregateUsageRows(rows []*entity.BillingUsageHourly, gran string, start, e
 		sp.FnInvocations += r.FnInvocations
 		sp.FnGBs += r.FnGbs
 		sp.FnIdleGBs += r.FnIdleGbs
-		sp.FnEgressBytes += r.FnEgressBytes
-		if r.DbStorageBytes > sp.DBStorageBytes {
-			sp.DBStorageBytes = r.DbStorageBytes
+		sp.FnEgressBytes += rowEgress
+		if rowStorage > sp.DBStorageBytes {
+			sp.DBStorageBytes = rowStorage
 		}
 		sp.DBRU += r.DbRu
 		sp.DBWU += r.DbWu
@@ -253,9 +256,9 @@ func aggregateUsageRows(rows []*entity.BillingUsageHourly, gran string, start, e
 		ab.FnInvocations += r.FnInvocations
 		ab.FnGBs += r.FnGbs
 		ab.FnIdleGBs += r.FnIdleGbs
-		ab.FnEgressBytes += r.FnEgressBytes
-		if r.DbStorageBytes > ab.DBStorageBytes {
-			ab.DBStorageBytes = r.DbStorageBytes
+		ab.FnEgressBytes += rowEgress
+		if rowStorage > ab.DBStorageBytes {
+			ab.DBStorageBytes = rowStorage
 		}
 		ab.DBRU += r.DbRu
 		ab.DBWU += r.DbWu

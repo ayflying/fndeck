@@ -33,4 +33,11 @@ type BillingUsageHourly struct {
 	SettledAt           *gtime.Time // 结算完成时间
 	CreatedAt           *gtime.Time // 创建时间
 	UpdatedAt           *gtime.Time // 更新时间
+	StorageBytes        any         // 本小时采样的应用云存储占用容量（字节）
+	StorageUploadOps    any         // 本小时应用云存储上传请求次数
+	StorageDownloadOps  any         // 本小时应用云存储下载请求次数
+	StorageEgressBytes  any         // 本小时应用云存储下载出网流量（字节）
+	StaticBytes         any         // 本小时采样的前端静态托管生效容量（字节）
+	StaticRequests      any         // 本小时前端静态托管访问次数
+	StaticEgressBytes   any         // 本小时前端静态托管出网流量（字节）
 }

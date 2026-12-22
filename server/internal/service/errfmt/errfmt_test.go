@@ -29,6 +29,10 @@ func TestFriendlyCommonErrors(t *testing.T) {
 		{"pq: password authentication failed for user \"fndeck\"", "PostgreSQL 账号或密码认证失败"},
 		{"x509: certificate signed by unknown authority", "TLS/HTTPS 证书校验失败"},
 		{"The Slug field is required", "必填参数「Slug」不能为空"},
+		{"The slug value `Tanklet` must be in regex of: ^[a-z0-9][a-z0-9-]*[a-z0-9]$", "参数「slug」格式不符合要求（标识仅支持小写字母、数字和短横线）"},
+		{"The mode value `static` is not in acceptable range: code,image", "参数「mode」取值不在允许范围内"},
+		{"扫描 Redis KV 失败: redis: cluster has no nodes", "Redis 集群暂无可用主节点或尚未完成 16384 槽位分配"},
+		{"CLUSTERDOWN Hash slot not served", "Redis 分片集群当前不可用"},
 		{"该计算池下仍有 2 台计算节点，请先迁移或移除后再删除", "该计算池下仍有 2 台计算节点"},
 	}
 	for _, tc := range cases {

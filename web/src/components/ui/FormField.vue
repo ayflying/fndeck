@@ -3,6 +3,7 @@ defineProps<{
   label: string;
   required?: boolean;
   hint?: string;
+  error?: string;
 }>();
 </script>
 
@@ -16,6 +17,7 @@ defineProps<{
       <slot name="extra" />
     </div>
     <slot />
-    <p v-if="hint" class="mt-1 text-[11px]" style="color: var(--text-muted)">{{ hint }}</p>
+    <p v-if="error" class="mt-1 text-[11px]" style="color: var(--danger)">{{ error }}</p>
+    <p v-else-if="hint" class="mt-1 text-[11px]" style="color: var(--text-muted)">{{ hint }}</p>
   </label>
 </template>

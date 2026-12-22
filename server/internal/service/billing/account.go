@@ -227,7 +227,10 @@ func (s *Service) estimateCurrentHourCostForUser(ctx context.Context, userID int
 			continue
 		}
 		u := item.UsageMetrics
-		u.DBStorageBytes = s.meter.GetAppStorageBytes(item.AppID)
+		capSnap := s.meter.GetAppCapacity(item.AppID)
+		u.DBStorageBytes = capSnap.DBBytes
+		u.StorageBytes = capSnap.StorageBytes
+		u.StaticBytes = capSnap.StaticBytes
 		mult := cfg.PoolMultiplier(fmt.Sprintf("%d", item.PoolID))
 		cost := CalculateHourlyCost(u, cfg, mult)
 		total += cost.CostTotalMicro

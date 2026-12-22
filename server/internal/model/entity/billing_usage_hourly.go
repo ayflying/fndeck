@@ -31,4 +31,11 @@ type BillingUsageHourly struct {
 	SettledAt           *gtime.Time `json:"settled_at"            orm:"settled_at"            description:"结算完成时间"`                  // 结算完成时间
 	CreatedAt           *gtime.Time `json:"created_at"            orm:"created_at"            description:"创建时间"`                    // 创建时间
 	UpdatedAt           *gtime.Time `json:"updated_at"            orm:"updated_at"            description:"更新时间"`                    // 更新时间
+	StorageBytes        int64       `json:"storage_bytes"         orm:"storage_bytes"         description:"本小时采样的应用云存储占用容量（字节）"`     // 本小时采样的应用云存储占用容量（字节）
+	StorageUploadOps    int64       `json:"storage_upload_ops"    orm:"storage_upload_ops"    description:"本小时应用云存储上传请求次数"`          // 本小时应用云存储上传请求次数
+	StorageDownloadOps  int64       `json:"storage_download_ops"  orm:"storage_download_ops"  description:"本小时应用云存储下载请求次数"`          // 本小时应用云存储下载请求次数
+	StorageEgressBytes  int64       `json:"storage_egress_bytes"  orm:"storage_egress_bytes"  description:"本小时应用云存储下载出网流量（字节）"`      // 本小时应用云存储下载出网流量（字节）
+	StaticBytes         int64       `json:"static_bytes"          orm:"static_bytes"          description:"本小时采样的前端静态托管生效容量（字节）"`    // 本小时采样的前端静态托管生效容量（字节）
+	StaticRequests      int64       `json:"static_requests"       orm:"static_requests"       description:"本小时前端静态托管访问次数"`           // 本小时前端静态托管访问次数
+	StaticEgressBytes   int64       `json:"static_egress_bytes"   orm:"static_egress_bytes"   description:"本小时前端静态托管出网流量（字节）"`       // 本小时前端静态托管出网流量（字节）
 }

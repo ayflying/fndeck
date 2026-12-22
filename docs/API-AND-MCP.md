@@ -75,6 +75,7 @@
 | `POST` | `/apps` | 创建迷你应用（指定名称、运行轨道 `code`/`image`、运行时 `node`/`bun`/`python`、节点池、访问模式、是否开启 PG Schema） | `developer+` |
 | `GET` | `/apps` | 列出空间内应用、公网 URL、状态与当前副本数 | `viewer+` |
 | `GET` | `/apps/{app}` | 查看应用详情、版本历史、配额与存储连接状态 | `viewer+` |
+| `GET` | `/apps/{app}/usage-overview` | 查询应用自然月与今日的四栏资源概况（云函数、云数据库、内置云存储、前端网页托管）及生效防刷上限 | `viewer+` |
 | `PATCH` | `/apps/{app}` | 修改扩缩容策略、访问控制、**后期补开独立 PG Schema（`enable_postgres: true`）**或**切换目标节点池（一键迁移）** | `developer+` |
 | `DELETE` | `/apps/{app}` | 销毁应用（支持参数 `keep_data=true/false`） | `workspace_owner` |
 | `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单，触发热加载发版 | `developer+` |

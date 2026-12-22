@@ -42,6 +42,13 @@ type BillingUsageHourlyColumns struct {
 	SettledAt           string // 结算完成时间
 	CreatedAt           string // 创建时间
 	UpdatedAt           string // 更新时间
+	StorageBytes        string // 本小时采样的应用云存储占用容量（字节）
+	StorageUploadOps    string // 本小时应用云存储上传请求次数
+	StorageDownloadOps  string // 本小时应用云存储下载请求次数
+	StorageEgressBytes  string // 本小时应用云存储下载出网流量（字节）
+	StaticBytes         string // 本小时采样的前端静态托管生效容量（字节）
+	StaticRequests      string // 本小时前端静态托管访问次数
+	StaticEgressBytes   string // 本小时前端静态托管出网流量（字节）
 }
 
 // billingUsageHourlyColumns holds the columns for the table billing_usage_hourly.
@@ -67,6 +74,13 @@ var billingUsageHourlyColumns = BillingUsageHourlyColumns{
 	SettledAt:           "settled_at",
 	CreatedAt:           "created_at",
 	UpdatedAt:           "updated_at",
+	StorageBytes:        "storage_bytes",
+	StorageUploadOps:    "storage_upload_ops",
+	StorageDownloadOps:  "storage_download_ops",
+	StorageEgressBytes:  "storage_egress_bytes",
+	StaticBytes:         "static_bytes",
+	StaticRequests:      "static_requests",
+	StaticEgressBytes:   "static_egress_bytes",
 }
 
 // NewBillingUsageHourlyDao creates and returns a new DAO object for table data access.

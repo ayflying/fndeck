@@ -189,6 +189,9 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 	}
 	meter.RecordFunctionUsage(ctx, meta, 6, 1.5, 0, 1024*1024)
 	meter.RecordDataUsage(ctx, appID, 20, 10)
+	meter.RecordStorageUpload(ctx, appID, 2)
+	meter.RecordStorageDownload(ctx, appID, 3, 512*1024)
+	meter.RecordStaticUsage(ctx, meta, 4, 256*1024)
 
 	// 5. 普通用户设置每日调用次数上限为 5，验证 CheckAllowed 立即返回 429
 	code, raw = apiJSON(t, http.MethodPut, baseURL+"/api/v1/billing/limits", userToken, map[string]any{
@@ -272,5 +275,26 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 	code, _ = apiJSON(t, http.MethodGet, baseURL+"/api/v1/admin/billing/overview?days=30", adminToken, nil)
 	if code != http.StatusOK {
 		t.Fatalf("查询超管总览失败 status=%d", code)
+	}
+
+	// 10. 验证应用详情“资源概况”四栏统计接口正确返回自然月累计、今日 RU/WU、独立云存储与静态托管指标及生效上限
+	code, ovRaw := apiJSON(t, http.MethodGet, fmt.Sprintf("%s/api/v1/workspaces/%s/apps/%s/usage-overview", baseURL, userWS.Slug, "demo-fn"), userToken, nil)
+	if code != http.StatusOK {
+		t.Fatalf("查询应用资源概况失败 status=%d body=%s", code, string(ovRaw))
+	}
+	var ovEnv struct {
+		Data struct {
+			Overview billing.AppUsageOverview `json:"overview"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(ovRaw, &ovEnv); err != nil {
+		t.Fatalf("解析应用资源概况响应失败: %v body=%s", err, string(ovRaw))
+	}
+	ov := ovEnv.Data.Overview
+	if ov.FnMonthInvocations != 6 || ov.DBTodayRU != 20 || ov.DBTodayWU != 10 ||
+		ov.StorageMonthUploadOps != 2 || ov.StorageMonthDownloadOps != 3 || ov.StorageMonthEgressBytes != 512*1024 ||
+		ov.StaticMonthRequests != 4 || ov.StaticMonthEgressBytes != 256*1024 ||
+		ov.Limits.Scope != "app" || ov.Limits.MaxDailyInvocations != 5 {
+		t.Fatalf("应用资源概况分域数据不符合预期: %+v", ov)
 	}
 }

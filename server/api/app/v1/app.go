@@ -6,6 +6,7 @@ import (
 	"github.com/gogf/gf/v2/frame/g"
 
 	datav1 "github.com/ayflying/fndeck/server/api/data/v1"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 )
 
 // ScaleConfig 应用扩缩容与资源硬上限配置。
@@ -101,6 +102,18 @@ type DetailRes struct {
 	App      AppItem       `json:"app"      dc:"应用基础信息"`
 	Releases []ReleaseItem `json:"releases" dc:"最近发布版本历史"`
 	EnvKeys  []string      `json:"env_keys" dc:"已配置的环境变量键名列表"`
+}
+
+// UsageOverviewReq 查询单个应用的资源概况（云函数、云数据库、内置云存储、前端静态托管四栏统计）。
+type UsageOverviewReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/usage-overview" method:"get" tags:"应用管理" summary:"获取应用资源概况"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+}
+
+// UsageOverviewRes 单个应用资源概况响应。
+type UsageOverviewRes struct {
+	Overview billing.AppUsageOverview `json:"overview" dc:"应用四栏资源用量与生效限额概况"`
 }
 
 // UpdateReq 更新应用扩缩容、访问模式、补开独立 PG Schema 或一键迁移至新节点池。

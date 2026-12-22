@@ -132,9 +132,21 @@ func (s *Service) RecordIdleInstancesMinute(ctx context.Context) {
 	}
 }
 
-// SampleAllAppStorage 采样全部应用的内置数据层存储占用（独立 PG Schema + Collections + KV）并刷新缓存。
+// SampleAllAppStorage 采样全部应用的合计存储占用字节数并刷新分域缓存（兼容旧调用方）。
 func (s *Service) SampleAllAppStorage(ctx context.Context) map[int64]int64 {
-	result := make(map[int64]int64)
+	caps := s.SampleAllAppCapacities(ctx)
+	res := make(map[int64]int64, len(caps))
+	for appID, c := range caps {
+		if total := c.TotalBytes(); total > 0 {
+			res[appID] = total
+		}
+	}
+	return res
+}
+
+// SampleAllAppCapacities 分别采样全部应用的内置数据库（PG Schema + Collections + KV）、云存储与生效前端静态托管占用字节并刷新缓存。
+func (s *Service) SampleAllAppCapacities(ctx context.Context) map[int64]AppCapacitySnapshot {
+	result := make(map[int64]AppCapacitySnapshot)
 
 	// 1. 统计 app_collection_items 集合文档占用字节
 	type sizeRow struct {
@@ -146,46 +158,23 @@ func (s *Service) SampleAllAppStorage(ctx context.Context) map[int64]int64 {
 		"SELECT app_id, COALESCE(SUM(pg_column_size(doc) + 64), 0) AS bytes FROM app_collection_items GROUP BY app_id",
 	).Scan(&colRows); err == nil {
 		for _, r := range colRows {
-			result[r.AppId] += r.Bytes
+			cur := result[r.AppId]
+			cur.DBBytes += r.Bytes
+			result[r.AppId] = cur
 		}
 	}
 
-	// 2. 统计 KV 占用（优先按应用所属独立 Redis 数据池采样，未配数据池时回落系统 Redis 或 PG app_kv）
+	// 2. 统计 KV 占用（优先按应用所属独立 Redis 数据池采样，使用兼容 Cluster 全主分片的 ScanKeys）
 	sysRDB := redisclient.Default()
 	hasTenantRedis := len(datapool.ListAllRedisClients(ctx)) > 0
 	if sysRDB != nil || hasTenantRedis {
 		var allApps []*entity.Apps
 		if err := dao.Apps.Ctx(ctx).Scan(&allApps); err == nil {
 			for _, a := range allApps {
-				rdb := datapool.ResolveRedisClientForApp(ctx, a.Id)
-				if rdb == nil {
-					rdb = sysRDB
-				}
-				if rdb == nil {
-					continue
-				}
-				prefix := fmt.Sprintf("fnd:kv:{app:%d}:*", a.Id)
-				var cursor uint64
-				var totalBytes int64
-				scanned := 0
-				for {
-					keys, next, scanErr := rdb.Scan(ctx, cursor, prefix, 100).Result()
-					if scanErr != nil {
-						break
-					}
-					for _, k := range keys {
-						if n, err := rdb.StrLen(ctx, k).Result(); err == nil {
-							totalBytes += n + int64(len(k)) + 32
-						}
-					}
-					scanned += len(keys)
-					cursor = next
-					if cursor == 0 || scanned >= 2000 {
-						break
-					}
-				}
-				if totalBytes > 0 {
-					result[a.Id] += totalBytes
+				if kvBytes := sampleAppRedisKVBytes(ctx, a.Id, sysRDB); kvBytes > 0 {
+					cur := result[a.Id]
+					cur.DBBytes += kvBytes
+					result[a.Id] = cur
 				}
 			}
 		}
@@ -195,7 +184,9 @@ func (s *Service) SampleAllAppStorage(ctx context.Context) map[int64]int64 {
 			"SELECT app_id, COALESCE(SUM(pg_column_size(kv_value) + length(kv_key) + 32), 0) AS bytes FROM app_kv WHERE expires_at IS NULL OR expires_at > NOW() GROUP BY app_id",
 		).Scan(&kvRows); err == nil {
 			for _, r := range kvRows {
-				result[r.AppId] += r.Bytes
+				cur := result[r.AppId]
+				cur.DBBytes += r.Bytes
+				result[r.AppId] = cur
 			}
 		}
 	}
@@ -204,32 +195,23 @@ func (s *Service) SampleAllAppStorage(ctx context.Context) map[int64]int64 {
 	var pgApps []*entity.Apps
 	if err := dao.Apps.Ctx(ctx).Where(do.Apps{EnablePostgres: true}).Scan(&pgApps); err == nil {
 		for _, a := range pgApps {
-			if a.PgSchemaName == "" {
-				continue
-			}
-			execDB, _, poolErr := pgschema.ResolveExecPoolWithNodeID(ctx, a.PgNodeId, a.PgDsnCipher, true)
-			if poolErr != nil || execDB == nil {
-				continue
-			}
-			var sz int64
-			qErr := execDB.QueryRowContext(
-				ctx,
-				"SELECT COALESCE(SUM(pg_total_relation_size(quote_ident(schemaname) || '.' || quote_ident(tablename))), 0) FROM pg_tables WHERE schemaname = $1",
-				a.PgSchemaName,
-			).Scan(&sz)
-			if qErr == nil && sz > 0 {
-				result[a.Id] += sz
+			if sz := sampleAppPGSchemaBytes(ctx, a); sz > 0 {
+				cur := result[a.Id]
+				cur.DBBytes += sz
+				result[a.Id] = cur
 			}
 		}
 	}
 
-	// 4. 统计应用云存储（app_files）与生效前端静态托管（app_static_sites）占用字节
+	// 4. 独立统计应用云存储（app_files）与生效前端静态托管（app_static_sites）占用字节
 	var fileRows []sizeRow
 	if err := g.DB().Ctx(ctx).Raw(
 		"SELECT app_id, COALESCE(SUM(size_bytes), 0) AS bytes FROM app_files WHERE deleted_at IS NULL GROUP BY app_id",
 	).Scan(&fileRows); err == nil {
 		for _, r := range fileRows {
-			result[r.AppId] += r.Bytes
+			cur := result[r.AppId]
+			cur.StorageBytes += r.Bytes
+			result[r.AppId] = cur
 		}
 	}
 	var staticRows []sizeRow
@@ -237,15 +219,59 @@ func (s *Service) SampleAllAppStorage(ctx context.Context) map[int64]int64 {
 		"SELECT app_id, COALESCE(SUM(total_bytes), 0) AS bytes FROM app_static_sites WHERE is_active = TRUE GROUP BY app_id",
 	).Scan(&staticRows); err == nil {
 		for _, r := range staticRows {
-			result[r.AppId] += r.Bytes
+			cur := result[r.AppId]
+			cur.StaticBytes += r.Bytes
+			result[r.AppId] = cur
 		}
 	}
 
-	// 更新全局存储缓存（供实时上限校验与展示）
-	for appID, bytes := range result {
-		s.meter.SetAppStorageBytes(appID, bytes)
+	// 更新全局分域存储缓存（供实时上限校验与应用资源概况展示）
+	for appID, capSnap := range result {
+		s.meter.SetAppCapacity(appID, capSnap)
 	}
 	return result
+}
+
+func sampleAppRedisKVBytes(ctx context.Context, appID int64, sysRDB interface{}) int64 {
+	rdb := datapool.ResolveRedisClientForApp(ctx, appID)
+	if rdb == nil {
+		rdb = redisclient.Default()
+	}
+	if rdb == nil {
+		return 0
+	}
+	prefix := fmt.Sprintf("fnd:kv:{app:%d}:*", appID)
+	keys, err := redisclient.ScanKeys(ctx, rdb, prefix, 2000, 100)
+	if err != nil || len(keys) == 0 {
+		return 0
+	}
+	var totalBytes int64
+	for _, k := range keys {
+		if n, strErr := rdb.StrLen(ctx, k).Result(); strErr == nil {
+			totalBytes += n + int64(len(k)) + 32
+		}
+	}
+	return totalBytes
+}
+
+func sampleAppPGSchemaBytes(ctx context.Context, a *entity.Apps) int64 {
+	if a == nil || !a.EnablePostgres || a.PgSchemaName == "" {
+		return 0
+	}
+	execDB, _, poolErr := pgschema.ResolveExecPoolWithNodeID(ctx, a.PgNodeId, a.PgDsnCipher, true)
+	if poolErr != nil || execDB == nil {
+		return 0
+	}
+	var sz int64
+	qErr := execDB.QueryRowContext(
+		ctx,
+		"SELECT COALESCE(SUM(pg_total_relation_size(quote_ident(schemaname) || '.' || quote_ident(tablename))), 0) FROM pg_tables WHERE schemaname = $1",
+		a.PgSchemaName,
+	).Scan(&sz)
+	if qErr != nil || sz < 0 {
+		return 0
+	}
+	return sz
 }
 
 // SettleHour 对指定整点小时执行幂等结算：汇总分应用用量 → 落库 billing_usage_hourly → 按个人账号扣费并记 billing_ledger。
@@ -268,18 +294,18 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 		return res, nil
 	}
 
-	// 先采样一次最新存储容量，将有存储占用但当小时无请求的应用也纳入结算
-	storageByApp := s.SampleAllAppStorage(ctx)
+	// 先采样一次最新分域存储容量，将有存储占用但当小时无请求的应用也纳入结算
+	capsByApp := s.SampleAllAppCapacities(ctx)
 	liveUsages := s.meter.SnapshotHourUsages(ctx, bucket)
 
-	mergedByApp := make(map[int64]*HourAppUsage, len(liveUsages)+len(storageByApp))
+	mergedByApp := make(map[int64]*HourAppUsage, len(liveUsages)+len(capsByApp))
 	for _, item := range liveUsages {
 		cp := *item
 		mergedByApp[item.AppID] = &cp
 	}
 
 	// 补充仅有存储占用的应用归属信息
-	if len(storageByApp) > 0 {
+	if len(capsByApp) > 0 {
 		wsOwners := loadWorkspaceOwnersMap(ctx)
 		var allApps []*entity.Apps
 		_ = dao.Apps.Ctx(ctx).Scan(&allApps)
@@ -287,8 +313,8 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 		for _, a := range allApps {
 			appMap[a.Id] = a
 		}
-		for appID, bytes := range storageByApp {
-			if bytes <= 0 {
+		for appID, capSnap := range capsByApp {
+			if capSnap.TotalBytes() <= 0 {
 				continue
 			}
 			item, ok := mergedByApp[appID]
@@ -309,7 +335,9 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 				}
 				mergedByApp[appID] = item
 			}
-			item.DBStorageBytes = bytes
+			item.DBStorageBytes = capSnap.DBBytes
+			item.StorageBytes = capSnap.StorageBytes
+			item.StaticBytes = capSnap.StaticBytes
 		}
 	}
 
@@ -345,7 +373,9 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 
 		// 即使费用为 0，只要存在真实用量也记录明细，便于用户核对用量报表
 		hasUsage := item.FnInvocations > 0 || item.FnGBs > 0 || item.FnIdleGBs > 0 ||
-			item.FnEgressBytes > 0 || item.DBStorageBytes > 0 || item.DBRU > 0 || item.DBWU > 0
+			item.FnEgressBytes > 0 || item.DBStorageBytes > 0 || item.DBRU > 0 || item.DBWU > 0 ||
+			item.StorageBytes > 0 || item.StorageUploadOps > 0 || item.StorageDownloadOps > 0 ||
+			item.StorageEgressBytes > 0 || item.StaticBytes > 0 || item.StaticRequests > 0 || item.StaticEgressBytes > 0
 		if !hasUsage && cost.CostTotalMicro == 0 {
 			continue
 		}
@@ -364,6 +394,13 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 			DbStorageBytes:      item.DBStorageBytes,
 			DbRu:                item.DBRU,
 			DbWu:                item.DBWU,
+			StorageBytes:        item.StorageBytes,
+			StorageUploadOps:    item.StorageUploadOps,
+			StorageDownloadOps:  item.StorageDownloadOps,
+			StorageEgressBytes:  item.StorageEgressBytes,
+			StaticBytes:         item.StaticBytes,
+			StaticRequests:      item.StaticRequests,
+			StaticEgressBytes:   item.StaticEgressBytes,
 			CostFnMicro:         cost.CostFnMicro,
 			CostDbMicro:         cost.CostDBMicro,
 			CostTotalMicro:      cost.CostTotalMicro,

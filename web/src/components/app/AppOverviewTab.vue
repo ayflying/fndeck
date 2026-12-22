@@ -6,6 +6,7 @@ import { useToast } from '@/composables/useToast';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
+import AppUsageOverview from '@/components/app/AppUsageOverview.vue';
 
 const props = defineProps<{
   workspace: string;
@@ -100,7 +101,11 @@ async function enablePostgresNow() {
 </script>
 
 <template>
-  <div class="w-full grid grid-cols-1 xl:grid-cols-12 gap-4">
+  <div class="w-full flex flex-col gap-4">
+    <!-- 应用首页顶部：资源概况四栏实时与本月用量统计 -->
+    <AppUsageOverview :workspace="workspace" :app="app" />
+
+    <div class="w-full grid grid-cols-1 xl:grid-cols-12 gap-4">
     <!-- 左侧：调度、扩缩容与资源护栏 -->
     <div class="deck-panel p-5 xl:col-span-8 flex flex-col gap-4">
       <div>
@@ -227,6 +232,7 @@ async function enablePostgresNow() {
           </button>
         </template>
       </div>
+    </div>
     </div>
   </div>
 </template>
