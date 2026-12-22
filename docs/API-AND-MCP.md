@@ -81,7 +81,7 @@
 | `GET` | `/apps/{app}/migrations` | 查询应用当前进行中的迁移任务实时进度/阶段日志以及历史迁移审计记录 | `viewer+` |
 | `DELETE` | `/apps/{app}` | 彻底销毁应用并自动回收容器、代码包、KV、独立 PG Schema/角色、云存储、静态托管、环境变量、域名证书、定时任务与残留锁/缓存 | `workspace_owner` |
 | `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单触发热加载发版（支持 `files` 内联映射或通过短效直传通道获得的 `upload_id`） | `developer+` |
-| `PUT/POST` | `/internal/deploy-uploads/{uploadId}` | 短效一次性部署归档直传入口（HMAC 签名校验、支持 `.tar.gz` / `.zip`、单包最大 64MB、无需长期 PAT、发布后即焚） | 签名直链 |
+| `PUT/POST` | `/internal/deploy-uploads/{uploadId}` | 短效一次性部署归档直传入口（HMAC 签名校验、支持 `.tar.gz` / `.zip`、单包最大 64MB、无需长期 PAT、发布后即焚；支持整包直传或按分片上传：`?part=1..N` 单片上限 8MB、推荐 512KB，支持乱序与重试幂等覆盖，完成后调用 `?complete=1&total_parts=N[&sha256=...]` 服务端校验合并并自动清理分片） | 签名直链 |
 | `POST` | `/apps/{app}/releases/image` | 提交自定义镜像地址与启动参数发版（需开启对应权限） | `developer+` |
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |
 | `PUT` | `/apps/{app}/env` | 批量新增/更新/删除加密环境变量（仅返回键名，不回显明文） | `developer+` |
@@ -139,7 +139,7 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `list_nodes` | 无 | `workspace` | 有权使用的节点池列表、驱动类型、在线节点数、剩余配额 |
 | `create_app` | `name`, `mode`(`code`/`image`), `pool` | `runtime`(`node`/`bun`/`python`), `auth_mode`(`public`/`token`), `enable_postgres`, `min_scale`, `max_scale` | `app_id`, `url`, `data_enabled`, `postgres_enabled` |
 | `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`） |
-| `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，用于大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 无损直传） |
+| `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `chunked_upload`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，支持大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 整包直传或分片上传） |
 | `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码兼容主流无服务器函数、FastAPI / Flask 与原生 WebSocket `export default { fetch(req, envOrServer, ctx), websocket }` 标准写法，支持通过 `ctx.upgrade(req, { data })` 或 `server.upgrade(req, { data })` 在升级阶段鉴权与注入初始上下文） |
 | `deploy_image` | `app`, `image` | `port`(默认 `8080`), `command`, `note` | `release_id`, `status`, `url` |
 | `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除) | 无 | 已生效的键名列表（不回显密文值） |

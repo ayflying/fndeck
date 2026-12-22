@@ -14,8 +14,11 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 )
 
-// registerDeployUploadRoutes 注册一次性短效部署压缩包直传入口（PUT / POST 双兼容，免暴露长期 PAT）。
-// 仅校验 HMAC 签名、有效期、应用归属与压缩包格式，不走全局 JWT/PAT 中间件，方便 AI 在本地终端用 curl/PowerShell 直传大目录。
+// registerDeployUploadRoutes 注册一次性短效部署压缩包直传入口（支持整包直传与分片上传合并，PUT / POST 双兼容，免暴露长期 PAT）。
+// 模式识别（仅从路由与 URL Query 读取，绝不调用 r.Get 避免触发 ParseForm 解析二进制体）：
+//   1. 整包直传：PUT/POST /internal/deploy-uploads/:uploadId?app_id=X&target=code|static
+//   2. 分片上传：PUT/POST /internal/deploy-uploads/:uploadId?app_id=X&target=code|static&part=1（分片号从 1 起，支持幂等重传）
+//   3. 分片合并：POST/PUT /internal/deploy-uploads/:uploadId?app_id=X&target=code|static&complete=1&total_parts=N[&sha256=...]
 func registerDeployUploadRoutes(s *ghttp.Server, artifactSvc *artifact.Service) {
 	handler := func(r *ghttp.Request) {
 		// 严禁调用 r.Get(...)：curl --data-binary 默认带 Content-Type: application/x-www-form-urlencoded，
@@ -33,7 +36,61 @@ func registerDeployUploadRoutes(s *ghttp.Server, artifactSvc *artifact.Service) 
 			return
 		}
 
-		raw, statusCode, err := readUploadedArchiveBody(r.Request)
+		// 分支 1：分片合并完成（complete=1|true）
+		if comp := strings.ToLower(strings.TrimSpace(query.Get("complete"))); comp == "1" || comp == "true" {
+			totalParts, _ := strconv.Atoi(strings.TrimSpace(query.Get("total_parts")))
+			expectedSHA := strings.TrimSpace(query.Get("sha256"))
+			receipt, err := artifactSvc.CompleteChunkedUpload(r.Context(), appID, target, uploadID, totalParts, expectedSHA)
+			if err != nil {
+				writeUploadErr(r, err)
+				return
+			}
+			r.Response.WriteHeader(http.StatusOK)
+			r.Response.WriteJson(g.Map{
+				"ok":          true,
+				"upload_id":   receipt.UploadID,
+				"target":      receipt.Target,
+				"format":      receipt.Format,
+				"size_bytes":  receipt.SizeBytes,
+				"sha256":      receipt.SHA256,
+				"total_parts": receipt.TotalParts,
+			})
+			return
+		}
+
+		// 分支 2：上传单个分片（part=1..N）
+		if partRaw := strings.TrimSpace(query.Get("part")); partRaw != "" {
+			partNum, convErr := strconv.Atoi(partRaw)
+			if convErr != nil {
+				r.Response.WriteHeader(http.StatusBadRequest)
+				r.Response.WriteJson(g.Map{"code": 400, "message": "分片序号 part 必须为正整数"})
+				return
+			}
+			raw, statusCode, err := readUploadedArchiveBody(r.Request, int64(artifact.MaxUploadPartBytes))
+			if err != nil {
+				r.Response.WriteHeader(statusCode)
+				r.Response.WriteJson(g.Map{"code": statusCode, "message": err.Error()})
+				return
+			}
+			partReceipt, err := artifactSvc.SaveUploadPart(r.Context(), appID, target, uploadID, partNum, raw)
+			if err != nil {
+				writeUploadErr(r, err)
+				return
+			}
+			r.Response.WriteHeader(http.StatusOK)
+			r.Response.WriteJson(g.Map{
+				"ok":         true,
+				"upload_id":  partReceipt.UploadID,
+				"target":     partReceipt.Target,
+				"part":       partReceipt.Part,
+				"size_bytes": partReceipt.SizeBytes,
+				"sha256":     partReceipt.SHA256,
+			})
+			return
+		}
+
+		// 分支 3：整包一次直传
+		raw, statusCode, err := readUploadedArchiveBody(r.Request, int64(artifact.MaxUploadArchiveBytes))
 		if err != nil {
 			r.Response.WriteHeader(statusCode)
 			r.Response.WriteJson(g.Map{"code": statusCode, "message": err.Error()})
@@ -42,12 +99,7 @@ func registerDeployUploadRoutes(s *ghttp.Server, artifactSvc *artifact.Service) 
 
 		receipt, err := artifactSvc.SaveUploadedArchive(r.Context(), appID, target, uploadID, raw)
 		if err != nil {
-			code := http.StatusBadRequest
-			if gerror.Code(err) == gcode.CodeNotAuthorized {
-				code = http.StatusForbidden
-			}
-			r.Response.WriteHeader(code)
-			r.Response.WriteJson(g.Map{"code": code, "message": err.Error()})
+			writeUploadErr(r, err)
 			return
 		}
 
@@ -66,9 +118,20 @@ func registerDeployUploadRoutes(s *ghttp.Server, artifactSvc *artifact.Service) 
 	s.BindHandler("POST:/internal/deploy-uploads/:uploadId", handler)
 }
 
+func writeUploadErr(r *ghttp.Request, err error) {
+	code := http.StatusBadRequest
+	if gerror.Code(err) == gcode.CodeNotAuthorized {
+		code = http.StatusForbidden
+	}
+	r.Response.WriteHeader(code)
+	r.Response.WriteJson(g.Map{"code": code, "message": err.Error()})
+}
+
 // readUploadedArchiveBody 同时兼容原始二进制直传（PUT/POST --data-binary）与 multipart/form-data（curl -F file=@...）。
-func readUploadedArchiveBody(req *http.Request) ([]byte, int, error) {
-	limit := int64(artifact.MaxUploadArchiveBytes)
+func readUploadedArchiveBody(req *http.Request, limit int64) ([]byte, int, error) {
+	if limit <= 0 {
+		limit = int64(artifact.MaxUploadArchiveBytes)
+	}
 	ct := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := req.ParseMultipartForm(16 << 20); err != nil {

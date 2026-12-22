@@ -57,7 +57,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "prepare_deploy_upload",
-			"description": "为大体积代码目录、压缩构建产物（>20KB）或含二进制资源的前端 dist 签发一次性短效直传 URL（支持 .tar.gz / .zip，最大 64MB，有效期 10 分钟、用完即焚、不暴露长期 PAT）。拿到 upload_url 与 upload_id 后，在本地终端一行命令打包直传，再将 upload_id 传给 deploy_code 或 deploy_static 完成发布，彻底避免模型逐字转录压缩代码。",
+			"description": "为大体积代码目录、压缩构建产物（>20KB）或含二进制资源的前端 dist 签发一次性短效直传 URL（支持 .tar.gz / .zip，最大 64MB，同时支持整包直传与分片上传合并以穿透反代大小限制与弱网续传，有效期 10 分钟、用完即焚、不暴露长期 PAT）。上传完成后将 upload_id 传给 deploy_code 或 deploy_static 即可发布。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app", "target"},

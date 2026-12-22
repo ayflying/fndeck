@@ -75,6 +75,14 @@ func (s *Server) handlePrepareDeployUpload(ctx context.Context, rawArgs json.Raw
 			"linux_macos_tar": fmt.Sprintf("tar -czf - -C %s . | curl -fsS -X PUT --data-binary @- %q", sampleDir, uploadURL),
 			"windows_ps_zip":  fmt.Sprintf("Compress-Archive -Path '%s\\*' -DestinationPath \"$env:TEMP\\fndeck-pkg.zip\" -Force; curl.exe -fsS -X PUT --data-binary \"@$env:TEMP\\fndeck-pkg.zip\" '%s'", sampleDir, uploadURL),
 		},
+		"chunked_upload": map[string]any{
+			"recommended_chunk_bytes": artifact.RecommendedUploadChunkBytes,
+			"max_part_bytes":          artifact.MaxUploadPartBytes,
+			"max_parts":               artifact.MaxUploadParts,
+			"part_url_template":       uploadURL + "&part={1..N}",
+			"complete_url_template":   uploadURL + "&complete=1&total_parts={N}",
+			"usage_note":              "当压缩包较大（例如 >1MB）或需避免反代单请求体积限制时，可按每片 512KB~4MB 切块，依次 PUT 到 part_url_template（支持失败单片重试覆盖），最后 POST 到 complete_url_template（可选追加 &sha256=<整包sha256> 校验）完成服务端合并。",
+		},
 	}, nil
 }
 

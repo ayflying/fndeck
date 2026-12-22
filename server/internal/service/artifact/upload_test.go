@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"testing"
 	"time"
 )
@@ -164,5 +166,90 @@ func TestSaveLoadExtractAndConsumeUploadArchives(t *testing.T) {
 	// 3. 非压缩包内容必须拒绝
 	if _, err = DetectArchiveFormat([]byte("plain text not an archive")); err == nil {
 		t.Fatalf("普通文本不应被识别为合法压缩包")
+	}
+}
+
+func TestChunkedUploadSaveMergeAndCleanup(t *testing.T) {
+	t.Setenv("FNDECK_ARTIFACT_DIR", t.TempDir())
+	t.Setenv("FNDECK_JWT_SECRET", "unit-test-chunked-secret")
+	ResetDefaultStore()
+	defer ResetDefaultStore()
+
+	ctx := context.Background()
+	svc := New()
+
+	// 构造稍大的 zip 压缩包并拆分为 3 个分片
+	payload := bytes.Repeat([]byte("hello-chunked-upload;with;semicolons;"), 400)
+	zipRaw := buildTestZip(t, map[string][]byte{
+		"dist/index.html": []byte("<h1>chunked ok</h1>"),
+		"dist/bundle.js":  payload,
+	})
+	if len(zipRaw) < 30 {
+		t.Fatalf("测试 zip 体积过小: %d", len(zipRaw))
+	}
+	cut1 := len(zipRaw) / 3
+	cut2 := (len(zipRaw) * 2) / 3
+	p1 := zipRaw[:cut1]
+	p2 := zipRaw[cut1:cut2]
+	p3 := zipRaw[cut2:]
+
+	ticket, err := IssueUploadTicket(22, UploadTargetStatic, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 乱序上传分片 3 与分片 1，缺分片 2 时合并必须失败
+	if _, err = svc.SaveUploadPart(ctx, 22, UploadTargetStatic, ticket.UploadID, 3, p3); err != nil {
+		t.Fatalf("上传分片 3 失败: %v", err)
+	}
+	if _, err = svc.SaveUploadPart(ctx, 22, UploadTargetStatic, ticket.UploadID, 1, p1); err != nil {
+		t.Fatalf("上传分片 1 失败: %v", err)
+	}
+	if _, err = svc.CompleteChunkedUpload(ctx, 22, UploadTargetStatic, ticket.UploadID, 3, ""); err == nil {
+		t.Fatalf("缺少第 2 个分片时必须拒绝合并")
+	}
+
+	// 2. 分片 2 先传错误字节，再重传正确字节（验证幂等覆盖）
+	if _, err = svc.SaveUploadPart(ctx, 22, UploadTargetStatic, ticket.UploadID, 2, []byte("bad-part-data")); err != nil {
+		t.Fatalf("首次上传分片 2 失败: %v", err)
+	}
+	if _, err = svc.SaveUploadPart(ctx, 22, UploadTargetStatic, ticket.UploadID, 2, p2); err != nil {
+		t.Fatalf("重传覆盖分片 2 失败: %v", err)
+	}
+
+	// 3. 传错误 SHA-256 时必须拒绝合并且不破坏分片
+	if _, err = svc.CompleteChunkedUpload(ctx, 22, UploadTargetStatic, ticket.UploadID, 3, "0000000000000000000000000000000000000000000000000000000000000000"); err == nil {
+		t.Fatalf("SHA-256 不匹配时必须拒绝合并")
+	}
+
+	// 4. 传入正确 SHA-256 完成合并，并验证合并结果无损且所有分片文件已自动清理
+	sum := sha256.Sum256(zipRaw)
+	wantSHA := hex.EncodeToString(sum[:])
+	receipt, err := svc.CompleteChunkedUpload(ctx, 22, UploadTargetStatic, ticket.UploadID, 3, wantSHA)
+	if err != nil {
+		t.Fatalf("分片合并失败: %v", err)
+	}
+	if receipt.Format != "zip" || receipt.SizeBytes != int64(len(zipRaw)) || receipt.SHA256 != wantSHA || receipt.TotalParts != 3 {
+		t.Fatalf("分片合并回执不符: %+v", receipt)
+	}
+
+	loaded, relPath, err := svc.LoadUploadedArchive(ctx, 22, UploadTargetStatic, ticket.UploadID)
+	if err != nil {
+		t.Fatalf("读取合并后的归档失败: %v", err)
+	}
+	if !bytes.Equal(loaded, zipRaw) {
+		t.Fatalf("合并后的归档字节与原文件不一致: got=%d want=%d", len(loaded), len(zipRaw))
+	}
+
+	// 验证 3 个临时分片对象均已被清理
+	for i := 1; i <= 3; i++ {
+		if _, getErr := DefaultStore().Get(ctx, buildUploadPartRelPath(relPath, i)); getErr == nil {
+			t.Fatalf("分片 %d 在合并成功后应被立即清理", i)
+		}
+	}
+
+	files, err := ExtractArchiveFiles(loaded, true, "")
+	if err != nil || !bytes.Equal(files["bundle.js"], payload) {
+		t.Fatalf("合并后解压校验失败: err=%v len=%d", err, len(files["bundle.js"]))
 	}
 }

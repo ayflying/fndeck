@@ -29,8 +29,14 @@ const (
 
 	// DefaultUploadTTL 默认一次性上传凭证有效期（10 分钟）。
 	DefaultUploadTTL = 10 * time.Minute
-	// MaxUploadArchiveBytes 单次直传压缩包体积上限（64MB，与节点侧拉包上限对齐）。
+	// MaxUploadArchiveBytes 单次直传或分片合并后的压缩包体积上限（64MB，与节点侧拉包上限对齐）。
 	MaxUploadArchiveBytes = 64 << 20
+	// MaxUploadPartBytes 单个分片体积上限（8MB），客户端可按反代限制切为 512KB~4MB。
+	MaxUploadPartBytes = 8 << 20
+	// RecommendedUploadChunkBytes 推荐默认分片大小（512KB），天然穿透默认 1MB 反代请求体限制。
+	RecommendedUploadChunkBytes = 512 << 10
+	// MaxUploadParts 单次分片上传允许的最大分片数（防恶意制造海量碎片对象）。
+	MaxUploadParts = 256
 	// MaxExtractFileCount 压缩包解压后允许的最大文件数（防压缩炸弹）。
 	MaxExtractFileCount = 2000
 	// MaxExtractTotalBytes 压缩包解压后允许的最大总字节数（100MB）。
@@ -46,11 +52,21 @@ type UploadTicket struct {
 	ExpiresAt time.Time // 凭证过期时间
 }
 
-// UploadReceipt 描述归档上传成功后的校验回执。
+// UploadReceipt 描述归档上传（整包直传或分片合并）成功后的校验回执。
 type UploadReceipt struct {
+	UploadID   string `json:"upload_id"`
+	Target     string `json:"target"`
+	Format     string `json:"format"`
+	SizeBytes  int64  `json:"size_bytes"`
+	SHA256     string `json:"sha256"`
+	TotalParts int    `json:"total_parts,omitempty"`
+}
+
+// UploadPartReceipt 描述单个分片上传成功后的回执。
+type UploadPartReceipt struct {
 	UploadID  string `json:"upload_id"`
 	Target    string `json:"target"`
-	Format    string `json:"format"`
+	Part      int    `json:"part"`
 	SizeBytes int64  `json:"size_bytes"`
 	SHA256    string `json:"sha256"`
 }
@@ -167,6 +183,98 @@ func (s *Service) SaveUploadedArchive(ctx context.Context, appID int64, target, 
 		Format:    format,
 		SizeBytes: int64(len(raw)),
 		SHA256:    hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+// SaveUploadPart 保存单个上传分片（分片号从 1 开始，支持任意顺序上传与失败重传幂等覆盖，兼容多副本 Hub 共享存储）。
+func (s *Service) SaveUploadPart(ctx context.Context, appID int64, target, uploadID string, part int, raw []byte) (*UploadPartReceipt, error) {
+	relPath, err := VerifyUploadID(appID, target, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	if part < 1 || part > MaxUploadParts {
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "分片序号 part 必须在 1 到 %d 之间", MaxUploadParts)
+	}
+	if len(raw) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "分片内容不能为空")
+	}
+	if int64(len(raw)) > MaxUploadPartBytes {
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "单个分片超过上限（最大 %d MB）", MaxUploadPartBytes/(1024*1024))
+	}
+	partPath := buildUploadPartRelPath(relPath, part)
+	if err = DefaultStore().Put(ctx, partPath, raw); err != nil {
+		return nil, gerror.Wrapf(err, "写入第 %d 个上传分片失败", part)
+	}
+	sum := sha256.Sum256(raw)
+	normTarget, _ := NormalizeUploadTarget(target)
+	return &UploadPartReceipt{
+		UploadID:  strings.TrimSpace(uploadID),
+		Target:    normTarget,
+		Part:      part,
+		SizeBytes: int64(len(raw)),
+		SHA256:    hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+// CompleteChunkedUpload 按 1..totalParts 顺序校验并合并全部分片为最终压缩包对象，
+// 支持可选整包 SHA-256 核验；合并落盘成功后自动清理所有分片碎片对象，不留残留。
+func (s *Service) CompleteChunkedUpload(ctx context.Context, appID int64, target, uploadID string, totalParts int, expectedSHA256 string) (*UploadReceipt, error) {
+	relPath, err := VerifyUploadID(appID, target, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	if totalParts < 1 || totalParts > MaxUploadParts {
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "总分片数 total_parts 必须在 1 到 %d 之间", MaxUploadParts)
+	}
+
+	store := DefaultStore()
+	var (
+		merged    bytes.Buffer
+		partPaths = make([]string, 0, totalParts)
+	)
+	for i := 1; i <= totalParts; i++ {
+		pPath := buildUploadPartRelPath(relPath, i)
+		chunk, getErr := store.Get(ctx, pPath)
+		if getErr != nil {
+			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "缺少第 %d/%d 个上传分片，请补传该分片后重试合并", i, totalParts)
+		}
+		if int64(merged.Len()+len(chunk)) > MaxUploadArchiveBytes {
+			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "分片合并后总体积超过上限（最大 %d MB）", MaxUploadArchiveBytes/(1024*1024))
+		}
+		_, _ = merged.Write(chunk)
+		partPaths = append(partPaths, pPath)
+	}
+
+	fullRaw := merged.Bytes()
+	if len(fullRaw) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "合并后的压缩包为空")
+	}
+	format, err := DetectArchiveFormat(fullRaw)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(fullRaw)
+	actualSHA := hex.EncodeToString(sum[:])
+	if want := strings.ToLower(strings.TrimSpace(expectedSHA256)); want != "" && actualSHA != want {
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "合并后 SHA-256 校验不匹配（期望 %s，实际 %s），请检查分片顺序或重传", want, actualSHA)
+	}
+
+	if err = store.Put(ctx, relPath, fullRaw); err != nil {
+		return nil, gerror.Wrap(err, "写入合并后的压缩包失败")
+	}
+	// 合并落盘成功后立即清理分片碎片，避免占用存储空间
+	for _, pPath := range partPaths {
+		_ = store.Delete(ctx, pPath)
+	}
+
+	normTarget, _ := NormalizeUploadTarget(target)
+	return &UploadReceipt{
+		UploadID:   strings.TrimSpace(uploadID),
+		Target:     normTarget,
+		Format:     format,
+		SizeBytes:  int64(len(fullRaw)),
+		SHA256:     actualSHA,
+		TotalParts: totalParts,
 	}, nil
 }
 
@@ -379,6 +487,10 @@ func shouldKeepTopDir(topDir, preservePrefix string) bool {
 
 func buildUploadRelPath(appID int64, target, idPart string) string {
 	return fmt.Sprintf("tmp-uploads/app-%d/%s/%s.pkg", appID, target, idPart)
+}
+
+func buildUploadPartRelPath(finalRelPath string, part int) string {
+	return fmt.Sprintf("%s.parts/%06d.part", strings.TrimSuffix(finalRelPath, ".pkg"), part)
 }
 
 func isValidUploadIDPart(s string) bool {
