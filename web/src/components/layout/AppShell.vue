@@ -82,9 +82,9 @@ function handleLogout() {
 </script>
 
 <template>
-  <div class="w-full min-h-screen flex flex-col lg:flex-row" @keydown.esc="menuOpen = false">
+  <div class="w-full min-h-screen flex flex-col xl:flex-row" @keydown.esc="menuOpen = false">
     <aside
-      class="lg:w-56 shrink-0 flex flex-col justify-between lg:sticky top-0 lg:h-dvh select-none"
+      class="shell-sidebar xl:w-56 shrink-0 flex flex-col justify-between xl:sticky top-0 xl:min-h-dvh select-none"
       style="background: var(--bg-sidebar); color: #e2e8f0"
     >
       <div class="flex flex-col min-h-0 overflow-y-auto">
@@ -107,15 +107,15 @@ function handleLogout() {
             </div>
           </RouterLink>
 
-          <button type="button" class="lg:hidden cursor-pointer p-2" :aria-expanded="menuOpen"
+          <button type="button" class="xl:hidden cursor-pointer p-2" :aria-expanded="menuOpen"
             aria-controls="shell-nav" :aria-label="menuOpen ? '收起菜单' : '展开菜单'" @click="menuOpen = !menuOpen">
             <X v-if="menuOpen" /><Menu v-else />
           </button>
         </div>
 
-        <div id="shell-nav" class="lg:block px-3 pb-4" :class="{ hidden: !menuOpen }">
+        <div id="shell-nav" class="xl:block px-3 pb-4" :class="{ hidden: !menuOpen }">
           <nav v-for="group in groups" :key="group.title" :aria-label="group.title"
-            class="grid grid-cols-2 lg:grid-cols-1 gap-1 pt-4 lg:pt-6">
+            class="grid grid-cols-2 xl:grid-cols-1 gap-1 pt-4 xl:pt-6">
             <div class="col-span-full px-3 mb-1 text-[12px] font-medium text-slate-400">{{ group.title }}</div>
             <RouterLink
               v-for="item in group.items"
@@ -133,7 +133,7 @@ function handleLogout() {
       </div>
 
       <!-- 底部当前用户信息与退出 -->
-      <div class="p-4 border-t border-white/10 lg:flex items-center gap-3 shrink-0" :class="menuOpen ? 'flex' : 'hidden'">
+      <div class="shell-user p-4 border-t border-white/10 xl:flex items-center gap-3 shrink-0" :class="menuOpen ? 'flex' : 'hidden'">
         <img
           v-if="user?.avatar_url && !avatarLoadFailed"
           :src="user.avatar_url"
@@ -242,6 +242,8 @@ function handleLogout() {
 }
 .shell-link.selected :deep(svg) { color: #94c9ff; }
 aside :focus-visible { outline-color: #94c9ff; }
+.shell-sidebar { min-height: 100dvh; }
+.shell-user { margin-top: auto; }
 @media (max-width: 639px) {
   .shell-header-actions { width: 100%; justify-content: flex-end; }
 }
