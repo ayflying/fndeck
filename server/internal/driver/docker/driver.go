@@ -290,6 +290,17 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 
 	if spec.Mode == consts.AppModeCode {
 		imageRef = resolveCodeRuntimeImage(spec.Runtime)
+	}
+	// 创建容器或构建依赖层前确保目标运行时/自定义镜像已在本地就绪（缺失时自动拉取）
+	pulled, err := d.ensureImage(ctx, imageRef)
+	if err != nil {
+		return nil, err
+	}
+	if pulled {
+		buildLogs.WriteString("已自动拉取镜像：" + imageRef + "\n")
+	}
+
+	if spec.Mode == consts.AppModeCode {
 		codeDir = filepath.Join(d.workDir, "apps", fmt.Sprintf("app-%d-v%d", spec.AppID, spec.VersionNo))
 		// 优先基于 Agent 自身已连通的 HubWSURL 推导直连 HTTP 下载地址（如 P2P 内网 IP 或本机回环），
 		// 走独立 HTTP 连接流式拉取与校验，既绕开慢速 FRP 公网转发，也不占用 WS 控制隧道带宽。

@@ -1,9 +1,14 @@
 package docker
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ayflying/fndeck/server/internal/consts"
@@ -95,5 +100,72 @@ func TestPruneAndRemoveAppCodeDirs(t *testing.T) {
 	}
 	if _, err := os.Stat(otherDir); err != nil {
 		t.Fatalf("其他应用目录 app-10-v1 不应受影响: %v", err)
+	}
+}
+
+func TestEnsureImageAutoPullAndStreamErrors(t *testing.T) {
+	ctx := context.Background()
+
+	// 场景 1：本地缺失镜像 -> 自动触发 /images/create 并完整消费超 256KB 进度流后本地校验通过
+	var present atomic.Bool
+	var pullCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+			if present.Load() {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"Id":"sha256:abc"}`))
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"No such image"}`))
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/images/create":
+			pullCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			// 写入超过 300KB 的进度行，验证不会提前截断
+			chunk := `{"status":"Downloading","progress":"` + strings.Repeat("=", 100) + `"}` + "\n"
+			for i := 0; i < 2500; i++ {
+				_, _ = w.Write([]byte(chunk))
+			}
+			_, _ = w.Write([]byte(`{"status":"Status: Downloaded newer image"}` + "\n"))
+			present.Store(true)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	drv := &Driver{
+		httpClient: srv.Client(),
+		apiBase:    srv.URL,
+	}
+	pulled, err := drv.ensureImage(ctx, defaultBunImage)
+	if err != nil || !pulled || pullCalls.Load() != 1 {
+		t.Fatalf("首次缺镜像应自动拉取成功: pulled=%v calls=%d err=%v", pulled, pullCalls.Load(), err)
+	}
+
+	// 场景 2：本地已存在镜像 -> 直接命中不重复拉取
+	pulled2, err := drv.ensureImage(ctx, defaultBunImage)
+	if err != nil || pulled2 || pullCalls.Load() != 1 {
+		t.Fatalf("本地已有镜像不应重复拉取: pulled=%v calls=%d err=%v", pulled2, pullCalls.Load(), err)
+	}
+
+	// 场景 3：HTTP 200 但 NDJSON 流内包含 manifest unknown 错误 -> 必须识别为失败
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"errorDetail":{"message":"manifest unknown"},"error":"manifest unknown"}` + "\n"))
+	}))
+	defer errSrv.Close()
+
+	errDrv := &Driver{
+		httpClient: errSrv.Client(),
+		apiBase:    errSrv.URL,
+	}
+	if _, err := errDrv.ensureImage(ctx, "ayflying/nonexistent:latest"); err == nil {
+		t.Fatalf("流内返回 manifest unknown 时必须报错")
 	}
 }

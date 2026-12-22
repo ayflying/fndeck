@@ -341,8 +341,12 @@ func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.
 		TimeoutSec:     scaleCfg.TimeoutSec,
 	}
 
+	// 首次发布可能触发运行时镜像自动拉取与依赖安装，放宽控制流超时至 4 分钟避免 30 秒默认超时中断
+	applyCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+
 	var res tunnel.ApplyReleaseResult
-	if err := s.hub.CallControl(ctx, targetNode.NodeUid, tunnel.CmdApplyRelease, spec, &res); err != nil {
+	if err := s.hub.CallControl(applyCtx, targetNode.NodeUid, tunnel.CmdApplyRelease, spec, &res); err != nil {
 		return nil, err
 	}
 	s.hub.MarkAppHosted(targetNode.NodeUid, appRec.Id)

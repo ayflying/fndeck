@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/gogf/gf/v2/errors/gerror"
 
@@ -63,8 +61,8 @@ func (d *Driver) HandleDataContainerUp(ctx context.Context, spec tunnel.DataCont
 		return nil, err
 	}
 
-	// 1. 若本地不存在镜像则先拉取（拉取使用较长超时防止首次下载超时）
-	if err := d.ensureDataImage(ctx, spec.Image); err != nil {
+	// 1. 若本地不存在镜像则复用统一拉取逻辑自动拉取（完整消费进度流并复核落盘）
+	if _, err := d.ensureImage(ctx, spec.Image); err != nil {
 		return nil, err
 	}
 
@@ -170,33 +168,6 @@ func (d *Driver) HandleDataContainerRemove(ctx context.Context, req tunnel.DataC
 				return gerror.Newf("移除托管数据卷 %s 失败（HTTP %d）: %v %s", vol, vCode, vErr, strings.TrimSpace(string(vRaw)))
 			}
 		}
-	}
-	return nil
-}
-
-func (d *Driver) ensureDataImage(ctx context.Context, imageRef string) error {
-	code, _, err := d.dockerJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(imageRef)+"/json", nil)
-	if err == nil && code == http.StatusOK {
-		return nil
-	}
-	pullCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel()
-	pullClient := &http.Client{
-		Transport: d.httpClient.Transport,
-		Timeout:   180 * time.Second,
-	}
-	req, err := http.NewRequestWithContext(pullCtx, http.MethodPost, d.apiBase+"/images/create?fromImage="+url.QueryEscape(imageRef), nil)
-	if err != nil {
-		return err
-	}
-	resp, err := pullClient.Do(req)
-	if err != nil {
-		return gerror.Wrapf(err, "拉取镜像 %s 失败，可在表单中指定可用的镜像加速地址", imageRef)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if resp.StatusCode >= 400 {
-		return gerror.Newf("拉取镜像 %s 失败：%s", imageRef, errfmt.ExtractDockerMessage(body))
 	}
 	return nil
 }
