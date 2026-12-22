@@ -39,12 +39,15 @@ func TestParsePGConnectionDSNAndReplicaCompose(t *testing.T) {
 	}
 	for _, want := range []string{
 		`fndeck-fndeck_apps-replica:`,
+		`image: postgres:19-alpine`,
 		`container_name: fndeck-fndeck_apps-replica`,
 		`PGPASSWORD: "Secret123"`,
+		`PGDATA: /var/lib/postgresql/19/docker`,
 		`"5436:5432"`,
-		`pg_basebackup -h 10.7.122.184 -p 5435 -U fndeck_apps -D /var/lib/postgresql/data -Fp --compress=server-gzip -Xs -c fast -P -R`,
+		`pg_basebackup -h 10.7.122.184 -p 5435 -U fndeck_apps -D /var/lib/postgresql/19/docker -Fp --compress=server-gzip -Xs -c fast -P -R`,
 		`standby.signal`,
 		`hot_standby=on`,
+		`:` + `/var/lib/postgresql`,
 	} {
 		if !strings.Contains(res.ComposeYaml, want) {
 			t.Fatalf("PG 从库编排缺少关键配置 %q:\n%s", want, res.ComposeYaml)

@@ -90,7 +90,7 @@ function syncFromMember(meta: ManagedMemberMeta | null) {
     form.host = meta.host || '';
     form.port = meta.port || (engineType.value === 'pg' ? 5435 : 6380);
     form.sentinel_port = meta.sentinel_port || 26380;
-    form.image = meta.image || (engineType.value === 'pg' ? 'postgres:16-alpine' : 'redis:7-alpine');
+    form.image = meta.image || (engineType.value === 'pg' ? 'postgres:19-alpine' : 'redis:8-alpine');
     form.max_connections = meta.max_connections || 200;
     form.shared_buffers = meta.shared_buffers || '128MB';
     form.max_memory_mb = meta.max_memory_mb || 512;
@@ -100,7 +100,7 @@ function syncFromMember(meta: ManagedMemberMeta | null) {
     form.host = '';
     form.port = engineType.value === 'pg' ? 5435 : 6380;
     form.sentinel_port = 26380;
-    form.image = engineType.value === 'pg' ? 'postgres:16-alpine' : 'redis:7-alpine';
+    form.image = engineType.value === 'pg' ? 'postgres:19-alpine' : 'redis:8-alpine';
     form.max_connections = 200;
     form.shared_buffers = '128MB';
     form.max_memory_mb = 512;

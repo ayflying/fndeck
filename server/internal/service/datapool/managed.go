@@ -30,8 +30,8 @@ import (
 )
 
 const (
-	defaultPGImage    = "postgres:16-alpine"
-	defaultRedisImage = "redis:7-alpine"
+	defaultPGImage    = "postgres:19-alpine"
+	defaultRedisImage = "redis:8-alpine"
 )
 
 // ProvisionNode 通过在线 Docker 算力节点一键自动部署新建 PG 或 Redis 托管节点，
@@ -307,7 +307,16 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 		}
 		img := strings.TrimSpace(req.Image)
 		if img == "" {
-			img = defaultPGImage
+			// PG 物理流复制要求主从大版本一致：优先继承原托管主库镜像，无主库元数据时才回落默认镜像
+			for _, mm := range extra.ManagedMembers {
+				if mm.Role == "writer" && strings.TrimSpace(mm.Image) != "" {
+					img = strings.TrimSpace(mm.Image)
+					break
+				}
+			}
+			if img == "" {
+				img = defaultPGImage
+			}
 		}
 		defaultSvc := fmt.Sprintf("fndeck-%s-replica-%d", safePGDBSlug(pg.DBName), req.Port)
 		svcName := safeMemberServiceName(req.MemberName, defaultSvc)
@@ -376,7 +385,16 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 		}
 		img := strings.TrimSpace(req.Image)
 		if img == "" {
-			img = defaultRedisImage
+			// 扩容成员优先沿用集群现有成员镜像，无托管元数据时回落最新默认镜像
+			for _, mm := range extra.ManagedMembers {
+				if strings.TrimSpace(mm.Image) != "" {
+					img = strings.TrimSpace(mm.Image)
+					break
+				}
+			}
+			if img == "" {
+				img = defaultRedisImage
+			}
 		}
 		maxMem := req.MaxMemoryMb
 		if maxMem < 64 {
@@ -849,36 +867,85 @@ func applyManagedMemberEndpointUpdate(m *v1.ManagedMemberMeta, newHost string, n
 	return hostChanged, portChanged, nil
 }
 
+// parsePGImageMajor 解析 PostgreSQL 镜像标签的主版本号（如 postgres:19-alpine -> 19，postgres:latest -> 19）。
+func parsePGImageMajor(image string) int {
+	ref := strings.TrimSpace(image)
+	if ref == "" {
+		return 19
+	}
+	if at := strings.IndexByte(ref, '@'); at >= 0 {
+		ref = ref[:at]
+	}
+	lastSlash := strings.LastIndexByte(ref, '/')
+	lastColon := strings.LastIndexByte(ref, ':')
+	if lastColon <= lastSlash {
+		return 19
+	}
+	tag := strings.TrimSpace(ref[lastColon+1:])
+	if tag == "" || strings.EqualFold(tag, "latest") || strings.EqualFold(tag, "alpine") {
+		return 19
+	}
+	digits := 0
+	for digits < len(tag) && tag[digits] >= '0' && tag[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 {
+		return 19
+	}
+	major, err := strconv.Atoi(tag[:digits])
+	if err != nil || major <= 0 {
+		return 19
+	}
+	return major
+}
+
+// pgImageLayout 根据 PostgreSQL 主版本返回官方卷挂载点与 PGDATA 目录：
+// - PG 18+ 官方镜像要求卷挂在 /var/lib/postgresql，数据存放在 /var/lib/postgresql/<major>/docker；
+// - PG 17 及以下沿用传统 /var/lib/postgresql/data，保证存量 PG 16/17 容器原地重建不破卷。
+func pgImageLayout(image string) (mountPath, pgDataDir string) {
+	major := parsePGImageMajor(image)
+	if major >= 18 {
+		return "/var/lib/postgresql", fmt.Sprintf("/var/lib/postgresql/%d/docker", major)
+	}
+	return "/var/lib/postgresql/data", "/var/lib/postgresql/data"
+}
+
 func buildManagedPGPrimarySpec(m v1.ManagedMemberMeta, pwd string) tunnel.DataContainerSpec {
 	maxConn := m.MaxConnections
 	if maxConn <= 0 {
 		maxConn = 200
 	}
 	sharedBuf := sanitizePGSharedBuffers(m.SharedBuffers)
+	mountPath, dataDir := pgImageLayout(m.Image)
+	hbaPath := dataDir + "/pg_hba.conf"
 	// 零 $ 绝对路径启动脚本：自动放行 replication 权限并开启流复制与自定义参数
 	script := fmt.Sprintf(
 		`mkdir -p /docker-entrypoint-initdb.d
-printf '%%s\n' 'grep -q "host replication all all" "/var/lib/postgresql/data/pg_hba.conf" || echo "host replication all all scram-sha-256" >> "/var/lib/postgresql/data/pg_hba.conf"' > /docker-entrypoint-initdb.d/99-enable-repl.sh
+printf '%%s\n' 'grep -q "host replication all all" "%s" || echo "host replication all all scram-sha-256" >> "%s"' > /docker-entrypoint-initdb.d/99-enable-repl.sh
 chmod +x /docker-entrypoint-initdb.d/99-enable-repl.sh
-if [ -f "/var/lib/postgresql/data/pg_hba.conf" ] && ! grep -q "host replication all all" "/var/lib/postgresql/data/pg_hba.conf"; then
-  echo "host replication all all scram-sha-256" >> "/var/lib/postgresql/data/pg_hba.conf"
+if [ -f "%s" ] && ! grep -q "host replication all all" "%s"; then
+  echo "host replication all all scram-sha-256" >> "%s"
 fi
 exec docker-entrypoint.sh postgres -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 -c hot_standby=on -c max_connections=%d -c shared_buffers=%s`,
-		maxConn, sharedBuf,
+		hbaPath, hbaPath, hbaPath, hbaPath, hbaPath, maxConn, sharedBuf,
 	)
+	env := []string{
+		"TZ=Asia/Shanghai",
+		"POSTGRES_USER=fndeck_apps",
+		"POSTGRES_PASSWORD=" + pwd,
+		"POSTGRES_DB=" + m.DbName,
+	}
+	if mountPath == "/var/lib/postgresql" {
+		env = append(env, "PGDATA="+dataDir)
+	}
 	return tunnel.DataContainerSpec{
 		ContainerName: m.ContainerName,
 		Image:         m.Image,
 		VolumeName:    m.VolumeName,
-		MountPath:     "/var/lib/postgresql/data",
+		MountPath:     mountPath,
 		Ports:         []tunnel.DataPortBinding{{HostPort: m.Port, ContainerPort: 5432}},
-		Env: []string{
-			"TZ=Asia/Shanghai",
-			"POSTGRES_USER=fndeck_apps",
-			"POSTGRES_PASSWORD=" + pwd,
-			"POSTGRES_DB=" + m.DbName,
-		},
-		Entrypoint: []string{"/bin/sh", "-c", script},
+		Env:           env,
+		Entrypoint:    []string{"/bin/sh", "-c", script},
 	}
 }
 
@@ -888,29 +955,34 @@ func buildManagedPGReplicaSpec(m v1.ManagedMemberMeta, pg *parsedPGDSN) tunnel.D
 		maxConn = 200
 	}
 	sharedBuf := sanitizePGSharedBuffers(m.SharedBuffers)
+	mountPath, dataDir := pgImageLayout(m.Image)
 	script := fmt.Sprintf(
 		`set -e
-mkdir -p /var/lib/postgresql/data
-chown -R postgres:postgres /var/lib/postgresql/data
-chmod 700 /var/lib/postgresql/data
-if [ ! -s /var/lib/postgresql/data/postgresql.conf ] || [ ! -f /var/lib/postgresql/data/standby.signal ]; then
-  find /var/lib/postgresql/data -mindepth 1 -delete
-  su-exec postgres pg_basebackup -h %s -p %d -U %s -D /var/lib/postgresql/data -Fp --compress=server-gzip -Xs -c fast -P -R
+mkdir -p %s
+chown -R postgres:postgres %s
+chmod 700 %s
+if [ ! -s %s/postgresql.conf ] || [ ! -f %s/standby.signal ]; then
+  find %s -mindepth 1 -delete
+  su-exec postgres pg_basebackup -h %s -p %d -U %s -D %s -Fp --compress=server-gzip -Xs -c fast -P -R
 fi
 exec docker-entrypoint.sh postgres -c hot_standby=on -c max_connections=%d -c shared_buffers=%s`,
-		pg.Host, pg.Port, pg.User, maxConn, sharedBuf,
+		dataDir, dataDir, dataDir, dataDir, dataDir, dataDir, pg.Host, pg.Port, pg.User, dataDir, maxConn, sharedBuf,
 	)
+	env := []string{
+		"TZ=Asia/Shanghai",
+		"PGPASSWORD=" + pg.Password,
+	}
+	if mountPath == "/var/lib/postgresql" {
+		env = append(env, "PGDATA="+dataDir)
+	}
 	return tunnel.DataContainerSpec{
 		ContainerName: m.ContainerName,
 		Image:         m.Image,
 		VolumeName:    m.VolumeName,
-		MountPath:     "/var/lib/postgresql/data",
+		MountPath:     mountPath,
 		Ports:         []tunnel.DataPortBinding{{HostPort: m.Port, ContainerPort: 5432}},
-		Env: []string{
-			"TZ=Asia/Shanghai",
-			"PGPASSWORD=" + pg.Password,
-		},
-		Entrypoint: []string{"/bin/sh", "-c", script},
+		Env:           env,
+		Entrypoint:    []string{"/bin/sh", "-c", script},
 	}
 }
 

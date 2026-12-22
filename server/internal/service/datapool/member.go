@@ -209,36 +209,55 @@ func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string,
 		svcName = "fndeck-" + svcName
 	}
 	volName := strings.ReplaceAll(svcName, "-", "_") + "_data"
+	pgImage := defaultPGImage
+	if target != nil {
+		extra := parseNodeExtra(target.ExtraJson)
+		for _, mm := range extra.ManagedMembers {
+			if mm.Role == "writer" && strings.TrimSpace(mm.Image) != "" {
+				pgImage = strings.TrimSpace(mm.Image)
+				break
+			}
+		}
+	}
+	mountPath, dataDir := pgImageLayout(pgImage)
 
 	// 首次启动或数据目录不完整（缺少 postgresql.conf 或 standby.signal）时自动清空残缺文件，
 	// 用 pg_basebackup 拉取主库全量快照并生成 standby.signal / primary_conninfo。
 	// 全程使用绝对路径与显式参数（不依赖 $/$$ 环境变量展开），避免不同 Compose 面板转义差异导致路径错乱。
-	compose := strings.Join([]string{
+	envLines := []string{
+		"    environment:",
+		"      TZ: Asia/Shanghai",
+		fmt.Sprintf("      PGPASSWORD: \"%s\"", escapeYAMLQuoted(replPG.Password)),
+	}
+	if mountPath == "/var/lib/postgresql" {
+		envLines = append(envLines, fmt.Sprintf("      PGDATA: %s", dataDir))
+	}
+	composeLines := []string{
 		"services:",
 		fmt.Sprintf("  %s:", svcName),
-		"    image: postgres:16-alpine",
+		fmt.Sprintf("    image: %s", pgImage),
 		fmt.Sprintf("    container_name: %s", svcName),
 		"    restart: unless-stopped",
 		"    ports:",
 		fmt.Sprintf("      - \"%d:5432\"", port),
-		"    environment:",
-		"      TZ: Asia/Shanghai",
-		fmt.Sprintf("      PGPASSWORD: \"%s\"", escapeYAMLQuoted(replPG.Password)),
+	}
+	composeLines = append(composeLines, envLines...)
+	composeLines = append(composeLines,
 		"    entrypoint:",
 		"      - /bin/sh",
 		"      - -c",
 		"      - |",
 		"        set -e",
-		"        mkdir -p /var/lib/postgresql/data",
-		"        chown -R postgres:postgres /var/lib/postgresql/data",
-		"        chmod 700 /var/lib/postgresql/data",
-		"        if [ ! -s /var/lib/postgresql/data/postgresql.conf ] || [ ! -f /var/lib/postgresql/data/standby.signal ]; then",
-		"          find /var/lib/postgresql/data -mindepth 1 -delete",
-		fmt.Sprintf("          su-exec postgres pg_basebackup -h %s -p %d -U %s -D /var/lib/postgresql/data -Fp --compress=server-gzip -Xs -c fast -P -R", replPG.Host, replPG.Port, replPG.User),
+		fmt.Sprintf("        mkdir -p %s", dataDir),
+		fmt.Sprintf("        chown -R postgres:postgres %s", dataDir),
+		fmt.Sprintf("        chmod 700 %s", dataDir),
+		fmt.Sprintf("        if [ ! -s %s/postgresql.conf ] || [ ! -f %s/standby.signal ]; then", dataDir, dataDir),
+		fmt.Sprintf("          find %s -mindepth 1 -delete", dataDir),
+		fmt.Sprintf("          su-exec postgres pg_basebackup -h %s -p %d -U %s -D %s -Fp --compress=server-gzip -Xs -c fast -P -R", replPG.Host, replPG.Port, replPG.User, dataDir),
 		"        fi",
 		"        exec docker-entrypoint.sh postgres -c hot_standby=on",
 		"    volumes:",
-		fmt.Sprintf("      - %s:/var/lib/postgresql/data", volName),
+		fmt.Sprintf("      - %s:%s", volName, mountPath),
 		"    healthcheck:",
 		fmt.Sprintf("      test: [\"CMD-SHELL\", \"pg_isready -U %s -d %s\"]", replPG.User, replPG.DBName),
 		"      interval: 5s",
@@ -247,7 +266,8 @@ func buildPGReplicaCompose(target *entity.DataNodes, primaryDSN, newHost string,
 		"",
 		"volumes:",
 		fmt.Sprintf("  %s:", volName),
-	}, "\n")
+	)
+	compose := strings.Join(composeLines, "\n")
 
 	preview := fmt.Sprintf("%s:%d/%s", newHost, port, pg.DBName)
 	return &v1.MemberComposeRes{
@@ -429,7 +449,7 @@ func buildRedisSentinelMemberCompose(ctx context.Context, target *entity.DataNod
 	lines := []string{
 		"services:",
 		fmt.Sprintf("  %s:", redisSvc),
-		"    image: redis:7-alpine",
+		"    image: redis:8-alpine",
 		fmt.Sprintf("    container_name: fndeck-%s", redisSvc),
 		"    restart: unless-stopped",
 		"    ports:",
@@ -447,7 +467,7 @@ func buildRedisSentinelMemberCompose(ctx context.Context, target *entity.DataNod
 		"      retries: 15",
 		"",
 		fmt.Sprintf("  %s:", sentinelSvc),
-		"    image: redis:7-alpine",
+		"    image: redis:8-alpine",
 		fmt.Sprintf("    container_name: fndeck-%s", sentinelSvc),
 		"    restart: unless-stopped",
 		"    ports:",
@@ -605,7 +625,7 @@ func buildRedisClusterMemberCompose(target *entity.DataNodes, rawDSN, newHost st
 	lines := []string{
 		"services:",
 		fmt.Sprintf("  %s:", svcName),
-		"    image: redis:7-alpine",
+		"    image: redis:8-alpine",
 		fmt.Sprintf("    container_name: fndeck-%s", svcName),
 		"    restart: unless-stopped",
 		"    ports:",

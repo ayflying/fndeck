@@ -10,9 +10,10 @@ import (
 )
 
 func TestBuildManagedPGSpecs(t *testing.T) {
-	meta := v1.ManagedMemberMeta{
+	// 默认 PG 19 布局：卷挂 /var/lib/postgresql，PGDATA 为 /var/lib/postgresql/19/docker
+	meta19 := v1.ManagedMemberMeta{
 		ContainerName:  "fndeck-fndeck_apps",
-		Image:          "postgres:16-alpine",
+		Image:          "postgres:19-alpine",
 		VolumeName:     "fndeck_fndeck_apps_data",
 		Host:           "10.7.107.102",
 		Port:           15435,
@@ -20,21 +21,21 @@ func TestBuildManagedPGSpecs(t *testing.T) {
 		MaxConnections: 300,
 		SharedBuffers:  "256MB",
 	}
-	spec := buildManagedPGPrimarySpec(meta, "SecretPass123")
-	if spec.ContainerName != "fndeck-fndeck_apps" || spec.VolumeName != "fndeck_fndeck_apps_data" {
-		t.Fatalf("unexpected container/volume: %+v", spec)
+	spec := buildManagedPGPrimarySpec(meta19, "SecretPass123")
+	if spec.ContainerName != "fndeck-fndeck_apps" || spec.VolumeName != "fndeck_fndeck_apps_data" || spec.MountPath != "/var/lib/postgresql" {
+		t.Fatalf("unexpected pg19 container/volume/mount: %+v", spec)
 	}
 	if len(spec.Ports) != 1 || spec.Ports[0].HostPort != 15435 || spec.Ports[0].ContainerPort != 5432 {
 		t.Fatalf("unexpected pg ports: %+v", spec.Ports)
 	}
 	script := strings.Join(spec.Entrypoint, " ")
-	for _, want := range []string{"wal_level=replica", "max_connections=300", "shared_buffers=256MB", "/var/lib/postgresql/data"} {
+	for _, want := range []string{"wal_level=replica", "max_connections=300", "shared_buffers=256MB", "/var/lib/postgresql/19/docker/pg_hba.conf"} {
 		if !strings.Contains(script, want) {
-			t.Fatalf("primary script missing %q: %s", want, script)
+			t.Fatalf("pg19 primary script missing %q: %s", want, script)
 		}
 	}
 
-	replicaMeta := meta
+	replicaMeta := meta19
 	replicaMeta.ContainerName = "fndeck-fndeck_apps-replica"
 	replicaMeta.Port = 15436
 	repSpec := buildManagedPGReplicaSpec(replicaMeta, &parsedPGDSN{
@@ -43,18 +44,29 @@ func TestBuildManagedPGSpecs(t *testing.T) {
 		User:     "fndeck_apps",
 		Password: "SecretPass123",
 	})
+	if repSpec.MountPath != "/var/lib/postgresql" {
+		t.Fatalf("pg19 replica mountPath mismatch: %s", repSpec.MountPath)
+	}
 	repScript := strings.Join(repSpec.Entrypoint, " ")
-	for _, want := range []string{"pg_basebackup", "--compress=server-gzip", "-c fast", "standby.signal", "hot_standby=on", "max_connections=300"} {
+	for _, want := range []string{"pg_basebackup", "--compress=server-gzip", "-c fast", "/var/lib/postgresql/19/docker/standby.signal", "hot_standby=on", "max_connections=300"} {
 		if !strings.Contains(repScript, want) {
-			t.Fatalf("replica script missing %q: %s", want, repScript)
+			t.Fatalf("pg19 replica script missing %q: %s", want, repScript)
 		}
+	}
+
+	// 兼容存量 PG 16 布局：卷继续挂在 /var/lib/postgresql/data 不破卷
+	meta16 := meta19
+	meta16.Image = "postgres:16-alpine"
+	spec16 := buildManagedPGPrimarySpec(meta16, "SecretPass123")
+	if spec16.MountPath != "/var/lib/postgresql/data" {
+		t.Fatalf("pg16 primary mountPath should keep legacy path, got %s", spec16.MountPath)
 	}
 }
 
 func TestBuildManagedRedisSpecsAcrossModes(t *testing.T) {
 	base := v1.ManagedMemberMeta{
 		ContainerName:   "fndeck-redis-kv-01",
-		Image:           "redis:7-alpine",
+		Image:           "redis:8-alpine",
 		VolumeName:      "fndeck_redis_kv_01_data",
 		Host:            "10.7.107.102",
 		Port:            6380,

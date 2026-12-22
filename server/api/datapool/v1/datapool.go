@@ -329,7 +329,7 @@ type ProvisionNodeReq struct {
 	Port            int    `json:"port"              v:"required|min:1|max:65535"                        dc:"宿主机映射数据端口"`
 	SentinelPort    int    `json:"sentinel_port"     v:"min:0|max:65535"                                 dc:"Redis 哨兵端口（仅 sentinel 模式，默认 26380）"`
 	MasterName      string `json:"master_name"       v:"max-length:64"                                   dc:"Redis 哨兵 Master 名（默认 mymaster）"`
-	Image           string `json:"image"             v:"max-length:200"                                  dc:"可选自定义镜像（默认 postgres:16-alpine / redis:7-alpine）"`
+	Image           string `json:"image"             v:"max-length:200"                                  dc:"可选自定义镜像（默认 postgres:19-alpine / redis:8-alpine）"`
 	DbName          string `json:"db_name"           v:"max-length:64"                                   dc:"PG 数据库名（默认 fndeck_apps）"`
 	MaxConnections  int    `json:"max_connections"   v:"min:0|max:10000"                                 dc:"PG 最大连接数（默认 200）"`
 	SharedBuffers   string `json:"shared_buffers"    v:"max-length:32"                                   dc:"PG shared_buffers（默认 128MB）"`

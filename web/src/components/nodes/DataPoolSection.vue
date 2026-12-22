@@ -254,7 +254,7 @@ function openCreateNodeModal(mode: 'auto' | 'compose' | 'dsn') {
   autoForm.host = defaultHost;
   autoForm.port = defaultPort;
   autoForm.sentinel_port = 26380;
-  autoForm.image = props.engineType === 'pg' ? 'postgres:16-alpine' : 'redis:7-alpine';
+  autoForm.image = props.engineType === 'pg' ? 'postgres:19-alpine' : 'redis:8-alpine';
   autoForm.db_name = 'fndeck_apps';
   autoForm.max_connections = 200;
   autoForm.shared_buffers = '128MB';
@@ -819,7 +819,7 @@ async function confirmDeleteNode() {
                 <input v-model="autoForm.shared_buffers" class="deck-input font-mono-num" placeholder="128MB" />
               </FormField>
               <FormField label="容器镜像">
-                <input v-model="autoForm.image" class="deck-input font-mono-num" placeholder="postgres:16-alpine" />
+                <input v-model="autoForm.image" class="deck-input font-mono-num" placeholder="postgres:19-alpine" />
               </FormField>
             </div>
 
@@ -844,7 +844,7 @@ async function confirmDeleteNode() {
                   </label>
                 </FormField>
                 <FormField label="容器镜像">
-                  <input v-model="autoForm.image" class="deck-input font-mono-num" placeholder="redis:7-alpine" />
+                  <input v-model="autoForm.image" class="deck-input font-mono-num" placeholder="redis:8-alpine" />
                 </FormField>
               </div>
               <div v-if="nodeForm.mode === 'sentinel'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
