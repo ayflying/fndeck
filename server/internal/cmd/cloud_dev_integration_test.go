@@ -266,7 +266,11 @@ func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 		"webhook_url":  hookSrv.URL,
 		"enabled":      true,
 	})
-	if blockedCode == http.StatusOK {
+	var blockedEnv struct {
+		Code int `json:"code"`
+	}
+	_ = json.Unmarshal(blockedRaw, &blockedEnv)
+	if blockedCode == http.StatusOK && blockedEnv.Code == 0 {
 		t.Fatalf("默认配置下应拦截指向 127.0.0.1 的告警 Webhook（防 SSRF），实际放行 body=%s", string(blockedRaw))
 	}
 
