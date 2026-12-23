@@ -94,6 +94,12 @@ func RegisterRoutes(s *ghttp.Server) {
 		})
 	})
 
+	// OpenAPI/Redoc 文档包含完整控制面接口，仅允许具备 admin:write 权限的超级管理员访问。
+	// 该中间件组覆盖 GoFrame 内置注册的 /swagger 页面及其下属资源路由。
+	s.Group("/swagger", func(group *ghttp.RouterGroup) {
+		group.Middleware(middlewareSvc.Auth, middlewareSvc.SuperAdmin)
+	})
+
 	// Agent 加密 WebSocket + yamux 长连接入口
 	s.BindHandler("GET:/agent/connect", tunnelHub.HandleAgentConnect)
 

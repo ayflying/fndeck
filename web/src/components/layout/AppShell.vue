@@ -218,6 +218,7 @@ function handleLogout() {
           </div>
 
           <a
+            v-if="isSuperAdmin"
             href="/swagger"
             target="_blank"
             rel="noreferrer"
