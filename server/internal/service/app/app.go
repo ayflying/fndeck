@@ -358,7 +358,48 @@ func (s *Service) Detail(ctx context.Context, req *v1.DetailReq) (*v1.DetailRes,
 	if err != nil {
 		return nil, err
 	}
+	return s.buildDetailRes(ctx, ws, appRec, pool)
+}
 
+// DetailById 按应用唯一 ID 查看应用详情，先定位归属工作空间再执行标准工作空间 RBAC 与 PAT 隔离校验。
+func (s *Service) DetailById(ctx context.Context, req *v1.DetailByIdReq) (*v1.DetailByIdRes, error) {
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: req.Id}).Scan(&appRec); err != nil {
+		return nil, gerror.Wrap(err, "查询应用记录失败")
+	}
+	if appRec == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "应用不存在")
+	}
+	var ws *entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws); err != nil {
+		return nil, gerror.Wrap(err, "查询应用所属工作空间失败")
+	}
+	if ws == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "应用所属工作空间不存在")
+	}
+	if _, _, err := s.wsSvc.RequireWorkspaceRole(ctx, ws.Slug, consts.WorkspaceRoleViewer, consts.ScopeAppsRead); err != nil {
+		return nil, err
+	}
+	var pool *entity.NodePools
+	if err := dao.NodePools.Ctx(ctx).Where(do.NodePools{Id: appRec.PoolId}).Scan(&pool); err != nil {
+		return nil, gerror.Wrap(err, "查询应用所属节点池失败")
+	}
+	if pool == nil {
+		pool = &entity.NodePools{}
+	}
+	det, err := s.buildDetailRes(ctx, ws, appRec, pool)
+	if err != nil {
+		return nil, err
+	}
+	return &v1.DetailByIdRes{
+		App:      det.App,
+		Releases: det.Releases,
+		EnvKeys:  det.EnvKeys,
+	}, nil
+}
+
+// buildDetailRes 统一组装应用详情、最近版本与环境变量键名列表，供按 slug 与按 ID 查询共用。
+func (s *Service) buildDetailRes(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, pool *entity.NodePools) (*v1.DetailRes, error) {
 	var releases []*entity.AppReleases
 	_ = dao.AppReleases.Ctx(ctx).
 		Where(do.AppReleases{AppId: appRec.Id}).

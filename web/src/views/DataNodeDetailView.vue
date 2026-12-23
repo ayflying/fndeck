@@ -558,8 +558,8 @@ onMounted(() => void loadDetail());
               <tr v-for="app in detail.bound_apps" :key="app.app_id">
                 <td class="font-mono-num text-xs font-medium">
                   <RouterLink
-                    v-if="app.workspace_slug"
-                    :to="appDetailPath(app.workspace_slug, app.app_slug)"
+                    v-if="app.app_id"
+                    :to="appDetailPath(app.app_id)"
                     class="hover:underline"
                     style="color: var(--accent)"
                   >

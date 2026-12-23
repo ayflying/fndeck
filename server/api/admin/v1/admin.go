@@ -58,6 +58,7 @@ type DashboardRecentEvent struct {
 	Status    string `json:"status"`
 	Workspace string `json:"workspace,omitempty"`
 	App       string `json:"app,omitempty"`
+	AppId     int64  `json:"app_id,omitempty"`
 }
 
 // DashboardRes 首页仪表盘完整响应。

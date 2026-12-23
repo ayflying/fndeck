@@ -115,6 +115,7 @@ func (s *Service) Dashboard(ctx context.Context, req *v1.DashboardReq) (*v1.Dash
 				Status:    r.Status,
 				Workspace: wsSlugByID[a.WorkspaceId],
 				App:       a.Slug,
+				AppId:     a.Id,
 			})
 		}
 	}

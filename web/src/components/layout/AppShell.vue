@@ -75,8 +75,10 @@ function handleWorkspaceChange(ev: Event) {
   if (
     route.name === 'app-detail' ||
     route.name === 'app-detail-legacy' ||
+    route.name === 'app-detail-legacy-short' ||
     route.name === 'app-release-editor' ||
-    route.name === 'app-release-editor-legacy'
+    route.name === 'app-release-editor-legacy' ||
+    route.name === 'app-release-editor-legacy-short'
   ) {
     void router.push('/apps');
   }

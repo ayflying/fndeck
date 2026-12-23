@@ -6,7 +6,7 @@ import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import FormField from '@/components/ui/FormField.vue';
 
-const { user, isSuperAdmin, updateUser } = useSession();
+const { user, isSuperAdmin, currentWorkspace, updateUser, refreshWorkspaces, setCurrentWorkspace } = useSession();
 const toast = useToast();
 
 const savingProfile = ref(false);
@@ -151,7 +151,16 @@ async function handleSaveProfile() {
       avatar_url: profileForm.avatar_url.trim(),
     });
     updateUser(res.user, res.access_token);
-    toast.success('个人资料已保存并实时生效');
+    if (res.default_workspace) {
+      const wasInPrevious = !currentWorkspace.value || currentWorkspace.value === res.previous_workspace;
+      await refreshWorkspaces();
+      if (wasInPrevious) {
+        setCurrentWorkspace(res.default_workspace);
+      }
+      toast.success(`个人资料已保存，默认空间与应用访问域名已自动切换为 ${res.default_workspace}`);
+    } else {
+      toast.success('个人资料已保存并实时生效');
+    }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '保存个人资料失败');
   } finally {
@@ -202,7 +211,7 @@ async function handleChangePassword() {
             个人资料
           </h2>
           <p class="text-xs mt-0.5" style="color: var(--text-muted)">
-            修改登录用户名、显示昵称、邮箱与头像；修改用户名不会改动已有工作空间标识与已上线应用访问域名
+            修改登录用户名、显示昵称、邮箱与头像；修改用户名后，个人默认空间标识及名下应用默认访问地址将自动同步更换
           </p>
         </div>
         <span

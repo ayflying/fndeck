@@ -349,6 +349,36 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("未返回独立 PG Schema、访问令牌或生效免费套餐: %+v", createAppRes.Data)
 	}
 
+	// 验证按应用唯一 ID 查询详情（/api/v1/apps/{id}）及跨租户隔离
+	_, byIdOK := doJSON[appv1.DetailByIdRes](t, baseURL, http.MethodGet, fmt.Sprintf("/api/v1/apps/%d", appID), aliceJWT, nil)
+	if byIdOK.Code != 0 || byIdOK.Data.App.Id != appID || byIdOK.Data.App.WorkspaceSlug != "alice" || byIdOK.Data.App.Slug != "score-board" {
+		t.Fatalf("按应用唯一 ID 查询详情失败: %+v", byIdOK)
+	}
+	_, byIdDenied := doJSON[appv1.DetailByIdRes](t, baseURL, http.MethodGet, fmt.Sprintf("/api/v1/apps/%d", appID), bobJWT, nil)
+	if byIdDenied.Code == 0 {
+		t.Fatalf("跨租户普通用户不应按 ID 查看到他人空间应用详情")
+	}
+
+	// 验证修改用户名时自动同步个人默认空间标识与应用访问地址
+	_, bobAppRes := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/bob/apps", bobJWT, map[string]any{
+		"slug": "bob-demo", "pool_slug": "public-k3s", "plan_id": freePlanID, "mode": "code", "runtime": "node",
+	})
+	if bobAppRes.Code != 0 {
+		t.Fatalf("普通用户 bob 创建测试应用失败: %+v", bobAppRes)
+	}
+	bobAppID := bobAppRes.Data.App.Id
+	_, renameBob := doJSON[authv1.UpdateProfileRes](t, baseURL, http.MethodPatch, "/api/v1/auth/me", bobJWT, map[string]any{
+		"username": "bobnew",
+	})
+	if renameBob.Code != 0 || renameBob.Data.DefaultWorkspace != "bobnew" || renameBob.Data.PreviousWorkspace != "bob" || renameBob.Data.AccessToken == "" {
+		t.Fatalf("修改用户名同步默认空间失败: %+v", renameBob)
+	}
+	bobJWT = renameBob.Data.AccessToken
+	_, bobAppAfter := doJSON[appv1.DetailByIdRes](t, baseURL, http.MethodGet, fmt.Sprintf("/api/v1/apps/%d", bobAppID), bobJWT, nil)
+	if bobAppAfter.Code != 0 || bobAppAfter.Data.App.WorkspaceSlug != "bobnew" || !strings.Contains(bobAppAfter.Data.App.Url, "bob-demo-bobnew.fn.local.test") {
+		t.Fatalf("修改用户名后应用访问地址未自动同步更新: %+v", bobAppAfter)
+	}
+
 	// 设置加密环境变量（OPENAI_API_KEY）
 	secretKey := "sk-super-secret-value-9988"
 	_ = callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{

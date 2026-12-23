@@ -389,6 +389,7 @@ export interface DashboardRecentEvent {
   status: string;
   workspace?: string;
   app?: string;
+  app_id?: number;
 }
 
 export interface ResourcePoint {

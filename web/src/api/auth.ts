@@ -51,6 +51,8 @@ export function updateProfileApi(payload: {
     user: UserInfo;
     access_token?: string;
     expires_in?: number;
+    default_workspace?: string;
+    previous_workspace?: string;
   }>('/api/v1/auth/me', {
     method: 'PATCH',
     body: payload,

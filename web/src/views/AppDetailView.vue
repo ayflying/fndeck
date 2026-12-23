@@ -3,11 +3,12 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ArrowRightLeft, Loader2, RefreshCw, Trash2 } from 'lucide-vue-next';
 import type { AppDetailRes, AppMigrationItem, NodePoolItem } from '@/types/api';
-import { deleteAppApi, getAppDetailApi, listAppMigrationsApi } from '@/api/apps';
+import { deleteAppApi, getAppDetailApi, getAppDetailByIdApi, listAppMigrationsApi } from '@/api/apps';
 import { listNodesApi } from '@/api/nodes';
 import { fetchDashboardApi } from '@/api/dashboard';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
+import { isAppDetailTab, type AppDetailTabKey } from '@/router';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
@@ -28,11 +29,28 @@ const router = useRouter();
 const { currentWorkspace, workspaces, setCurrentWorkspace } = useSession();
 const toast = useToast();
 
-// 优先从 URL 路径读取所属工作空间（用户名），确保不同用户同名应用互不串扰
-const appWorkspace = computed(() => String(route.params.workspace || currentWorkspace.value || ''));
-const appSlug = computed(() => String(route.params.slug || ''));
-const activeTab = ref<'overview' | 'releases' | 'static' | 'files' | 'env' | 'domains' | 'crons' | 'logs' | 'kv' | 'sql'>((route.query.tab as any) || 'overview');
+// 优先使用 URL 中的应用唯一 ID，兼容历史 /apps/:workspace/:slug 链接并在加载后自动规范化为 /apps/:id/:tab
+const routeAppId = computed(() => {
+  const n = Number(route.params.id || 0);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+});
+const legacyWorkspace = computed(() => String(route.params.workspace || currentWorkspace.value || ''));
+const legacySlug = computed(() => String(route.params.slug || ''));
+
+const activeTab = computed<AppDetailTabKey>(() => {
+  if (isAppDetailTab(route.params.tab)) return route.params.tab;
+  if (isAppDetailTab(route.query.tab)) return route.query.tab;
+  return 'overview';
+});
+
 const detail = ref<AppDetailRes | null>(null);
+const appWorkspace = computed(() => detail.value?.app.workspace_slug || legacyWorkspace.value);
+const appSlug = computed(() => detail.value?.app.slug || legacySlug.value);
+const resolvedAppId = computed(() => detail.value?.app.id || routeAppId.value);
+const routeTargetKey = computed(() =>
+  routeAppId.value > 0 ? `id:${routeAppId.value}` : `legacy:${legacyWorkspace.value}/${legacySlug.value}`,
+);
+
 const pools = ref<NodePoolItem[]>([]);
 const otlpExternalUrlTpl = ref('');
 const loading = ref(false);
@@ -50,7 +68,7 @@ const isMigrating = computed(
   () => detail.value?.app.status === 'migrating' || activeMigration.value?.status === 'running',
 );
 
-const tabs = [
+const tabs: ReadonlyArray<{ key: AppDetailTabKey; label: string }> = [
   { key: 'overview', label: '总览与配置' },
   { key: 'releases', label: '发版与版本' },
   { key: 'static', label: '静态托管' },
@@ -61,7 +79,22 @@ const tabs = [
   { key: 'logs', label: '日志与指标' },
   { key: 'kv', label: '数据 · KV' },
   { key: 'sql', label: '数据 · SQL' },
-] as const;
+];
+
+// 点击应用内部菜单时同步更新地址栏为 /apps/:id/:tab，浏览器刷新即可停留在当前菜单页
+function selectTab(tabKey: AppDetailTabKey) {
+  const id = resolvedAppId.value;
+  if (id > 0) {
+    const targetPath = `/apps/${id}/${tabKey}`;
+    if (route.path !== targetPath || Object.keys(route.query).length > 0) {
+      void router.push(targetPath);
+    }
+    return;
+  }
+  if (route.query.tab !== tabKey) {
+    void router.replace({ query: { ...route.query, tab: tabKey } });
+  }
+}
 
 function stopMigrationPolling() {
   if (migPollTimer) {
@@ -110,18 +143,32 @@ async function pollMigrationStatus() {
 }
 
 async function loadDetail(skipMigFetch = false) {
-  if (!appWorkspace.value || !appSlug.value) return;
+  if (routeAppId.value <= 0 && (!legacyWorkspace.value || !legacySlug.value)) return;
   loading.value = true;
   try {
-    const [det, nodeRes, dash, migRes] = await Promise.all([
-      getAppDetailApi(appWorkspace.value, appSlug.value),
-      listNodesApi(appWorkspace.value),
-      fetchDashboardApi(appWorkspace.value, 15).catch(() => null),
-      skipMigFetch
-        ? Promise.resolve(null)
-        : listAppMigrationsApi(appWorkspace.value, appSlug.value).catch(() => null),
-    ]);
+    const det =
+      routeAppId.value > 0
+        ? await getAppDetailByIdApi(routeAppId.value)
+        : await getAppDetailApi(legacyWorkspace.value, legacySlug.value);
     detail.value = det;
+
+    const ws = det.app.workspace_slug || legacyWorkspace.value;
+    const slug = det.app.slug;
+    if (ws && ws !== currentWorkspace.value && workspaces.value.some((w) => w.slug === ws)) {
+      setCurrentWorkspace(ws);
+    }
+
+    // 兼容旧版 /apps/:workspace/:slug 或 ?tab=xxx 书签：自动静默规范化到 /apps/:id/:tab
+    if (routeAppId.value !== det.app.id || (!route.params.tab && route.query.tab)) {
+      const normalizedPath = `/apps/${det.app.id}/${activeTab.value}`;
+      void router.replace(normalizedPath);
+    }
+
+    const [nodeRes, dash, migRes] = await Promise.all([
+      listNodesApi(ws),
+      fetchDashboardApi(ws, 15).catch(() => null),
+      skipMigFetch ? Promise.resolve(null) : listAppMigrationsApi(ws, slug).catch(() => null),
+    ]);
     pools.value = nodeRes.pools || [];
     otlpExternalUrlTpl.value = dash?.otlp_external_url_tpl || '';
     if (migRes) {
@@ -170,24 +217,15 @@ async function handleDelete() {
   }
 }
 
-watch(
-  [appWorkspace, appSlug],
-  ([ws]) => {
-    // 若 URL 指定的空间在当前用户可见空间列表中，同步顶部空间选择器保持一致
-    if (ws && ws !== currentWorkspace.value && workspaces.value.some((w) => w.slug === ws)) {
-      setCurrentWorkspace(ws);
-    }
-    stopMigrationPolling();
-    lastTrackedMigId = 0;
-    activeMigration.value = null;
-    recentMigrations.value = [];
-    void loadDetail();
-  },
-);
+// 仅在切换不同应用时重新拉取详情；应用内切换菜单 Tab 不重复发请求
+watch(routeTargetKey, () => {
+  stopMigrationPolling();
+  lastTrackedMigId = 0;
+  activeMigration.value = null;
+  recentMigrations.value = [];
+  void loadDetail();
+});
 onMounted(() => {
-  if (appWorkspace.value && appWorkspace.value !== currentWorkspace.value && workspaces.value.some((w) => w.slug === appWorkspace.value)) {
-    setCurrentWorkspace(appWorkspace.value);
-  }
   void loadDetail();
 });
 onUnmounted(() => stopMigrationPolling());
@@ -279,7 +317,7 @@ onUnmounted(() => stopMigrationPolling());
             ? { borderColor: 'var(--accent)', color: 'var(--accent)' }
             : { borderColor: 'transparent', color: 'var(--text-muted)' }
         "
-        @click="activeTab = tab.key"
+        @click="selectTab(tab.key)"
       >
         {{ tab.label }}
       </button>

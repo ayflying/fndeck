@@ -19,7 +19,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'created', app: AppItem, hasToken: boolean): void;
-  (e: 'enter', slug: string): void;
+  (e: 'enter', appId: number): void;
 }>();
 
 const toast = useToast();
@@ -27,7 +27,7 @@ const loadingPlans = ref(false);
 const plans = ref<BillingPlanItem[]>([]);
 const creating = ref(false);
 const createdAccessToken = ref('');
-const createdSlug = ref('');
+const createdAppId = ref(0);
 
 const form = reactive({
   plan_id: 0,
@@ -86,7 +86,7 @@ watch(
       form.pool_slug = props.pools[0].slug;
     }
     createdAccessToken.value = '';
-    createdSlug.value = '';
+    createdAppId.value = 0;
     void loadPlans();
   },
 );
@@ -153,7 +153,7 @@ async function handleCreate() {
       },
     });
     toast.success(`应用 ${res.app.slug} 创建成功`);
-    createdSlug.value = res.app.slug;
+    createdAppId.value = res.app.id;
     if (res.access_token) {
       createdAccessToken.value = res.access_token;
       emit('created', res.app, true);
@@ -327,7 +327,7 @@ async function handleCreate() {
         <button
           type="button"
           class="deck-btn deck-btn-primary"
-          @click="emit('close'); emit('enter', createdSlug)"
+          @click="emit('close'); emit('enter', createdAppId)"
         >
           进入应用工作区
         </button>

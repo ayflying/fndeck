@@ -68,11 +68,13 @@ type UpdateProfileReq struct {
 	NewPassword     *string `json:"new_password"     v:"length:8,72"                        dc:"新登录密码（8-72位）"`
 }
 
-// UpdateProfileRes 更新个人资料响应（用户名变更时同步下发新 JWT）。
+// UpdateProfileRes 更新个人资料响应（用户名变更时同步下发新 JWT 与变更后的个人默认空间标识）。
 type UpdateProfileRes struct {
-	User        UserProfile `json:"user"                   dc:"更新后的用户信息"`
-	AccessToken string      `json:"access_token,omitempty" dc:"用户名变更时同步刷新的 JWT 访问令牌"`
-	ExpiresIn   int64       `json:"expires_in,omitempty"   dc:"新令牌有效期（秒）"`
+	User              UserProfile `json:"user"                         dc:"更新后的用户信息"`
+	AccessToken       string      `json:"access_token,omitempty"       dc:"用户名变更时同步刷新的 JWT 访问令牌"`
+	ExpiresIn         int64       `json:"expires_in,omitempty"         dc:"新令牌有效期（秒）"`
+	DefaultWorkspace  string      `json:"default_workspace,omitempty"  dc:"用户名变更后同步更新的个人默认工作空间标识"`
+	PreviousWorkspace string      `json:"previous_workspace,omitempty" dc:"变更前的个人默认工作空间标识"`
 }
 
 // UploadAvatarReq 当前登录用户上传本地图片作为头像（支持 png/jpeg/webp/gif，最大 1MB）。

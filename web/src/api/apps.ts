@@ -23,6 +23,10 @@ export function getAppDetailApi(ws: string, app: string) {
   );
 }
 
+export function getAppDetailByIdApi(id: number | string) {
+  return requestApi<AppDetailRes>(`/api/v1/apps/${encodeURIComponent(String(id))}`);
+}
+
 export function getAppUsageOverviewApi(ws: string, app: string) {
   return requestApi<{ overview: AppUsageOverview }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/usage-overview`,

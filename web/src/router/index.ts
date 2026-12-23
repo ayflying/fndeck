@@ -18,8 +18,41 @@ import AdminBillingView from '@/views/AdminBillingView.vue';
 import AlertsView from '@/views/AlertsView.vue';
 import AppReleaseEditorView from '@/views/AppReleaseEditorView.vue';
 
-// 统一构造带工作空间（用户名）与应用标识的详情页路径，避免不同用户同名应用 URL 冲突
-export function appDetailPath(workspace: string, slug: string): string {
+export const APP_DETAIL_TABS = [
+  'overview',
+  'releases',
+  'static',
+  'files',
+  'env',
+  'domains',
+  'crons',
+  'logs',
+  'kv',
+  'sql',
+] as const;
+
+export type AppDetailTabKey = (typeof APP_DETAIL_TABS)[number];
+
+export function isAppDetailTab(raw: unknown): raw is AppDetailTabKey {
+  return typeof raw === 'string' && (APP_DETAIL_TABS as readonly string[]).includes(raw);
+}
+
+// 统一按应用唯一 ID 与可选菜单 Tab 构造应用详情路径（如 /apps/12/static），刷新时可直接保留当前菜单页
+export function appDetailPath(appId: number | string, tab?: AppDetailTabKey): string {
+  const id = encodeURIComponent(String(appId).trim());
+  if (tab && tab !== 'overview') {
+    return `/apps/${id}/${tab}`;
+  }
+  return `/apps/${id}`;
+}
+
+// 统一按应用唯一 ID 构造代码发版工作区路径
+export function appEditorPath(appId: number | string): string {
+  return `/apps/${encodeURIComponent(String(appId).trim())}/releases/editor`;
+}
+
+// 兼容历史仅持有 workspace 与 slug 的跳转链接（如网关流量排行），进入后会自动解析并规范化为 /apps/:id
+export function appLegacyDetailPath(workspace: string, slug: string): string {
   const ws = workspace.trim();
   const app = slug.trim();
   if (!ws) return `/apps/${encodeURIComponent(app)}`;
@@ -42,11 +75,17 @@ const router = createRouter({
       children: [
         { path: 'dashboard', name: 'dashboard', component: DashboardView },
         { path: 'apps', name: 'apps', component: AppsView },
-        { path: 'apps/:workspace/:slug/releases/editor', name: 'app-release-editor', component: AppReleaseEditorView },
-        { path: 'apps/:workspace/:slug', name: 'app-detail', component: AppDetailView },
-        // 兼容旧版不带工作空间/用户名参数的书签链接，进入时自动补全当前空间并规范化地址栏
-        { path: 'apps/:slug/releases/editor', name: 'app-release-editor-legacy', component: AppReleaseEditorView },
-        { path: 'apps/:slug', name: 'app-detail-legacy', component: AppDetailView },
+        { path: 'apps/:id(\\d+)/releases/editor', name: 'app-release-editor', component: AppReleaseEditorView },
+        {
+          path: 'apps/:id(\\d+)/:tab(overview|releases|static|files|env|domains|crons|logs|kv|sql)?',
+          name: 'app-detail',
+          component: AppDetailView,
+        },
+        // 兼容旧版 /apps/:workspace/:slug 与 /apps/:slug 书签链接，进入后自动解析并规范化至 /apps/:id
+        { path: 'apps/:workspace/:slug/releases/editor', name: 'app-release-editor-legacy', component: AppReleaseEditorView },
+        { path: 'apps/:workspace/:slug', name: 'app-detail-legacy', component: AppDetailView },
+        { path: 'apps/:slug/releases/editor', name: 'app-release-editor-legacy-short', component: AppReleaseEditorView },
+        { path: 'apps/:slug', name: 'app-detail-legacy-short', component: AppDetailView },
         {
           path: 'nodes/compute/:id(\\d+)',
           name: 'compute-node-detail',
@@ -129,23 +168,23 @@ router.beforeEach(async (to) => {
   if (to.meta.superAdmin && !isSuperAdmin.value) {
     return '/dashboard';
   }
-  // 旧版不带工作空间（用户名）参数的应用 URL 自动重定向至标准 /apps/:workspace/:slug
-  if (to.name === 'app-detail-legacy') {
+  // 兼容极早期不带工作空间参数的短链接，先补齐当前空间交由组件解析应用 ID 后再规范化到 /apps/:id
+  if (to.name === 'app-detail-legacy-short') {
     const ws = String(to.query.workspace || currentWorkspace.value || '').trim();
     const slug = String(to.params.slug || '').trim();
     if (ws && slug) {
       const nextQuery = { ...to.query };
       delete nextQuery.workspace;
-      return { name: 'app-detail', params: { workspace: ws, slug }, query: nextQuery, replace: true };
+      return { name: 'app-detail-legacy', params: { workspace: ws, slug }, query: nextQuery, replace: true };
     }
   }
-  if (to.name === 'app-release-editor-legacy') {
+  if (to.name === 'app-release-editor-legacy-short') {
     const ws = String(to.query.workspace || currentWorkspace.value || '').trim();
     const slug = String(to.params.slug || '').trim();
     if (ws && slug) {
       const nextQuery = { ...to.query };
       delete nextQuery.workspace;
-      return { name: 'app-release-editor', params: { workspace: ws, slug }, query: nextQuery, replace: true };
+      return { name: 'app-release-editor-legacy', params: { workspace: ws, slug }, query: nextQuery, replace: true };
     }
   }
   return true;

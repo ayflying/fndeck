@@ -9,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gogf/gf/v2/database/gdb"
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/frame/g"
 
 	v1 "github.com/ayflying/fndeck/server/api/auth/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
@@ -20,6 +22,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
+	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/jwtutil"
 )
@@ -57,6 +60,12 @@ func (s *Service) UpdateProfile(ctx context.Context, req *v1.UpdateProfileReq) (
 	updateData := do.Users{}
 	changedFields := make([]string, 0, 5)
 	usernameChanged := false
+	oldUsername := cur.Username
+	var (
+		personalWsToRename *entity.Workspaces
+		nextPersonalWsSlug string
+		prevPersonalWsSlug string
+	)
 
 	if req.Username != nil {
 		nextUser := strings.TrimSpace(*req.Username)
@@ -74,6 +83,18 @@ func (s *Service) UpdateProfile(ctx context.Context, req *v1.UpdateProfileReq) (
 			if cnt > 0 {
 				return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该用户名已被其他用户占用")
 			}
+
+			// 同步查找该用户的个人默认工作空间，使应用默认访问域名自动跟随用户名切换
+			wsRec, targetSlug, wsErr := planPersonalWorkspaceRename(ctx, cur.Id, oldUsername, nextUser)
+			if wsErr != nil {
+				return nil, wsErr
+			}
+			personalWsToRename = wsRec
+			nextPersonalWsSlug = targetSlug
+			if wsRec != nil {
+				prevPersonalWsSlug = wsRec.Slug
+			}
+
 			updateData.Username = nextUser
 			cur.Username = nextUser
 			usernameChanged = true
@@ -152,16 +173,43 @@ func (s *Service) UpdateProfile(ctx context.Context, req *v1.UpdateProfileReq) (
 	}
 
 	if len(changedFields) > 0 {
-		if _, err := dao.Users.Ctx(ctx).Where(do.Users{Id: cur.Id}).Data(updateData).Update(); err != nil {
-			return nil, gerror.Wrap(err, "更新个人资料失败")
+		err = g.DB().Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
+			if _, txErr := dao.Users.Ctx(ctx).Where(do.Users{Id: cur.Id}).Data(updateData).Update(); txErr != nil {
+				return gerror.Wrap(txErr, "更新个人资料失败")
+			}
+			if personalWsToRename != nil && nextPersonalWsSlug != "" && nextPersonalWsSlug != personalWsToRename.Slug {
+				wsUpdate := do.Workspaces{Slug: nextPersonalWsSlug}
+				// 仅当默认空间名称仍为系统自动生成的「旧名 的工作空间/空间」时同步更新显示名，不覆盖用户手动重命名
+				if personalWsToRename.Name == oldUsername+" 的工作空间" || personalWsToRename.Name == oldUsername+" 的空间" {
+					wsUpdate.Name = cur.Username + " 的工作空间"
+				}
+				if _, txErr := dao.Workspaces.Ctx(ctx).
+					Where(do.Workspaces{Id: personalWsToRename.Id}).
+					Data(wsUpdate).
+					Update(); txErr != nil {
+					return gerror.Wrap(txErr, "同步更新个人默认工作空间访问标识失败")
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if personalWsToRename != nil && nextPersonalWsSlug != "" && nextPersonalWsSlug != prevPersonalWsSlug {
+			clusterbus.Publish(ctx, clusterbus.TopicDomainInvalidate, "")
 		}
 		if oldInternalAvatar != "" && avatarFilenamePattern.MatchString(oldInternalAvatar) {
 			_ = artifact.DefaultStore().Delete(ctx, avatarStorageDir+oldInternalAvatar)
 		}
-		audit.Record(ctx, "auth.profile.update", "user", fmt.Sprintf("%d", cur.Id), map[string]any{
+		auditDetail := map[string]any{
 			"changed_fields": changedFields,
 			"username":       cur.Username,
-		})
+		}
+		if personalWsToRename != nil && nextPersonalWsSlug != "" && nextPersonalWsSlug != prevPersonalWsSlug {
+			auditDetail["workspace_slug_from"] = prevPersonalWsSlug
+			auditDetail["workspace_slug_to"] = nextPersonalWsSlug
+		}
+		audit.Record(ctx, "auth.profile.update", "user", fmt.Sprintf("%d", cur.Id), auditDetail)
 	}
 
 	res := &v1.UpdateProfileRes{
@@ -174,14 +222,134 @@ func (s *Service) UpdateProfile(ctx context.Context, req *v1.UpdateProfileReq) (
 			SystemRole:  cur.SystemRole,
 		},
 	}
-	// 用户名发生变化时同步签发新 JWT，保证令牌内 username 声明与数据库一致
+	// 用户名发生变化时同步签发新 JWT，并返回同步更新后的个人默认空间标识
 	if usernameChanged {
 		if tokenStr, expiresIn, signErr := jwtutil.SignToken(cur.Id, cur.Username, cur.SystemRole); signErr == nil {
 			res.AccessToken = tokenStr
 			res.ExpiresIn = expiresIn
 		}
+		if personalWsToRename != nil && nextPersonalWsSlug != "" {
+			res.DefaultWorkspace = nextPersonalWsSlug
+			res.PreviousWorkspace = prevPersonalWsSlug
+		}
 	}
 	return res, nil
+}
+
+// planPersonalWorkspaceRename 定位用户个人默认工作空间，并在改名前校验目标 slug 唯一性与单级横杠泛域名无冲突。
+func planPersonalWorkspaceRename(ctx context.Context, userID int64, oldUsername, newUsername string) (*entity.Workspaces, string, error) {
+	var owned []*entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).
+		Where(do.Workspaces{OwnerUserId: userID}).
+		OrderAsc(dao.Workspaces.Columns().Id).
+		Scan(&owned); err != nil {
+		return nil, "", gerror.Wrap(err, "查询个人工作空间失败")
+	}
+	if len(owned) == 0 {
+		return nil, "", nil
+	}
+
+	oldDefault := buildDefaultWorkspaceSlug(oldUsername)
+	oldLower := strings.ToLower(strings.TrimSpace(oldUsername))
+	var personal *entity.Workspaces
+	for _, w := range owned {
+		if w.Slug == oldDefault || w.Slug == oldLower {
+			personal = w
+			break
+		}
+	}
+	// 兜底：若个人默认空间曾由系统生成随机后缀或命名略有差异，取该用户名下最早创建的默认空间
+	if personal == nil {
+		personal = owned[0]
+	}
+
+	targetSlug := buildDefaultWorkspaceSlug(newUsername)
+	if targetSlug == personal.Slug {
+		return personal, targetSlug, nil
+	}
+
+	// 1. 校验新工作空间 slug 不被其他工作空间占用
+	wsConflict, err := dao.Workspaces.Ctx(ctx).
+		Where(do.Workspaces{Slug: targetSlug}).
+		WhereNot(dao.Workspaces.Columns().Id, personal.Id).
+		Count()
+	if err != nil {
+		return nil, "", gerror.Wrap(err, "校验工作空间访问标识唯一性失败")
+	}
+	if wsConflict > 0 {
+		return nil, "", gerror.NewCodef(gcode.CodeBusinessValidationFailed, "用户名 %q 对应的默认访问域标识 %q 已被其他空间占用，请更换用户名", newUsername, targetSlug)
+	}
+
+	// 2. 校验该空间下所有已有应用改用新空间标识后，不与其他空间发生 <app>-<ws> 单级子域名碰撞
+	var apps []*entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: personal.Id}).Scan(&apps); err != nil {
+		return nil, "", gerror.Wrap(err, "查询个人空间应用列表失败")
+	}
+	for _, a := range apps {
+		conflict, cErr := hasSubdomainCollisionWithOtherWorkspaces(ctx, personal.Id, targetSlug, a.Slug)
+		if cErr != nil {
+			return nil, "", gerror.Wrap(cErr, "校验新访问域名冲突失败")
+		}
+		if conflict {
+			return nil, "", gerror.NewCodef(gcode.CodeBusinessValidationFailed, "切换为 %q 后，应用 %q 的默认域名 %s-%s 将与其他空间已有应用冲突，请更换用户名", newUsername, a.Slug, a.Slug, targetSlug)
+		}
+	}
+
+	return personal, targetSlug, nil
+}
+
+// hasSubdomainCollisionWithOtherWorkspaces 校验 <appSlug>-<wsSlug> 是否与其他工作空间已有应用的单级横杠子域名碰撞。
+func hasSubdomainCollisionWithOtherWorkspaces(ctx context.Context, currentWsID int64, wsSlug, appSlug string) (bool, error) {
+	combined := appSlug + "-" + wsSlug
+	type pair struct {
+		appPart string
+		wsPart  string
+	}
+	var others []pair
+	wsSlugSet := make(map[string]struct{})
+	for i := len(combined) - 1; i > 0; i-- {
+		if combined[i] != '-' {
+			continue
+		}
+		aPart := combined[:i]
+		wPart := combined[i+1:]
+		if wPart == wsSlug || aPart == "" || wPart == "" {
+			continue
+		}
+		others = append(others, pair{appPart: aPart, wsPart: wPart})
+		wsSlugSet[wPart] = struct{}{}
+	}
+	if len(others) == 0 {
+		return false, nil
+	}
+	wsSlugs := make([]string, 0, len(wsSlugSet))
+	for s := range wsSlugSet {
+		wsSlugs = append(wsSlugs, s)
+	}
+	var wsList []*entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).WhereIn(dao.Workspaces.Columns().Slug, wsSlugs).Scan(&wsList); err != nil {
+		return false, err
+	}
+	wsBySlug := make(map[string]int64, len(wsList))
+	for _, w := range wsList {
+		if w.Id != currentWsID {
+			wsBySlug[w.Slug] = w.Id
+		}
+	}
+	for _, p := range others {
+		otherWsID, ok := wsBySlug[p.wsPart]
+		if !ok {
+			continue
+		}
+		cnt, err := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: otherWsID, Slug: p.appPart}).Count()
+		if err != nil {
+			return false, err
+		}
+		if cnt > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // UploadAvatar 接收前端裁剪后的图片 Base64，校验真实图片魔数并写入统一存储后端（本地卷或 S3），同步更新用户 avatar_url。

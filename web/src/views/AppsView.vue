@@ -68,7 +68,7 @@ async function handleAppCreated(app: AppItem, hasToken: boolean) {
   await loadData();
   if (!hasToken) {
     createOpen.value = false;
-    void router.push(appDetailPath(app.workspace_slug || currentWorkspace.value, app.slug));
+    void router.push(appDetailPath(app.id));
   }
 }
 
@@ -165,7 +165,7 @@ onMounted(() => {
             <tr v-for="item in filteredApps" :key="item.id">
               <td>
                 <RouterLink
-                  :to="appDetailPath(item.workspace_slug || currentWorkspace, item.slug)"
+                  :to="appDetailPath(item.id)"
                   class="font-mono-num font-semibold hover:underline"
                   style="color: var(--text-primary)"
                 >
@@ -220,7 +220,7 @@ onMounted(() => {
               <td>
                 <div class="flex items-center gap-2">
                   <RouterLink
-                    :to="appDetailPath(item.workspace_slug || currentWorkspace, item.slug)"
+                    :to="appDetailPath(item.id)"
                     class="deck-btn deck-btn-sm"
                   >
                     管理
@@ -248,7 +248,7 @@ onMounted(() => {
       :pools="pools"
       @close="createOpen = false"
       @created="handleAppCreated"
-      @enter="(slug) => router.push(appDetailPath(currentWorkspace, slug))"
+      @enter="(appId) => router.push(appDetailPath(appId))"
     />
 
     <!-- 应用套餐配置弹窗（升级 / 降级 / 超额转按量开关） -->

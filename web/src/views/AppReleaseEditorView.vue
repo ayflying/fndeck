@@ -2,10 +2,11 @@
 import { computed, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ArrowLeft, Rocket } from 'lucide-vue-next';
-import { deployCodeApi } from '@/api/apps';
+import { deployCodeApi, getAppDetailApi, getAppDetailByIdApi } from '@/api/apps';
 import { requestApi } from '@/api/http';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
+import { appDetailPath } from '@/router';
 import FileExplorer, {
   isExplorerImage,
   type ExplorerFileItem,
@@ -24,9 +25,20 @@ const router = useRouter();
 const { currentWorkspace } = useSession();
 const toast = useToast();
 
-const workspace = computed(() => String(route.params.workspace || route.query.workspace || currentWorkspace.value || ''));
-const appSlug = computed(() => String(route.params.slug || route.query.app || ''));
-const runtime = computed(() => String(route.query.runtime || 'node'));
+const routeAppId = computed(() => {
+  const n = Number(route.params.id || 0);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+});
+const resolvedAppId = ref(0);
+const resolvedWorkspace = ref('');
+const resolvedSlug = ref('');
+const resolvedRuntime = ref('');
+
+const workspace = computed(
+  () => resolvedWorkspace.value || String(route.params.workspace || route.query.workspace || currentWorkspace.value || ''),
+);
+const appSlug = computed(() => resolvedSlug.value || String(route.params.slug || route.query.app || ''));
+const runtime = computed(() => resolvedRuntime.value || String(route.query.runtime || 'node'));
 
 const files = ref<ReleaseWorkFile[]>([]);
 const entry = ref('index.mjs');
@@ -89,13 +101,29 @@ function defaultFile() {
 }
 
 async function loadRelease() {
-  const releaseId = String(route.query.releaseId || '');
-  if (!releaseId || !workspace.value || !appSlug.value) {
-    defaultFile();
-    return;
-  }
   loading.value = true;
   try {
+    // 优先通过应用唯一 ID 解析所属空间、应用标识与运行时，兼容旧版 /apps/:workspace/:slug/releases/editor
+    if (routeAppId.value > 0) {
+      const det = await getAppDetailByIdApi(routeAppId.value);
+      resolvedAppId.value = det.app.id;
+      resolvedWorkspace.value = det.app.workspace_slug;
+      resolvedSlug.value = det.app.slug;
+      resolvedRuntime.value = det.app.runtime || 'node';
+    } else if (workspace.value && appSlug.value) {
+      const det = await getAppDetailApi(workspace.value, appSlug.value);
+      resolvedAppId.value = det.app.id;
+      resolvedWorkspace.value = det.app.workspace_slug;
+      resolvedSlug.value = det.app.slug;
+      resolvedRuntime.value = det.app.runtime || 'node';
+      void router.replace({ path: `/apps/${det.app.id}/releases/editor`, query: route.query });
+    }
+
+    const releaseId = String(route.query.releaseId || '');
+    if (!releaseId || !workspace.value || !appSlug.value) {
+      defaultFile();
+      return;
+    }
     const res = await requestApi<{
       release?: { entry_point?: string; note?: string };
       files?: Array<{ path: string; size?: number; content: string; binary?: boolean }>;
@@ -257,11 +285,12 @@ async function publish() {
       note: note.value.trim() || undefined,
     });
     toast.success(`v${res.release.version_no} 发布成功`);
-    void router.push({
-      name: 'app-detail',
-      params: { workspace: workspace.value, slug: appSlug.value },
-      query: { tab: 'releases' },
-    });
+    const targetId = resolvedAppId.value || routeAppId.value;
+    if (targetId > 0) {
+      void router.push(appDetailPath(targetId, 'releases'));
+    } else {
+      void router.push('/apps');
+    }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '发布失败');
   } finally {
@@ -277,7 +306,11 @@ onMounted(() => void loadRelease());
     <!-- 顶部标题与发布按钮 -->
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-3">
-        <button type="button" class="deck-btn deck-btn-sm" @click="router.back()">
+        <button
+          type="button"
+          class="deck-btn deck-btn-sm"
+          @click="(resolvedAppId || routeAppId) > 0 ? router.push(appDetailPath(resolvedAppId || routeAppId, 'releases')) : router.back()"
+        >
           <ArrowLeft class="size-3.5" />
           返回
         </button>

@@ -107,6 +107,19 @@ type DetailRes struct {
 	EnvKeys  []string      `json:"env_keys" dc:"已配置的环境变量键名列表"`
 }
 
+// DetailByIdReq 按应用唯一 ID 查看单个应用详情与版本历史（供前端 /apps/:id 路由直连与刷新恢复）。
+type DetailByIdReq struct {
+	g.Meta `path:"/apps/{id}" method:"get" tags:"应用管理" summary:"按应用 ID 获取应用详情"`
+	Id     int64 `in:"path" v:"required|min:1" dc:"应用唯一 ID"`
+}
+
+// DetailByIdRes 按应用唯一 ID 获取详情响应。
+type DetailByIdRes struct {
+	App      AppItem       `json:"app"      dc:"应用基础信息"`
+	Releases []ReleaseItem `json:"releases" dc:"最近发布版本历史"`
+	EnvKeys  []string      `json:"env_keys" dc:"已配置的环境变量键名列表"`
+}
+
 // UsageOverviewReq 查询单个应用的资源概况（云函数、云数据库、内置云存储、前端静态托管四栏统计）。
 type UsageOverviewReq struct {
 	g.Meta `path:"/workspaces/{ws}/apps/{app}/usage-overview" method:"get" tags:"应用管理" summary:"获取应用资源概况"`
