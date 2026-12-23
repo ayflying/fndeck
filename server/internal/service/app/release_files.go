@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"sort"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/gogf/gf/v2/errors/gcode"
@@ -53,6 +54,16 @@ func (s *Service) readReleaseFiles(path string) ([]v1.ReleaseFile, error) {
 	}
 	files := make([]v1.ReleaseFile, 0, len(entries))
 	for name, data := range entries {
+		// 兼容历史旧版归档：若早期因未解码 base64: 前缀导致归档内直接存成了字面量 "base64:<合法内容>"，
+		// 读取展示时自动还原真实字节（文本显示原文，二进制正确标记 Binary: true）。
+		if bytes.HasPrefix(data, []byte("base64:")) {
+			payload := strings.TrimSpace(string(bytes.TrimPrefix(data, []byte("base64:"))))
+			if payload != "" {
+				if decoded, decErr := base64.StdEncoding.DecodeString(payload); decErr == nil {
+					data = decoded
+				}
+			}
+		}
 		file := v1.ReleaseFile{Path: name, Size: len(data), Binary: bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data)}
 		if file.Binary {
 			file.Content = base64.StdEncoding.EncodeToString(data)

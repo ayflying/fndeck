@@ -5,7 +5,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -105,15 +104,9 @@ func (s *Service) DeployFiles(ctx context.Context, appID, userID int64, files ma
 		if err != nil {
 			return nil, gerror.Wrapf(err, "静态文件路径 %q 不合法", rawPath)
 		}
-		var data []byte
-		if strings.HasPrefix(val, "base64:") {
-			decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(val, "base64:"))
-			if decErr != nil {
-				return nil, gerror.Wrapf(decErr, "解码静态文件 %q base64 内容失败", cleanPath)
-			}
-			data = decoded
-		} else {
-			data = []byte(val)
+		data, decErr := artifact.DecodeInlineFileContent(cleanPath, val)
+		if decErr != nil {
+			return nil, decErr
 		}
 		rawMap[cleanPath] = data
 	}

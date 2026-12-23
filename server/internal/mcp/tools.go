@@ -58,7 +58,7 @@ func toolDefinitions() []map[string]any {
 				"properties": map[string]any{
 					"workspace":    map[string]any{"type": "string"},
 					"app":          map[string]any{"type": "string"},
-					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "小体量源码相对路径到文本内容映射（与 upload_id 二选一）"},
+					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "小体量源码相对路径到内容映射（与 upload_id 二选一；文本代码直接传原文，二进制资源可传 base64: 前缀并禁止传空 base64:）"},
 					"upload_id":    map[string]any{"type": "string", "description": "通过 prepare_deploy_upload(target=\"code\") 上传归档后获得的短效上传 ID（大体积推荐，与 files 二选一）"},
 					"dependencies": map[string]any{"type": "string"},
 					"entry":        map[string]any{"type": "string"},

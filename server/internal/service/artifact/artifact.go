@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -45,7 +46,34 @@ func (s *Service) Backend() string {
 	return DefaultStore().Backend()
 }
 
-// SaveCodeBundle 将 AI/开发者提交的文本源码文件映射与可选依赖清单打包为确定性 tar.gz 归档并落盘。
+// DecodeInlineFileContent 解析内联文件映射（files map[string]string）中的单个文件内容：
+// - 普通文本源码直接按 UTF-8 原文存储；
+// - 若以 "base64:" 开头，则严格解码为原始字节（兼容二进制资源，同时拒绝空 "base64:" 或非法编码避免写入脏文件）。
+func DecodeInlineFileContent(filePath, raw string) ([]byte, error) {
+	if !strings.HasPrefix(raw, "base64:") {
+		return []byte(raw), nil
+	}
+	payload := strings.TrimSpace(strings.TrimPrefix(raw, "base64:"))
+	if payload == "" {
+		return nil, gerror.NewCodef(
+			gcode.CodeValidationFailed,
+			"文件 %q 的 base64 内容为空，请直接提交文本原文或有效的 base64 编码数据",
+			filePath,
+		)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return nil, gerror.WrapCodef(
+			gcode.CodeValidationFailed,
+			err,
+			"解码文件 %q 的 base64 内容失败",
+			filePath,
+		)
+	}
+	return decoded, nil
+}
+
+// SaveCodeBundle 将 AI/开发者提交的源码文件映射（默认文本原文，兼容 base64: 前缀二进制）与可选依赖清单打包为确定性 tar.gz 归档并落盘。
 func (s *Service) SaveCodeBundle(
 	appId int64,
 	versionNo int,
@@ -59,7 +87,11 @@ func (s *Service) SaveCodeBundle(
 	}
 	rawFiles := make(map[string][]byte, len(files))
 	for k, v := range files {
-		rawFiles[k] = []byte(v)
+		decoded, err := DecodeInlineFileContent(k, v)
+		if err != nil {
+			return nil, err
+		}
+		rawFiles[k] = decoded
 	}
 	return s.SaveCodeBundleBytes(appId, versionNo, runtime, rawFiles, dependencies, entry)
 }
