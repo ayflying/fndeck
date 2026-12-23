@@ -44,6 +44,21 @@ type GeneralConfig struct {
 	DefaultDomain      string `json:"default_domain"`
 	EnableHTTPS        bool   `json:"enable_https"`
 	DefaultUserGroupID int64  `json:"default_user_group_id"` // 新注册用户（含 Casdoor 首次建号）自动加入的默认用户组 ID，0 表示不自动分配
+	ICPNumber          string `json:"icp_number"`            // ICP 备案号（如 鄂ICP备2026000001号-1）
+	PSBNumber          string `json:"psb_number"`            // 公安联网备案号（如 鄂公网安备42010002000001号）
+	PSBUrl             string `json:"psb_url"`               // 公安联网备案查询链接（留空自动根据备案号数字拼接官方地址）
+	FooterText         string `json:"footer_text"`           // 底部自定义版权/说明文案（留空默认显示 © 2026 平台名）
+	AnalyticsCode      string `json:"analytics_code"`        // 站点统计代码（支持粘贴第三方统计 <script> 或统计展示片段）
+}
+
+// PublicSiteInfo 面向公开首页与登录页的脱敏站点展示配置（仅含展示文案、备案号与统计片段，不含管理策略）。
+type PublicSiteInfo struct {
+	SiteTitle     string `json:"site_title"`
+	ICPNumber     string `json:"icp_number"`
+	PSBNumber     string `json:"psb_number"`
+	PSBUrl        string `json:"psb_url"`
+	FooterText    string `json:"footer_text"`
+	AnalyticsCode string `json:"analytics_code"`
 }
 
 // SanitizedSettingsView 返回给管理 Web 的脱敏配置快照（不回显密文，标明已配置的密钥字段）。
@@ -100,6 +115,24 @@ func SiteTitle() string {
 		return "fndeck"
 	}
 	return generalCfg.SiteTitle
+}
+
+// CurrentPublicSiteInfo 返回当前生效的公开站点展示配置（平台名、ICP/公安备案与底部统计代码）。
+func CurrentPublicSiteInfo() PublicSiteInfo {
+	generalMu.RLock()
+	defer generalMu.RUnlock()
+	title := strings.TrimSpace(generalCfg.SiteTitle)
+	if title == "" {
+		title = "fndeck"
+	}
+	return PublicSiteInfo{
+		SiteTitle:     title,
+		ICPNumber:     strings.TrimSpace(generalCfg.ICPNumber),
+		PSBNumber:     strings.TrimSpace(generalCfg.PSBNumber),
+		PSBUrl:        strings.TrimSpace(generalCfg.PSBUrl),
+		FooterText:    strings.TrimSpace(generalCfg.FooterText),
+		AnalyticsCode: strings.TrimSpace(generalCfg.AnalyticsCode),
+	}
 }
 
 // NormalizeBaseDomain 清洗默认泛域名后缀（转小写、去除误填的协议前缀、通配符 *. 及末尾斜杠）。
@@ -333,10 +366,34 @@ func (s *Service) TestS3(ctx context.Context, incoming artifact.S3Config) error 
 
 // SaveGeneral 保存平台基础策略配置并立即热生效至全链路与多副本集群。
 func (s *Service) SaveGeneral(ctx context.Context, userID int64, cfg GeneralConfig) (*SanitizedSettingsView, error) {
-	if strings.TrimSpace(cfg.SiteTitle) == "" {
+	cfg.SiteTitle = strings.TrimSpace(cfg.SiteTitle)
+	if cfg.SiteTitle == "" {
 		cfg.SiteTitle = "fndeck"
 	}
 	cfg.DefaultDomain = NormalizeBaseDomain(cfg.DefaultDomain)
+	cfg.ICPNumber = strings.TrimSpace(cfg.ICPNumber)
+	cfg.PSBNumber = strings.TrimSpace(cfg.PSBNumber)
+	cfg.PSBUrl = strings.TrimSpace(cfg.PSBUrl)
+	cfg.FooterText = strings.TrimSpace(cfg.FooterText)
+	cfg.AnalyticsCode = strings.TrimSpace(cfg.AnalyticsCode)
+	if len([]rune(cfg.ICPNumber)) > 128 || len([]rune(cfg.PSBNumber)) > 128 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "备案号长度不能超过 128 个字符")
+	}
+	if len([]rune(cfg.FooterText)) > 256 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "底部版权说明长度不能超过 256 个字符")
+	}
+	if len(cfg.AnalyticsCode) > 8192 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "统计代码总长度不能超过 8 KB")
+	}
+	if cfg.PSBUrl != "" {
+		lowURL := strings.ToLower(cfg.PSBUrl)
+		if !strings.HasPrefix(lowURL, "https://") && !strings.HasPrefix(lowURL, "http://") {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "公安备案链接仅支持 http:// 或 https:// 地址")
+		}
+		if len(cfg.PSBUrl) > 512 {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "公安备案链接长度不能超过 512 个字符")
+		}
+	}
 	if cfg.DefaultUserGroupID < 0 {
 		cfg.DefaultUserGroupID = 0
 	}

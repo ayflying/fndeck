@@ -510,6 +510,20 @@ export interface GeneralConfig {
   default_domain: string;
   enable_https: boolean;
   default_user_group_id: number;
+  icp_number?: string;
+  psb_number?: string;
+  psb_url?: string;
+  footer_text?: string;
+  analytics_code?: string;
+}
+
+export interface PublicSiteInfo {
+  site_title: string;
+  icp_number: string;
+  psb_number: string;
+  psb_url: string;
+  footer_text: string;
+  analytics_code: string;
 }
 
 export interface CasdoorConfig {

@@ -134,6 +134,11 @@ func (s *Service) SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (*v1.
 		DefaultDomain:      req.DefaultDomain,
 		EnableHTTPS:        enableHTTPS,
 		DefaultUserGroupID: req.DefaultUserGroupId,
+		ICPNumber:          req.ICPNumber,
+		PSBNumber:          req.PSBNumber,
+		PSBUrl:             req.PSBUrl,
+		FooterText:         req.FooterText,
+		AnalyticsCode:      req.AnalyticsCode,
 	})
 	if err != nil {
 		return nil, err
@@ -144,6 +149,9 @@ func (s *Service) SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (*v1.
 		"default_domain":        req.DefaultDomain,
 		"enable_https":          enableHTTPS,
 		"default_user_group_id": view.General.DefaultUserGroupID,
+		"icp_number":            view.General.ICPNumber,
+		"psb_number":            view.General.PSBNumber,
+		"has_analytics_code":    view.General.AnalyticsCode != "",
 	})
 	return &v1.SaveGeneralRes{Settings: *view}, nil
 }

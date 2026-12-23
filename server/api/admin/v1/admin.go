@@ -347,6 +347,11 @@ type SaveGeneralReq struct {
 	DefaultDomain      string `json:"default_domain"`
 	EnableHTTPS        *bool  `json:"enable_https"`
 	DefaultUserGroupId int64  `json:"default_user_group_id"`
+	ICPNumber          string `json:"icp_number"`
+	PSBNumber          string `json:"psb_number"`
+	PSBUrl             string `json:"psb_url"`
+	FooterText         string `json:"footer_text"`
+	AnalyticsCode      string `json:"analytics_code"`
 }
 
 // SaveGeneralRes 保存基础策略响应。

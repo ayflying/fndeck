@@ -180,6 +180,18 @@ func RegisterRoutes(s *ghttp.Server) {
 		})
 	})
 
+	// 官网公开站点展示配置只读入口（免鉴权，返回平台名称、ICP/公安备案号、底部版权与统计代码）
+	s.BindHandler("GET:/api/v1/public/site", func(r *ghttp.Request) {
+		r.Response.Header().Set("Cache-Control", "no-cache")
+		r.Response.WriteJson(ghttp.DefaultHandlerResponse{
+			Code:    0,
+			Message: "",
+			Data: g.Map{
+				"site": sysconfig.CurrentPublicSiteInfo(),
+			},
+		})
+	})
+
 	// 平台控制面 REST API
 	s.Group("/api/v1", func(group *ghttp.RouterGroup) {
 		group.Middleware(

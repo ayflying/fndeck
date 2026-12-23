@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import {
   ArrowRight,
   Boxes,
@@ -10,17 +10,23 @@ import {
   Globe,
   HardDrive,
   LogIn,
+  Shield,
   ShieldCheck,
   UserRound,
 } from 'lucide-vue-next';
 import { useSession } from '@/composables/useSession';
+import { useSiteConfig } from '@/composables/useSiteConfig';
 import { getPublicBillingPlansApi } from '@/api/billing';
 import type { BillingPlanItem } from '@/types/billing';
 import HomeHeroShowcase from '@/components/home/HomeHeroShowcase.vue';
 import HomePlansSection from '@/components/home/HomePlansSection.vue';
 
 const { user } = useSession();
+const { siteInfo, analyticsVisibleHtml, loadPublicSiteConfig, resolvePsbHref } = useSiteConfig();
 const plans = ref<BillingPlanItem[]>([]);
+const brandTitle = computed(() => siteInfo.site_title || 'fndeck');
+const footerCopyright = computed(() => siteInfo.footer_text || `© 2026 ${brandTitle.value}`);
+const psbHref = computed(() => resolvePsbHref(siteInfo.psb_number, siteInfo.psb_url));
 
 const capabilities = [
   {
@@ -103,6 +109,7 @@ function scrollToSection(id: string) {
 }
 
 onMounted(async () => {
+  void loadPublicSiteConfig();
   try {
     plans.value = (await getPublicBillingPlansApi()).plans || [];
   } catch {
@@ -124,7 +131,7 @@ onMounted(async () => {
               <path d="m26 7-8 12h5.5L22 29l9-13h-5.5L26 7Z" fill="#FFFFFF" />
             </svg>
           </span>
-          <span class="brand-name">fndeck</span>
+          <span class="brand-name">{{ brandTitle }}</span>
         </RouterLink>
 
         <nav class="header-nav" aria-label="主导航">
@@ -265,21 +272,53 @@ onMounted(async () => {
       </div>
     </section>
 
-    <!-- 页脚 -->
+    <!-- 页脚（含备案信息与统计展示区） -->
     <footer class="home-footer">
       <div class="footer-inner">
-        <RouterLink to="/" class="brand-link">
-          <span class="brand-mark brand-mark-sm" aria-hidden="true">
-            <svg viewBox="0 0 48 48" fill="none">
-              <path d="M24 28.5 39 35l-15 6.5L9 35l15-6.5Z" fill="#93C5FD" />
-              <path d="M24 21.5 40 28l-16 7L8 28l16-6.5Z" fill="#2563EB" />
-              <path d="m26 7-8 12h5.5L22 29l9-13h-5.5L26 7Z" fill="#FFFFFF" />
-            </svg>
-          </span>
-          <span class="brand-name brand-name-sm">fndeck</span>
-        </RouterLink>
-        <p class="footer-slogan">异构云函数与全栈应用控制甲板</p>
-        <span class="footer-copy">© 2026 fndeck</span>
+        <div class="footer-top-row">
+          <RouterLink to="/" class="brand-link">
+            <span class="brand-mark brand-mark-sm" aria-hidden="true">
+              <svg viewBox="0 0 48 48" fill="none">
+                <path d="M24 28.5 39 35l-15 6.5L9 35l15-6.5Z" fill="#93C5FD" />
+                <path d="M24 21.5 40 28l-16 7L8 28l16-6.5Z" fill="#2563EB" />
+                <path d="m26 7-8 12h5.5L22 29l9-13h-5.5L26 7Z" fill="#FFFFFF" />
+              </svg>
+            </span>
+            <span class="brand-name brand-name-sm">{{ brandTitle }}</span>
+          </RouterLink>
+          <p class="footer-slogan">异构云函数与全栈应用控制甲板</p>
+          <span class="footer-copy">{{ footerCopyright }}</span>
+        </div>
+
+        <div
+          v-if="siteInfo.icp_number || siteInfo.psb_number || analyticsVisibleHtml"
+          class="footer-compliance"
+        >
+          <a
+            v-if="siteInfo.icp_number"
+            href="https://beian.miit.gov.cn/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="footer-legal-link"
+          >
+            {{ siteInfo.icp_number }}
+          </a>
+          <a
+            v-if="siteInfo.psb_number"
+            :href="psbHref"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="footer-legal-link"
+          >
+            <Shield class="size-3.5" />
+            <span>{{ siteInfo.psb_number }}</span>
+          </a>
+          <span
+            v-if="analyticsVisibleHtml"
+            class="footer-analytics"
+            v-html="analyticsVisibleHtml"
+          />
+        </div>
       </div>
     </footer>
   </main>
@@ -837,9 +876,14 @@ onMounted(async () => {
 
 .footer-inner {
   max-width: 1240px;
-  min-height: 84px;
   margin: 0 auto;
-  padding: 20px 32px;
+  padding: 26px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.footer-top-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -856,6 +900,47 @@ onMounted(async () => {
 .footer-copy {
   font-size: 14px;
   color: #64748b;
+}
+
+.footer-compliance {
+  padding-top: 14px;
+  border-top: 1px solid #e2e8f0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px 24px;
+  font-size: 13px;
+  color: #64748b;
+}
+
+.footer-legal-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #64748b;
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.footer-legal-link:hover {
+  color: #1d4ed8;
+}
+
+.footer-analytics {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #64748b;
+}
+
+.footer-analytics :deep(a) {
+  color: #64748b;
+  text-decoration: none;
+}
+
+.footer-analytics :deep(a:hover) {
+  color: #1d4ed8;
 }
 
 @media (max-width: 1024px) {

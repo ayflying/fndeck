@@ -16,6 +16,7 @@ import {
 } from '@/api/admin';
 import type { AdminGroupItem, AntiAbuseConfig, AntiAbuseTodayStats, CasdoorConfig, SecurityConfig } from '@/types/api';
 import { useSession } from '@/composables/useSession';
+import { loadPublicSiteConfig } from '@/composables/useSiteConfig';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import FormField from '@/components/ui/FormField.vue';
@@ -70,6 +71,11 @@ const generalForm = reactive({
   default_domain: 'fn.local.test',
   enable_https: true,
   default_user_group_id: 0,
+  icp_number: '',
+  psb_number: '',
+  psb_url: '',
+  footer_text: '',
+  analytics_code: '',
 });
 const userGroups = ref<AdminGroupItem[]>([]);
 
@@ -131,6 +137,11 @@ function applyView(settings: Awaited<ReturnType<typeof getSystemSettingsApi>>['s
   s3HasSecret.value = settings.s3_has_secret;
   Object.assign(generalForm, settings.general);
   generalForm.default_user_group_id = Number(settings.general?.default_user_group_id || 0);
+  generalForm.icp_number = settings.general?.icp_number || '';
+  generalForm.psb_number = settings.general?.psb_number || '';
+  generalForm.psb_url = settings.general?.psb_url || '';
+  generalForm.footer_text = settings.general?.footer_text || '';
+  generalForm.analytics_code = settings.general?.analytics_code || '';
   if (settings.casdoor) {
     Object.assign(casdoorForm, settings.casdoor);
   }
@@ -237,6 +248,7 @@ async function saveGeneral() {
   try {
     const res = await saveGeneralSettingsApi({ ...generalForm });
     applyView(res.settings);
+    void loadPublicSiteConfig(true);
     toast.success('平台基础策略已保存并生效');
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '保存基础策略失败');
@@ -663,6 +675,75 @@ onMounted(() => void loadSettings());
               <input v-model="generalForm.allow_register" type="checkbox" />
               <span>允许新用户在前台自助注册账号（关闭后仅超级管理员可在「用户管理」创建账号）</span>
             </label>
+          </div>
+
+          <!-- 底部备案信息与站点统计代码 -->
+          <div class="pt-3 border-t flex flex-col gap-4" style="border-color: var(--border-line)">
+            <div>
+              <h3 class="text-xs font-semibold" style="color: var(--text-primary)">底部备案信息与站点统计</h3>
+              <p class="text-xs mt-0.5" style="color: var(--text-muted)">
+                保存后自动展示在官网首页底部，并向站点页面安全挂载统计脚本
+              </p>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <FormField
+                label="ICP 备案号"
+                hint="填写后展示在首页底部并自动链接至工信部备案查询页（beian.miit.gov.cn）"
+              >
+                <input
+                  v-model="generalForm.icp_number"
+                  class="deck-input"
+                  placeholder="如：鄂ICP备2026000001号-1"
+                />
+              </FormField>
+
+              <FormField
+                label="公安联网备案号（可选）"
+                hint="填写后展示在首页底部，留空则不显示"
+              >
+                <input
+                  v-model="generalForm.psb_number"
+                  class="deck-input"
+                  placeholder="如：鄂公网安备42010002000001号"
+                />
+              </FormField>
+
+              <FormField
+                label="公安备案链接（可选）"
+                hint="留空时自动提取公安备案号中的数字拼接官方查询地址"
+              >
+                <input
+                  v-model="generalForm.psb_url"
+                  class="deck-input font-mono-num"
+                  placeholder="https://beian.mps.gov.cn/#/query/webSearch?code=..."
+                />
+              </FormField>
+
+              <FormField
+                label="底部版权说明（可选）"
+                hint="留空默认显示 © 2026 平台名称"
+              >
+                <input
+                  v-model="generalForm.footer_text"
+                  class="deck-input"
+                  placeholder="如：© 2026 XX 科技有限公司 版权所有"
+                />
+              </FormField>
+
+              <FormField
+                label="站点统计代码 / 统计信息（可选）"
+                hint="支持粘贴第三方统计 <script> 代码（如百度统计、Umami、51.LA 等）、纯统计脚本 URL 或底部统计展示片段；<script> 将自动执行，可见文字/徽标将展示在首页底部"
+                class="md:col-span-2"
+              >
+                <textarea
+                  v-model="generalForm.analytics_code"
+                  rows="4"
+                  class="deck-textarea font-mono-num text-xs"
+                  placeholder='<script defer src="https://analytics.example.com/script.js" data-website-id="..."></script>'
+                />
+              </FormField>
+            </div>
           </div>
 
           <div

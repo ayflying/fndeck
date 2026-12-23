@@ -1,4 +1,4 @@
-import type { AuthPublicConfig, HealthInfo, UserInfo, WorkspaceItem } from '@/types/api';
+import type { AuthPublicConfig, HealthInfo, PublicSiteInfo, UserInfo, WorkspaceItem } from '@/types/api';
 import { requestApi } from './http';
 
 export function fetchHealth() {
@@ -71,6 +71,10 @@ export function uploadAvatarApi(imageBase64: string) {
 
 export function fetchAuthConfigApi() {
   return requestApi<AuthPublicConfig>('/api/v1/auth/config');
+}
+
+export function fetchPublicSiteApi() {
+  return requestApi<{ site: PublicSiteInfo }>('/api/v1/public/site');
 }
 
 export function getCasdoorAuthorizeApi(redirectUri?: string) {
