@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
-import { Rocket, RotateCcw } from 'lucide-vue-next';
+import { FolderArchive, Rocket, RotateCcw } from 'lucide-vue-next';
 import type { AppItem, ReleaseItem } from '@/types/api';
 import { deployCodeApi, deployImageApi, rollbackAppApi } from '@/api/apps';
 import { useToast } from '@/composables/useToast';
@@ -9,6 +9,7 @@ import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
+import CodeArchiveModal from '@/components/app/CodeArchiveModal.vue';
 
 const props = defineProps<{
   workspace: string;
@@ -23,6 +24,7 @@ const emit = defineEmits<{
 const toast = useToast();
 const router = useRouter();
 const deployOpen = ref(false);
+const archiveOpen = ref(false);
 const deploying = ref(false);
 const rollingBackId = ref<number | null>(null);
 
@@ -118,10 +120,21 @@ async function handleRollback(releaseId: number) {
           最多保留最近 5 个版本（超出自动清理旧版本与代码包），支持一键秒级回滚
         </p>
       </div>
-      <button type="button" class="deck-btn deck-btn-primary" @click="openDeployModal">
-        <Rocket class="w-3.5 h-3.5" />
-        发布新版本
-      </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          v-if="app.mode === 'code'"
+          type="button"
+          class="deck-btn"
+          @click="archiveOpen = true"
+        >
+          <FolderArchive class="w-3.5 h-3.5" />
+          上传压缩包发版
+        </button>
+        <button type="button" class="deck-btn deck-btn-primary" @click="openDeployModal">
+          <Rocket class="w-3.5 h-3.5" />
+          {{ app.mode === 'code' ? '在线编辑发版' : '发布新版本' }}
+        </button>
+      </div>
     </div>
 
     <EmptyState
@@ -244,5 +257,15 @@ async function handleRollback(releaseId: number) {
         </button>
       </template>
     </BaseModal>
+
+    <!-- 上传代码压缩包发版弹窗（支持 .zip / .tar.gz 拖拽与大包分片上传） -->
+    <CodeArchiveModal
+      :open="archiveOpen"
+      :workspace="workspace"
+      :app-slug="app.slug"
+      :runtime="app.runtime"
+      @close="archiveOpen = false"
+      @deployed="emit('updated')"
+    />
   </div>
 </template>

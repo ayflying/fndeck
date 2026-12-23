@@ -15,11 +15,30 @@ export function listAppFilesApi(ws: string, app: string, prefix = '') {
   );
 }
 
+export interface PrepareUploadTicket {
+  upload_id: string;
+  upload_url: string;
+  app_id: number;
+  target: 'code' | 'static' | 'file';
+  recommended_chunk_bytes: number;
+  max_part_bytes: number;
+  max_total_bytes: number;
+  expires_at: string;
+}
+
+export function prepareUploadApi(ws: string, app: string, target: 'code' | 'static' | 'file') {
+  return requestApi<PrepareUploadTicket>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/uploads/prepare`,
+    { method: 'POST', body: { target } },
+  );
+}
+
 export function uploadAppFileApi(
   ws: string,
   app: string,
   payload: {
     file_path: string;
+    upload_id?: string;
     content_base64?: string;
     content_text?: string;
     content_type?: string;
@@ -111,7 +130,7 @@ export function deployStaticFilesApi(
 export function deployStaticZipApi(
   ws: string,
   app: string,
-  payload: { zip_base64: string; spa_fallback: boolean; note?: string },
+  payload: { zip_base64?: string; upload_id?: string; spa_fallback: boolean; note?: string },
 ) {
   return requestApi<{ version: StaticSiteVersion }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/static/zip`,
@@ -157,6 +176,7 @@ export function patchStaticFilesApi(
   app: string,
   payload: {
     upsert?: Record<string, string>;
+    upsert_uploads?: Record<string, string>;
     delete?: string[];
     rename?: Array<{ from: string; to: string }>;
     note?: string;

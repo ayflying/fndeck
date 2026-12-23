@@ -21,10 +21,11 @@ func (c *ControllerV1) PatchStaticFiles(ctx context.Context, req *v1.PatchStatic
 		uid = u.UserId
 	}
 	ver, err := c.staticSvc.PatchActiveFiles(ctx, appRec.Id, uid, staticsite.PatchStaticFilesInput{
-		Upsert: req.Upsert,
-		Delete: req.Delete,
-		Rename: req.Rename,
-		Note:   req.Note,
+		Upsert:        req.Upsert,
+		UpsertUploads: req.UpsertUploads,
+		Delete:        req.Delete,
+		Rename:        req.Rename,
+		Note:          req.Note,
 	})
 	if err != nil {
 		return nil, err
@@ -35,7 +36,7 @@ func (c *ControllerV1) PatchStaticFiles(ctx context.Context, req *v1.PatchStatic
 	}
 	audit.Record(ctx, "app.static.patch", "app_static", ws.Slug+"/"+appRec.Slug, map[string]any{
 		"version_no":   verNo,
-		"upsert_count": len(req.Upsert),
+		"upsert_count": len(req.Upsert) + len(req.UpsertUploads),
 		"delete_count": len(req.Delete),
 		"rename_count": len(req.Rename),
 	})

@@ -253,3 +253,37 @@ func TestChunkedUploadSaveMergeAndCleanup(t *testing.T) {
 		t.Fatalf("合并后解压校验失败: err=%v len=%d", err, len(files["bundle.js"]))
 	}
 }
+
+func TestChunkedUploadRawFile(t *testing.T) {
+	t.Setenv("FNDECK_ARTIFACT_DIR", t.TempDir())
+	t.Setenv("FNDECK_ENCRYPTION_KEY", "test-upload-file-key-32bytes!!")
+	ResetDefaultStore()
+	defer ResetDefaultStore()
+
+	ctx := context.Background()
+	svc := New()
+	ticket, err := IssueUploadTicket(33, UploadTargetFile, DefaultUploadTTL)
+	if err != nil {
+		t.Fatalf("签发普通大文件上传凭证失败: %v", err)
+	}
+	rawData := append(bytes.Repeat([]byte("RAW-BINARY-BLOCK-"), 4000), []byte{0x00, 0xFF, 0x10}...)
+	half := len(rawData) / 2
+	if _, err = svc.SaveUploadPart(ctx, 33, UploadTargetFile, ticket.UploadID, 1, rawData[:half]); err != nil {
+		t.Fatalf("上传分片 1 失败: %v", err)
+	}
+	if _, err = svc.SaveUploadPart(ctx, 33, UploadTargetFile, ticket.UploadID, 2, rawData[half:]); err != nil {
+		t.Fatalf("上传分片 2 失败: %v", err)
+	}
+	receipt, err := svc.CompleteChunkedUpload(ctx, 33, UploadTargetFile, ticket.UploadID, 2, "")
+	if err != nil {
+		t.Fatalf("普通大文件分片合并失败: %v", err)
+	}
+	if receipt.Format != "raw" || receipt.SizeBytes != int64(len(rawData)) {
+		t.Fatalf("普通大文件合并回执不符: %+v", receipt)
+	}
+	loaded, relPath, err := svc.LoadUploadedArchive(ctx, 33, UploadTargetFile, ticket.UploadID)
+	if err != nil || !bytes.Equal(loaded, rawData) {
+		t.Fatalf("读取合并后的普通大文件失败或内容不符: err=%v len=%d", err, len(loaded))
+	}
+	svc.DeleteUploadedArchive(ctx, relPath)
+}

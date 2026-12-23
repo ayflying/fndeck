@@ -47,6 +47,7 @@ import {
   Upload,
 } from 'lucide-vue-next';
 import { formatBytes } from '@/types/billing';
+import { extractDroppedEntries, type DroppedFileEntry } from '@/utils/chunkedUpload';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 
@@ -78,6 +79,7 @@ const props = withDefaults(defineProps<{
   showRefresh?: boolean;
   extraColumnLabel?: string;
   emptyText?: string;
+  uploadProgress?: { active: boolean; label: string; percent: number } | null;
 }>(), {
   loading: false,
   canCreate: true,
@@ -88,12 +90,13 @@ const props = withDefaults(defineProps<{
   showRefresh: false,
   extraColumnLabel: '',
   emptyText: '当前目录为空',
+  uploadProgress: null,
 });
 
 const emit = defineEmits<{
   openFile: [item: ExplorerFileItem];
   createFile: [fullPath: string];
-  uploadFiles: [payload: { dir: string; files: File[] }];
+  uploadFiles: [payload: { dir: string; files: File[]; entries: DroppedFileEntry[] }];
   renameEntry: [payload: { kind: 'dir' | 'file'; from: string; to: string; item?: ExplorerFileItem }];
   deleteEntry: [payload: { kind: 'dir' | 'file'; path: string; item?: ExplorerFileItem }];
   refresh: [];
@@ -103,6 +106,8 @@ const currentDir = ref('');
 const keyword = ref('');
 const virtualDirs = ref<string[]>([]);
 const uploadInputRef = ref<HTMLInputElement | null>(null);
+const dragDepth = ref(0);
+const isDragging = computed(() => props.canUpload && dragDepth.value > 0);
 
 // 新建文件 / 文件夹弹框
 const createModalKind = ref<'file' | 'dir' | null>(null);
@@ -250,7 +255,47 @@ function handleUploadSelect(ev: Event) {
   const files = Array.from(input.files || []);
   input.value = '';
   if (files.length === 0) return;
-  emit('uploadFiles', { dir: currentDir.value, files });
+  const entries: DroppedFileEntry[] = files.map((file) => ({
+    file,
+    relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+  }));
+  emit('uploadFiles', { dir: currentDir.value, files, entries });
+}
+
+function handleDragEnter(ev: DragEvent) {
+  if (!props.canUpload) return;
+  if (!ev.dataTransfer?.types?.includes('Files')) return;
+  ev.preventDefault();
+  dragDepth.value += 1;
+}
+
+function handleDragOver(ev: DragEvent) {
+  if (!props.canUpload) return;
+  if (!ev.dataTransfer?.types?.includes('Files')) return;
+  ev.preventDefault();
+  if (ev.dataTransfer) {
+    ev.dataTransfer.dropEffect = 'copy';
+  }
+}
+
+function handleDragLeave(ev: DragEvent) {
+  if (!props.canUpload) return;
+  ev.preventDefault();
+  dragDepth.value = Math.max(0, dragDepth.value - 1);
+}
+
+async function handleDrop(ev: DragEvent) {
+  if (!props.canUpload) return;
+  ev.preventDefault();
+  dragDepth.value = 0;
+  if (!ev.dataTransfer) return;
+  const entries = await extractDroppedEntries(ev.dataTransfer);
+  if (entries.length === 0) return;
+  emit('uploadFiles', {
+    dir: currentDir.value,
+    files: entries.map((e) => e.file),
+    entries,
+  });
 }
 
 function openRename(entry: ListEntry) {
@@ -313,7 +358,26 @@ function handleNameClick(entry: ListEntry) {
 </script>
 
 <template>
-  <div class="deck-panel overflow-hidden">
+  <div
+    class="deck-panel overflow-hidden relative"
+    @dragenter="handleDragEnter"
+    @dragover="handleDragOver"
+    @dragleave="handleDragLeave"
+    @drop="handleDrop"
+  >
+    <!-- 拖拽上传高亮浮层 -->
+    <div
+      v-if="isDragging"
+      class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 border-2 border-dashed rounded-lg pointer-events-none"
+      style="border-color: var(--accent); background: rgba(15, 23, 42, 0.72); color: #fff"
+    >
+      <Upload class="size-7" />
+      <div class="text-sm font-semibold">
+        松开鼠标即可上传文件或文件夹到「{{ currentDir ? currentDir : '根目录' }}」
+      </div>
+      <div class="text-xs opacity-85">支持多文件、嵌套文件夹拖入，大文件自动分片上传</div>
+    </div>
+
     <!-- 顶部面包屑路径栏 + 操作按钮 -->
     <div
       class="px-4 py-3 border-b flex flex-wrap items-center justify-between gap-3"
@@ -381,6 +445,31 @@ function handleNameClick(entry: ListEntry) {
           刷新
         </button>
       </div>
+    </div>
+
+    <!-- 分片/批量上传实时进度条 -->
+    <div
+      v-if="uploadProgress?.active"
+      class="px-4 py-2 border-b flex items-center gap-3 text-xs"
+      style="border-color: var(--border-line); background: var(--bg-subtle)"
+    >
+      <span class="truncate flex-1 font-mono-num">{{ uploadProgress.label }}</span>
+      <div class="w-40 h-1.5 rounded-full overflow-hidden shrink-0" style="background: rgba(148, 163, 184, 0.25)">
+        <div
+          class="h-full rounded-full transition-all duration-200"
+          :style="{ width: `${Math.max(3, Math.min(100, uploadProgress.percent))}%`, background: 'var(--accent)' }"
+        />
+      </div>
+      <span class="font-mono-num w-10 text-right shrink-0">{{ Math.round(uploadProgress.percent) }}%</span>
+    </div>
+
+    <!-- 拖拽提示轻文案 -->
+    <div
+      v-else-if="canUpload"
+      class="px-4 py-1.5 border-b text-[11px] flex items-center justify-between gap-2"
+      style="border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)"
+    >
+      <span>支持直接将本地文件或文件夹拖拽到下方列表上传，大文件自动切分分片上传</span>
     </div>
 
     <!-- 标准多级文件管理列表 -->

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { ArrowLeft, Rocket } from 'lucide-vue-next';
+import { ArrowLeft, FolderArchive, Rocket } from 'lucide-vue-next';
 import { deployCodeApi, getAppDetailApi, getAppDetailByIdApi } from '@/api/apps';
 import { requestApi } from '@/api/http';
+import type { DroppedFileEntry } from '@/utils/chunkedUpload';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import { appDetailPath } from '@/router';
@@ -12,6 +13,7 @@ import FileExplorer, {
   type ExplorerFileItem,
 } from '@/components/ui/FileExplorer.vue';
 import CodeEditorModal from '@/components/ui/CodeEditorModal.vue';
+import CodeArchiveModal from '@/components/app/CodeArchiveModal.vue';
 
 interface ReleaseWorkFile {
   path: string;
@@ -46,6 +48,7 @@ const dependencies = ref('');
 const note = ref('');
 const loading = ref(false);
 const publishing = ref(false);
+const archiveOpen = ref(false);
 const changedCount = ref(0);
 
 // 黑底代码编辑 / 图片预览弹框状态
@@ -205,9 +208,14 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-async function handleUploadFiles(payload: { dir: string; files: File[] }) {
-  for (const file of payload.files) {
-    const fullPath = payload.dir ? `${payload.dir}/${file.name}` : file.name;
+async function handleUploadFiles(payload: { dir: string; files: File[]; entries?: DroppedFileEntry[] }) {
+  const list: DroppedFileEntry[] =
+    payload.entries && payload.entries.length > 0
+      ? payload.entries
+      : payload.files.map((file) => ({ file, relativePath: file.name }));
+  for (const { file, relativePath } of list) {
+    const cleanRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const fullPath = payload.dir ? `${payload.dir}/${cleanRel}` : cleanRel;
     const isText =
       file.type.startsWith('text/') ||
       /json|javascript|typescript|xml|yaml|css|html|svg/.test(file.type) ||
@@ -227,10 +235,19 @@ async function handleUploadFiles(payload: { dir: string; files: File[] }) {
       else files.value.push(next);
       changedCount.value += 1;
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : `读取 ${file.name} 失败`);
+      toast.error(err instanceof Error ? err.message : `读取 ${cleanRel} 失败`);
     }
   }
-  toast.success(`已添加 ${payload.files.length} 个文件至工作区草稿`);
+  toast.success(`已添加 ${list.length} 个文件至工作区草稿`);
+}
+
+function handleArchiveDeployed() {
+  const targetId = resolvedAppId.value || routeAppId.value;
+  if (targetId > 0) {
+    void router.push(appDetailPath(targetId, 'releases'));
+  } else {
+    void router.push('/apps');
+  }
 }
 
 function handleRename(payload: { kind: 'dir' | 'file'; from: string; to: string }) {
@@ -332,6 +349,15 @@ onMounted(() => void loadRelease());
         </span>
         <button
           type="button"
+          class="deck-btn"
+          :disabled="publishing || loading"
+          @click="archiveOpen = true"
+        >
+          <FolderArchive class="size-3.5" />
+          上传压缩包发版
+        </button>
+        <button
+          type="button"
           class="deck-btn deck-btn-primary"
           :disabled="publishing || loading"
           @click="publish"
@@ -388,6 +414,16 @@ onMounted(() => void loadRelease());
       save-label="暂存修改"
       @close="editorOpen = false"
       @save="handleSaveEditor"
+    />
+
+    <!-- 上传代码压缩包发版弹框（支持 .zip / .tar.gz 拖拽与大包分片） -->
+    <CodeArchiveModal
+      :open="archiveOpen"
+      :workspace="workspace"
+      :app-slug="appSlug"
+      :runtime="runtime"
+      @close="archiveOpen = false"
+      @deployed="handleArchiveDeployed"
     />
   </div>
 </template>

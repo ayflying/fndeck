@@ -10,6 +10,7 @@ import (
 
 	v1 "github.com/ayflying/fndeck/server/api/cloud/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 )
@@ -19,8 +20,18 @@ func (c *ControllerV1) UploadAppFile(ctx context.Context, req *v1.UploadAppFileR
 	if err != nil {
 		return nil, err
 	}
-	var data []byte
-	if b64 := strings.TrimSpace(req.ContentBase64); b64 != "" {
+	var (
+		data          []byte
+		uploadRelPath string
+	)
+	if uid := strings.TrimSpace(req.UploadId); uid != "" {
+		raw, relPath, loadErr := c.artifactSvc.LoadUploadedArchive(ctx, appRec.Id, artifact.UploadTargetFile, uid)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		data = raw
+		uploadRelPath = relPath
+	} else if b64 := strings.TrimSpace(req.ContentBase64); b64 != "" {
 		// 兼容前端 FileReader.readAsDataURL 可能携带的 data:xxx;base64, 前缀
 		if idx := strings.Index(b64, ","); idx >= 0 && strings.Contains(b64[:idx], "base64") {
 			b64 = b64[idx+1:]
@@ -39,6 +50,9 @@ func (c *ControllerV1) UploadAppFile(ctx context.Context, req *v1.UploadAppFileR
 	item, err := c.storageSvc.PutFile(ctx, appRec.Id, req.FilePath, data, req.ContentType, req.IsPublic)
 	if err != nil {
 		return nil, err
+	}
+	if uploadRelPath != "" {
+		c.artifactSvc.DeleteUploadedArchive(ctx, uploadRelPath)
 	}
 	billing.DefaultMeter().RecordStorageUpload(ctx, appRec.Id, 1)
 	audit.Record(ctx, "app.file.upload", "app_file", ws.Slug+"/"+appRec.Slug+"/"+item.FilePath, map[string]any{

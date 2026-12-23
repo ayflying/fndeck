@@ -168,9 +168,12 @@ func inspectHighErrorApps(ctx context.Context) {
 	}
 }
 
-// DispatchAsync 异步安全派发告警事件（不阻塞主调用链路）。
+// DispatchAsync 异步安全派发告警事件（不阻塞主调用链路，并捕获未初始化数据库等非致命 panic 防击穿调用方进程）。
 func DispatchAsync(payload EventPayload) {
 	go func() {
+		defer func() {
+			_ = recover()
+		}()
 		runCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		New().Dispatch(runCtx, payload)

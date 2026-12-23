@@ -13,22 +13,25 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/appstorage"
+	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
 )
 
 type ControllerV1 struct {
-	wsSvc      *svcWorkspace.Service
-	storageSvc *appstorage.Service
-	staticSvc  *staticsite.Service
+	wsSvc       *svcWorkspace.Service
+	storageSvc  *appstorage.Service
+	staticSvc   *staticsite.Service
+	artifactSvc *artifact.Service
 }
 
 func NewV1() cloud.ICloudV1 {
 	return &ControllerV1{
-		wsSvc:      svcWorkspace.New(),
-		storageSvc: appstorage.New(),
-		staticSvc:  staticsite.New(),
+		wsSvc:       svcWorkspace.New(),
+		storageSvc:  appstorage.New(),
+		staticSvc:   staticsite.New(),
+		artifactSvc: artifact.New(),
 	}
 }
 

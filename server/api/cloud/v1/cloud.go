@@ -25,14 +25,35 @@ type ListAppFilesRes struct {
 	TotalBytes int64                     `json:"total_bytes"`
 }
 
-// UploadAppFileReq 上传或覆盖应用云存储文件（支持纯文本或 base64 二进制内容）。
+// PrepareUploadReq 为 Web 控制台大文件/压缩包分片上传签发短效一次性上传凭证（复用 /internal/deploy-uploads/:uploadId）。
+type PrepareUploadReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/uploads/prepare" method:"post" tags:"应用云存储" summary:"签发大文件/压缩包分片上传凭证"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+	Target string `json:"target" v:"required|in:code,static,file" dc:"上传目标：code（代码压缩包）、static（静态构建包）或 file（普通大文件）"`
+}
+
+// PrepareUploadRes 短效分片上传凭证响应。
+type PrepareUploadRes struct {
+	UploadId              string `json:"upload_id"`
+	UploadUrl             string `json:"upload_url"`
+	AppId                 int64  `json:"app_id"`
+	Target                string `json:"target"`
+	RecommendedChunkBytes int    `json:"recommended_chunk_bytes"`
+	MaxPartBytes          int    `json:"max_part_bytes"`
+	MaxTotalBytes         int    `json:"max_total_bytes"`
+	ExpiresAt             string `json:"expires_at"`
+}
+
+// UploadAppFileReq 上传或覆盖应用云存储文件（支持纯文本、base64 或大文件分片 upload_id）。
 type UploadAppFileReq struct {
 	g.Meta        `path:"/workspaces/{ws}/apps/{app}/files" method:"post" tags:"应用云存储" summary:"上传应用云存储文件"`
 	Ws            string `in:"path" v:"required"               dc:"工作空间 slug"`
 	App           string `in:"path" v:"required"               dc:"应用 slug"`
 	FilePath      string `json:"file_path"      v:"required|max-length:400" dc:"应用内目标路径（如 images/a.png）"`
-	ContentBase64 string `json:"content_base64"                dc:"文件内容 Base64 编码（二进制文件推荐）"`
-	ContentText   string `json:"content_text"                  dc:"纯文本文件内容（未传 content_base64 时使用）"`
+	UploadId      string `json:"upload_id"                     dc:"可选：通过分片上传（target=file）完成后的临时凭证 ID"`
+	ContentBase64 string `json:"content_base64"                dc:"文件内容 Base64 编码（小二进制文件）"`
+	ContentText   string `json:"content_text"                  dc:"纯文本文件内容（未传 upload_id 与 content_base64 时使用）"`
 	ContentType   string `json:"content_type"   v:"max-length:128" dc:"可选 MIME 类型（留空自动探测）"`
 	IsPublic      bool   `json:"is_public"                     dc:"是否允许免鉴权公开直链访问"`
 }
@@ -157,12 +178,13 @@ type DeployStaticFilesRes struct {
 	Version staticsite.SiteVersionView `json:"version"`
 }
 
-// DeployStaticZipReq 通过 Base64 编码的 zip 压缩包部署前端构建产物。
+// DeployStaticZipReq 通过 Base64 压缩包或大包分片 upload_id（支持 .zip 与 .tar.gz）部署前端构建产物。
 type DeployStaticZipReq struct {
-	g.Meta      `path:"/workspaces/{ws}/apps/{app}/static/zip" method:"post" tags:"静态网页托管" summary:"通过 zip 压缩包部署静态站点"`
+	g.Meta      `path:"/workspaces/{ws}/apps/{app}/static/zip" method:"post" tags:"静态网页托管" summary:"通过压缩包部署静态站点"`
 	Ws          string `in:"path" v:"required" dc:"工作空间 slug"`
 	App         string `in:"path" v:"required" dc:"应用 slug"`
-	ZipBase64   string `json:"zip_base64"   v:"required" dc:"zip 归档 Base64 内容"`
+	ZipBase64   string `json:"zip_base64"                dc:"zip 归档 Base64 内容（与 upload_id 二选一）"`
+	UploadId    string `json:"upload_id"                 dc:"可选：通过分片上传（target=static）完成后的临时凭证 ID（支持 .zip / .tar.gz）"`
 	SpaFallback bool   `json:"spa_fallback" d:"true"     dc:"未命中路径是否回退至 index.html"`
 	Note        string `json:"note"         v:"max-length:255" dc:"发布备注"`
 }
@@ -211,15 +233,16 @@ type ReadStaticFileRes struct {
 	File staticsite.StaticFileContentView `json:"file"`
 }
 
-// PatchStaticFilesReq 基于当前生效静态版本执行增量文件编辑、上传、重命名或删除并立即发布新版本。
+// PatchStaticFilesReq 基于当前生效静态目录执行增量文件编辑、上传（含大文件分片 upload_id）、重命名或删除。
 type PatchStaticFilesReq struct {
-	g.Meta `path:"/workspaces/{ws}/apps/{app}/static/patch" method:"post" tags:"静态网页托管" summary:"增量编辑静态站点文件并发布"`
-	Ws     string                      `in:"path" v:"required" dc:"工作空间 slug"`
-	App    string                      `in:"path" v:"required" dc:"应用 slug"`
-	Upsert map[string]string           `json:"upsert"          dc:"新增或覆盖文件映射（文本原文或 base64: 前缀二进制）"`
-	Delete []string                    `json:"delete"          dc:"删除的文件或目录路径列表"`
-	Rename []staticsite.StaticRenameOp `json:"rename"          dc:"重命名的文件或目录列表"`
-	Note   string                      `json:"note" v:"max-length:255" dc:"可选发布备注"`
+	g.Meta        `path:"/workspaces/{ws}/apps/{app}/static/patch" method:"post" tags:"静态网页托管" summary:"增量编辑静态站点文件并发布"`
+	Ws            string                      `in:"path" v:"required" dc:"工作空间 slug"`
+	App           string                      `in:"path" v:"required" dc:"应用 slug"`
+	Upsert        map[string]string           `json:"upsert"          dc:"新增或覆盖文件映射（文本原文或 base64: 前缀二进制）"`
+	UpsertUploads map[string]string           `json:"upsert_uploads"  dc:"可选：通过分片上传（target=file）完成的大文件映射（相对路径 -> upload_id）"`
+	Delete        []string                    `json:"delete"          dc:"删除的文件或目录路径列表"`
+	Rename        []staticsite.StaticRenameOp `json:"rename"          dc:"重命名的文件或目录列表"`
+	Note          string                      `json:"note" v:"max-length:255" dc:"可选发布备注"`
 }
 
 // PatchStaticFilesRes 增量编辑静态站点响应（当所有文件均被删除时 Version 为 nil）。

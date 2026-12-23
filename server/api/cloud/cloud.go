@@ -12,6 +12,7 @@ import (
 
 type ICloudV1 interface {
 	ListAppFiles(ctx context.Context, req *v1.ListAppFilesReq) (res *v1.ListAppFilesRes, err error)
+	PrepareUpload(ctx context.Context, req *v1.PrepareUploadReq) (res *v1.PrepareUploadRes, err error)
 	UploadAppFile(ctx context.Context, req *v1.UploadAppFileReq) (res *v1.UploadAppFileRes, err error)
 	ReadTextFile(ctx context.Context, req *v1.ReadTextFileReq) (res *v1.ReadTextFileRes, err error)
 	SaveTextFile(ctx context.Context, req *v1.SaveTextFileReq) (res *v1.SaveTextFileRes, err error)

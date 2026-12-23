@@ -37,12 +37,13 @@ type StaticRenameOp struct {
 	To   string `json:"to"`
 }
 
-// PatchStaticFilesInput 表示基于当前生效静态版本的增量文件变更参数。
+// PatchStaticFilesInput 表示基于当前生效静态目录的增量文件变更参数。
 type PatchStaticFilesInput struct {
-	Upsert map[string]string // 新增或覆盖的文件：相对路径 -> 文本原文或 base64: 前缀二进制
-	Delete []string          // 删除的文件或目录前缀（以 "/" 结尾或精确匹配目录前缀）
-	Rename []StaticRenameOp  // 重命名的文件或目录前缀
-	Note   string            // 可选发布备注
+	Upsert        map[string]string // 新增或覆盖的文件：相对路径 -> 文本原文或 base64: 前缀二进制
+	UpsertUploads map[string]string // 通过分片直传（target=file）上传的大文件：相对路径 -> upload_id
+	Delete        []string          // 删除的文件或目录前缀（以 "/" 结尾或精确匹配目录前缀）
+	Rename        []StaticRenameOp  // 重命名的文件或目录前缀
+	Note          string            // 可选发布备注
 }
 
 // ReadActiveFile 读取应用当前生效静态版本中的单个文件内容（自动区分文本原文与二进制 Base64）。
@@ -168,7 +169,10 @@ func (s *Service) PatchActiveFiles(ctx context.Context, appID, userID int64, in 
 	prefix := fmt.Sprintf("static/app_%d/v%d", appID, nextVer)
 	store := artifact.DefaultStore()
 
-	writtenKeys := make([]string, 0, len(in.Upsert))
+	writtenKeys := make([]string, 0, len(in.Upsert)+len(in.UpsertUploads))
+	consumedUploadRelPaths := make([]string, 0, len(in.UpsertUploads))
+	artSvc := artifact.New()
+
 	for rawPath, val := range in.Upsert {
 		cleanPath, err := appstorage.NormalizeFilePath(rawPath)
 		if err != nil {
@@ -183,6 +187,29 @@ func (s *Service) PatchActiveFiles(ctx context.Context, appID, userID int64, in 
 			return nil, gerror.Wrapf(err, "写入静态文件 %q 失败", cleanPath)
 		}
 		writtenKeys = append(writtenKeys, storageKey)
+		manifest[cleanPath] = ManifestEntry{
+			Path:        cleanPath,
+			StorageKey:  storageKey,
+			ContentType: appstorage.DetectContentType(cleanPath, data),
+			SizeBytes:   int64(len(data)),
+		}
+	}
+
+	for rawPath, uploadID := range in.UpsertUploads {
+		cleanPath, err := appstorage.NormalizeFilePath(rawPath)
+		if err != nil {
+			return nil, gerror.Wrapf(err, "静态文件路径 %q 不合法", rawPath)
+		}
+		data, relPath, loadErr := artSvc.LoadUploadedArchive(ctx, appID, artifact.UploadTargetFile, uploadID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		storageKey := prefix + "/" + cleanPath
+		if err := store.Put(ctx, storageKey, data); err != nil {
+			return nil, gerror.Wrapf(err, "写入分片上传静态文件 %q 失败", cleanPath)
+		}
+		writtenKeys = append(writtenKeys, storageKey)
+		consumedUploadRelPaths = append(consumedUploadRelPaths, relPath)
 		manifest[cleanPath] = ManifestEntry{
 			Path:        cleanPath,
 			StorageKey:  storageKey,
@@ -262,6 +289,9 @@ func (s *Service) PatchActiveFiles(ctx context.Context, appID, userID int64, in 
 	}
 
 	InvalidateAppCache(appID)
+	for _, relPath := range consumedUploadRelPaths {
+		artSvc.DeleteUploadedArchive(ctx, relPath)
+	}
 	s.pruneOldStaticVersions(ctx, appID)
 	return s.GetVersionByID(ctx, newID, true)
 }

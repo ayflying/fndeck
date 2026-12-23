@@ -94,7 +94,8 @@ export function deployCodeApi(
   ws: string,
   app: string,
   payload: {
-    files: Record<string, string>;
+    files?: Record<string, string>;
+    upload_id?: string;
     dependencies?: string;
     entry?: string;
     note?: string;

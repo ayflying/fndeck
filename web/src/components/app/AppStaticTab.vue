@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { ExternalLink, FolderArchive, Globe, Trash2 } from 'lucide-vue-next';
+import { ExternalLink, FolderArchive, Globe, Trash2, Upload } from 'lucide-vue-next';
 import {
   activateStaticVersionApi,
   clearStaticSiteApi,
@@ -12,10 +12,10 @@ import {
 import type { AppItem } from '@/types/api';
 import type { StaticSiteVersion } from '@/types/cloud';
 import { formatBytes } from '@/types/billing';
+import { CHUNK_UPLOAD_THRESHOLD_BYTES, uploadFileViaTicket, type DroppedFileEntry } from '@/utils/chunkedUpload';
 import { useToast } from '@/composables/useToast';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
-import FormField from '@/components/ui/FormField.vue';
 import FileExplorer, {
   isExplorerEditableText,
   isExplorerImage,
@@ -36,14 +36,18 @@ const toast = useToast();
 const loading = ref(false);
 const activeSite = ref<StaticSiteVersion | null>(null);
 
-// 上传 zip 弹框
+// 上传压缩包弹框（支持 .zip / .tar.gz 拖拽与大包自动分片上传）
 const zipOpen = ref(false);
 const deploying = ref(false);
+const zipDragOver = ref(false);
+const zipFileInputRef = ref<HTMLInputElement | null>(null);
+const zipFile = ref<File | null>(null);
+const zipProgressLabel = ref('');
+const zipProgressPercent = ref(0);
 const zipForm = reactive({
-  zip_base64: '',
-  fileName: '',
   spa_fallback: true,
 });
+const uploadProgress = ref<{ active: boolean; label: string; percent: number } | null>(null);
 
 // 黑底代码编辑 / 图片预览弹框状态
 const editorOpen = ref(false);
@@ -79,38 +83,66 @@ async function loadSite() {
   }
 }
 
+function pickZipFile(f: File | undefined) {
+  if (!f) return;
+  const lower = f.name.toLowerCase();
+  if (!lower.endsWith('.zip') && !lower.endsWith('.tar.gz') && !lower.endsWith('.tgz')) {
+    toast.error('仅支持 .zip 或 .tar.gz / .tgz 前端构建压缩包');
+    return;
+  }
+  zipFile.value = f;
+}
+
 function handleZipSelect(ev: Event) {
   const input = ev.target as HTMLInputElement;
-  const f = input.files?.[0];
-  if (!f) return;
-  zipForm.fileName = f.name;
-  const reader = new FileReader();
-  reader.onload = () => {
-    zipForm.zip_base64 = String(reader.result || '');
-  };
-  reader.readAsDataURL(f);
+  pickZipFile(input.files?.[0]);
+  input.value = '';
+}
+
+function handleZipDrop(ev: DragEvent) {
+  ev.preventDefault();
+  zipDragOver.value = false;
+  pickZipFile(ev.dataTransfer?.files?.[0]);
 }
 
 async function submitZip() {
-  if (!zipForm.zip_base64) {
-    toast.error('请先选择前端构建产物 zip 压缩包');
+  if (!zipFile.value) {
+    toast.error('请先选择或拖入前端构建产物压缩包（.zip / .tar.gz）');
     return;
   }
   deploying.value = true;
+  zipProgressPercent.value = 5;
+  zipProgressLabel.value = `准备上传 ${zipFile.value.name}...`;
   try {
+    const { uploadId } = await uploadFileViaTicket(
+      props.workspace,
+      props.app.slug,
+      'static',
+      zipFile.value,
+      (p) => {
+        zipProgressPercent.value = Math.round(p.percent * 0.88);
+        zipProgressLabel.value =
+          p.totalParts > 1
+            ? `分片上传中 ${p.part}/${p.totalParts}（${p.percent}%）`
+            : `上传压缩包中（${p.percent}%）`;
+      },
+    );
+    zipProgressPercent.value = 94;
+    zipProgressLabel.value = '正在解压构建包并更新线上目录...';
     await deployStaticZipApi(props.workspace, props.app.slug, {
-      zip_base64: zipForm.zip_base64,
+      upload_id: uploadId,
       spa_fallback: zipForm.spa_fallback,
-      note: zipForm.fileName ? `上传 ${zipForm.fileName}` : '上传 dist.zip',
+      note: `上传 ${zipFile.value.name}`,
     });
     zipOpen.value = false;
-    zipForm.zip_base64 = '';
-    zipForm.fileName = '';
+    zipFile.value = null;
+    zipProgressLabel.value = '';
+    zipProgressPercent.value = 0;
     toast.success('前端构建包已解压覆盖并上线');
     await loadSite();
     emit('updated');
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '部署前端 zip 失败');
+    toast.error(err instanceof Error ? err.message : '部署前端压缩包失败');
   } finally {
     deploying.value = false;
   }
@@ -202,30 +234,59 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-async function handleUploadFiles(payload: { dir: string; files: File[] }) {
+async function handleUploadFiles(payload: { dir: string; files: File[]; entries?: DroppedFileEntry[] }) {
+  const list: DroppedFileEntry[] =
+    payload.entries && payload.entries.length > 0
+      ? payload.entries
+      : payload.files.map((file) => ({ file, relativePath: file.name }));
   const upsert: Record<string, string> = {};
-  for (const file of payload.files) {
-    const targetPath = payload.dir ? `${payload.dir}/${file.name}` : file.name;
-    const isText =
-      file.type.startsWith('text/') ||
-      /json|javascript|typescript|xml|yaml|css|html|svg/.test(file.type) ||
-      /\.(txt|md|json|js|jsx|mjs|cjs|ts|tsx|vue|html|htm|css|scss|less|xml|svg|yaml|yml)$/i.test(file.name);
-    if (isText) {
-      upsert[targetPath] = await file.text();
-    } else {
-      upsert[targetPath] = `base64:${await readFileAsBase64(file)}`;
-    }
-  }
+  const upsertUploads: Record<string, string> = {};
+  uploadProgress.value = { active: true, label: `准备上传 ${list.length} 个网页文件...`, percent: 5 };
   try {
+    for (let i = 0; i < list.length; i++) {
+      const { file, relativePath } = list[i];
+      const cleanRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+      const targetPath = payload.dir ? `${payload.dir}/${cleanRel}` : cleanRel;
+      if (file.size > CHUNK_UPLOAD_THRESHOLD_BYTES) {
+        const { uploadId } = await uploadFileViaTicket(props.workspace, props.app.slug, 'file', file, (p) => {
+          const pct = Math.round(((i + p.percent / 100) / list.length) * 90);
+          uploadProgress.value = {
+            active: true,
+            label: `分片上传 (${i + 1}/${list.length}) ${cleanRel} · 分片 ${p.part}/${p.totalParts}`,
+            percent: pct,
+          };
+        });
+        upsertUploads[targetPath] = uploadId;
+      } else {
+        uploadProgress.value = {
+          active: true,
+          label: `读取 (${i + 1}/${list.length}) ${cleanRel}`,
+          percent: Math.max(10, Math.round(((i + 0.5) / list.length) * 90)),
+        };
+        const isText =
+          file.type.startsWith('text/') ||
+          /json|javascript|typescript|xml|yaml|css|html|svg/.test(file.type) ||
+          /\.(txt|md|json|js|jsx|mjs|cjs|ts|tsx|vue|html|htm|css|scss|less|xml|svg|yaml|yml)$/i.test(file.name);
+        if (isText) {
+          upsert[targetPath] = await file.text();
+        } else {
+          upsert[targetPath] = `base64:${await readFileAsBase64(file)}`;
+        }
+      }
+    }
+    uploadProgress.value = { active: true, label: '正在更新线上网页目录...', percent: 95 };
     await patchStaticFilesApi(props.workspace, props.app.slug, {
-      upsert,
-      note: `上传 ${payload.files.length} 个网页文件`,
+      upsert: Object.keys(upsert).length > 0 ? upsert : undefined,
+      upsert_uploads: Object.keys(upsertUploads).length > 0 ? upsertUploads : undefined,
+      note: `上传 ${list.length} 个网页文件`,
     });
-    toast.success(`已上传并更新 ${payload.files.length} 个网页文件`);
+    toast.success(`已上传并更新 ${list.length} 个网页文件`);
     await loadSite();
     emit('updated');
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '上传网页文件失败');
+  } finally {
+    uploadProgress.value = null;
   }
 }
 
@@ -361,8 +422,9 @@ onMounted(() => void loadSite());
       :items="explorerItems"
       :loading="loading"
       :show-refresh="true"
+      :upload-progress="uploadProgress"
       extra-column-label="MIME 类型"
-      empty-text="网站根目录为空，点击上方「上传 dist.zip」或右上角「上传文件 / 新建文件（如 index.html）」即可上线网页"
+      empty-text="网站根目录为空，可拖拽本地文件/文件夹到此处，或点击上方「上传 dist.zip」即可上线网页"
       @open-file="handleOpenFile"
       @create-file="handleCreateFile"
       @upload-files="handleUploadFiles"
@@ -377,21 +439,64 @@ onMounted(() => void loadSite());
       </template>
     </FileExplorer>
 
-    <!-- 上传 zip 弹框 -->
-    <BaseModal :open="zipOpen" title="上传前端网页构建包（dist.zip）" @close="zipOpen = false">
-      <div class="space-y-3">
-        <FormField label="选择 zip 压缩包（支持直接打包 dist 目录，自动剥离顶层目录并覆盖当前线上网页）">
-          <input type="file" accept=".zip,application/zip" class="deck-input text-xs" @change="handleZipSelect" />
-        </FormField>
+    <!-- 上传前端构建压缩包弹框（支持拖拽与自动分片上传） -->
+    <BaseModal :open="zipOpen" title="上传前端网页构建包（.zip / .tar.gz）" @close="!deploying && (zipOpen = false)">
+      <div class="space-y-3.5">
+        <div
+          class="rounded-lg border-2 border-dashed p-5 text-center cursor-pointer transition-colors"
+          :style="
+            zipDragOver
+              ? { borderColor: 'var(--accent)', background: 'var(--accent-soft)' }
+              : { borderColor: 'var(--border-line)', background: 'var(--bg-subtle)' }
+          "
+          @click="zipFileInputRef?.click()"
+          @dragenter.prevent="zipDragOver = true"
+          @dragover.prevent="zipDragOver = true"
+          @dragleave.prevent="zipDragOver = false"
+          @drop="handleZipDrop"
+        >
+          <input
+            ref="zipFileInputRef"
+            type="file"
+            accept=".zip,.tar.gz,.tgz,application/zip,application/gzip"
+            hidden
+            @change="handleZipSelect"
+          />
+          <div class="flex flex-col items-center gap-1.5">
+            <FolderArchive v-if="zipFile" class="size-6" style="color: var(--accent)" />
+            <Upload v-else class="size-6" style="color: var(--text-muted)" />
+            <div v-if="zipFile" class="text-xs font-semibold font-mono-num">
+              {{ zipFile.name }}（{{ formatBytes(zipFile.size) }}）
+            </div>
+            <div v-else class="text-xs font-medium">
+              拖拽 dist.zip / .tar.gz 构建包到此处，或点击选择文件
+            </div>
+            <div class="text-[11px]" style="color: var(--text-muted)">
+              自动剥离单层 dist 顶层目录并覆盖线上网页，大包自动分片上传（最大 64 MB）
+            </div>
+          </div>
+        </div>
         <label class="flex items-center gap-2 text-xs cursor-pointer">
           <input v-model="zipForm.spa_fallback" type="checkbox" />
           <span>未命中文件时自动回退至 index.html（Vue / React 等单页应用推荐开启）</span>
         </label>
+        <div v-if="deploying" class="space-y-1.5 text-xs">
+          <div class="flex items-center justify-between gap-2">
+            <span class="truncate">{{ zipProgressLabel }}</span>
+            <span class="font-mono-num shrink-0">{{ zipProgressPercent }}%</span>
+          </div>
+          <div class="w-full h-1.5 rounded-full overflow-hidden" style="background: rgba(148, 163, 184, 0.25)">
+            <div
+              class="h-full rounded-full transition-all duration-200"
+              :style="{ width: `${Math.max(5, zipProgressPercent)}%`, background: 'var(--accent)' }"
+            />
+          </div>
+        </div>
       </div>
       <template #footer>
-        <button type="button" class="deck-btn" @click="zipOpen = false">取消</button>
-        <button type="button" class="deck-btn deck-btn-primary" :disabled="deploying" @click="submitZip">
-          {{ deploying ? '解压覆盖中...' : '覆盖上线' }}
+        <button type="button" class="deck-btn" :disabled="deploying" @click="zipOpen = false">取消</button>
+        <button type="button" class="deck-btn deck-btn-primary" :disabled="deploying || !zipFile" @click="submitZip">
+          {{ deploying ? '上传覆盖中...' : '覆盖上线' }}
         </button>
       </template>
     </BaseModal>

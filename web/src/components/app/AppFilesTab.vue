@@ -14,6 +14,7 @@ import {
 } from '@/api/cloud';
 import type { AppFileItem } from '@/types/cloud';
 import { formatBytes } from '@/types/billing';
+import { CHUNK_UPLOAD_THRESHOLD_BYTES, uploadFileViaTicket, type DroppedFileEntry } from '@/utils/chunkedUpload';
 import { useToast } from '@/composables/useToast';
 import FileExplorer, {
   isExplorerEditableText,
@@ -31,6 +32,7 @@ const toast = useToast();
 const loading = ref(false);
 const files = ref<AppFileItem[]>([]);
 const totalBytes = ref(0);
+const uploadProgress = ref<{ active: boolean; label: string; percent: number } | null>(null);
 
 // 黑底代码编辑 / 图片预览弹框状态
 const editorOpen = ref(false);
@@ -173,22 +175,56 @@ function readFileDataURL(file: File): Promise<string> {
   });
 }
 
-async function handleUploadFiles(payload: { dir: string; files: File[] }) {
+async function handleUploadFiles(payload: { dir: string; files: File[]; entries?: DroppedFileEntry[] }) {
+  const list: DroppedFileEntry[] =
+    payload.entries && payload.entries.length > 0
+      ? payload.entries
+      : payload.files.map((file) => ({ file, relativePath: file.name }));
   let okCount = 0;
-  for (const file of payload.files) {
-    const targetPath = payload.dir ? `${payload.dir}/${file.name}` : file.name;
-    try {
-      const dataUrl = await readFileDataURL(file);
-      await uploadAppFileApi(props.workspace, props.appSlug, {
-        file_path: targetPath,
-        content_base64: dataUrl,
-        content_type: file.type || 'application/octet-stream',
-        is_public: false,
-      });
-      okCount += 1;
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : `上传 ${file.name} 失败`);
+  uploadProgress.value = { active: true, label: `准备上传 ${list.length} 个文件...`, percent: 5 };
+  try {
+    for (let i = 0; i < list.length; i++) {
+      const { file, relativePath } = list[i];
+      const cleanRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+      const targetPath = payload.dir ? `${payload.dir}/${cleanRel}` : cleanRel;
+      const basePct = Math.round((i / list.length) * 100);
+      try {
+        if (file.size > CHUNK_UPLOAD_THRESHOLD_BYTES) {
+          const { uploadId } = await uploadFileViaTicket(props.workspace, props.appSlug, 'file', file, (p) => {
+            const filePct = Math.round(((i + p.percent / 100) / list.length) * 100);
+            uploadProgress.value = {
+              active: true,
+              label: `分片上传 (${i + 1}/${list.length}) ${cleanRel} · 分片 ${p.part}/${p.totalParts}`,
+              percent: filePct,
+            };
+          });
+          await uploadAppFileApi(props.workspace, props.appSlug, {
+            file_path: targetPath,
+            upload_id: uploadId,
+            content_type: file.type || 'application/octet-stream',
+            is_public: false,
+          });
+        } else {
+          uploadProgress.value = {
+            active: true,
+            label: `上传 (${i + 1}/${list.length}) ${cleanRel}`,
+            percent: Math.max(10, basePct),
+          };
+          const dataUrl = await readFileDataURL(file);
+          await uploadAppFileApi(props.workspace, props.appSlug, {
+            file_path: targetPath,
+            content_base64: dataUrl,
+            content_type: file.type || 'application/octet-stream',
+            is_public: false,
+          });
+        }
+        okCount += 1;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : `上传 ${cleanRel} 失败`);
+      }
     }
+  } finally {
+    uploadProgress.value = null;
   }
   if (okCount > 0) {
     toast.success(`成功上传 ${okCount} 个文件`);
@@ -298,6 +334,7 @@ onMounted(() => void loadFiles());
       :items="explorerItems"
       :loading="loading"
       :show-refresh="true"
+      :upload-progress="uploadProgress"
       extra-column-label="访问权限"
       empty-text="当前云存储目录为空，可点击右上角「上传文件」或「新建文件」添加业务文件"
       @open-file="handleOpenFile"

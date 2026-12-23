@@ -28,6 +28,8 @@ const (
 	UploadTargetCode = "code"
 	// UploadTargetStatic 表示待上传归档用于前端静态网页托管（deploy_static）。
 	UploadTargetStatic = "static"
+	// UploadTargetFile 表示单个普通大文件（云存储/静态托管文件）分片直传，不做压缩包格式限制。
+	UploadTargetFile = "file"
 
 	// DefaultUploadTTL 默认一次性上传凭证有效期（10 分钟）。
 	DefaultUploadTTL = 10 * time.Minute
@@ -73,15 +75,17 @@ type UploadPartReceipt struct {
 	SHA256    string `json:"sha256"`
 }
 
-// NormalizeUploadTarget 校验并归一化上传目标类型（仅支持 code / static）。
+// NormalizeUploadTarget 校验并归一化上传目标类型（支持 code / static / file）。
 func NormalizeUploadTarget(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case UploadTargetCode:
 		return UploadTargetCode, nil
 	case UploadTargetStatic:
 		return UploadTargetStatic, nil
+	case UploadTargetFile:
+		return UploadTargetFile, nil
 	default:
-		return "", gerror.NewCode(gcode.CodeValidationFailed, "target 仅支持 code（后端代码）或 static（前端静态产物）")
+		return "", gerror.NewCode(gcode.CodeValidationFailed, "target 仅支持 code（后端代码）、static（前端静态包）或 file（普通大文件）")
 	}
 }
 
@@ -170,15 +174,19 @@ func (s *Service) SaveUploadedArchive(ctx context.Context, appID int64, target, 
 	if int64(len(raw)) > MaxUploadArchiveBytes {
 		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "上传压缩包超过单次上限（最大 %d MB）", MaxUploadArchiveBytes/(1024*1024))
 	}
-	format, err := DetectArchiveFormat(raw)
-	if err != nil {
-		return nil, err
+	normTarget, _ := NormalizeUploadTarget(target)
+	format := "raw"
+	if normTarget != UploadTargetFile {
+		var fmtErr error
+		format, fmtErr = DetectArchiveFormat(raw)
+		if fmtErr != nil {
+			return nil, fmtErr
+		}
 	}
 	if err = DefaultStore().Put(ctx, relPath, raw); err != nil {
-		return nil, gerror.Wrap(err, "写入临时上传压缩包失败")
+		return nil, gerror.Wrap(err, "写入临时上传文件失败")
 	}
 	sum := sha256.Sum256(raw)
-	normTarget, _ := NormalizeUploadTarget(target)
 	return &UploadReceipt{
 		UploadID:  strings.TrimSpace(uploadID),
 		Target:    normTarget,
@@ -249,11 +257,16 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, appID int64, target
 
 	fullRaw := merged.Bytes()
 	if len(fullRaw) == 0 {
-		return nil, gerror.NewCode(gcode.CodeValidationFailed, "合并后的压缩包为空")
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "合并后的文件为空")
 	}
-	format, err := DetectArchiveFormat(fullRaw)
-	if err != nil {
-		return nil, err
+	normTarget, _ := NormalizeUploadTarget(target)
+	format := "raw"
+	if normTarget != UploadTargetFile {
+		var fmtErr error
+		format, fmtErr = DetectArchiveFormat(fullRaw)
+		if fmtErr != nil {
+			return nil, fmtErr
+		}
 	}
 	sum := sha256.Sum256(fullRaw)
 	actualSHA := hex.EncodeToString(sum[:])
@@ -262,14 +275,13 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, appID int64, target
 	}
 
 	if err = store.Put(ctx, relPath, fullRaw); err != nil {
-		return nil, gerror.Wrap(err, "写入合并后的压缩包失败")
+		return nil, gerror.Wrap(err, "写入合并后的文件失败")
 	}
 	// 合并落盘成功后立即清理分片碎片，避免占用存储空间
 	for _, pPath := range partPaths {
 		_ = store.Delete(ctx, pPath)
 	}
 
-	normTarget, _ := NormalizeUploadTarget(target)
 	return &UploadReceipt{
 		UploadID:   strings.TrimSpace(uploadID),
 		Target:     normTarget,

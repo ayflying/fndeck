@@ -30,6 +30,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/cmd"
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/service/bootstrap"
+	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
@@ -389,12 +390,13 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("保存默认注册用户组配置失败: %+v", saveGenRes)
 	}
 	t.Cleanup(func() {
-		_, _ = doJSON[adminv1.SaveGeneralRes](t, baseURL, http.MethodPut, "/api/v1/admin/settings/general", aliceJWT, map[string]any{
-			"allow_register":        true,
-			"site_title":            "fndeck",
-			"default_domain":        "fn.local.test",
-			"enable_https":          false,
-			"default_user_group_id": 0,
+		_, _ = g.DB().Exec(ctx, "DELETE FROM system_settings WHERE setting_key = 'general'")
+		_, _ = sysconfig.New().SaveGeneral(ctx, 0, sysconfig.GeneralConfig{
+			AllowRegister:      true,
+			SiteTitle:          "fndeck",
+			DefaultDomain:      "fn.local.test",
+			EnableHTTPS:        false,
+			DefaultUserGroupID: 0,
 		})
 	})
 
