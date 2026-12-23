@@ -91,24 +91,10 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		if err != nil {
 			return nil, gerror.Wrap(err, "加载用户组配额策略失败")
 		}
-		// 校验账号名下全部工作空间的累计应用数上限（防创建多个工作空间绕过 MaxApps 配额）
-		if effPolicy.MaxApps > 0 {
-			var ownedWs []*entity.Workspaces
-			_ = dao.Workspaces.Ctx(ctx).Where(do.Workspaces{OwnerUserId: authUser.UserId}).Scan(&ownedWs)
-			wsIDSet := map[int64]struct{}{ws.Id: {}}
-			for _, ow := range ownedWs {
-				wsIDSet[ow.Id] = struct{}{}
-			}
-			wsIDs := make([]int64, 0, len(wsIDSet))
-			for id := range wsIDSet {
-				wsIDs = append(wsIDs, id)
-			}
-			existingApps, cntErr := dao.Apps.Ctx(ctx).WhereIn(dao.Apps.Columns().WorkspaceId, wsIDs).Count()
-			if cntErr != nil {
-				return nil, gerror.Wrap(cntErr, "统计账号名下应用总数失败")
-			}
-			if existingApps >= effPolicy.MaxApps {
-				return nil, gerror.NewCodef(gcode.CodeNotAuthorized, "账号累计应用数已达所属用户组上限（%d 个）", effPolicy.MaxApps)
+		// 仅对免费套餐应用校验用户组最大免费应用数上限；收费套餐应用不限制数量
+		if effPolicy.MaxApps > 0 && billing.IsFreePlan(selectedPlan) {
+			if err = billingSvc.CheckFreePlanAppQuota(ctx, authUser.UserId, effPolicy.MaxApps, []int64{ws.Id}, 0); err != nil {
+				return nil, err
 			}
 		}
 		// 自定义镜像安全红线：需工作空间配额或用户组显式授权

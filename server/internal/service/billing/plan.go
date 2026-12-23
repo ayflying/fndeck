@@ -774,6 +774,12 @@ func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, is
 	if _, err := s.loadAndEnsureAppActiveSub(ctx, appRec.Id); err != nil {
 		return nil, err
 	}
+	// 若目标为免费套餐，校验非超管账号的免费套餐应用数上限（防通过付费新建再降级绕过上限）
+	if IsFreePlan(plan) {
+		if err := s.CheckUserFreePlanQuotaForDowngrade(ctx, ownerUserID, ws.Id, appRec.Id, isSuperAdmin); err != nil {
+			return nil, err
+		}
+	}
 
 	now := time.Now()
 	periodEnd := now.AddDate(0, 0, defaultPlanDurationDays)
@@ -962,6 +968,10 @@ func (s *Service) DowngradeAppSubscriptionToFree(ctx context.Context, operatorUs
 	}
 	if sub.PlanId == freePlan.Id || sub.PlanCode == FreePlanCode {
 		return 0, nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该应用当前已处于免费版套餐，无需退订")
+	}
+	// 退订切回免费版时校验非超管账号的免费套餐应用数上限
+	if err := s.CheckUserFreePlanQuotaForDowngrade(ctx, ownerUserID, ws.Id, appRec.Id, isSuperAdmin); err != nil {
+		return 0, nil, err
 	}
 
 	now := time.Now()

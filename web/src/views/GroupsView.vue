@@ -207,7 +207,7 @@ onMounted(() => void loadData());
                 </div>
               </td>
               <td class="font-mono-num text-xs">
-                应用≤{{ g.quota.max_apps }} · 副本≤{{ g.quota.max_replicas }} · {{ g.quota.max_cpu_cores }}C/{{ g.quota.max_memory_mb }}MB
+                免费应用≤{{ g.quota.max_apps }}（收费不限） · 副本≤{{ g.quota.max_replicas }} · {{ g.quota.max_cpu_cores }}C/{{ g.quota.max_memory_mb }}MB
               </td>
               <td>
                 <div class="flex flex-wrap gap-1">
@@ -289,7 +289,7 @@ onMounted(() => void loadData());
         </FormField>
 
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-          <FormField label="最大应用数">
+          <FormField label="最大免费应用数" hint="仅限制免费套餐，收费套餐不限">
             <input v-model.number="form.max_apps" type="number" min="1" class="deck-input font-mono-num" />
           </FormField>
           <FormField label="单应用最大副本">
