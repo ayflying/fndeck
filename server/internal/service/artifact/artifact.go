@@ -20,6 +20,8 @@ import (
 
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
+
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
 )
 
 // BundleResult 描述打包后的代码包元数据。
@@ -240,7 +242,7 @@ func VerifyDownloadSignature(relPath string, expires int64, sig string) bool {
 func computeHMAC(relPath string, expires int64) string {
 	secret := strings.TrimSpace(os.Getenv("FNDECK_JWT_SECRET"))
 	if secret == "" {
-		secret = "fndeck-artifact-signing-fallback"
+		secret = crypto.ProcessFallbackSecret()
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(relPath))

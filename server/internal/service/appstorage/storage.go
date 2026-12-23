@@ -26,6 +26,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
 )
 
 const (
@@ -361,7 +362,7 @@ func VerifyFileSignature(appID int64, cleanPath string, expiresUnix int64, sig s
 func computeFileSig(appID int64, cleanPath string, expiresUnix int64) string {
 	secret := strings.TrimSpace(os.Getenv("FNDECK_MASTER_KEY"))
 	if secret == "" {
-		secret = "fndeck-dev-file-sign-key"
+		secret = crypto.ProcessFallbackSecret()
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte("file:" + strconv.FormatInt(appID, 10) + ":" + cleanPath + ":" + strconv.FormatInt(expiresUnix, 10)))

@@ -134,6 +134,18 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前访问令牌缺少写权限")
 	}
 
+	// 限制普通用户可创建的自有工作空间数量，防无限新建空间绕过资源治理边界
+	const maxOwnedWorkspacesPerUser = 5
+	if !authUser.IsSuperAdmin() {
+		ownedCount, cntErr := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{OwnerUserId: authUser.UserId}).Count()
+		if cntErr != nil {
+			return nil, gerror.Wrap(cntErr, "统计名下工作空间数量失败")
+		}
+		if ownedCount >= maxOwnedWorkspacesPerUser {
+			return nil, gerror.NewCodef(gcode.CodeNotAuthorized, "普通账号最多创建 %d 个自有工作空间", maxOwnedWorkspacesPerUser)
+		}
+	}
+
 	var (
 		slug = strings.ToLower(strings.TrimSpace(req.Slug))
 		name = strings.TrimSpace(req.Name)

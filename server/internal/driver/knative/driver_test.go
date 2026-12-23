@@ -44,7 +44,15 @@ func TestBuildKnativeServiceManifest(t *testing.T) {
 	if ann["fndeck.release-id"] != "12" {
 		t.Fatalf("缺少发布版本触发注解: %+v", ann)
 	}
-	containers := tplMap["spec"].(map[string]any)["containers"].([]map[string]any)
+	podSpec := tplMap["spec"].(map[string]any)
+	if podSpec["automountServiceAccountToken"] != false {
+		t.Fatalf("Knative Pod 必须禁用 automountServiceAccountToken，实际=%v", podSpec["automountServiceAccountToken"])
+	}
+	containers := podSpec["containers"].([]map[string]any)
+	secCtx := containers[0]["securityContext"].(map[string]any)
+	if secCtx["runAsNonRoot"] != true || secCtx["runAsUser"] != 10001 {
+		t.Fatalf("code 模式容器必须以非 root UID 10001 运行，实际=%+v", secCtx)
+	}
 	envs := containers[0]["env"].([]map[string]string)
 	for _, e := range envs {
 		if e["name"] == "PORT" {

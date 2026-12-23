@@ -19,6 +19,8 @@ import (
 
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
+
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
 )
 
 const (
@@ -509,7 +511,7 @@ func isValidUploadIDPart(s string) bool {
 func computeUploadHMAC(appID int64, target, idPart string, expires int64) string {
 	secret := strings.TrimSpace(os.Getenv("FNDECK_JWT_SECRET"))
 	if secret == "" {
-		secret = "fndeck-artifact-signing-fallback"
+		secret = crypto.ProcessFallbackSecret()
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte("deploy-upload|"))

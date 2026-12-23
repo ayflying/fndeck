@@ -12,10 +12,28 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/gogf/gf/v2/errors/gerror"
 	"golang.org/x/crypto/bcrypt"
 )
+
+var (
+	fallbackSecretOnce sync.Once
+	fallbackSecretVal  string
+)
+
+// ProcessFallbackSecret 当内部短期签名所需的密钥环境变量未设置时，返回进程级一次性密码学随机密钥，
+// 彻底杜绝源码硬编码固定兜底密钥被公开伪造签名，同时保证单进程测试场景无需额外配置即可运行。
+func ProcessFallbackSecret() string {
+	fallbackSecretOnce.Do(func() {
+		buf := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, buf); err == nil {
+			fallbackSecretVal = hex.EncodeToString(buf)
+		}
+	})
+	return fallbackSecretVal
+}
 
 // HashPassword 使用 bcrypt 对明文密码生成单向哈希。
 func HashPassword(plain string) (string, error) {

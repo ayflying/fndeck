@@ -32,13 +32,13 @@ const (
 )
 
 var (
-	// 禁止在代理事务中切换/重置角色、执行服务端外部程序或修改全局实例参数，
-	// 作为 PostgreSQL 内核权限之外的纵深防御层。
+	// 禁止在代理事务中切换/重置角色、篡改超时/搜索路径、执行服务端外部程序或修改全局实例参数，
+	// 与底层独立低权限租户角色连接池构成双层纵深防御。
 	forbiddenSQLPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bRESET\s+ROLE\b`),
-		regexp.MustCompile(`(?i)\bRESET\s+ALL\b`),
+		regexp.MustCompile(`(?i)\bRESET\s+(ROLE|ALL|STATEMENT_TIMEOUT|LOCK_TIMEOUT|SEARCH_PATH)\b`),
 		regexp.MustCompile(`(?i)\bSET\s+(LOCAL\s+|SESSION\s+)?ROLE\b`),
 		regexp.MustCompile(`(?i)\bSET\s+(LOCAL\s+|SESSION\s+)?SESSION\s+AUTHORIZATION\b`),
+		regexp.MustCompile(`(?i)\bSET\s+(LOCAL\s+|SESSION\s+)?(STATEMENT_TIMEOUT|LOCK_TIMEOUT|IDLE_IN_TRANSACTION_SESSION_TIMEOUT|SEARCH_PATH)\b`),
 		regexp.MustCompile(`(?i)\bCOPY\b[\s\S]*\bPROGRAM\b`),
 		regexp.MustCompile(`(?i)\bALTER\s+SYSTEM\b`),
 		regexp.MustCompile(`(?i)\bDISCARD\s+ALL\b`),
@@ -143,11 +143,12 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 	}
 	defer release()
 
-	// 仅当为单条纯只读 SELECT 时允许路由至可选只读副本，写操作及批处理事务强制走主库
+	// 仅当为单条纯只读 SELECT 时允许路由至可选只读副本，写操作及批处理事务强制走主库；
+	// 无论主库还是只读副本，均直接使用该应用的低权限角色（fnd_app_<ws>_<app>）独立连接，绝不在管理员连接上执行租户 SQL。
 	canUseReplica := len(stmts) == 1 && isPureReadOnlySelect(cleanedStmts[0])
-	sqlDB, isReadReplica, err := pgschema.ResolveExecPoolWithNodeID(ctx, appRec.PgNodeId, appRec.PgDsnCipher, canUseReplica)
+	sqlDB, isReadReplica, err := pgschema.ResolveTenantExecPool(ctx, appRec.PgNodeId, appRec.PgDsnCipher, canUseReplica)
 	if err != nil {
-		return nil, gerror.Wrap(err, "获取 PostgreSQL 共享连接池失败")
+		return nil, gerror.Wrap(err, "获取应用独立 PostgreSQL 隔离连接池失败")
 	}
 
 	timeoutMs := sqlTimeoutMs()
@@ -163,9 +164,8 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 		if bErr != nil {
 			return nil, gerror.Wrap(bErr, "开启数据库事务失败")
 		}
-		// 事务内强制切低权限租户角色、锁死 Schema 与语句超时，事务结束自动复位
+		// 连接本身已绑定低权限租户角色，事务内再锁定 search_path 与语句超时
 		guardStmts := []string{
-			fmt.Sprintf("SET LOCAL ROLE %s", roleName),
 			fmt.Sprintf("SET LOCAL search_path TO %s", schemaName),
 			fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeoutMs),
 		}
@@ -180,8 +180,8 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 
 	tx, err := beginIsolatedTx(sqlDB, isReadReplica)
 	if err != nil && isReadReplica {
-		// 若只读副本存在复制延迟（如刚建应用角色尚未同步）或短暂断联，自动回落至主库重试，避免业务读查询报 role does not exist
-		if primaryDB, _, pErr := pgschema.ResolveExecPoolWithNodeID(ctx, appRec.PgNodeId, appRec.PgDsnCipher, false); pErr == nil && primaryDB != nil {
+		// 若只读副本存在复制延迟（如刚建应用角色尚未同步）或短暂断联，自动回落至主库重试
+		if primaryDB, _, pErr := pgschema.ResolveTenantExecPool(ctx, appRec.PgNodeId, appRec.PgDsnCipher, false); pErr == nil && primaryDB != nil {
 			if primaryTx, retryErr := beginIsolatedTx(primaryDB, false); retryErr == nil {
 				tx = primaryTx
 				err = nil

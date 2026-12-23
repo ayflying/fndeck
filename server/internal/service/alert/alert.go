@@ -21,6 +21,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/netguard"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 )
@@ -113,7 +114,7 @@ var (
 	monitorOnce   sync.Once
 	cooldownMu    sync.Mutex
 	localCooldown = make(map[string]time.Time)
-	httpClient    = &http.Client{Timeout: 8 * time.Second}
+	httpClient    = netguard.NewSafeHTTPClient(8 * time.Second)
 )
 
 // Service 提供告警渠道维护、测试与派发能力。
@@ -469,8 +470,8 @@ func validateChannelInput(in *SaveChannelInput) error {
 	if in.Name == "" {
 		return gerror.NewCode(gcode.CodeValidationFailed, "告警渠道名称不能为空")
 	}
-	if !strings.HasPrefix(in.WebhookURL, "http://") && !strings.HasPrefix(in.WebhookURL, "https://") {
-		return gerror.NewCode(gcode.CodeValidationFailed, "Webhook 地址必须以 http:// 或 https:// 开头")
+	if err := netguard.ValidateOutboundURL(in.WebhookURL); err != nil {
+		return err
 	}
 	if in.ChannelType != ChannelTypeMarkdown {
 		in.ChannelType = ChannelTypeWebhook
@@ -520,6 +521,9 @@ func BuildWebhookBody(channelType string, payload EventPayload) []byte {
 }
 
 func sendWebhook(ctx context.Context, ch *entity.AlertChannels, payload EventPayload) (int, error) {
+	if err := netguard.ValidateOutboundURL(ch.WebhookUrl); err != nil {
+		return 0, err
+	}
 	body := BuildWebhookBody(ch.ChannelType, payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ch.WebhookUrl, bytes.NewReader(body))
 	if err != nil {
@@ -535,12 +539,12 @@ func sendWebhook(ctx context.Context, ch *entity.AlertChannels, payload EventPay
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		g.Log().Warningf(ctx, "发送告警 Webhook 失败 channel=%s err=%v", ch.Name, err)
-		return 0, err
+		return 0, gerror.New("Webhook 投递失败，请确认目标公网地址可达")
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, gerror.Newf("目标接收端返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return resp.StatusCode, gerror.Newf("目标接收端返回异常状态码 HTTP %d", resp.StatusCode)
 	}
 	return resp.StatusCode, nil
 }

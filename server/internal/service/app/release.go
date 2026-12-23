@@ -378,24 +378,29 @@ func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.
 }
 
 func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases) map[string]string {
-	hubDataURL := artifactDownloadBaseURL()
-	res := map[string]string{
-		"PORT":                fmt.Sprintf("%d", rel.ContainerPort),
-		"FNDECK_APP_ID":       fmt.Sprintf("%d", appRec.Id),
-		"FNDECK_RELEASE_ID":   fmt.Sprintf("%d", rel.Id),
-		"FNDECK_WORKSPACE_ID": fmt.Sprintf("%d", ws.Id),
-		"FNDECK_DATA_URL":     hubDataURL + "/data/v1",
-	}
-	if appRec.EnablePostgres && appRec.PgDsnCipher != "" {
-		if plainDSN, err := crypto.DecryptSecret(appRec.PgDsnCipher); err == nil {
-			res["DATABASE_URL"] = plainDSN
-		}
-	}
+	res := make(map[string]string)
+	// 1. 先加载用户自定义加密环境变量（历史残留的系统保留键仅允许 FNDECK_DATA_TOKEN，绝不覆盖平台注入变量）
 	var envs []*entity.AppEnvs
 	_ = dao.AppEnvs.Ctx(ctx).Where(do.AppEnvs{AppId: appRec.Id}).Scan(&envs)
 	for _, e := range envs {
+		if e.EnvKey != "FNDECK_DATA_TOKEN" && IsReservedRuntimeEnvKey(e.EnvKey) {
+			continue
+		}
 		if plain, err := crypto.DecryptSecret(e.EnvValueCipher); err == nil {
 			res[e.EnvKey] = plain
+		}
+	}
+
+	// 2. 最后注入系统保留变量，确保系统级端口、应用标识、数据面地址与独立 PG 连接串始终优先且不可被用户覆盖
+	hubDataURL := artifactDownloadBaseURL()
+	res["PORT"] = fmt.Sprintf("%d", rel.ContainerPort)
+	res["FNDECK_APP_ID"] = fmt.Sprintf("%d", appRec.Id)
+	res["FNDECK_RELEASE_ID"] = fmt.Sprintf("%d", rel.Id)
+	res["FNDECK_WORKSPACE_ID"] = fmt.Sprintf("%d", ws.Id)
+	res["FNDECK_DATA_URL"] = hubDataURL + "/data/v1"
+	if appRec.EnablePostgres && appRec.PgDsnCipher != "" {
+		if plainDSN, err := crypto.DecryptSecret(appRec.PgDsnCipher); err == nil {
+			res["DATABASE_URL"] = plainDSN
 		}
 	}
 	return res

@@ -203,12 +203,17 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		return
 	}
 
-	// 1. 网关入口 QPS 限流保护（仅对通过 HMAC 校验的跨副本转发跳过二次限流，防外部伪造 Header 绕过）
-	peerVerified := false
-	if strings.TrimSpace(r.Header.Get(tunnel.HeaderPeerHop)) != "" {
-		// 先放行至确定 targetNode 后校验签名，若未带有效签名仍按普通请求限流
-		peerVerified = strings.TrimSpace(r.Header.Get(tunnel.HeaderPeerSig)) != ""
+	// 1. 先解析目标执行节点并完成跨副本转发头 HMAC 真实验签，严禁在验签前信任外部传入的 X-Fndeck-Peer-* 头，
+	// 防止外部伪造内部头跳过防刷配额（429）、欠费拦截（402）与限流校验。
+	var targetNode *entity.Nodes
+	if appRec.AssignedNodeId > 0 {
+		_ = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: appRec.AssignedNodeId}).Scan(&targetNode)
 	}
+	peerVerified := false
+	if targetNode != nil && strings.TrimSpace(r.Header.Get(tunnel.HeaderPeerHop)) != "" {
+		peerVerified = tunnel.VerifyPeerRequest(r.Request, targetNode.NodeUid)
+	}
+
 	if !peerVerified && !g.allowQPS(ctx, appRec.Id, appRec.RateLimitQps) {
 		writeGatewayErr(r, http.StatusTooManyRequests, "请求频率超过该应用限流阈值")
 		return
@@ -271,24 +276,11 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		}
 	}
 
-	var targetNode *entity.Nodes
-	if appRec.AssignedNodeId > 0 {
-		_ = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: appRec.AssignedNodeId}).Scan(&targetNode)
-	}
 	if targetNode == nil {
 		if recovered, recErr := g.tryFailoverOnOffline(ctx, ws, appRec); recErr == nil && recovered != nil {
 			targetNode = recovered
 		} else {
 			writeGatewayErr(r, http.StatusServiceUnavailable, "应用尚未分配可用执行节点")
-			return
-		}
-	}
-
-	if peerVerified && !tunnel.VerifyPeerRequest(r.Request, targetNode.NodeUid) {
-		// 若签名无效，说明外部伪造了内部头，立即补做限流校验
-		peerVerified = false
-		if !g.allowQPS(ctx, appRec.Id, appRec.RateLimitQps) {
-			writeGatewayErr(r, http.StatusTooManyRequests, "请求频率超过该应用限流阈值")
 			return
 		}
 	}

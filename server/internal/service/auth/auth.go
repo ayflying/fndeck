@@ -124,9 +124,13 @@ func (s *Service) Register(ctx context.Context, req *v1.RegisterReq) (*v1.Regist
 	}, nil
 }
 
-// Login 校验用户名/邮箱与密码，成功后签发 JWT。
+// Login 校验用户名/邮箱与密码，成功后签发 JWT（内置按账号与来源 IP 防爆破限流）。
 func (s *Service) Login(ctx context.Context, req *v1.LoginReq) (*v1.LoginRes, error) {
 	account := strings.TrimSpace(req.Account)
+	clientIP := extractLoginClientIP(ctx)
+	if err := checkLoginRateLimit(ctx, account, clientIP); err != nil {
+		return nil, err
+	}
 
 	var user *entity.Users
 	err := dao.Users.Ctx(ctx).
@@ -137,6 +141,7 @@ func (s *Service) Login(ctx context.Context, req *v1.LoginReq) (*v1.LoginRes, er
 		return nil, gerror.Wrap(err, "查询登录用户失败")
 	}
 	if user == nil || !crypto.VerifyPassword(req.Password, user.PasswordHash) {
+		recordLoginFailure(ctx, account, clientIP)
 		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "用户名或密码错误")
 	}
 	if user.Status != consts.UserStatusActive {
@@ -147,6 +152,7 @@ func (s *Service) Login(ctx context.Context, req *v1.LoginReq) (*v1.LoginRes, er
 	if casdoor.EffectiveDisableLocalUserLogin() && user.SystemRole != consts.SystemRoleSuperAdmin {
 		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前平台已关闭普通用户账号密码登录，请使用 Casdoor 登录")
 	}
+	clearLoginFailure(ctx, account)
 
 	// 更新最近登录时间（仅写入业务字段，updated_at 由框架自动维护）
 	_, _ = dao.Users.Ctx(ctx).

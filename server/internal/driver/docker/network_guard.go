@@ -1,0 +1,300 @@
+package docker
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+const (
+	fndeckEgressChain = "FNDECK-APP-EGRESS"
+	runtimeNonRootUID = 10001
+	runtimeNonRootGID = 10001
+	maxDepsDirBytes   = 256 << 20 // 单份依赖缓存目录上限 256MB，防装包写爆宿主机磁盘
+)
+
+// privateEgressDropCIDRs 定义禁止租户容器直接访问的宿主机/私网/元数据/组网网段。
+var privateEgressDropCIDRs = []string{
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"169.254.0.0/16",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+}
+
+type egressEndpoint struct {
+	IP   string
+	Port int
+}
+
+var (
+	egressMu        sync.Mutex
+	egressAllowMap  = make(map[string]egressEndpoint)
+	egressWarnOnce  sync.Once
+	egressLastState string
+)
+
+type dockerNetworkInspect struct {
+	ID         string                 `json:"Id"`
+	Name       string                 `json:"Name"`
+	Options    map[string]string      `json:"Options"`
+	Containers map[string]any         `json:"Containers"`
+	IPAM       struct {
+		Config []struct {
+			Subnet string `json:"Subnet"`
+		} `json:"Config"`
+	} `json:"IPAM"`
+}
+
+// ensureIsolatedNetwork 创建或校验租户专用隔离网桥 fndeck-apps：
+// 1. 强制开启 com.docker.network.bridge.enable_icc=false，彻底禁止同宿主机不同租户容器间直连互访；
+// 2. 若旧网桥未禁用 ICC 且当前无挂载容器，自动重建以立即生效；
+// 3. 在 Linux 且具备 iptables 权限时，自动同步 DOCKER-USER 出向私网封禁规则，阻止容器探测宿主机与内网服务。
+func (d *Driver) ensureIsolatedNetwork(ctx context.Context) error {
+	subnet, needCreate, err := d.inspectAppNetwork(ctx)
+	if err != nil {
+		needCreate = true
+	}
+	if needCreate {
+		body := map[string]any{
+			"Name":           defaultNetworkName,
+			"Driver":         "bridge",
+			"CheckDuplicate": true,
+			"Options": map[string]string{
+				"com.docker.network.bridge.enable_icc": "false",
+			},
+		}
+		_, _, _ = d.dockerJSON(ctx, http.MethodPost, "/networks/create", body)
+		subnet, _, _ = d.inspectAppNetwork(ctx)
+	}
+	if subnet != "" {
+		d.registerAllowedEndpointsFromEnvAndURLs(d.hubWSURL, "")
+		d.syncDockerEgressFirewall(subnet)
+	}
+	return nil
+}
+
+func (d *Driver) inspectAppNetwork(ctx context.Context) (subnet string, needRecreate bool, err error) {
+	code, raw, err := d.dockerJSON(ctx, http.MethodGet, "/networks/"+defaultNetworkName, nil)
+	if err != nil || code != http.StatusOK {
+		return "", true, fmt.Errorf("inspect network status=%d err=%v", code, err)
+	}
+	var info dockerNetworkInspect
+	if unmarshalErr := json.Unmarshal(raw, &info); unmarshalErr != nil {
+		return "", false, unmarshalErr
+	}
+	for _, cfg := range info.IPAM.Config {
+		if strings.TrimSpace(cfg.Subnet) != "" {
+			subnet = strings.TrimSpace(cfg.Subnet)
+			break
+		}
+	}
+	iccVal := strings.ToLower(strings.TrimSpace(info.Options["com.docker.network.bridge.enable_icc"]))
+	if iccVal != "false" {
+		if len(info.Containers) == 0 {
+			_, _, _ = d.dockerJSON(ctx, http.MethodDelete, "/networks/"+info.ID, nil)
+			return "", true, nil
+		}
+		fmt.Printf("安全提示：现有 Docker 网桥 %s 未禁用容器间互通（enable_icc=false），因当前仍有 %d 个关联容器暂未自动重建；清理或重启相关容器后重启 Agent 即可自动切换为 ICC 隔离网桥\n", defaultNetworkName, len(info.Containers))
+	}
+	return subnet, false, nil
+}
+
+// syncEgressForSpec 在下发或重建应用容器前，将其声明的受控数据面地址（FNDECK_DATA_URL / DATABASE_URL）
+// 精确放行至宿主机 DOCKER-USER 白名单，确保封禁整个内网段的同时不影响应用调用内置数据 API 与独立 PG。
+func (d *Driver) syncEgressForSpec(ctx context.Context, spec tunnel.ReleaseSpec) {
+	d.registerAllowedEndpointsFromEnvAndURLs(
+		spec.EnvVars["FNDECK_DATA_URL"],
+		spec.EnvVars["DATABASE_URL"],
+	)
+	subnet, _, err := d.inspectAppNetwork(ctx)
+	if err == nil && subnet != "" {
+		d.syncDockerEgressFirewall(subnet)
+	}
+}
+
+func (d *Driver) registerAllowedEndpointsFromEnvAndURLs(urls ...string) {
+	egressMu.Lock()
+	defer egressMu.Unlock()
+
+	addURL := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" {
+			return
+		}
+		port := 0
+		if pStr := u.Port(); pStr != "" {
+			port, _ = strconv.Atoi(pStr)
+		} else {
+			switch strings.ToLower(u.Scheme) {
+			case "http", "ws":
+				port = 80
+			case "https", "wss":
+				port = 443
+			case "postgres", "postgresql":
+				port = 5432
+			case "redis", "rediss":
+				port = 6379
+			}
+		}
+		if port <= 0 || port > 65535 {
+			return
+		}
+		host := u.Hostname()
+		if ip := net.ParseIP(host); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil && isPrivateOrLocalIPv4(ip4) {
+				key := fmt.Sprintf("%s:%d", ip4.String(), port)
+				egressAllowMap[key] = egressEndpoint{IP: ip4.String(), Port: port}
+			}
+			return
+		}
+		if ips, err := net.LookupIP(host); err == nil {
+			for _, ip := range ips {
+				if ip4 := ip.To4(); ip4 != nil && isPrivateOrLocalIPv4(ip4) {
+					key := fmt.Sprintf("%s:%d", ip4.String(), port)
+					egressAllowMap[key] = egressEndpoint{IP: ip4.String(), Port: port}
+				}
+			}
+		}
+	}
+
+	for _, u := range urls {
+		addURL(u)
+	}
+
+	// 支持管理员通过 FNDECK_EGRESS_ALLOW_ENDPOINTS="10.7.122.184:18000,10.7.122.243:15435" 显式追加内网放行白名单
+	if rawExtra := strings.TrimSpace(os.Getenv("FNDECK_EGRESS_ALLOW_ENDPOINTS")); rawExtra != "" {
+		for _, item := range strings.Split(rawExtra, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			host, portStr, err := net.SplitHostPort(item)
+			if err != nil {
+				continue
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port <= 0 || port > 65535 {
+				continue
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if ip4 := ip.To4(); ip4 != nil {
+					key := fmt.Sprintf("%s:%d", ip4.String(), port)
+					egressAllowMap[key] = egressEndpoint{IP: ip4.String(), Port: port}
+				}
+			}
+		}
+	}
+}
+
+func (d *Driver) syncDockerEgressFirewall(subnet string) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("FNDECK_BLOCK_PRIVATE_EGRESS")), "false") {
+		return
+	}
+	if _, err := exec.LookPath("iptables"); err != nil {
+		return
+	}
+
+	egressMu.Lock()
+	keys := make([]string, 0, len(egressAllowMap))
+	for k := range egressAllowMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	endpoints := make([]egressEndpoint, 0, len(keys))
+	for _, k := range keys {
+		endpoints = append(endpoints, egressAllowMap[k])
+	}
+	stateKey := subnet + "|" + strings.Join(keys, ",")
+	if stateKey == egressLastState {
+		egressMu.Unlock()
+		return
+	}
+	egressMu.Unlock()
+
+	if err := applyIptablesEgressRules(subnet, endpoints); err != nil {
+		egressWarnOnce.Do(func() {
+			fmt.Printf("安全提示：同步宿主机 DOCKER-USER 私网出向隔离规则未生效（%v）。如需彻底阻断容器访问宿主机内网服务，请为 fndeck-agent 授予 NET_ADMIN 权限并在宿主机启用 iptables\n", err)
+		})
+		return
+	}
+
+	egressMu.Lock()
+	egressLastState = stateKey
+	egressMu.Unlock()
+}
+
+func applyIptablesEgressRules(subnet string, allowed []egressEndpoint) error {
+	run := func(args ...string) error {
+		cmd := exec.Command("iptables", args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("iptables %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	// 1. 创建或清空专用链
+	_ = run("-N", fndeckEgressChain)
+	if err := run("-F", fndeckEgressChain); err != nil {
+		return err
+	}
+	// 2. 放行已建立/关联连接的回包，确保入口代理与正常外网访问回包不受影响
+	if err := run("-A", fndeckEgressChain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"); err != nil {
+		return err
+	}
+	// 3. 精确放行受控的 Hub 数据面接口与独立 PG 节点 IP:Port
+	for _, ep := range allowed {
+		if err := run("-A", fndeckEgressChain, "-d", ep.IP, "-p", "tcp", "--dport", strconv.Itoa(ep.Port), "-j", "RETURN"); err != nil {
+			return err
+		}
+	}
+	// 4. 阻断所有私网、宿主机回环、Link-Local（云厂商元数据）及 CGNAT/P2P 组网段
+	for _, cidr := range privateEgressDropCIDRs {
+		if err := run("-A", fndeckEgressChain, "-d", cidr, "-j", "DROP"); err != nil {
+			return err
+		}
+	}
+	// 5. 其余公网出向流量放行
+	if err := run("-A", fndeckEgressChain, "-j", "RETURN"); err != nil {
+		return err
+	}
+	// 6. 幂等挂载到 DOCKER-USER 首位
+	if err := run("-C", "DOCKER-USER", "-s", subnet, "-j", fndeckEgressChain); err != nil {
+		if insErr := run("-I", "DOCKER-USER", "1", "-s", subnet, "-j", fndeckEgressChain); insErr != nil {
+			return insErr
+		}
+	}
+	return nil
+}
+
+func isPrivateOrLocalIPv4(ip4 net.IP) bool {
+	if ip4 == nil {
+		return false
+	}
+	if ip4.IsPrivate() || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast() {
+		return true
+	}
+	// 100.64.0.0/10 (CGNAT / P2P overlay)
+	return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}

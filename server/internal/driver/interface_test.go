@@ -100,6 +100,30 @@ func TestDownloadAndExtractBundleStreaming(t *testing.T) {
 	if err := DownloadAndExtractBundle(context.Background(), srv.URL+"/internal/artifacts/download?path=a", "deadbeef", dest); err == nil {
 		t.Fatalf("SHA-256 不匹配时必须拒绝解压")
 	}
+
+	// 验证拒绝包含符号链接的恶意 tar 代码包
+	var symBuf bytes.Buffer
+	symGZ := gzip.NewWriter(&symBuf)
+	symTW := tar.NewWriter(symGZ)
+	if err := symTW.WriteHeader(&tar.Header{
+		Name:     "evil-link",
+		Typeflag: tar.TypeSymlink,
+		Linkname: "/etc/passwd",
+		Mode:     0o777,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = symTW.Close()
+	_ = symGZ.Close()
+	symRaw := symBuf.Bytes()
+	symSum := sha256.Sum256(symRaw)
+	symSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(symRaw)
+	}))
+	defer symSrv.Close()
+	if err := DownloadAndExtractBundle(context.Background(), symSrv.URL+"/a", hex.EncodeToString(symSum[:]), filepath.Join(t.TempDir(), "sym")); err == nil {
+		t.Fatal("包含符号链接的 tar 包必须被拒绝解压")
+	}
 }
 
 func TestRelayBidirectionalPropagatesUpstreamCloseOverYamux(t *testing.T) {

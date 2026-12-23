@@ -323,6 +323,7 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 				installLog, installErr := d.buildDepsLayer(ctx, imageRef, spec.Runtime, codeDir, depsDir)
 				buildLogs.WriteString(installLog)
 				if installErr != nil {
+					_ = os.RemoveAll(depsDir)
 					return nil, gerror.Wrap(installErr, "依赖安装失败（如含 C/C++ 编译或系统库需求，请改用自定义镜像轨道）")
 				}
 				_ = os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)), 0o644)
@@ -337,6 +338,7 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 	if err != nil {
 		return nil, err
 	}
+	d.syncEgressForSpec(ctx, spec)
 	if err = d.createContainer(ctx, containerName, imageRef, spec, codeDir, depsDir, hostPort); err != nil {
 		return nil, err
 	}
@@ -620,9 +622,7 @@ func (d *Driver) reapIdleContainers() {
 }
 
 func (d *Driver) ensureNetwork(ctx context.Context) error {
-	body := map[string]any{"Name": defaultNetworkName, "Driver": "bridge", "CheckDuplicate": true}
-	_, _, err := d.dockerJSON(ctx, http.MethodPost, "/networks/create", body)
-	return err
+	return d.ensureIsolatedNetwork(ctx)
 }
 
 func (d *Driver) createContainer(ctx context.Context, name, image string, spec tunnel.ReleaseSpec, codeDir, depsDir string, hostPort int) error {
@@ -679,7 +679,7 @@ func (d *Driver) createContainer(ctx context.Context, name, image string, spec t
 			"ReadonlyRootfs": true,
 			"CapDrop":        []string{"ALL"},
 			"SecurityOpt":    []string{"no-new-privileges:true"},
-			"Tmpfs":          map[string]string{"/tmp": "rw,noexec,nosuid,size=64m"},
+			"Tmpfs":          map[string]string{"/tmp": "rw,noexec,nosuid,size=64m,mode=1777"},
 			"NanoCpus":       nanoCPUs,
 			"Memory":         memBytes,
 			"MemorySwap":     memBytes,
@@ -690,6 +690,10 @@ func (d *Driver) createContainer(ctx context.Context, name, image string, spec t
 				},
 			},
 		},
+	}
+	// 代码热加载模式强制以非 root 固定 UID/GID 运行，进一步收窄内核与容器逃逸面
+	if spec.Mode == consts.AppModeCode {
+		payload["User"] = fmt.Sprintf("%d:%d", runtimeNonRootUID, runtimeNonRootGID)
 	}
 	if len(spec.Command) > 0 {
 		payload["Cmd"] = spec.Command
@@ -726,30 +730,47 @@ func (d *Driver) removeContainer(ctx context.Context, name string) error {
 	return err
 }
 
-// buildDepsLayer 启动受限临时装包容器将依赖安装到节点本地共享缓存目录。
+// buildDepsLayer 启动强受限临时装包容器将依赖安装到节点本地共享缓存目录：
+// 1. 禁用 npm/bun 第三方包生命周期安装脚本（--ignore-scripts），防供应链/恶意 package.json 执行任意代码；
+// 2. 强制非 root UID、只读根文件系统、PidsLimit、no-new-privileges、隔离网桥与 256MB 产物磁盘上限。
 func (d *Driver) buildDepsLayer(ctx context.Context, image, rt, codeDir, depsDir string) (string, error) {
 	if err := os.MkdirAll(depsDir, 0o755); err != nil {
 		return "", err
 	}
+	_ = os.Chown(depsDir, runtimeNonRootUID, runtimeNonRootGID)
+	_ = os.Chmod(depsDir, 0o777)
+
 	var cmd []string
 	switch rt {
 	case consts.RuntimeNode:
-		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && npm install --omit=dev --no-audit --no-fund && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/* /deps/; fi"}
+		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && npm install --omit=dev --no-audit --no-fund --ignore-scripts && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/* /deps/; fi"}
 	case consts.RuntimeBun:
-		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && bun install --production --no-save && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/* /deps/; fi"}
+		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && bun install --production --no-save --ignore-scripts && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/* /deps/; fi"}
 	default:
 		cmd = []string{"sh", "-c", "pip install --no-cache-dir --target /deps -r /src/requirements.txt"}
 	}
 	builderName := fmt.Sprintf("fndeck-deps-%d", time.Now().UnixNano())
 	payload := map[string]any{
 		"Image": image,
-		"Cmd":   cmd,
+		"User":  fmt.Sprintf("%d:%d", runtimeNonRootUID, runtimeNonRootGID),
+		"Env": []string{
+			"HOME=/tmp",
+			"npm_config_cache=/tmp/.npm",
+			"BUN_INSTALL_CACHE_DIR=/tmp/.bun",
+			"PIP_CACHE_DIR=/tmp/.pip",
+		},
+		"Cmd": cmd,
 		"HostConfig": map[string]any{
-			"Binds":      []string{d.toHostPath(codeDir) + ":/src:ro", d.toHostPath(depsDir) + ":/deps:rw"},
-			"Memory":     int64(512 * 1024 * 1024),
-			"MemorySwap": int64(512 * 1024 * 1024),
-			"NanoCpus":   int64(1e9),
-			"CapDrop":    []string{"ALL"},
+			"Binds":          []string{d.toHostPath(codeDir) + ":/src:ro", d.toHostPath(depsDir) + ":/deps:rw"},
+			"NetworkMode":    defaultNetworkName,
+			"ReadonlyRootfs": true,
+			"Tmpfs":          map[string]string{"/tmp": "rw,nosuid,size=256m,mode=1777"},
+			"Memory":         int64(512 * 1024 * 1024),
+			"MemorySwap":     int64(512 * 1024 * 1024),
+			"NanoCpus":       int64(1e9),
+			"PidsLimit":      int64(64),
+			"CapDrop":        []string{"ALL"},
+			"SecurityOpt":    []string{"no-new-privileges:true"},
 		},
 	}
 	code, raw, err := d.dockerJSON(ctx, http.MethodPost, "/containers/create?name="+builderName, payload)
@@ -774,7 +795,25 @@ func (d *Driver) buildDepsLayer(ctx context.Context, image, rt, codeDir, depsDir
 	if waitResp.StatusCode != 0 {
 		return fmt.Sprintf("依赖安装容器退出码=%d\n", waitResp.StatusCode), gerror.Newf("依赖安装退出码非零：%d", waitResp.StatusCode)
 	}
+	_ = os.Chmod(depsDir, 0o755)
+	if totalSize, sizeErr := dirSizeBytes(depsDir); sizeErr == nil && totalSize > maxDepsDirBytes {
+		return "", gerror.Newf("依赖安装产物超过单层上限（最大 %d MB）", maxDepsDirBytes/(1024*1024))
+	}
 	return "依赖安装完成并已写入节点缓存\n", nil
+}
+
+func dirSizeBytes(root string) (int64, error) {
+	var total int64
+	err := filepath.Walk(root, func(_ string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if info != nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total, err
 }
 
 func (d *Driver) dockerJSON(ctx context.Context, method, path string, body any) (int, []byte, error) {

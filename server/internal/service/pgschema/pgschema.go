@@ -73,13 +73,13 @@ func (s *Service) ProvisionOnDSN(ctx context.Context, workspaceId, appId int64, 
 		return nil, gerror.Wrap(err, "获取目标 PostgreSQL 实例连接失败")
 	}
 
-	// 1. 创建专属登录角色（不具备 SUPERUSER / CREATEDB / CREATEROLE 权限）
+	// 1. 创建专属登录角色（禁止 SUPERUSER / CREATEDB / CREATEROLE / INHERIT，并限制单租户最大连接数防打爆共享实例）
 	createRoleSQL := fmt.Sprintf(
 		`DO $$ BEGIN
 			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN
-				CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+				CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT 10;
 			ELSE
-				ALTER ROLE %s WITH PASSWORD '%s';
+				ALTER ROLE %s WITH PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT 10;
 			END IF;
 		END $$;`,
 		roleName, roleName, rawPass, roleName, rawPass,
@@ -88,14 +88,20 @@ func (s *Service) ProvisionOnDSN(ctx context.Context, workspaceId, appId int64, 
 		return nil, gerror.Wrap(err, "创建应用专属数据库角色失败")
 	}
 
-	// 2. 创建独立 Schema 并授权，回收该角色在 public Schema 的访问权限，
-	// 同时授予当前主库账号该角色成员资格，确保 HTTP SQL 代理在事务内可安全执行 SET LOCAL ROLE。
+	// 2. 创建独立 Schema 并授权，同时回收 public Schema 对 PUBLIC 与该租户角色的权限，
+	// 并为租户角色强制绑定 search_path 与默认语句/锁超时，确保即使通过 DATABASE_URL 直连也无法越界或耗尽资源。
+	// 先显式保留 CURRENT_USER 对 public 的访问权，避免管理账号受 REVOKE FROM PUBLIC 影响。
+	_, _ = sqlDB.ExecContext(ctx, `GRANT USAGE, CREATE ON SCHEMA public TO CURRENT_USER`)
+	_, _ = sqlDB.ExecContext(ctx, `REVOKE ALL ON SCHEMA public FROM PUBLIC`)
+
 	setupSQLs := []string{
 		fmt.Sprintf(`GRANT %s TO CURRENT_USER`, roleName),
 		fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS %s AUTHORIZATION %s`, schemaName, roleName),
 		fmt.Sprintf(`REVOKE ALL ON SCHEMA public FROM %s`, roleName),
 		fmt.Sprintf(`GRANT USAGE, CREATE ON SCHEMA %s TO %s`, schemaName, roleName),
 		fmt.Sprintf(`ALTER ROLE %s SET search_path TO %s`, roleName, schemaName),
+		fmt.Sprintf(`ALTER ROLE %s SET statement_timeout = '30s'`, roleName),
+		fmt.Sprintf(`ALTER ROLE %s SET lock_timeout = '10s'`, roleName),
 	}
 	for _, stmt := range setupSQLs {
 		if _, err = sqlDB.ExecContext(ctx, stmt); err != nil {
@@ -137,6 +143,7 @@ func (s *Service) DropWithNodeID(ctx context.Context, workspaceId, appId int64, 
 	if !IsSafeIdentifier(schemaName) || !IsSafeIdentifier(roleName) {
 		return gerror.New("待回收的 Schema 或角色标识符不合法")
 	}
+	CloseTenantPool(pgDsnCipher)
 	sqlDB, _, err := ResolveExecPoolWithNodeID(ctx, pgNodeID, pgDsnCipher, false)
 	if err != nil {
 		return err

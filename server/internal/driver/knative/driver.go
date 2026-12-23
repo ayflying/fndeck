@@ -298,6 +298,19 @@ func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef st
 		timeoutSec = 30
 	}
 
+	containerSecCtx := map[string]any{
+		"allowPrivilegeEscalation": false,
+		"readOnlyRootFilesystem":   false, // 热加载镜像在容器内 /tmp 解压代码包
+		"capabilities": map[string]any{
+			"drop": []string{"ALL"},
+		},
+	}
+	if spec.Mode == consts.AppModeCode {
+		containerSecCtx["runAsNonRoot"] = true
+		containerSecCtx["runAsUser"] = 10001
+		containerSecCtx["runAsGroup"] = 10001
+	}
+
 	container := map[string]any{
 		"name":            "user-container",
 		"image":           imageRef,
@@ -314,13 +327,7 @@ func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef st
 				"memory": "64Mi",
 			},
 		},
-		"securityContext": map[string]any{
-			"allowPrivilegeEscalation": false,
-			"readOnlyRootFilesystem":   false, // 热加载镜像在容器内 /tmp 解压代码包
-			"capabilities": map[string]any{
-				"drop": []string{"ALL"},
-			},
-		},
+		"securityContext": containerSecCtx,
 	}
 	if len(spec.Command) > 0 {
 		container["command"] = spec.Command
@@ -350,6 +357,12 @@ func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef st
 					},
 				},
 				"spec": map[string]any{
+					"automountServiceAccountToken": false,
+					"securityContext": map[string]any{
+						"seccompProfile": map[string]any{
+							"type": "RuntimeDefault",
+						},
+					},
 					"timeoutSeconds":       timeoutSec,
 					"containerConcurrency": concurrency,
 					"containers":           []map[string]any{container},
@@ -410,29 +423,82 @@ func (d *Driver) ensureWorkspaceIsolation(ctx context.Context, ns string) error 
 	}
 	_, _, _ = d.k8sRequest(ctx, http.MethodPost, fmt.Sprintf("%s/api/v1/namespaces/%s/limitranges", d.apiServer, ns), limitRangeManifest, "application/json")
 
-	// 默认隔离策略：禁止跨租户命名空间访问，禁止访问云厂商元数据与常见内网管理段
-	netPolManifest := map[string]any{
-		"apiVersion": "networking.k8s.io/v1",
-		"kind":       "NetworkPolicy",
-		"metadata":   map[string]any{"name": "fndeck-tenant-isolation", "namespace": ns},
-		"spec": map[string]any{
-			"podSelector": map[string]any{},
-			"policyTypes": []string{"Egress"},
-			"egress": []map[string]any{
+	// 默认双向隔离策略：
+	// - Ingress：仅放行 Knative/网关控制面命名空间进入，彻底阻断跨租户 Namespace 东西向互访；
+	// - Egress：放行 CoreDNS（53 端口）及公网出向，默认封禁全部 RFC1918 私网、Link-Local/元数据与 CGNAT 网段，
+	//   并支持管理员通过 FNDECK_K3S_EGRESS_ALLOW_CIDRS 显式配置受控内网放行段。
+	egressRules := []map[string]any{
+		{
+			"to": []map[string]any{
 				{
-					"to": []map[string]any{
-						{
-							"ipBlock": map[string]any{
-								"cidr":   "0.0.0.0/0",
-								"except": []string{"169.254.169.254/32"},
-							},
+					"namespaceSelector": map[string]any{
+						"matchLabels": map[string]string{
+							"kubernetes.io/metadata.name": "kube-system",
+						},
+					},
+				},
+			},
+			"ports": []map[string]any{
+				{"protocol": "UDP", "port": 53},
+				{"protocol": "TCP", "port": 53},
+			},
+		},
+		{
+			"to": []map[string]any{
+				{
+					"ipBlock": map[string]any{
+						"cidr": "0.0.0.0/0",
+						"except": []string{
+							"10.0.0.0/8",
+							"172.16.0.0/12",
+							"192.168.0.0/16",
+							"169.254.0.0/16",
+							"100.64.0.0/10",
+							"127.0.0.0/8",
 						},
 					},
 				},
 			},
 		},
 	}
-	_, _, _ = d.k8sRequest(ctx, http.MethodPost, fmt.Sprintf("%s/apis/networking.k8s.io/v1/namespaces/%s/networkpolicies", d.apiServer, ns), netPolManifest, "application/json")
+	if extraCIDRs := strings.TrimSpace(os.Getenv("FNDECK_K3S_EGRESS_ALLOW_CIDRS")); extraCIDRs != "" {
+		for _, cidr := range strings.Split(extraCIDRs, ",") {
+			if c := strings.TrimSpace(cidr); c != "" {
+				egressRules = append(egressRules, map[string]any{
+					"to": []map[string]any{
+						{"ipBlock": map[string]any{"cidr": c}},
+					},
+				})
+			}
+		}
+	}
+
+	netPolManifest := map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "NetworkPolicy",
+		"metadata":   map[string]any{"name": "fndeck-tenant-isolation", "namespace": ns},
+		"spec": map[string]any{
+			"podSelector": map[string]any{},
+			"policyTypes": []string{"Ingress", "Egress"},
+			"ingress": []map[string]any{
+				{
+					"from": []map[string]any{
+						{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"kubernetes.io/metadata.name": "knative-serving"}}},
+						{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"kubernetes.io/metadata.name": "kourier-system"}}},
+						{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"kubernetes.io/metadata.name": "istio-system"}}},
+						{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"kubernetes.io/metadata.name": "kube-system"}}},
+						{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"kubernetes.io/metadata.name": "fndeck"}}},
+					},
+				},
+			},
+			"egress": egressRules,
+		},
+	}
+	npURL := fmt.Sprintf("%s/apis/networking.k8s.io/v1/namespaces/%s/networkpolicies", d.apiServer, ns)
+	code, _, _ := d.k8sRequest(ctx, http.MethodPost, npURL, netPolManifest, "application/json")
+	if code == http.StatusConflict {
+		_, _, _ = d.k8sRequest(ctx, http.MethodPut, npURL+"/fndeck-tenant-isolation", netPolManifest, "application/json")
+	}
 	return nil
 }
 

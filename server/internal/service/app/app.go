@@ -80,14 +80,24 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		if err != nil {
 			return nil, gerror.Wrap(err, "加载用户组配额策略失败")
 		}
-		// 校验空间应用数量上限
+		// 校验账号名下全部工作空间的累计应用数上限（防创建多个工作空间绕过 MaxApps 配额）
 		if effPolicy.MaxApps > 0 {
-			existingApps, cntErr := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: ws.Id}).Count()
+			var ownedWs []*entity.Workspaces
+			_ = dao.Workspaces.Ctx(ctx).Where(do.Workspaces{OwnerUserId: authUser.UserId}).Scan(&ownedWs)
+			wsIDSet := map[int64]struct{}{ws.Id: {}}
+			for _, ow := range ownedWs {
+				wsIDSet[ow.Id] = struct{}{}
+			}
+			wsIDs := make([]int64, 0, len(wsIDSet))
+			for id := range wsIDSet {
+				wsIDs = append(wsIDs, id)
+			}
+			existingApps, cntErr := dao.Apps.Ctx(ctx).WhereIn(dao.Apps.Columns().WorkspaceId, wsIDs).Count()
 			if cntErr != nil {
-				return nil, gerror.Wrap(cntErr, "统计工作空间应用数失败")
+				return nil, gerror.Wrap(cntErr, "统计账号名下应用总数失败")
 			}
 			if existingApps >= effPolicy.MaxApps {
-				return nil, gerror.NewCodef(gcode.CodeNotAuthorized, "当前工作空间应用数已达所属用户组上限（%d 个）", effPolicy.MaxApps)
+				return nil, gerror.NewCodef(gcode.CodeNotAuthorized, "账号累计应用数已达所属用户组上限（%d 个）", effPolicy.MaxApps)
 			}
 		}
 		// 自定义镜像安全红线：需工作空间配额或用户组显式授权
@@ -497,8 +507,8 @@ func (s *Service) SetEnv(ctx context.Context, req *v1.SetEnvReq) (*v1.SetEnvRes,
 
 	for rawKey, valPtr := range req.Vars {
 		key := strings.TrimSpace(rawKey)
-		if key == "" || key == "FNDECK_DATA_TOKEN" || key == "PORT" {
-			return nil, gerror.NewCode(gcode.CodeValidationFailed, "禁止修改系统保留环境变量："+key)
+		if err := ValidateUserEnvKey(key); err != nil {
+			return nil, err
 		}
 		if valPtr == nil {
 			_, _ = dao.AppEnvs.Ctx(ctx).Where(do.AppEnvs{AppId: appRec.Id, EnvKey: key}).Delete()

@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"mime"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -66,7 +68,7 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			r.Response.WriteJson(g.Map{"code": 404, "message": "读取文件内容失败"})
 			return
 		}
-		r.Response.Header().Set("Content-Type", meta.ContentType)
+		applySafeFileDownloadHeaders(r.Response.Header(), meta.FilePath, meta.ContentType)
 		if meta.Sha256 != "" {
 			r.Response.Header().Set("ETag", `"`+meta.Sha256[:16]+`"`)
 		}
@@ -162,6 +164,7 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 				return
 			}
 			r.Response.Header().Set("Content-Type", meta.ContentType)
+			r.Response.Header().Set("X-Content-Type-Options", "nosniff")
 			r.Response.WriteHeader(http.StatusOK)
 			r.Response.Write(data)
 			meter.RecordStorageDownload(r.Context(), appID, 1, int64(len(data)))
@@ -213,4 +216,51 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			r.Response.WriteJson(g.Map{"code": 0, "message": "", "data": g.Map{"deleted": true}})
 		})
 	})
+}
+
+// applySafeFileDownloadHeaders 为挂载在平台主域的 /files/:app_id/* 响应施加同源隔离与防 XSS 安全头：
+// 1. 始终下发 nosniff、X-Frame-Options: DENY 与 CSP sandbox，阻断在平台主域执行脚本窃取控制台令牌；
+// 2. 对 HTML / SVG / XML / JS 等可执行脚本类型强制以附件形式下载，普通图片与音视频仍可正常内联展示。
+func applySafeFileDownloadHeaders(h http.Header, filePath, contentType string) {
+	if h == nil {
+		return
+	}
+	ct := strings.TrimSpace(contentType)
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	h.Set("Content-Type", ct)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+
+	if isActiveScriptableFile(filePath, ct) {
+		baseName := filepath.Base(strings.ReplaceAll(filePath, "\\", "/"))
+		baseName = strings.NewReplacer(`"`, "_", "\r", "", "\n", "").Replace(baseName)
+		if baseName == "" || baseName == "." || baseName == "/" {
+			baseName = "download"
+		}
+		h.Set("Content-Disposition", `attachment; filename="`+baseName+`"`)
+	}
+}
+
+func isActiveScriptableFile(filePath, contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+	} else {
+		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	}
+	switch mediaType {
+	case "text/html", "application/xhtml+xml", "image/svg+xml",
+		"text/xml", "application/xml", "text/xsl", "application/xslt+xml",
+		"text/javascript", "application/javascript", "application/x-javascript",
+		"application/ecmascript", "text/ecmascript", "application/x-shockwave-flash":
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(filePath)) {
+	case ".html", ".htm", ".xhtml", ".shtml", ".svg", ".svgz", ".xml", ".xsl", ".xslt", ".js", ".mjs", ".cjs", ".swf":
+		return true
+	}
+	return false
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/gogf/gf/v2/net/ghttp"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
@@ -179,7 +180,7 @@ func computePeerHMAC(tsStr, method, path, scope string) string {
 		secret = strings.TrimSpace(os.Getenv("FNDECK_JWT_SECRET"))
 	}
 	if secret == "" {
-		secret = "fndeck-peer-dev-secret"
+		secret = crypto.ProcessFallbackSecret()
 	}
 	mac := hmac.New(sha256.New, []byte("peer:"+secret))
 	mac.Write([]byte(tsStr + "|" + strings.ToUpper(method) + "|" + path + "|" + scope))

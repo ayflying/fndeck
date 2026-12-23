@@ -18,9 +18,18 @@ import (
 )
 
 var (
-	poolMu     sync.RWMutex
-	extDBPools = make(map[string]*sql.DB) // key 为规范化 admin DSN
+	poolMu        sync.RWMutex
+	extDBPools    = make(map[string]*sql.DB) // key 为规范化 admin DSN
+	tenantPoolMu  sync.Mutex
+	tenantDBPools = make(map[string]*tenantPoolEntry) // key 为低权限租户 DSN
 )
+
+const maxCachedTenantPools = 256
+
+type tenantPoolEntry struct {
+	db       *sql.DB
+	lastUsed time.Time
+}
 
 // TenantAdminDSNs 返回配置的租户 PG 管理连接串列表；未配置 FNDECK_PG_TENANT_DSNS 时回落为单库 FNDECK_DB_DSN。
 func TenantAdminDSNs() []string {
@@ -109,6 +118,149 @@ func ResolveExecPool(pgDsnCipher string, readOnly bool) (db *sql.DB, isReadRepli
 		return nil, false, gerror.Wrap(err, "获取主库 PostgreSQL 共享连接池失败")
 	}
 	return masterDB, false, nil
+}
+
+// ResolveTenantExecPool 以应用专属低权限角色（fnd_app_<ws>_<app>）直接建立隔离连接池，
+// 从根源杜绝“管理员连接 + SET LOCAL ROLE”被 PL/pgSQL DO 块或存储函数执行 RESET ROLE 提权至平台主库角色。
+// 当 readOnly=true 且存在只读副本配置时，仅替换目标 Host 仍保持低权限租户凭据连接从库。
+func ResolveTenantExecPool(ctx context.Context, pgNodeID int64, pgDsnCipher string, readOnly bool) (db *sql.DB, isReadReplica bool, err error) {
+	cipher := strings.TrimSpace(pgDsnCipher)
+	if cipher == "" {
+		return nil, false, gerror.New("应用独立 PostgreSQL 隔离凭据缺失，拒绝在管理员连接上执行租户 SQL")
+	}
+	tenantDSN, decErr := crypto.DecryptSecret(cipher)
+	if decErr != nil {
+		return nil, false, gerror.Wrap(decErr, "解密应用独立 PostgreSQL 凭据失败")
+	}
+	tenantDSN = strings.TrimSpace(tenantDSN)
+	if tenantDSN == "" {
+		return nil, false, gerror.New("应用独立 PostgreSQL 连接串为空")
+	}
+
+	if readOnly {
+		var replicaAdminDSN string
+		if pgNodeID > 0 {
+			if _, readDSN, ok := datapool.ResolvePGNodeDSNs(ctx, pgNodeID); ok && strings.TrimSpace(readDSN) != "" {
+				replicaAdminDSN = strings.TrimSpace(readDSN)
+			}
+		} else {
+			replicaAdminDSN = strings.TrimSpace(os.Getenv("FNDECK_PG_READ_REPLICA_DSN"))
+		}
+		if replicaAdminDSN != "" {
+			if replicaTenantDSN, rwErr := rewriteTenantDSNHost(tenantDSN, replicaAdminDSN); rwErr == nil && replicaTenantDSN != "" {
+				if repDB, openErr := getOrOpenTenantPG(replicaTenantDSN); openErr == nil {
+					return repDB, true, nil
+				}
+			}
+		}
+	}
+
+	tDB, openErr := getOrOpenTenantPG(tenantDSN)
+	if openErr != nil {
+		return nil, false, openErr
+	}
+	return tDB, false, nil
+}
+
+// CloseTenantPool 关闭并移除指定应用加密 DSN 对应的低权限租户连接池（应用删除或迁移时调用）。
+func CloseTenantPool(pgDsnCipher string) {
+	cipher := strings.TrimSpace(pgDsnCipher)
+	if cipher == "" {
+		return
+	}
+	plain, err := crypto.DecryptSecret(cipher)
+	if err != nil || strings.TrimSpace(plain) == "" {
+		return
+	}
+	u, parseErr := url.Parse(strings.TrimSpace(plain))
+	userName := ""
+	if parseErr == nil && u.User != nil {
+		userName = u.User.Username()
+	}
+
+	tenantPoolMu.Lock()
+	var toClose []*sql.DB
+	for dsnKey, ent := range tenantDBPools {
+		if dsnKey == plain || (userName != "" && strings.Contains(dsnKey, "://"+userName+":")) {
+			toClose = append(toClose, ent.db)
+			delete(tenantDBPools, dsnKey)
+		}
+	}
+	tenantPoolMu.Unlock()
+
+	for _, db := range toClose {
+		_ = db.Close()
+	}
+}
+
+func getOrOpenTenantPG(tenantDSN string) (*sql.DB, error) {
+	now := time.Now()
+	tenantPoolMu.Lock()
+	if ent, ok := tenantDBPools[tenantDSN]; ok {
+		ent.lastUsed = now
+		db := ent.db
+		tenantPoolMu.Unlock()
+		return db, nil
+	}
+
+	// 超过缓存上限时淘汰最久未使用的低权限连接池，防止大量休眠应用堆积连接
+	var evicted *sql.DB
+	if len(tenantDBPools) >= maxCachedTenantPools {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, ent := range tenantDBPools {
+			if oldestKey == "" || ent.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = ent.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			evicted = tenantDBPools[oldestKey].db
+			delete(tenantDBPools, oldestKey)
+		}
+	}
+
+	db, err := sql.Open("postgres", tenantDSN)
+	if err != nil {
+		tenantPoolMu.Unlock()
+		if evicted != nil {
+			_ = evicted.Close()
+		}
+		return nil, gerror.Wrap(err, "初始化租户 PostgreSQL 隔离连接池失败")
+	}
+	db.SetMaxOpenConns(6)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(2 * time.Minute)
+	db.SetConnMaxLifetime(15 * time.Minute)
+	tenantDBPools[tenantDSN] = &tenantPoolEntry{
+		db:       db,
+		lastUsed: now,
+	}
+	tenantPoolMu.Unlock()
+
+	if evicted != nil {
+		_ = evicted.Close()
+	}
+	return db, nil
+}
+
+// rewriteTenantDSNHost 保留租户低权限账号密码与 search_path，仅切换目标主机到只读副本地址。
+func rewriteTenantDSNHost(tenantDSN, replicaAdminDSN string) (string, error) {
+	tu, err := url.Parse(strings.TrimSpace(tenantDSN))
+	if err != nil || tu.Host == "" {
+		return "", gerror.New("租户 DSN 格式不合法")
+	}
+	ru, err := url.Parse(strings.TrimSpace(replicaAdminDSN))
+	if err != nil || ru.Host == "" {
+		return "", gerror.New("只读副本 DSN 格式不合法")
+	}
+	tu.Host = ru.Host
+	if sslMode := ru.Query().Get("sslmode"); sslMode != "" {
+		q := tu.Query()
+		q.Set("sslmode", sslMode)
+		tu.RawQuery = q.Encode()
+	}
+	return tu.String(), nil
 }
 
 // openAdminPoolForDSN 获取目标管理 DSN 对应的 *sql.DB（若与主库同源则直接复用 g.DB().Master()）。

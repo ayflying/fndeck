@@ -29,7 +29,11 @@ type RuntimeDriver interface {
 	Stop(ctx context.Context) error
 }
 
-const maxBundleBytes = 64 << 20 // 单代码包最大 64MB
+const (
+	maxBundleBytes         = 64 << 20  // 单代码包压缩体积最大 64MB
+	maxExtractedTotalBytes = 128 << 20 // 解压后累计总大小上限 128MB（防 Tar/Gzip 压缩炸弹）
+	maxExtractedFiles      = 5000      // 单包最多解压文件/目录条目数
+)
 
 // ResolveArtifactDownloadURL 结合 Agent 自身已连通的 HubWSURL（如 ws://10.7.122.184:18000/agent/connect
 // 或 ws://127.0.0.1:18000/agent/connect）改写 Hub 内部签名下载地址，使每个算力节点都自动走各自到 Hub
@@ -132,6 +136,10 @@ func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, des
 
 	tr := tar.NewReader(gzr)
 	cleanRoot := filepath.Clean(destDir)
+	var (
+		totalExtracted int64
+		entryCount     int
+	)
 	for {
 		hdr, nextErr := tr.Next()
 		if nextErr == io.EOF {
@@ -139,6 +147,16 @@ func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, des
 		}
 		if nextErr != nil {
 			return gerror.Wrap(nextErr, "解析 tar 代码包失败")
+		}
+		entryCount++
+		if entryCount > maxExtractedFiles {
+			return gerror.Newf("代码包文件数量超过上限（最多 %d 个）", maxExtractedFiles)
+		}
+		// 严禁软链接、硬链接、设备节点与管道等非常规 tar 条目
+		switch hdr.Typeflag {
+		case tar.TypeDir, tar.TypeReg, tar.TypeRegA:
+		default:
+			return gerror.Newf("代码包包含不受支持的文件类型（%d）：%s", hdr.Typeflag, hdr.Name)
 		}
 		target := filepath.Join(cleanRoot, filepath.FromSlash(filepath.Clean(hdr.Name)))
 		if !strings.HasPrefix(filepath.Clean(target), cleanRoot+string(os.PathSeparator)) && filepath.Clean(target) != cleanRoot {
@@ -153,17 +171,25 @@ func DownloadAndExtractBundle(ctx context.Context, artifactURL, expectedSHA, des
 		if err = os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
+		remain := maxExtractedTotalBytes - totalExtracted
+		if remain <= 0 {
+			return gerror.Newf("代码包解压后总大小超过上限（最大 %d MB）", maxExtractedTotalBytes/(1024*1024))
+		}
 		f, openErr := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if openErr != nil {
 			return openErr
 		}
-		_, copyErr := io.Copy(f, io.LimitReader(tr, maxBundleBytes))
+		n, copyErr := io.Copy(f, io.LimitReader(tr, remain+1))
 		closeErr := f.Close()
 		if copyErr != nil {
 			return copyErr
 		}
 		if closeErr != nil {
 			return closeErr
+		}
+		totalExtracted += n
+		if totalExtracted > maxExtractedTotalBytes {
+			return gerror.Newf("代码包解压后总大小超过上限（最大 %d MB）", maxExtractedTotalBytes/(1024*1024))
 		}
 	}
 	return nil
