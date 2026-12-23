@@ -14,7 +14,6 @@ import CopyBlock from '@/components/ui/CopyBlock.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import AppCreateModal from '@/components/app/AppCreateModal.vue';
-import AppPlanModal from '@/components/app/AppPlanModal.vue';
 
 const router = useRouter();
 const { currentWorkspace } = useSession();
@@ -29,9 +28,6 @@ const poolFilter = ref('');
 
 // 创建应用弹窗（须先选择应用套餐）
 const createOpen = ref(false);
-
-// 应用套餐升降级与超额开关弹窗
-const planTarget = ref<AppItem | null>(null);
 
 // 删除确认弹框
 const deleteTarget = ref<AppItem | null>(null);
@@ -173,25 +169,10 @@ onMounted(() => {
                 </RouterLink>
               </td>
               <td>
-                <div class="flex items-center gap-2 text-xs">
-                  <div class="flex flex-col gap-0.5">
-                    <span class="font-medium inline-flex items-center gap-1" style="color: var(--text-primary)">
-                      <Crown class="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                      {{ item.active_plan?.plan_name || '免费版' }}
-                    </span>
-                    <span class="text-[11px]" style="color: var(--text-muted)">
-                      {{ item.active_plan?.overage_payg ? '超额转按量' : '超额拦截' }}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    class="deck-btn deck-btn-sm !px-2 !py-0.5 text-[11px]"
-                    title="修改应用套餐配置（升级 / 降级 / 超额转按量）"
-                    @click="planTarget = item"
-                  >
-                    变更
-                  </button>
-                </div>
+                <span class="text-xs font-medium inline-flex items-center gap-1" style="color: var(--text-primary)">
+                  <Crown class="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                  {{ item.active_plan?.plan_name || '免费版' }}
+                </span>
               </td>
               <td>
                 <CopyBlock :content="item.url" inline />
@@ -249,15 +230,6 @@ onMounted(() => {
       @close="createOpen = false"
       @created="handleAppCreated"
       @enter="(appId) => router.push(appDetailPath(appId))"
-    />
-
-    <!-- 应用套餐配置弹窗（升级 / 降级 / 超额转按量开关） -->
-    <AppPlanModal
-      :open="!!planTarget"
-      :app-id="planTarget?.id || 0"
-      :app-slug="planTarget?.slug || ''"
-      @close="planTarget = null"
-      @changed="loadData"
     />
 
     <!-- 删除确认弹框 -->
