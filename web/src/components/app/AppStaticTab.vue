@@ -16,6 +16,7 @@ import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
+import FileWorkbench from '@/components/app/FileWorkbench.vue';
 
 const props = defineProps<{
   workspace: string;
@@ -145,6 +146,7 @@ onMounted(() => void loadVersions());
 
 <template>
   <div class="space-y-4">
+    <FileWorkbench :workspace="workspace" :app-slug="app.slug" />
     <div class="deck-card p-4 flex flex-wrap items-center justify-between gap-3">
       <div class="space-y-1">
         <div class="flex items-center gap-2 text-sm font-semibold">

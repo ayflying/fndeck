@@ -30,6 +30,7 @@ const codeForm = reactive({
   dependencies: '',
   note: '',
 });
+const codeFiles = ref<Array<{ path: string; content: string }>>([]);
 
 const imageForm = reactive({
   image: '',
@@ -49,6 +50,7 @@ function openDeployModal() {
     } else {
       codeForm.entry = 'index.mjs';
     }
+    codeFiles.value = [{ path: codeForm.entry, content: codeForm.code }];
     codeForm.note = '';
   } else {
     imageForm.note = '';
@@ -63,8 +65,12 @@ async function submitDeploy() {
       const defaultEntry =
         props.app.runtime === 'python' ? 'main.py' : props.app.runtime === 'bun' ? 'index.ts' : 'index.mjs';
       const entry = codeForm.entry.trim() || defaultEntry;
+      const files = Object.fromEntries(
+        codeFiles.value.filter((file) => file.path.trim()).map((file) => [file.path.trim(), file.content]),
+      );
+      files[entry] = codeForm.code;
       const res = await deployCodeApi(props.workspace, props.app.slug, {
-        files: { [entry]: codeForm.code },
+        files,
         entry,
         dependencies: codeForm.dependencies.trim() || undefined,
         note: codeForm.note.trim() || undefined,
@@ -90,6 +96,9 @@ async function submitDeploy() {
     deploying.value = false;
   }
 }
+
+function addCodeFile() { codeFiles.value.push({ path: `file-${codeFiles.value.length + 1}.txt`, content: '' }); }
+function removeCodeFile(index: number) { if (codeFiles.value.length > 1) codeFiles.value.splice(index, 1); }
 
 async function handleRollback(releaseId: number) {
   rollingBackId.value = releaseId;
@@ -201,6 +210,14 @@ async function handleRollback(releaseId: number) {
         >
           <textarea v-model="codeForm.code" class="deck-textarea min-h-[220px]" />
         </FormField>
+        <div class="space-y-2 rounded border p-3" style="border-color: var(--border-line)">
+          <div class="flex items-center justify-between text-xs font-semibold"><span>其他项目文件（仅文本）</span><button type="button" class="deck-btn deck-btn-sm" @click="addCodeFile">新增文件</button></div>
+          <div v-for="(file, index) in codeFiles" :key="index" class="grid grid-cols-[180px_1fr_auto] gap-2 items-start">
+            <input v-model="file.path" class="deck-input font-mono-num text-xs" placeholder="src/util.js" />
+            <textarea v-model="file.content" class="deck-textarea min-h-[72px] text-xs" spellcheck="false" />
+            <button type="button" class="deck-btn deck-btn-sm deck-btn-danger" :disabled="codeFiles.length <= 1" @click="removeCodeFile(index)">删除</button>
+          </div>
+        </div>
         <FormField label="依赖清单（可选，package.json 或 requirements.txt 原文）">
           <textarea
             v-model="codeForm.dependencies"

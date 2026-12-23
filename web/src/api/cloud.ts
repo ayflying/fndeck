@@ -58,6 +58,23 @@ export function deleteAppFileApi(ws: string, app: string, filePath: string) {
   );
 }
 
+export function readAppTextFileApi(ws: string, app: string, filePath: string) {
+  return requestApi<{ file: AppFileItem; content: string }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/files/text?file_path=${encodeURIComponent(filePath)}`,
+  );
+}
+
+export function saveAppTextFileApi(
+  ws: string,
+  app: string,
+  payload: { file_path: string; content: string; content_type?: string; is_public?: boolean },
+) {
+  return requestApi<{ file: AppFileItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/files/text`,
+    { method: 'PUT', body: payload },
+  );
+}
+
 // ==================== 前端静态网页托管 API ====================
 
 export function listStaticVersionsApi(ws: string, app: string) {

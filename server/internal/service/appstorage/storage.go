@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
@@ -187,6 +188,80 @@ func (s *Service) GetFile(ctx context.Context, appID int64, rawPath string) (*en
 		return nil, nil, gerror.Wrap(err, "读取云存储文件内容失败")
 	}
 	return rec, data, nil
+}
+
+// ReadTextFile 读取 UTF-8 文本文件内容及元数据；二进制内容不会被错误转换为字符串。
+func (s *Service) ReadTextFile(ctx context.Context, appID int64, rawPath string) (*FileItemView, string, error) {
+	rec, data, err := s.GetFile(ctx, appID, rawPath)
+	if err != nil {
+		return nil, "", err
+	}
+	if !utf8.Valid(data) {
+		return nil, "", gerror.NewCode(gcode.CodeValidationFailed, "目标文件不是有效的 UTF-8 文本文件")
+	}
+	v := toFileView(rec)
+	return &v, string(data), nil
+}
+
+// SaveTextFile 保存 UTF-8 文本文件，支持覆盖已有文件或写入新文件。
+func (s *Service) SaveTextFile(ctx context.Context, appID int64, rawPath, content, contentType string, isPublic bool) (*FileItemView, error) {
+	if !utf8.ValidString(content) {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "文件内容不是有效的 UTF-8 文本")
+	}
+	return s.PutFile(ctx, appID, rawPath, []byte(content), contentType, isPublic)
+}
+
+// CreateTextFile 创建空的 UTF-8 文本文件；目标已存在时返回冲突错误。
+func (s *Service) CreateTextFile(ctx context.Context, appID int64, rawPath, contentType string, isPublic bool) (*FileItemView, error) {
+	if _, err := s.GetFileMeta(ctx, appID, rawPath); err == nil {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "目标文件已存在")
+	} else if gerror.Code(err) != gcode.CodeNotFound {
+		return nil, err
+	}
+	return s.SaveTextFile(ctx, appID, rawPath, "", contentType, isPublic)
+}
+
+// RenameFile 在同一应用命名空间内移动文件并同步元数据。
+func (s *Service) RenameFile(ctx context.Context, appID int64, rawPath, newRawPath string) (*FileItemView, error) {
+	oldPath, err := NormalizeFilePath(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	newPath, err := NormalizeFilePath(newRawPath)
+	if err != nil {
+		return nil, err
+	}
+	if oldPath == newPath {
+		return s.GetFileMetaView(ctx, appID, oldPath)
+	}
+	rec, data, err := s.GetFile(ctx, appID, oldPath)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = s.GetFileMeta(ctx, appID, newPath); err == nil {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "目标文件已存在")
+	} else if gerror.Code(err) != gcode.CodeNotFound {
+		return nil, err
+	}
+	newKey := BuildStorageKey(appID, newPath)
+	if err = artifact.DefaultStore().Put(ctx, newKey, data); err != nil {
+		return nil, gerror.Wrap(err, "写入重命名后的文件失败")
+	}
+	if _, err = dao.AppFiles.Ctx(ctx).Where(do.AppFiles{Id: rec.Id}).Data(do.AppFiles{FilePath: newPath, StorageKey: newKey}).Update(); err != nil {
+		_ = artifact.DefaultStore().Delete(ctx, newKey)
+		return nil, gerror.Wrap(err, "更新重命名文件元数据失败")
+	}
+	_ = artifact.DefaultStore().Delete(ctx, rec.StorageKey)
+	return s.GetFileMetaView(ctx, appID, newPath)
+}
+
+func (s *Service) GetFileMetaView(ctx context.Context, appID int64, cleanPath string) (*FileItemView, error) {
+	rec, err := s.GetFileMeta(ctx, appID, cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	v := toFileView(rec)
+	return &v, nil
 }
 
 // ListFiles 按前缀列举应用内文件并统计总占用字节数。

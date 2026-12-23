@@ -23,6 +23,8 @@
    - 当文件标记为 `is_public = true` 或携带有效 `expires` + `sig` 签名参数时直接流式返回文件，附带 `Content-Type`、`ETag` 与缓存头，并同步校验所属账号计费欠费/每日出网流量上限。
 3. **控制面管理接口**：
    - REST API：`/api/v1/workspaces/{ws}/apps/{app}/files`（列表、上传、切换公开属性、生成签名链接、删除），供 Vue 3 应用详情「云存储」标签页调用。
+   - 文本工作台接口：`GET/PUT/POST /api/v1/workspaces/{ws}/apps/{app}/files/text`（读取、覆盖保存、创建 UTF-8 文本）以及 `POST /files/rename`（安全重命名）。
+   - 管理台统一文件工作台仅允许文本文件在线编辑；图片只提供预览，压缩包、字体、音视频、WASM 等二进制文件只显示元数据并支持下载，不提供二进制编辑。
 
 ---
 

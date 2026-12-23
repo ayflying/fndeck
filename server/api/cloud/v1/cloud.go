@@ -42,6 +42,50 @@ type UploadAppFileRes struct {
 	File appstorage.FileItemView `json:"file"`
 }
 
+type ReadTextFileReq struct {
+	g.Meta   `path:"/workspaces/{ws}/apps/{app}/files/text" method:"get" tags:"应用云存储" summary:"读取文本文件"`
+	Ws       string `in:"path" v:"required"`
+	App      string `in:"path" v:"required"`
+	FilePath string `in:"query" json:"file_path" v:"required|max-length:400"`
+}
+type ReadTextFileRes struct {
+	File    appstorage.FileItemView `json:"file"`
+	Content string                  `json:"content"`
+}
+type SaveTextFileReq struct {
+	g.Meta      `path:"/workspaces/{ws}/apps/{app}/files/text" method:"put" tags:"应用云存储" summary:"保存文本文件"`
+	Ws          string `in:"path" v:"required"`
+	App         string `in:"path" v:"required"`
+	FilePath    string `json:"file_path" v:"required|max-length:400"`
+	Content     string `json:"content"`
+	ContentType string `json:"content_type" v:"max-length:128"`
+	IsPublic    bool   `json:"is_public"`
+}
+type SaveTextFileRes struct {
+	File appstorage.FileItemView `json:"file"`
+}
+type CreateTextFileReq struct {
+	g.Meta      `path:"/workspaces/{ws}/apps/{app}/files/text" method:"post" tags:"应用云存储" summary:"创建文本文件"`
+	Ws          string `in:"path" v:"required"`
+	App         string `in:"path" v:"required"`
+	FilePath    string `json:"file_path" v:"required|max-length:400"`
+	ContentType string `json:"content_type" v:"max-length:128"`
+	IsPublic    bool   `json:"is_public"`
+}
+type CreateTextFileRes struct {
+	File appstorage.FileItemView `json:"file"`
+}
+type RenameAppFileReq struct {
+	g.Meta      `path:"/workspaces/{ws}/apps/{app}/files/rename" method:"post" tags:"应用云存储" summary:"重命名文件"`
+	Ws          string `in:"path" v:"required"`
+	App         string `in:"path" v:"required"`
+	FilePath    string `json:"file_path" v:"required|max-length:400"`
+	NewFilePath string `json:"new_file_path" v:"required|max-length:400"`
+}
+type RenameAppFileRes struct {
+	File appstorage.FileItemView `json:"file"`
+}
+
 // UpdateAppFileVisibilityReq 切换应用云存储文件的公开/私有访问属性。
 type UpdateAppFileVisibilityReq struct {
 	g.Meta   `path:"/workspaces/{ws}/apps/{app}/files/visibility" method:"patch" tags:"应用云存储" summary:"切换文件公开直链状态"`
