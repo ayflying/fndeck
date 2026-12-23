@@ -39,7 +39,7 @@ const {
 const mainNav = [
   { name: 'dashboard', path: '/dashboard', label: '控制台', icon: Activity },
   { name: 'apps', path: '/apps', label: '应用管理', icon: Box },
-  { name: 'billing', path: '/billing', label: '计费账单', icon: Wallet },
+  { name: 'billing', path: '/billing', label: '账单明细', icon: Wallet },
   { name: 'alerts', path: '/alerts', label: '告警通知', icon: Bell },
 ];
 
