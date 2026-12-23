@@ -4,9 +4,17 @@ import (
 	"context"
 	"net/http"
 	"testing"
+
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
 func TestAntiAbuseIndependentOfBillingAndDualScope(t *testing.T) {
+	// 强制隔离为无 Redis 内存降级模式，避免 CI 注入 FNDECK_REDIS_URL 时与并行集成测试共享 Redis 计数桶
+	t.Setenv("FNDECK_REDIS_URL", "")
+	t.Setenv("FNDECK_REDIS_ADDRS", "")
+	redisclient.Reset()
+	t.Cleanup(redisclient.Reset)
+
 	origBill := CurrentConfig()
 	origAA := CurrentAntiAbuseConfig()
 	t.Cleanup(func() {

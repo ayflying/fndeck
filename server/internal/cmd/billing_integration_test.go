@@ -23,6 +23,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/bootstrap"
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
 func apiJSON(t *testing.T, method, url, bearer string, body any) (int, []byte) {
@@ -59,6 +60,14 @@ func cleanupBillingAndCoreTables(t *testing.T, ctx context.Context) {
 	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE alert_events, alert_channels, app_static_sites, app_files, app_subscriptions, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, app_domains, app_crons, apps, nodes, node_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("清理计费集成测试表失败: %v", err)
+	}
+	// 同步清理 Redis 中残留的计费小时/日桶、结算幂等标记与防刷计数键，保证同小时内可重复执行测试
+	if rdb := redisclient.Default(); rdb != nil {
+		for _, pat := range []string{"fnd:bill:*", "fnd:aa:*"} {
+			if keys, scanErr := redisclient.ScanKeys(ctx, rdb, pat, 2000, 100); scanErr == nil && len(keys) > 0 {
+				_ = rdb.Del(ctx, keys...).Err()
+			}
+		}
 	}
 }
 

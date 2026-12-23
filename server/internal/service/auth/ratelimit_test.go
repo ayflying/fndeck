@@ -3,17 +3,27 @@ package auth
 import (
 	"context"
 	"testing"
+
+	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
 func TestLoginRateLimit(t *testing.T) {
 	ctx := context.Background()
 	acc := "brute_test_user"
 	ip := "203.0.113.99"
+	ipKey := "fnd:auth:login_fail:ip:" + ip
 
-	clearLoginFailure(ctx, acc)
-	loginRateMu.Lock()
-	delete(localLoginFail, "fnd:auth:login_fail:ip:"+ip)
-	loginRateMu.Unlock()
+	cleanup := func() {
+		clearLoginFailure(ctx, acc)
+		loginRateMu.Lock()
+		delete(localLoginFail, ipKey)
+		loginRateMu.Unlock()
+		if rdb := redisclient.Default(); rdb != nil {
+			_ = rdb.Del(ctx, ipKey).Err()
+		}
+	}
+	cleanup()
+	t.Cleanup(cleanup)
 
 	for i := 0; i < loginFailMaxAttempts; i++ {
 		if err := checkLoginRateLimit(ctx, acc, ip); err != nil {
