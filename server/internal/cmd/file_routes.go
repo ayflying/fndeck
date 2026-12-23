@@ -70,7 +70,11 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 		if meta.Sha256 != "" {
 			r.Response.Header().Set("ETag", `"`+meta.Sha256[:16]+`"`)
 		}
-		r.Response.Header().Set("Cache-Control", "public, max-age=300")
+		if meta.IsPublic {
+			r.Response.Header().Set("Cache-Control", "private, max-age=300")
+		} else {
+			r.Response.Header().Set("Cache-Control", "private, no-store")
+		}
 		r.Response.WriteHeader(http.StatusOK)
 		r.Response.Write(data)
 

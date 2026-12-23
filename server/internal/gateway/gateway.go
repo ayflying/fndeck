@@ -93,6 +93,12 @@ func (g *Gateway) HookBeforeServe(r *ghttp.Request) {
 		r.ExitAll()
 		return
 	}
+	// 非应用流量将落入平台控制面（Vue 控制台与 REST API）：
+	// 统一附加 Vary: Host，并对控制台首页禁止共享反代缓存，防止前置 Nginx/CDN 将控制台与应用页面串缓存。
+	ensureVaryHost(r.Response.Header())
+	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+		r.Response.Header().Set("Cache-Control", "private, no-cache, must-revalidate")
+	}
 }
 
 // Middleware 兼容保留为标准中间件入口（非 Hook 场景可直接调用）。
@@ -234,7 +240,7 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 			if entry, data, hit := staticsite.New().ResolveForGateway(ctx, appRec.Id, hasBackend, r.URL.Path); hit {
 				staticStarted := time.Now()
 				r.Response.Header().Set("Content-Type", entry.ContentType)
-				r.Response.Header().Set("Cache-Control", "public, max-age=300")
+				applyStaticSiteCacheHeaders(r.Response.Header(), entry.ContentType)
 				r.Response.WriteHeader(http.StatusOK)
 				var written int64
 				if r.Method == http.MethodGet {
@@ -377,6 +383,7 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		Transport:     transport,
 		FlushInterval: -1, // 立即刷新，原生支持大模型 SSE 流式输出
 		ModifyResponse: func(resp *http.Response) error {
+			sanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
 			// 上游成功响应（含 HTTP 200 与 WebSocket 101 升级）即表明实例已唤醒运行，立即刷新副本数提示供 list_apps 实时反映 running 状态
 			if resp.StatusCode < http.StatusInternalServerError {
 				g.hub.SetAppReplicasHint(appRec.Id, 1)
@@ -415,6 +422,7 @@ func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw http.ResponseWriter, i
 	}
 	proxy.FlushInterval = -1
 	proxy.ModifyResponse = func(resp *http.Response) error {
+		sanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
 		telemetry.Default().RecordGatewayRequest(
 			wsSlug, appSlug, r.Method, r.URL.Path,
 			resp.StatusCode, float64(time.Since(startedAt).Microseconds())/1000.0,
