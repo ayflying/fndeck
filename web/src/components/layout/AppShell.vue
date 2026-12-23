@@ -37,7 +37,7 @@ const {
 } = useSession();
 
 const mainNav = [
-  { name: 'dashboard', path: '/dashboard', label: '仪表盘', icon: Activity },
+  { name: 'dashboard', path: '/dashboard', label: '控制台', icon: Activity },
   { name: 'apps', path: '/apps', label: '应用管理', icon: Box },
   { name: 'billing', path: '/billing', label: '计费账单', icon: Wallet },
   { name: 'alerts', path: '/alerts', label: '告警通知', icon: Bell },
@@ -99,7 +99,7 @@ function handleLogout() {
       <div class="flex flex-col min-h-0 overflow-y-auto">
         <div class="flex items-center justify-between px-4 lg:px-5 h-14 lg:h-16 border-b border-white/10 shrink-0">
           <RouterLink
-            to="/dashboard"
+            to="/"
             class="flex items-center gap-2.5"
             @click="menuOpen = false"
           >

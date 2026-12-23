@@ -17,6 +17,7 @@ import BillingView from '@/views/BillingView.vue';
 import AdminBillingView from '@/views/AdminBillingView.vue';
 import AlertsView from '@/views/AlertsView.vue';
 import AppReleaseEditorView from '@/views/AppReleaseEditorView.vue';
+import HomeView from '@/views/HomeView.vue';
 
 export const APP_DETAIL_TABS = [
   'overview',
@@ -62,6 +63,7 @@ export function appLegacyDetailPath(workspace: string, slug: string): string {
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
+    { path: '/', name: 'home', component: HomeView, meta: { public: true } },
     {
       path: '/login',
       name: 'login',
@@ -71,7 +73,6 @@ const router = createRouter({
     {
       path: '/',
       component: AppShell,
-      redirect: '/dashboard',
       children: [
         { path: 'dashboard', name: 'dashboard', component: DashboardView },
         { path: 'apps', name: 'apps', component: AppsView },
@@ -141,7 +142,7 @@ const router = createRouter({
         },
       ],
     },
-    { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
+    { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 });
 
