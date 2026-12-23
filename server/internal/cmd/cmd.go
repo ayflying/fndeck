@@ -160,6 +160,26 @@ func RegisterRoutes(s *ghttp.Server) {
 		r.Response.Write(raw)
 	})
 
+	// 官网公开套餐目录只读入口（免鉴权，仅返回公开且启用的包月套餐模板，供产品主页完整展示）
+	s.BindHandler("GET:/api/v1/public/plans", func(r *ghttp.Request) {
+		plans, err := billing.New().ListPlans(r.Context(), true)
+		if err != nil {
+			r.Response.WriteJson(ghttp.DefaultHandlerResponse{
+				Code:    50,
+				Message: "读取公开套餐列表失败",
+			})
+			return
+		}
+		r.Response.Header().Set("Cache-Control", "public, max-age=60")
+		r.Response.WriteJson(ghttp.DefaultHandlerResponse{
+			Code:    0,
+			Message: "",
+			Data: g.Map{
+				"plans": plans,
+			},
+		})
+	})
+
 	// 平台控制面 REST API
 	s.Group("/api/v1", func(group *ghttp.RouterGroup) {
 		group.Middleware(

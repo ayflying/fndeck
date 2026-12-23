@@ -61,6 +61,11 @@ export function getBillingPlansApi(appId?: number) {
   );
 }
 
+/** 官网公开只读套餐目录（免登录），返回全部公开启用的包月套餐 */
+export function getPublicBillingPlansApi() {
+  return requestApi<{ plans: BillingPlanItem[] }>('/api/v1/public/plans');
+}
+
 export function subscribeAppPlanApi(
   appId: number,
   payload: {
