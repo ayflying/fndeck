@@ -237,7 +237,7 @@ func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 	checkStaticReq("/user/profile/123", "fndeck static ok") // SPA 回退命中 index.html
 
 	// 二次更新静态站点后，验证静态托管仅保留单份当前线上目录（不保留历史版本）
-	code, raw = apiJSON(t, http.MethodPatch, fmt.Sprintf("%s/api/v1/workspaces/%s/apps/my-site/static/files", baseURL, ws), token, map[string]any{
+	code, raw = apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/workspaces/%s/apps/my-site/static/patch", baseURL, ws), token, map[string]any{
 		"upsert": map[string]string{
 			"about.html": "<html><body>about page</body></html>",
 		},
