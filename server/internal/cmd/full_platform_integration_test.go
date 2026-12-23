@@ -265,6 +265,15 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	if denied.Code == 0 {
 		t.Fatal("未获授权的节点历史不应可见")
 	}
+	// 节点与池管理页及物理节点明细仅平台超管可见：普通用户调 /api/v1/nodes 不返回物理节点明细，调 /api/v1/data-pools 被拒
+	_, bobNodesAfterJoin := doJSON[nodev1.ListRes](t, baseURL, http.MethodGet, "/api/v1/nodes?workspace=bob", bobJWT, nil)
+	if bobNodesAfterJoin.Code != 0 || len(bobNodesAfterJoin.Data.Pools) != 1 || len(bobNodesAfterJoin.Data.Nodes) != 0 {
+		t.Fatalf("普通用户仅应拿到可调度节点池且不暴露物理节点明细，实际=%+v", bobNodesAfterJoin.Data)
+	}
+	_, bobDataPools := doJSON[map[string]any](t, baseURL, http.MethodGet, "/api/v1/data-pools?workspace=bob", bobJWT, nil)
+	if bobDataPools.Code == 0 {
+		t.Fatalf("普通用户不应有权限访问数据池管理列表")
+	}
 
 	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 11 工具闭环（应用须在网站端选套餐新建，禁止 MCP/PAT 创建）
 	_, patRes := doJSON[tokenv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/tokens", aliceJWT, map[string]any{

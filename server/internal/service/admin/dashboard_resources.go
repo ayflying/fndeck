@@ -29,6 +29,18 @@ func (s *Service) dashboardResources(ctx context.Context, user *bizctx.AuthUser,
 	default:
 		return gerror.NewCode(gcode.CodeInvalidParameter, "资源时间范围仅支持 15、60、360 或 1440 分钟")
 	}
+	// 节点与资源池监控仅对平台超级管理员可见；普通用户不返回节点池与宿主机指标
+	if user == nil || !user.IsSuperAdmin() {
+		if strings.TrimSpace(req.ResourceUID) != "" {
+			return gerror.NewCode(gcode.CodeNotAuthorized, "仅平台超级管理员可查看节点资源监控")
+		}
+		if res != nil {
+			res.Pools = []v1.DashboardPoolSummary{}
+			res.Resources = []v1.DashboardResource{}
+			res.ResourceSeries = []v1.DashboardResourcePoint{}
+		}
+		return nil
+	}
 	var (
 		pools  []*entity.NodePools
 		nodes  []*entity.Nodes

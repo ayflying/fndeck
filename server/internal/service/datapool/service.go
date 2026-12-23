@@ -62,11 +62,14 @@ func CanAccessDataPool(authUser *bizctx.AuthUser, pool *entity.DataPools, worksp
 	}
 }
 
-// List 返回当前用户/空间可见的数据池与数据节点列表（附带已绑定应用数与健康状态）。
+// List 返回数据池与数据节点列表（仅平台超级管理员可见）。
 func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error) {
 	authUser, err := bizctx.MustAuthUser(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if !authUser.IsSuperAdmin() {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "仅平台超级管理员可查看数据池与数据节点")
 	}
 	if !authUser.HasScope(consts.ScopeNodesRead) && !authUser.HasScope(consts.ScopeAppsRead) {
 		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前令牌缺少查看数据池权限")

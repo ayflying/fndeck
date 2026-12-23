@@ -66,6 +66,18 @@ func TestDashboardCredentialBounds(t *testing.T) {
 	if err := (&Service{}).dashboardResources(context.Background(), nil, 0, &v1.DashboardReq{ResourceMinutes: 1000000}, nil); gerror.Code(err) != gcode.CodeInvalidParameter {
 		t.Fatal("未阻止非法时间窗")
 	}
+	// 普通用户无法按 UID 查询节点历史，且不传 UID 时返回空节点与池快照
+	normalUser := &bizctx.AuthUser{UserId: 2, SystemRole: consts.SystemRoleUser}
+	if err := (&Service{}).dashboardResources(context.Background(), normalUser, 0, &v1.DashboardReq{ResourceUID: "node-1"}, &v1.DashboardRes{}); gerror.Code(err) != gcode.CodeNotAuthorized {
+		t.Fatalf("普通用户按 UID 查节点历史应被拒绝，实际=%v", err)
+	}
+	normalRes := &v1.DashboardRes{}
+	if err := (&Service{}).dashboardResources(context.Background(), normalUser, 0, &v1.DashboardReq{}, normalRes); err != nil {
+		t.Fatalf("普通用户仪表盘资源兜底不应报错: %v", err)
+	}
+	if len(normalRes.Pools) != 0 || len(normalRes.Resources) != 0 || len(normalRes.ResourceSeries) != 0 {
+		t.Fatalf("普通用户仪表盘不应返回节点与池监控数据: %+v", normalRes)
+	}
 }
 
 func TestDashboardSnapshots(t *testing.T) {

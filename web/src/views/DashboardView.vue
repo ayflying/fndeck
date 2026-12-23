@@ -18,7 +18,7 @@ const resourceMinutes = ref(60);
 const activeUid = ref('');
 const activeMinutes = ref(60);
 
-const { currentWorkspace, refreshHealth } = useSession();
+const { currentWorkspace, isSuperAdmin, refreshHealth } = useSession();
 const data = shallowRef<DashboardData | null>(null);
 const loading = ref(false);
 const failed = ref(false);
@@ -82,10 +82,16 @@ onUnmounted(() => {
     </p>
     <div v-if="!data && !failed" class="deck-panel p-10 text-center" role="status">正在获取运行数据…</div>
     <template v-if="data">
-      <DashboardSummary :data="data" :updated="updated" :range="range" :stale="failed" />
-      <ResourcePanel :data="data" :uid="activeUid" :minutes="activeMinutes"
-        @update:uid="resourceUid = $event" @update:minutes="resourceMinutes = $event" />
-      <section class="panels">
+      <DashboardSummary :data="data" :updated="updated" :range="range" :stale="failed" :show-nodes="isSuperAdmin" />
+      <ResourcePanel
+        v-if="isSuperAdmin"
+        :data="data"
+        :uid="activeUid"
+        :minutes="activeMinutes"
+        @update:uid="resourceUid = $event"
+        @update:minutes="resourceMinutes = $event"
+      />
+      <section class="panels" :class="{ 'panels-single': !isSuperAdmin }">
         <div class="deck-panel p-5 min-w-0">
           <header>
             <h2>网关流量 <small>{{ range }}</small></h2>
@@ -95,7 +101,7 @@ onUnmounted(() => {
           </header>
           <MiniTrendChart :series="data.traffic.series || []" />
         </div>
-        <div class="deck-panel p-5 min-w-0">
+        <div v-if="isSuperAdmin" class="deck-panel p-5 min-w-0">
           <header><h2>节点运行状态</h2><RouterLink to="/nodes">管理节点 <ArrowRight class="size-4" /></RouterLink></header>
           <EmptyState v-if="!data.pools?.length" title="暂无节点池" description="在节点与池页面接入节点后，可查看在线率和资源用量。" />
           <div v-else class="max-h-80 overflow-y-auto">
@@ -114,7 +120,7 @@ onUnmounted(() => {
           </div>
         </div>
       </section>
-      <DistributionPanel :data="data" :range="range" />
+      <DistributionPanel :data="data" :range="range" :show-nodes="isSuperAdmin" />
       <section class="panels">
         <div class="deck-panel overflow-hidden">
           <header class="px-5 pt-5"><h2>应用访问排行 <small>当前网关 · {{ range }}</small></h2><RouterLink to="/apps">全部应用 <ArrowRight class="size-4" /></RouterLink></header>
@@ -170,6 +176,7 @@ onUnmounted(() => {
 .period [aria-pressed=true] { background: var(--bg-surface); color: var(--accent); font-weight: 600; box-shadow: 0 1px 3px #10244820; }
 .panels { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
 @media (min-width: 1100px) { .panels { grid-template-columns: minmax(0, 1.8fr) minmax(320px, 1fr); } }
+.panels.panels-single { grid-template-columns: minmax(0, 1fr); }
 header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
 h2 { font-size: 16px; font-weight: 650; }
 small { color: var(--text-muted); font-size: 12px; font-weight: 400; }

@@ -3,7 +3,9 @@ import { computed } from 'vue';
 import type { DashboardData } from '@/types/api';
 import MonitorChart from './MonitorChart.vue';
 
-const props = defineProps<{ data: DashboardData; range: string }>();
+const props = withDefaults(defineProps<{ data: DashboardData; range: string; showNodes?: boolean }>(), {
+  showNodes: true,
+});
 const states: Record<string, [string, string]> = {
   running: ['运行中', 'var(--ok)'], deploying: ['部署中', 'var(--accent)'],
   error: ['异常', 'var(--danger)'], sleeping: ['休眠', '#9176db'], created: ['已创建', 'var(--text-muted)'],
@@ -16,13 +18,20 @@ function pie(title: string, ring: boolean, values: [string, number, string][]) {
     series: [{ type: 'pie', radius: ring ? ['61%', '87%'] : '87%', label: { show: false }, data: items }],
   } };
 }
-const distributions = computed(() => [
-  pie('应用状态', true, Object.entries(props.data.app_statuses || {}).map(([key, count]) => {
-    const [name, color] = states[key] ?? [key, 'var(--text-muted)'];
-    return [name, count, color];
-  })),
-  pie('在线节点类型', false, [['Docker', props.data.docker_online_nodes, 'var(--accent)'], ['K3s', props.data.k3s_online_nodes, '#9176db']]),
-]);
+const distributions = computed(() => {
+  const list = [
+    pie('应用状态', true, Object.entries(props.data.app_statuses || {}).map(([key, count]) => {
+      const [name, color] = states[key] ?? [key, 'var(--text-muted)'];
+      return [name, count, color];
+    })),
+  ];
+  if (props.showNodes) {
+    list.push(
+      pie('在线节点类型', false, [['Docker', props.data.docker_online_nodes, 'var(--accent)'], ['K3s', props.data.k3s_online_nodes, '#9176db']]),
+    );
+  }
+  return list;
+});
 const requests = computed(() => {
   const points = props.data.traffic.series || [];
   const axisLabel = { color: 'var(--text-muted)', hideOverlap: true };
@@ -41,7 +50,7 @@ const requests = computed(() => {
 </script>
 
 <template>
-  <section class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+  <section class="grid grid-cols-1 md:grid-cols-2 gap-4" :class="showNodes ? 'xl:grid-cols-4' : 'xl:grid-cols-3'">
     <div v-for="chart in distributions" :key="chart.title" class="deck-panel p-5">
       <h2 class="font-semibold">{{ chart.title }}</h2>
       <div v-if="chart.items.length" class="flex items-center gap-3 flex-wrap mt-3">

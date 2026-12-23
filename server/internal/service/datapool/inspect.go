@@ -108,6 +108,9 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 	if err != nil {
 		return nil, err
 	}
+	if !authUser.IsSuperAdmin() {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "仅平台超级管理员可查看数据节点详情")
+	}
 	if !authUser.HasScope(consts.ScopeNodesRead) && !authUser.HasScope(consts.ScopeAppsRead) {
 		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前令牌缺少查看数据节点详情权限")
 	}

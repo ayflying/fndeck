@@ -39,12 +39,12 @@ const {
 const mainNav = [
   { name: 'dashboard', path: '/dashboard', label: '仪表盘', icon: Activity },
   { name: 'apps', path: '/apps', label: '应用管理', icon: Box },
-  { name: 'nodes', path: '/nodes', label: '节点与池', icon: Server },
   { name: 'billing', path: '/billing', label: '计费账单', icon: Wallet },
   { name: 'alerts', path: '/alerts', label: '告警通知', icon: Bell },
 ];
 
 const adminNav = [
+  { name: 'nodes', path: '/nodes', label: '节点与池', icon: Server },
   { name: 'admin-billing', path: '/admin/billing', label: '计费管理', icon: Coins },
   { name: 'admin-users', path: '/admin/users', label: '用户管理', icon: Users },
   { name: 'admin-groups', path: '/admin/groups', label: '用户组管理', icon: Shield },

@@ -47,9 +47,24 @@ const router = createRouter({
         // 兼容旧版不带工作空间/用户名参数的书签链接，进入时自动补全当前空间并规范化地址栏
         { path: 'apps/:slug/releases/editor', name: 'app-release-editor-legacy', component: AppReleaseEditorView },
         { path: 'apps/:slug', name: 'app-detail-legacy', component: AppDetailView },
-        { path: 'nodes/compute/:id(\\d+)', name: 'compute-node-detail', component: ComputeNodeDetailView },
-        { path: 'nodes/:engine(pg|redis)/:id(\\d+)', name: 'data-node-detail', component: DataNodeDetailView },
-        { path: 'nodes/:tab(compute|pg|redis)?', name: 'nodes', component: NodesView },
+        {
+          path: 'nodes/compute/:id(\\d+)',
+          name: 'compute-node-detail',
+          component: ComputeNodeDetailView,
+          meta: { superAdmin: true },
+        },
+        {
+          path: 'nodes/:engine(pg|redis)/:id(\\d+)',
+          name: 'data-node-detail',
+          component: DataNodeDetailView,
+          meta: { superAdmin: true },
+        },
+        {
+          path: 'nodes/:tab(compute|pg|redis)?',
+          name: 'nodes',
+          component: NodesView,
+          meta: { superAdmin: true },
+        },
         { path: 'profile', name: 'profile', component: ProfileView },
         // 兼容旧版 /access 链接，统一收敛至用户设置「空间与令牌」导航
         { path: 'access', name: 'access', redirect: { name: 'profile', query: { tab: 'access' } } },

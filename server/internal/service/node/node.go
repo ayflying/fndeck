@@ -324,7 +324,10 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 		if status == consts.NodeStatusOnline {
 			visiblePools[poolIdx].OnlineNodes++
 		}
-		nodeItems = append(nodeItems, s.buildNodeItem(n, poolSlugMap[n.PoolId], status))
+		// 仅平台超级管理员可见具体物理节点明细；普通用户仅获取有权调度的节点池列表用于新建/迁移应用
+		if authUser.IsSuperAdmin() {
+			nodeItems = append(nodeItems, s.buildNodeItem(n, poolSlugMap[n.PoolId], status))
+		}
 	}
 
 	return &v1.ListRes{
