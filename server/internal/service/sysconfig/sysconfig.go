@@ -21,6 +21,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/casdoor"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 )
 
@@ -31,6 +32,7 @@ const (
 	KeyBilling   = "billing"
 	KeyCasdoor   = "casdoor"
 	KeyAntiAbuse = "anti_abuse"
+	KeySecurity  = "security"
 
 	maskedPlaceholder = "********"
 )
@@ -54,6 +56,7 @@ type SanitizedSettingsView struct {
 	CasdoorHasSecret bool                        `json:"casdoor_has_secret"`
 	AntiAbuse        billing.AntiAbuseConfig     `json:"anti_abuse"`
 	AntiAbuseToday   billing.AntiAbuseTodayStats `json:"anti_abuse_today"`
+	Security         secguard.SecurityConfig     `json:"security"`
 }
 
 var (
@@ -171,6 +174,10 @@ func (s *Service) Bootstrap(ctx context.Context) {
 		billing.ApplyAntiAbuseConfig(aaCfg)
 		g.Log().Infof(ctx, "已从系统管理加载平台防刷配置（enabled=%v, global_qps=%d, user_qps=%d）", aaCfg.Enabled, aaCfg.Global.MaxQPS, aaCfg.PerUser.MaxQPS)
 	}
+	if secCfg, ok := s.loadSecurity(ctx); ok {
+		secguard.ApplyConfig(secCfg)
+		g.Log().Infof(ctx, "已从系统管理加载安全防护配置（enabled=%v, ip_qps=%d, auto_ban=%v, cold_start_max=%d）", secCfg.Enabled, secCfg.IPPerSecQPS, secCfg.AutoBanEnabled, secCfg.ColdStartMaxConcurrent)
+	}
 }
 
 // ReloadKey 根据集群广播按需热重载单个配置分片（多副本下确保全部 Hub 实例内存配置实时一致）。
@@ -199,6 +206,10 @@ func (s *Service) ReloadKey(ctx context.Context, key string) {
 	case KeyAntiAbuse:
 		if aaCfg, ok := s.loadAntiAbuse(ctx); ok {
 			billing.ApplyAntiAbuseConfig(aaCfg)
+		}
+	case KeySecurity:
+		if secCfg, ok := s.loadSecurity(ctx); ok {
+			secguard.ApplyConfig(secCfg)
 		}
 	default:
 		s.Bootstrap(ctx)
@@ -252,6 +263,11 @@ func (s *Service) GetAll(ctx context.Context) (*SanitizedSettingsView, error) {
 		aaCfg = billing.CurrentAntiAbuseConfig()
 	}
 
+	secCfg, hasSec := s.loadSecurity(ctx)
+	if !hasSec {
+		secCfg = secguard.CurrentConfig()
+	}
+
 	return &SanitizedSettingsView{
 		OTLP:             otlpCfg,
 		OTLPKeysSet:      setKeys,
@@ -262,6 +278,7 @@ func (s *Service) GetAll(ctx context.Context) (*SanitizedSettingsView, error) {
 		CasdoorHasSecret: cdHasSecret,
 		AntiAbuse:        billing.NormalizeAntiAbuseConfig(aaCfg),
 		AntiAbuseToday:   billing.DefaultMeter().GetGlobalTodayStats(ctx),
+		Security:         secguard.NormalizeConfig(secCfg),
 	}, nil
 }
 
@@ -354,6 +371,23 @@ func (s *Service) SaveAntiAbuse(ctx context.Context, userID int64, incoming bill
 func (s *Service) loadAntiAbuse(ctx context.Context) (billing.AntiAbuseConfig, bool) {
 	cfg := billing.DefaultAntiAbuseConfig()
 	ok := s.loadEncrypted(ctx, KeyAntiAbuse, &cfg)
+	return cfg, ok
+}
+
+// SaveSecurity 保存并热生效安全防护配置（真实 IP 限流、黑白名单、自动临时封禁、泛域名 404 负缓存与冷启动闸门），同步广播多副本集群。
+func (s *Service) SaveSecurity(ctx context.Context, userID int64, incoming secguard.SecurityConfig) (*SanitizedSettingsView, error) {
+	norm := secguard.NormalizeConfig(incoming)
+	if err := s.saveEncrypted(ctx, KeySecurity, userID, norm); err != nil {
+		return nil, err
+	}
+	secguard.ApplyConfig(norm)
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeySecurity)
+	return s.GetAll(ctx)
+}
+
+func (s *Service) loadSecurity(ctx context.Context) (secguard.SecurityConfig, bool) {
+	cfg := secguard.DefaultConfig()
+	ok := s.loadEncrypted(ctx, KeySecurity, &cfg)
 	return cfg, ok
 }
 

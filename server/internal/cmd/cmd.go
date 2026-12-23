@@ -39,6 +39,7 @@ import (
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
@@ -206,6 +207,7 @@ func registerClusterHandlers(gw *gateway.Gateway) {
 	clusterbus.RegisterHandler(clusterbus.TopicDomainInvalidate, func(_ context.Context, domain string) {
 		gw.InvalidateDomainCache(domain)
 		domaintls.InvalidateHost(domain)
+		secguard.InvalidateSubdomainCacheLocal(domain)
 	})
 	clusterbus.RegisterHandler(clusterbus.TopicDataPoolInvalidate, func(_ context.Context, rawNodeID string) {
 		nodeID, _ := strconv.ParseInt(strings.TrimSpace(rawNodeID), 10, 64)

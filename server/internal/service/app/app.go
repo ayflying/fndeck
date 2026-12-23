@@ -26,6 +26,7 @@ import (
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 	"github.com/ayflying/fndeck/server/internal/service/policy"
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -293,6 +294,9 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		_, _ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Delete()
 		return nil, err
 	}
+
+	// 新建应用后立即清理泛域名 404 负缓存（兼容单级 <app>-<ws> 与旧版 <app>.<ws>）
+	secguard.InvalidateSubdomainCache(ctx, "")
 
 	var created *entity.Apps
 	_ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&created)

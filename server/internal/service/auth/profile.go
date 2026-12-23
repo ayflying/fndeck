@@ -22,9 +22,9 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
-	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/jwtutil"
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 )
 
 const (
@@ -196,7 +196,7 @@ func (s *Service) UpdateProfile(ctx context.Context, req *v1.UpdateProfileReq) (
 			return nil, err
 		}
 		if personalWsToRename != nil && nextPersonalWsSlug != "" && nextPersonalWsSlug != prevPersonalWsSlug {
-			clusterbus.Publish(ctx, clusterbus.TopicDomainInvalidate, "")
+			secguard.InvalidateSubdomainCache(ctx, "")
 		}
 		if oldInternalAvatar != "" && avatarFilenamePattern.MatchString(oldInternalAvatar) {
 			_ = artifact.DefaultStore().Delete(ctx, avatarStorageDir+oldInternalAvatar)

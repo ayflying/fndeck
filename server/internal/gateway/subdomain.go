@@ -10,6 +10,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 )
 
 // SubdomainCandidate 表示单级横杠域名 <app>-<ws> 切分出的一组候选 (appSlug, wsSlug)。
@@ -85,15 +86,38 @@ func ParseSubdomainHost(rawHost, baseDomain string) (appSlug, wsSlug string, ok 
 // serveSubdomainPrefix 解析并转发当前基础域名下的泛域名请求（同时支持新单级 <app>-<ws> 与旧两级 <app>.<ws>）。
 func (g *Gateway) serveSubdomainPrefix(r *ghttp.Request, prefix string) {
 	ctx := r.Context()
+	clientIP := secguard.ExtractRealClientIP(r.Request)
 	candidates := SplitSubdomainCandidates(prefix)
 	if len(candidates) == 0 {
+		secguard.RecordAnomaly(ctx, clientIP, "subdomain_404", 1)
+		writeGatewayErr(r, http.StatusNotFound, "目标应用不存在")
+		return
+	}
+
+	// 泛域名 404 短时负缓存：命中直接快速拒绝，防止随机子域名洪水打穿数据库
+	if secguard.IsSubdomainNotFound(prefix) {
+		secguard.RecordAnomaly(ctx, clientIP, "subdomain_404", 1)
 		writeGatewayErr(r, http.StatusNotFound, "目标应用不存在")
 		return
 	}
 
 	// 单候选（老格式 <app>.<ws> 或仅含 1 个横杠的 <app>-<ws>）走最简直查路径
 	if len(candidates) == 1 {
-		g.serveAppRequest(r, candidates[0].WsSlug, candidates[0].AppSlug)
+		var ws *entity.Workspaces
+		if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Slug: candidates[0].WsSlug}).Scan(&ws); err != nil || ws == nil {
+			secguard.MarkSubdomainNotFound(prefix)
+			secguard.RecordAnomaly(ctx, clientIP, "subdomain_404", 1)
+			writeGatewayErr(r, http.StatusNotFound, "工作空间不存在")
+			return
+		}
+		var appRec *entity.Apps
+		if err := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: ws.Id, Slug: candidates[0].AppSlug}).Scan(&appRec); err != nil || appRec == nil {
+			secguard.MarkSubdomainNotFound(prefix)
+			secguard.RecordAnomaly(ctx, clientIP, "subdomain_404", 1)
+			writeGatewayErr(r, http.StatusNotFound, "目标应用不存在")
+			return
+		}
+		g.serveResolvedApp(r, ws, appRec)
 		return
 	}
 
@@ -104,6 +128,8 @@ func (g *Gateway) serveSubdomainPrefix(r *ghttp.Request, prefix string) {
 	}
 	var wsList []*entity.Workspaces
 	if err := dao.Workspaces.Ctx(ctx).WhereIn(dao.Workspaces.Columns().Slug, wsSlugs).Scan(&wsList); err != nil || len(wsList) == 0 {
+		secguard.MarkSubdomainNotFound(prefix)
+		secguard.RecordAnomaly(ctx, clientIP, "subdomain_404", 1)
 		writeGatewayErr(r, http.StatusNotFound, "工作空间不存在")
 		return
 	}
@@ -123,5 +149,7 @@ func (g *Gateway) serveSubdomainPrefix(r *ghttp.Request, prefix string) {
 			return
 		}
 	}
+	secguard.MarkSubdomainNotFound(prefix)
+	secguard.RecordAnomaly(ctx, clientIP, "subdomain_404", 1)
 	writeGatewayErr(r, http.StatusNotFound, "目标应用不存在")
 }

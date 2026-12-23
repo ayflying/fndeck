@@ -11,6 +11,7 @@ import (
 	"github.com/gogf/gf/v2/net/ghttp"
 
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 )
 
 const (
@@ -29,6 +30,9 @@ var (
 )
 
 func extractLoginClientIP(ctx context.Context) string {
+	if ip := secguard.ExtractRealClientIPFromContext(ctx); ip != "" {
+		return ip
+	}
 	if r := ghttp.RequestFromCtx(ctx); r != nil {
 		return strings.TrimSpace(r.GetClientIp())
 	}

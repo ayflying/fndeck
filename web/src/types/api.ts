@@ -553,6 +553,30 @@ export interface AntiAbuseTodayStats {
   total_data_ops: number;
 }
 
+export interface SecurityConfig {
+  enabled: boolean;
+  trusted_proxies: string[];
+  ip_per_sec_qps: number;
+  auto_ban_enabled: boolean;
+  auto_ban_window_sec: number;
+  auto_ban_threshold: number;
+  auto_ban_duration_sec: number;
+  block_suspicious_scan: boolean;
+  subdomain_not_found_ttl_sec: number;
+  cold_start_max_concurrent: number;
+  cold_start_ip_per_min: number;
+  whitelist_ips: string[];
+  blacklist_ips: string[];
+}
+
+export interface SecurityBanRecord {
+  ip: string;
+  reason: string;
+  banned_at: string;
+  expires_at: string;
+  remaining_sec: number;
+}
+
 export interface SystemSettingsView {
   otlp: OTLPConfig;
   otlp_header_keys_set: string[];
@@ -563,6 +587,7 @@ export interface SystemSettingsView {
   casdoor_has_secret: boolean;
   anti_abuse: AntiAbuseConfig;
   anti_abuse_today?: AntiAbuseTodayStats;
+  security?: SecurityConfig;
 }
 
 export interface AppDomainItem {

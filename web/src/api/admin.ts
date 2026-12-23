@@ -8,6 +8,8 @@ import type {
   GroupQuota,
   OTLPConfig,
   S3Config,
+  SecurityBanRecord,
+  SecurityConfig,
   SystemSettingsView,
 } from '@/types/api';
 import { requestApi } from './http';
@@ -145,6 +147,26 @@ export function saveAntiAbuseSettingsApi(payload: AntiAbuseConfig) {
     method: 'PUT',
     body: payload,
   });
+}
+
+export function saveSecuritySettingsApi(payload: SecurityConfig) {
+  return requestApi<{ settings: SystemSettingsView }>('/api/v1/admin/settings/security', {
+    method: 'PUT',
+    body: payload,
+  });
+}
+
+export function listSecurityBansApi() {
+  return requestApi<{ client_ip: string; bans: SecurityBanRecord[] }>(
+    '/api/v1/admin/settings/security/bans',
+  );
+}
+
+export function unbanSecurityIPApi(ip: string) {
+  return requestApi<{ removed: number }>(
+    `/api/v1/admin/settings/security/bans?ip=${encodeURIComponent(ip)}`,
+    { method: 'DELETE' },
+  );
 }
 
 export function saveCasdoorSettingsApi(payload: CasdoorConfig) {

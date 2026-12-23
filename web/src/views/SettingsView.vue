@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue';
-import { Activity, Database, KeyRound, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-vue-next';
+import { Activity, Database, KeyRound, Plus, RefreshCw, ShieldAlert, ShieldBan, ShieldCheck, Trash2 } from 'lucide-vue-next';
 import {
   getSystemSettingsApi,
   saveAntiAbuseSettingsApi,
@@ -8,11 +8,12 @@ import {
   saveGeneralSettingsApi,
   saveOTLPSettingsApi,
   saveS3SettingsApi,
+  saveSecuritySettingsApi,
   testCasdoorSettingsApi,
   testOTLPSettingsApi,
   testS3SettingsApi,
 } from '@/api/admin';
-import type { AntiAbuseConfig, AntiAbuseTodayStats, CasdoorConfig } from '@/types/api';
+import type { AntiAbuseConfig, AntiAbuseTodayStats, CasdoorConfig, SecurityConfig } from '@/types/api';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
@@ -20,11 +21,12 @@ import FormField from '@/components/ui/FormField.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import CasdoorSettingsPanel from '@/components/settings/CasdoorSettingsPanel.vue';
 import AntiAbuseSettingsPanel from '@/components/settings/AntiAbuseSettingsPanel.vue';
+import SecuritySettingsPanel from '@/components/settings/SecuritySettingsPanel.vue';
 
 const { health, refreshHealth } = useSession();
 const toast = useToast();
 
-const activeSection = ref<'general' | 'anti_abuse' | 'otlp' | 's3' | 'casdoor'>('general');
+const activeSection = ref<'general' | 'anti_abuse' | 'security' | 'otlp' | 's3' | 'casdoor'>('general');
 const loading = ref(false);
 const saving = ref(false);
 const testing = ref(false);
@@ -100,6 +102,22 @@ const antiAbuseForm = reactive<AntiAbuseConfig>({
 });
 const antiAbuseToday = ref<AntiAbuseTodayStats | null>(null);
 
+const securityForm = reactive<SecurityConfig>({
+  enabled: true,
+  trusted_proxies: ['127.0.0.1/32', '::1/128', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
+  ip_per_sec_qps: 60,
+  auto_ban_enabled: true,
+  auto_ban_window_sec: 60,
+  auto_ban_threshold: 30,
+  auto_ban_duration_sec: 900,
+  block_suspicious_scan: true,
+  subdomain_not_found_ttl_sec: 30,
+  cold_start_max_concurrent: 8,
+  cold_start_ip_per_min: 12,
+  whitelist_ips: ['127.0.0.1/32', '::1/128'],
+  blacklist_ips: [],
+});
+
 function applyView(settings: Awaited<ReturnType<typeof getSystemSettingsApi>>['settings']) {
   Object.assign(otlpForm, settings.otlp);
   otlpHeaders.value = Object.entries(settings.otlp.headers || {}).map(([key, value]) => ({
@@ -119,6 +137,9 @@ function applyView(settings: Awaited<ReturnType<typeof getSystemSettingsApi>>['s
     Object.assign(antiAbuseForm.per_user, settings.anti_abuse.per_user);
   }
   antiAbuseToday.value = settings.anti_abuse_today || null;
+  if (settings.security) {
+    Object.assign(securityForm, settings.security);
+  }
 }
 
 async function loadSettings() {
@@ -246,6 +267,19 @@ async function saveCasdoor(payload: CasdoorConfig) {
   }
 }
 
+async function saveSecurity(payload: SecurityConfig) {
+  saving.value = true;
+  try {
+    const res = await saveSecuritySettingsApi(payload);
+    applyView(res.settings);
+    toast.success(payload.enabled ? '安全防护配置已加密保存并全集群热生效' : '已关闭平台安全防护');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '保存安全防护配置失败');
+  } finally {
+    saving.value = false;
+  }
+}
+
 async function testCasdoor(payload: Partial<CasdoorConfig>) {
   testing.value = true;
   try {
@@ -312,6 +346,24 @@ onMounted(() => void loadSettings());
         <button
           type="button"
           class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          :aria-pressed="activeSection === 'security'"
+          :style="
+            activeSection === 'security'
+              ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+              : { color: 'var(--text-secondary)' }
+          "
+          @click="activeSection = 'security'"
+        >
+          <span class="inline-flex items-center gap-2"><ShieldBan class="w-4 h-4" /> 安全防护</span>
+          <StatusBadge
+            :value="securityForm.enabled ? 'enabled' : 'disabled'"
+            :label="securityForm.enabled ? '已开' : '关闭'"
+          />
+        </button>
+
+        <button
+          type="button"
+          class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
           :aria-pressed="activeSection === 'otlp'"
           :style="
             activeSection === 'otlp'
@@ -366,6 +418,14 @@ onMounted(() => void loadSettings());
           :today-stats="antiAbuseToday"
           :saving="saving"
           @save="saveAntiAbuse"
+        />
+
+        <!-- 安全防护（IP 限流、黑白名单、自动临时封禁、泛域名 404 负缓存与冷启动闸门） -->
+        <SecuritySettingsPanel
+          v-else-if="activeSection === 'security'"
+          :model-value="securityForm"
+          :saving="saving"
+          @save="saveSecurity"
         />
 
         <!-- OTLP 日志与指标配置 -->

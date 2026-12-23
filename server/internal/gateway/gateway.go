@@ -23,6 +23,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
@@ -82,6 +83,17 @@ func BaseDomain() string {
 // 识别 <app>-<ws>.<base_domain> 单级泛域名（兼容旧版 <app>.<ws>.<base_domain>）或 app_domains 自定义独立域名并由应用网关接管，
 // 防止应用根路径 `/` 或任意静态同名路径被 Vue 控制台的 index.html 劫持。
 func (g *Gateway) HookBeforeServe(r *ghttp.Request) {
+	// 统一附带安全基线响应头（不强制覆盖 X-Frame-Options 以兼容用户自建应用内嵌）
+	r.Response.Header().Set("X-Content-Type-Options", "nosniff")
+	r.Response.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+
+	// 最外层安全防护：真实 IP 提取、黑白名单、自动临时封禁、敏感扫描路径拦截与单 IP 分布式限流
+	if _, dec := secguard.CheckRequest(r.Context(), r.Request); dec != nil {
+		writeGatewayErr(r, dec.HTTPStatus, dec.Message)
+		r.ExitAll()
+		return
+	}
+
 	if prefix, matched := ExtractSubdomainPrefix(r.Host, BaseDomain()); matched && len(SplitSubdomainCandidates(prefix)) > 0 {
 		g.serveSubdomainPrefix(r, prefix)
 		r.ExitAll()
@@ -182,11 +194,13 @@ func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
 
 	var ws *entity.Workspaces
 	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Slug: wsSlug}).Scan(&ws); err != nil || ws == nil {
+		secguard.RecordAnomaly(ctx, secguard.ExtractRealClientIP(r.Request), "subdomain_404", 1)
 		writeGatewayErr(r, http.StatusNotFound, "工作空间不存在")
 		return
 	}
 	var appRec *entity.Apps
 	if err := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: ws.Id, Slug: appSlug}).Scan(&appRec); err != nil || appRec == nil {
+		secguard.RecordAnomaly(ctx, secguard.ExtractRealClientIP(r.Request), "subdomain_404", 1)
 		writeGatewayErr(r, http.StatusNotFound, "目标应用不存在")
 		return
 	}
@@ -214,7 +228,9 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		peerVerified = tunnel.VerifyPeerRequest(r.Request, targetNode.NodeUid)
 	}
 
+	clientIP := secguard.ExtractRealClientIP(r.Request)
 	if !peerVerified && !g.allowQPS(ctx, appRec.Id, appRec.RateLimitQps) {
+		secguard.RecordAnomaly(ctx, clientIP, "app_qps_limit", 1)
 		writeGatewayErr(r, http.StatusTooManyRequests, "请求频率超过该应用限流阈值")
 		return
 	}
@@ -288,6 +304,16 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 	// 2.5 按量计费上下文（仅入口 Hub 计量，跨副本转发不重复计费）
 	var billMeta *billing.AppOwnerMeta
 	if !peerVerified {
+		// 冷启动并发闸门：当目标应用当前处于休眠（replicas <= 0）时，限制同节点池并发唤醒数与单 IP 唤醒频次，防批量冷启动打爆宿主机内存
+		if replicas, _ := g.hub.LookupAppReplicas(appRec.Id); replicas <= 0 {
+			releaseSlot, csDec := secguard.AcquireColdStartSlot(ctx, appRec.PoolId, appRec.Id, clientIP)
+			if csDec != nil {
+				r.Response.Header().Set("Retry-After", "3")
+				writeGatewayErr(r, csDec.HTTPStatus, csDec.Message)
+				return
+			}
+			defer releaseSlot()
+		}
 		memMB, minScale := billing.ParseAppMemoryAndMinScale(appRec.ScaleConfigJson)
 		billMeta = &billing.AppOwnerMeta{
 			AppID:       appRec.Id,

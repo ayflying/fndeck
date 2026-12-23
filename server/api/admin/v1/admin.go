@@ -6,6 +6,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/casdoor"
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 )
@@ -363,6 +364,51 @@ type SaveAntiAbuseReq struct {
 // SaveAntiAbuseRes 保存平台防刷保护配置响应。
 type SaveAntiAbuseRes struct {
 	Settings sysconfig.SanitizedSettingsView `json:"settings"`
+}
+
+// SaveSecurityReq 保存并热生效安全防护配置（真实 IP 限流、黑白名单、自动封禁、泛域名 404 负缓存与冷启动闸门）。
+type SaveSecurityReq struct {
+	g.Meta                  `path:"/admin/settings/security" method:"put" tags:"系统管理" summary:"保存平台安全防护配置"`
+	Enabled                 bool     `json:"enabled"`
+	TrustedProxies          []string `json:"trusted_proxies"`
+	IPPerSecQPS             int      `json:"ip_per_sec_qps"`
+	AutoBanEnabled          bool     `json:"auto_ban_enabled"`
+	AutoBanWindowSec        int      `json:"auto_ban_window_sec"`
+	AutoBanThreshold        int      `json:"auto_ban_threshold"`
+	AutoBanDurationSec      int      `json:"auto_ban_duration_sec"`
+	BlockSuspiciousScan     bool     `json:"block_suspicious_scan"`
+	SubdomainNotFoundTTLSec int      `json:"subdomain_not_found_ttl_sec"`
+	ColdStartMaxConcurrent  int      `json:"cold_start_max_concurrent"`
+	ColdStartIPPerMin       int      `json:"cold_start_ip_per_min"`
+	WhitelistIPs            []string `json:"whitelist_ips"`
+	BlacklistIPs            []string `json:"blacklist_ips"`
+}
+
+// SaveSecurityRes 保存平台安全防护配置响应。
+type SaveSecurityRes struct {
+	Settings sysconfig.SanitizedSettingsView `json:"settings"`
+}
+
+// ListSecurityBansReq 查询当前实时生效的临时封禁 IP 列表与当前管理端识别到的真实 IP。
+type ListSecurityBansReq struct {
+	g.Meta `path:"/admin/settings/security/bans" method:"get" tags:"系统管理" summary:"查询当前临时封禁 IP 列表"`
+}
+
+// ListSecurityBansRes 临时封禁列表响应。
+type ListSecurityBansRes struct {
+	ClientIP string               `json:"client_ip"`
+	Bans     []secguard.BanRecord `json:"bans"`
+}
+
+// UnbanSecurityIPReq 解除指定 IP（或 "*" 解除全部）临时封禁。
+type UnbanSecurityIPReq struct {
+	g.Meta `path:"/admin/settings/security/bans" method:"delete" tags:"系统管理" summary:"解除临时封禁 IP"`
+	IP     string `in:"query" json:"ip" v:"required"`
+}
+
+// UnbanSecurityIPRes 解封结果响应。
+type UnbanSecurityIPRes struct {
+	Removed int `json:"removed"`
 }
 
 // SaveCasdoorReq 保存并热生效 Casdoor 单点登录配置。
