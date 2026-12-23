@@ -197,3 +197,32 @@ type ClearStaticSiteReq struct {
 type ClearStaticSiteRes struct {
 	Cleared bool `json:"cleared"`
 }
+
+// ReadStaticFileReq 读取当前生效静态版本中单个文件的内容（用于在线黑底编辑器查看与修改）。
+type ReadStaticFileReq struct {
+	g.Meta   `path:"/workspaces/{ws}/apps/{app}/static/file" method:"get" tags:"静态网页托管" summary:"读取生效静态站点单文件内容"`
+	Ws       string `in:"path"  v:"required"                dc:"工作空间 slug"`
+	App      string `in:"path"  v:"required"                dc:"应用 slug"`
+	FilePath string `in:"query" json:"file_path" v:"required|max-length:400" dc:"静态文件相对路径"`
+}
+
+// ReadStaticFileRes 读取生效静态站点单文件内容响应。
+type ReadStaticFileRes struct {
+	File staticsite.StaticFileContentView `json:"file"`
+}
+
+// PatchStaticFilesReq 基于当前生效静态版本执行增量文件编辑、上传、重命名或删除并立即发布新版本。
+type PatchStaticFilesReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/static/patch" method:"post" tags:"静态网页托管" summary:"增量编辑静态站点文件并发布"`
+	Ws     string                      `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string                      `in:"path" v:"required" dc:"应用 slug"`
+	Upsert map[string]string           `json:"upsert"          dc:"新增或覆盖文件映射（文本原文或 base64: 前缀二进制）"`
+	Delete []string                    `json:"delete"          dc:"删除的文件或目录路径列表"`
+	Rename []staticsite.StaticRenameOp `json:"rename"          dc:"重命名的文件或目录列表"`
+	Note   string                      `json:"note" v:"max-length:255" dc:"可选发布备注"`
+}
+
+// PatchStaticFilesRes 增量编辑静态站点响应（当所有文件均被删除时 Version 为 nil）。
+type PatchStaticFilesRes struct {
+	Version *staticsite.SiteVersionView `json:"version"`
+}

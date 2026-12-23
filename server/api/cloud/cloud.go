@@ -25,4 +25,6 @@ type ICloudV1 interface {
 	DeployStaticZip(ctx context.Context, req *v1.DeployStaticZipReq) (res *v1.DeployStaticZipRes, err error)
 	ActivateStaticVersion(ctx context.Context, req *v1.ActivateStaticVersionReq) (res *v1.ActivateStaticVersionRes, err error)
 	ClearStaticSite(ctx context.Context, req *v1.ClearStaticSiteReq) (res *v1.ClearStaticSiteRes, err error)
+	ReadStaticFile(ctx context.Context, req *v1.ReadStaticFileReq) (res *v1.ReadStaticFileRes, err error)
+	PatchStaticFiles(ctx context.Context, req *v1.PatchStaticFilesReq) (res *v1.PatchStaticFilesRes, err error)
 }

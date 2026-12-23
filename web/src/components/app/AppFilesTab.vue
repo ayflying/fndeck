@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue';
-import { Globe, Link2, Lock, RefreshCw, Trash2, Upload } from 'lucide-vue-next';
+import { computed, onMounted, ref, watch } from 'vue';
+import { Download, Globe, Link2, Lock } from 'lucide-vue-next';
 import {
+  createAppTextFileApi,
   deleteAppFileApi,
   listAppFilesApi,
+  readAppTextFileApi,
+  renameAppFileApi,
+  saveAppTextFileApi,
   signAppFileApi,
   updateAppFileVisibilityApi,
   uploadAppFileApi,
@@ -11,9 +15,12 @@ import {
 import type { AppFileItem } from '@/types/cloud';
 import { formatBytes } from '@/types/billing';
 import { useToast } from '@/composables/useToast';
-import EmptyState from '@/components/ui/EmptyState.vue';
-import BaseModal from '@/components/ui/BaseModal.vue';
-import FormField from '@/components/ui/FormField.vue';
+import FileExplorer, {
+  isExplorerEditableText,
+  isExplorerImage,
+  type ExplorerFileItem,
+} from '@/components/ui/FileExplorer.vue';
+import CodeEditorModal from '@/components/ui/CodeEditorModal.vue';
 
 const props = defineProps<{
   workspace: string;
@@ -22,26 +29,39 @@ const props = defineProps<{
 
 const toast = useToast();
 const loading = ref(false);
-const prefix = ref('');
 const files = ref<AppFileItem[]>([]);
 const totalBytes = ref(0);
 
-const uploadOpen = ref(false);
-const uploading = ref(false);
-const uploadForm = reactive({
-  file_path: '',
-  content_base64: '',
-  content_text: '',
-  content_type: '',
-  is_public: false,
-  selectedFileName: '',
-});
+// 黑底代码编辑 / 图片预览弹框状态
+const editorOpen = ref(false);
+const editorLoading = ref(false);
+const editorSaving = ref(false);
+const editorTarget = ref<AppFileItem | null>(null);
+const editorContent = ref('');
+const editorImageUrl = ref('');
+
+const explorerItems = computed<ExplorerFileItem[]>(() =>
+  files.value.map((f) => ({
+    path: f.file_path,
+    size: f.size_bytes,
+    updatedAt: f.updated_at,
+    contentType: f.content_type,
+    raw: f,
+  })),
+);
+
+function clearPreviewUrl() {
+  if (editorImageUrl.value.startsWith('blob:')) {
+    URL.revokeObjectURL(editorImageUrl.value);
+  }
+  editorImageUrl.value = '';
+}
 
 async function loadFiles() {
   if (!props.workspace || !props.appSlug) return;
   loading.value = true;
   try {
-    const res = await listAppFilesApi(props.workspace, props.appSlug, prefix.value);
+    const res = await listAppFilesApi(props.workspace, props.appSlug);
     files.value = res.items || [];
     totalBytes.value = res.total_bytes || 0;
   } catch (err) {
@@ -51,74 +71,186 @@ async function loadFiles() {
   }
 }
 
-function openUpload() {
-  uploadForm.file_path = '';
-  uploadForm.content_base64 = '';
-  uploadForm.content_text = '';
-  uploadForm.content_type = '';
-  uploadForm.is_public = false;
-  uploadForm.selectedFileName = '';
-  uploadOpen.value = true;
-}
-
-function handleFileSelect(ev: Event) {
-  const input = ev.target as HTMLInputElement;
-  const f = input.files?.[0];
-  if (!f) return;
-  uploadForm.selectedFileName = f.name;
-  if (!uploadForm.file_path.trim()) {
-    uploadForm.file_path = f.name;
+async function resolveAccessUrl(item: AppFileItem): Promise<string> {
+  let targetPath = item.public_url || '';
+  if (!item.is_public || !targetPath) {
+    const res = await signAppFileApi(props.workspace, props.appSlug, item.file_path, 3600);
+    targetPath = res.signed_url;
   }
-  uploadForm.content_type = f.type || '';
-  const reader = new FileReader();
-  reader.onload = () => {
-    uploadForm.content_base64 = String(reader.result || '');
-  };
-  reader.readAsDataURL(f);
+  return targetPath.startsWith('http') ? targetPath : `${window.location.origin}${targetPath}`;
 }
 
-async function submitUpload() {
-  if (!uploadForm.file_path.trim()) {
-    toast.error('请填写目标文件路径');
+async function handleOpenFile(entry: ExplorerFileItem) {
+  const item = entry.raw as AppFileItem | undefined;
+  if (!item) return;
+
+  clearPreviewUrl();
+  editorTarget.value = item;
+  editorContent.value = '';
+
+  if (isExplorerImage(entry)) {
+    editorOpen.value = true;
+    editorLoading.value = true;
+    try {
+      const url = await resolveAccessUrl(item);
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`图片读取失败（${resp.status}）`);
+      editorImageUrl.value = URL.createObjectURL(await resp.blob());
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '预览图片失败');
+      editorOpen.value = false;
+    } finally {
+      editorLoading.value = false;
+    }
     return;
   }
-  uploading.value = true;
+
+  if (!isExplorerEditableText(entry)) {
+    void downloadFile(item);
+    return;
+  }
+
+  editorOpen.value = true;
+  editorLoading.value = true;
   try {
-    await uploadAppFileApi(props.workspace, props.appSlug, {
-      file_path: uploadForm.file_path.trim(),
-      content_base64: uploadForm.content_base64 || undefined,
-      content_text: uploadForm.content_base64 ? undefined : uploadForm.content_text,
-      content_type: uploadForm.content_type.trim() || undefined,
-      is_public: uploadForm.is_public,
+    const res = await readAppTextFileApi(props.workspace, props.appSlug, item.file_path);
+    editorContent.value = res.content || '';
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '读取文本文件失败');
+    editorOpen.value = false;
+  } finally {
+    editorLoading.value = false;
+  }
+}
+
+async function handleSaveEditor(nextContent: string) {
+  if (!editorTarget.value) return;
+  editorSaving.value = true;
+  try {
+    await saveAppTextFileApi(props.workspace, props.appSlug, {
+      file_path: editorTarget.value.file_path,
+      content: nextContent,
+      content_type: editorTarget.value.content_type,
+      is_public: editorTarget.value.is_public,
     });
-    uploadOpen.value = false;
-    toast.success('文件已上传至应用云存储');
+    toast.success(`文件 ${editorTarget.value.file_path} 已保存`);
+    editorOpen.value = false;
     await loadFiles();
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '上传文件失败');
+    toast.error(err instanceof Error ? err.message : '保存文件失败');
   } finally {
-    uploading.value = false;
+    editorSaving.value = false;
+  }
+}
+
+async function handleCreateFile(fullPath: string) {
+  try {
+    const res = await createAppTextFileApi(props.workspace, props.appSlug, {
+      file_path: fullPath,
+      content_type: 'text/plain',
+      is_public: false,
+    });
+    toast.success(`已创建文件 ${fullPath}`);
+    await loadFiles();
+    const created = files.value.find((f) => f.file_path === res.file.file_path) || res.file;
+    void handleOpenFile({
+      path: created.file_path,
+      size: created.size_bytes,
+      contentType: created.content_type,
+      raw: created,
+    });
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '创建文件失败');
+  }
+}
+
+function readFileDataURL(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`读取 ${file.name} 失败`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function handleUploadFiles(payload: { dir: string; files: File[] }) {
+  let okCount = 0;
+  for (const file of payload.files) {
+    const targetPath = payload.dir ? `${payload.dir}/${file.name}` : file.name;
+    try {
+      const dataUrl = await readFileDataURL(file);
+      await uploadAppFileApi(props.workspace, props.appSlug, {
+        file_path: targetPath,
+        content_base64: dataUrl,
+        content_type: file.type || 'application/octet-stream',
+        is_public: false,
+      });
+      okCount += 1;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `上传 ${file.name} 失败`);
+    }
+  }
+  if (okCount > 0) {
+    toast.success(`成功上传 ${okCount} 个文件`);
+    await loadFiles();
+  }
+}
+
+async function handleRename(payload: { kind: 'dir' | 'file'; from: string; to: string }) {
+  try {
+    if (payload.kind === 'file') {
+      await renameAppFileApi(props.workspace, props.appSlug, payload.from, payload.to);
+    } else {
+      const oldPrefix = `${payload.from}/`;
+      const newPrefix = `${payload.to}/`;
+      const targets = files.value.filter((f) => f.file_path.startsWith(oldPrefix));
+      for (const f of targets) {
+        await renameAppFileApi(
+          props.workspace,
+          props.appSlug,
+          f.file_path,
+          newPrefix + f.file_path.slice(oldPrefix.length),
+        );
+      }
+    }
+    toast.success('重命名成功');
+    await loadFiles();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '重命名失败');
+  }
+}
+
+async function handleDelete(payload: { kind: 'dir' | 'file'; path: string }) {
+  try {
+    if (payload.kind === 'file') {
+      await deleteAppFileApi(props.workspace, props.appSlug, payload.path);
+    } else {
+      const prefix = `${payload.path}/`;
+      const targets = files.value.filter((f) => f.file_path.startsWith(prefix));
+      for (const f of targets) {
+        await deleteAppFileApi(props.workspace, props.appSlug, f.file_path);
+      }
+    }
+    toast.success('删除成功');
+    await loadFiles();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '删除失败');
   }
 }
 
 async function toggleVisibility(item: AppFileItem) {
   try {
     await updateAppFileVisibilityApi(props.workspace, props.appSlug, item.file_path, !item.is_public);
-    toast.success(item.is_public ? '已切换为私有文件' : '已开启免鉴权公开直链');
+    toast.success(item.is_public ? '已切换为私有签名访问' : '已开启免鉴权公开直链');
     await loadFiles();
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '切换文件可见性失败');
   }
 }
 
-async function copySignedLink(item: AppFileItem) {
+async function copyLink(item: AppFileItem) {
   try {
-    let targetPath = item.public_url || '';
-    if (!item.is_public) {
-      const res = await signAppFileApi(props.workspace, props.appSlug, item.file_path, 3600);
-      targetPath = res.signed_url;
-    }
-    const fullUrl = `${window.location.origin}${targetPath}`;
+    const fullUrl = await resolveAccessUrl(item);
     await navigator.clipboard.writeText(fullUrl);
     toast.success(item.is_public ? '已复制公开直链地址' : '已复制 1 小时有效签名直链');
   } catch (err) {
@@ -126,13 +258,16 @@ async function copySignedLink(item: AppFileItem) {
   }
 }
 
-async function removeFile(item: AppFileItem) {
+async function downloadFile(item: AppFileItem) {
   try {
-    await deleteAppFileApi(props.workspace, props.appSlug, item.file_path);
-    toast.success(`已删除文件 ${item.file_path}`);
-    await loadFiles();
+    const fullUrl = await resolveAccessUrl(item);
+    const a = document.createElement('a');
+    a.href = fullUrl;
+    a.download = item.file_path.split('/').pop() || 'download';
+    a.target = '_blank';
+    a.click();
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '删除文件失败');
+    toast.error(err instanceof Error ? err.message : '下载文件失败');
   }
 }
 
@@ -141,109 +276,75 @@ onMounted(() => void loadFiles());
 </script>
 
 <template>
-  <div class="deck-card p-4 space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex items-center gap-2">
-        <input
-          v-model="prefix"
-          type="text"
-          class="deck-input !w-56 text-xs"
-          placeholder="按路径前缀筛选，如 images/"
-          @keyup.enter="loadFiles"
-        />
-        <button type="button" class="deck-btn deck-btn-sm" :disabled="loading" @click="loadFiles">
-          <RefreshCw class="size-3.5" :class="{ 'animate-spin': loading }" />
-          刷新
-        </button>
-        <span class="text-xs" style="color: var(--text-muted)">
-          共 {{ files.length }} 个文件 · 已占 {{ formatBytes(totalBytes) }}
-        </span>
-      </div>
-
-      <button type="button" class="deck-btn deck-btn-sm deck-btn-primary" @click="openUpload">
-        <Upload class="size-3.5" />
-        上传文件
-      </button>
+  <div class="space-y-3">
+    <div class="flex flex-wrap items-center justify-between gap-2 text-xs" style="color: var(--text-muted)">
+      <span>
+        应用内置云存储 · 共 <strong class="font-mono-num" style="color: var(--text-primary)">{{ files.length }}</strong> 个文件，已占
+        <strong class="font-mono-num" style="color: var(--text-primary)">{{ formatBytes(totalBytes) }}</strong>
+      </span>
+      <span>支持按多级目录上传、新建文本、黑底代码高亮在线编辑及图片预览</span>
     </div>
 
-    <div v-if="files.length > 0" class="overflow-x-auto">
-      <table class="deck-table w-full text-xs">
-        <thead>
-          <tr>
-            <th>文件路径</th>
-            <th>类型</th>
-            <th class="text-right">大小</th>
-            <th>访问权限</th>
-            <th>更新时间</th>
-            <th class="text-right">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="item in files" :key="item.id">
-            <td class="font-mono font-medium">{{ item.file_path }}</td>
-            <td style="color: var(--text-muted)">{{ item.content_type }}</td>
-            <td class="text-right font-mono">{{ formatBytes(item.size_bytes) }}</td>
-            <td>
-              <button
-                type="button"
-                class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] border cursor-pointer"
-                style="border-color: var(--border-line)"
-                @click="toggleVisibility(item)"
-              >
-                <Globe v-if="item.is_public" class="size-3" />
-                <Lock v-else class="size-3" />
-                {{ item.is_public ? '公开直链' : '私有签名' }}
-              </button>
-            </td>
-            <td class="font-mono">{{ item.updated_at }}</td>
-            <td class="text-right space-x-1.5">
-              <button type="button" class="deck-btn deck-btn-sm" @click="copySignedLink(item)">
-                <Link2 class="size-3.5" />
-                {{ item.is_public ? '复制直链' : '签发链接' }}
-              </button>
-              <button type="button" class="deck-btn deck-btn-sm deck-btn-danger" @click="removeFile(item)">
-                <Trash2 class="size-3.5" />
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <EmptyState
-      v-else
-      title="应用云存储为空"
-      description="支持直接上传图片、文档或通过运行期 /data/v1/files 接口读写文件。"
-    />
-
-    <BaseModal :open="uploadOpen" title="上传文件到应用云存储" @close="uploadOpen = false">
-      <div class="space-y-3">
-        <FormField label="选择本地文件（可选，自动转 Base64 上传）">
-          <input type="file" class="deck-input text-xs" @change="handleFileSelect" />
-        </FormField>
-
-        <FormField label="应用内保存路径（例如 images/banner.png）">
-          <input v-model="uploadForm.file_path" type="text" class="deck-input" placeholder="images/demo.txt" />
-        </FormField>
-
-        <FormField v-if="!uploadForm.content_base64" label="或直接输入纯文本内容">
-          <textarea v-model="uploadForm.content_text" rows="5" class="deck-input font-mono text-xs" />
-        </FormField>
-        <div v-else class="text-xs px-3 py-2 rounded border" style="border-color: var(--border-line); color: var(--text-muted)">
-          已选中本地文件：{{ uploadForm.selectedFileName }}（将以二进制原样写入）
-        </div>
-
-        <label class="flex items-center gap-2 text-xs cursor-pointer">
-          <input v-model="uploadForm.is_public" type="checkbox" />
-          <span>允许免鉴权公开直链访问（适合头像、图片与静态附件）</span>
-        </label>
-      </div>
-
-      <template #footer>
-        <button type="button" class="deck-btn" @click="uploadOpen = false">取消</button>
-        <button type="button" class="deck-btn deck-btn-primary" :disabled="uploading" @click="submitUpload">
-          {{ uploading ? '上传中...' : '确认上传' }}
+    <FileExplorer
+      :root-label="`${appSlug} 云存储`"
+      :items="explorerItems"
+      :loading="loading"
+      :show-refresh="true"
+      extra-column-label="访问权限"
+      empty-text="当前目录为空，可点击右上角「上传文件」或「新建文件」添加内容"
+      @open-file="handleOpenFile"
+      @create-file="handleCreateFile"
+      @upload-files="handleUploadFiles"
+      @rename-entry="handleRename"
+      @delete-entry="handleDelete"
+      @refresh="loadFiles"
+    >
+      <template #extra-cell="{ item }">
+        <button
+          v-if="item.raw"
+          type="button"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] border cursor-pointer"
+          style="border-color: var(--border-line)"
+          @click="toggleVisibility(item.raw as AppFileItem)"
+        >
+          <Globe v-if="(item.raw as AppFileItem).is_public" class="size-3 text-emerald-500" />
+          <Lock v-else class="size-3" />
+          {{ (item.raw as AppFileItem).is_public ? '公开直链' : '私有签名' }}
         </button>
       </template>
-    </BaseModal>
+
+      <template #row-actions="{ item }">
+        <button
+          v-if="item.raw"
+          type="button"
+          class="deck-btn deck-btn-sm !px-2"
+          :title="(item.raw as AppFileItem).is_public ? '复制公开直链' : '签发 1 小时签名直链'"
+          @click="copyLink(item.raw as AppFileItem)"
+        >
+          <Link2 class="size-3.5" />
+        </button>
+        <button
+          v-if="item.raw"
+          type="button"
+          class="deck-btn deck-btn-sm !px-2"
+          title="下载原文件"
+          @click="downloadFile(item.raw as AppFileItem)"
+        >
+          <Download class="size-3.5" />
+        </button>
+      </template>
+    </FileExplorer>
+
+    <CodeEditorModal
+      :open="editorOpen"
+      :file-path="editorTarget?.file_path || ''"
+      :model-value="editorContent"
+      :image-url="editorImageUrl"
+      :loading="editorLoading"
+      :saving="editorSaving"
+      save-label="保存文件"
+      @close="editorOpen = false; clearPreviewUrl()"
+      @save="handleSaveEditor"
+    />
   </div>
 </template>

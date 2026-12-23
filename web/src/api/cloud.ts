@@ -138,6 +138,39 @@ export function clearStaticSiteApi(ws: string, app: string) {
   );
 }
 
+export function readStaticFileApi(ws: string, app: string, filePath: string) {
+  return requestApi<{
+    file: {
+      path: string;
+      content_type: string;
+      size_bytes: number;
+      binary: boolean;
+      content: string;
+    };
+  }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/static/file?file_path=${encodeURIComponent(filePath)}`,
+  );
+}
+
+export function patchStaticFilesApi(
+  ws: string,
+  app: string,
+  payload: {
+    upsert?: Record<string, string>;
+    delete?: string[];
+    rename?: Array<{ from: string; to: string }>;
+    note?: string;
+  },
+) {
+  return requestApi<{ version: StaticSiteVersion | null }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/static/patch`,
+    {
+      method: 'POST',
+      body: payload,
+    },
+  );
+}
+
 // ==================== 告警通知 API ====================
 
 export function listAlertChannelsApi() {
