@@ -117,7 +117,7 @@ func (f *fakeAgentDriver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPa
 
 func cleanupAllTables(t *testing.T, ctx context.Context) {
 	t.Helper()
-	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE app_migrations, alert_events, alert_channels, app_static_sites, app_files, app_subscriptions, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, apps, nodes, node_pools, data_nodes, data_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
+	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE app_migrations, alert_events, alert_channels, app_static_sites, app_files, app_subscriptions, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, apps, nodes, node_pools, data_nodes, data_pools, user_group_members, user_groups, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("清理全量测试表失败: %v", err)
 	}
@@ -357,6 +357,59 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	_, byIdDenied := doJSON[appv1.DetailByIdRes](t, baseURL, http.MethodGet, fmt.Sprintf("/api/v1/apps/%d", appID), bobJWT, nil)
 	if byIdDenied.Code == 0 {
 		t.Fatalf("跨租户普通用户不应按 ID 查看到他人空间应用详情")
+	}
+
+	// 验证未分配任何用户组的普通用户 bob 禁止创建应用
+	_, bobNoGroupApp := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/bob/apps", bobJWT, map[string]any{
+		"slug": "bob-nogroup", "pool_slug": "public-k3s", "plan_id": freePlanID, "mode": "code", "runtime": "node",
+	})
+	if bobNoGroupApp.Code == 0 {
+		t.Fatalf("未加入任何用户组的普通用户不应允许创建应用: %+v", bobNoGroupApp)
+	}
+
+	// 超管创建默认用户组（并将 bob 加入），同时在基础策略中配置「新注册用户默认用户组」
+	_, grpRes := doJSON[adminv1.CreateGroupRes](t, baseURL, http.MethodPost, "/api/v1/admin/groups", aliceJWT, map[string]any{
+		"slug":            "default-users",
+		"name":            "默认普通用户组",
+		"quota":           map[string]any{"max_apps": 5, "max_replicas": 2, "max_cpu_cores": 1.0, "max_memory_mb": 512, "allow_postgres": true, "allow_custom_image": false},
+		"member_user_ids": []int64{regBob.Data.User.Id},
+	})
+	if grpRes.Code != 0 || grpRes.Data.Group.Id <= 0 {
+		t.Fatalf("超管创建默认用户组失败: %+v", grpRes)
+	}
+	defaultGroupID := grpRes.Data.Group.Id
+	_, saveGenRes := doJSON[adminv1.SaveGeneralRes](t, baseURL, http.MethodPut, "/api/v1/admin/settings/general", aliceJWT, map[string]any{
+		"allow_register":        true,
+		"site_title":            "fndeck",
+		"default_domain":        "fn.local.test",
+		"enable_https":          false,
+		"default_user_group_id": defaultGroupID,
+	})
+	if saveGenRes.Code != 0 || saveGenRes.Data.Settings.General.DefaultUserGroupID != defaultGroupID {
+		t.Fatalf("保存默认注册用户组配置失败: %+v", saveGenRes)
+	}
+	t.Cleanup(func() {
+		_, _ = doJSON[adminv1.SaveGeneralRes](t, baseURL, http.MethodPut, "/api/v1/admin/settings/general", aliceJWT, map[string]any{
+			"allow_register":        true,
+			"site_title":            "fndeck",
+			"default_domain":        "fn.local.test",
+			"enable_https":          false,
+			"default_user_group_id": 0,
+		})
+	})
+
+	// 验证配置默认注册用户组后，新注册用户 charlie 自动加入该组并可直接创建应用
+	_, regCharlie := doJSON[authv1.RegisterRes](t, baseURL, http.MethodPost, "/api/v1/auth/register", "", map[string]any{
+		"username": "charlie", "email": "charlie@fndeck.test", "password": "CharliePass#2026",
+	})
+	if regCharlie.Code != 0 || regCharlie.Data.AccessToken == "" {
+		t.Fatalf("注册 charlie 失败: %+v", regCharlie)
+	}
+	_, charlieApp := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/charlie/apps", regCharlie.Data.AccessToken, map[string]any{
+		"slug": "charlie-demo", "pool_slug": "public-k3s", "plan_id": freePlanID, "mode": "code", "runtime": "node",
+	})
+	if charlieApp.Code != 0 {
+		t.Fatalf("自动加入默认用户组的新用户 charlie 创建应用失败: %+v", charlieApp)
 	}
 
 	// 验证修改用户名时自动同步个人默认空间标识与应用访问地址

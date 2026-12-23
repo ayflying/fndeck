@@ -57,7 +57,7 @@ func apiJSON(t *testing.T, method, url, bearer string, body any) (int, []byte) {
 
 func cleanupBillingAndCoreTables(t *testing.T, ctx context.Context) {
 	t.Helper()
-	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE alert_events, alert_channels, app_static_sites, app_files, app_subscriptions, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, app_domains, app_crons, apps, nodes, node_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
+	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE alert_events, alert_channels, app_static_sites, app_files, app_subscriptions, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, app_domains, app_crons, apps, nodes, node_pools, user_group_members, user_groups, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("清理计费集成测试表失败: %v", err)
 	}
@@ -137,6 +137,23 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 
 	adminToken, _ := register("billadmin", "billadmin@test.local")
 	userToken, userID := register("billuser", "billuser@test.local")
+
+	// 为普通测试用户分配用户组（未分组账号默认禁止创建应用）
+	grpID, err := dao.UserGroups.Ctx(ctx).Data(do.UserGroups{
+		Slug:           "bill-test-group",
+		Name:           "计费测试组",
+		QuotaJson:      `{"max_apps":5,"max_replicas":2,"max_cpu_cores":1,"max_memory_mb":512,"allow_postgres":true,"allow_custom_image":false}`,
+		AllowedPoolIds: `[]`,
+	}).InsertAndGetId()
+	if err != nil {
+		t.Fatalf("创建计费测试用户组失败: %v", err)
+	}
+	if _, err = dao.UserGroupMembers.Ctx(ctx).Data(do.UserGroupMembers{
+		GroupId: grpID,
+		UserId:  userID,
+	}).Insert(); err != nil {
+		t.Fatalf("加入计费测试用户组失败: %v", err)
+	}
 
 	// 查询普通用户个人工作空间并造一条测试节点池与应用记录，用于归属与计量验证
 	var userWS *entity.Workspaces

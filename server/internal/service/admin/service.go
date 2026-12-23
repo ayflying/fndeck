@@ -129,19 +129,21 @@ func (s *Service) SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (*v1.
 		enableHTTPS = *req.EnableHTTPS
 	}
 	view, err := s.cfgSvc.SaveGeneral(ctx, actor.UserId, sysconfig.GeneralConfig{
-		AllowRegister: req.AllowRegister,
-		SiteTitle:     req.SiteTitle,
-		DefaultDomain: req.DefaultDomain,
-		EnableHTTPS:   enableHTTPS,
+		AllowRegister:      req.AllowRegister,
+		SiteTitle:          req.SiteTitle,
+		DefaultDomain:      req.DefaultDomain,
+		EnableHTTPS:        enableHTTPS,
+		DefaultUserGroupID: req.DefaultUserGroupId,
 	})
 	if err != nil {
 		return nil, err
 	}
 	audit.Record(ctx, "settings.general.save", "settings", "general", map[string]any{
-		"allow_register": req.AllowRegister,
-		"site_title":     req.SiteTitle,
-		"default_domain": req.DefaultDomain,
-		"enable_https":   enableHTTPS,
+		"allow_register":        req.AllowRegister,
+		"site_title":            req.SiteTitle,
+		"default_domain":        req.DefaultDomain,
+		"enable_https":          enableHTTPS,
+		"default_user_group_id": view.General.DefaultUserGroupID,
 	})
 	return &v1.SaveGeneralRes{Settings: *view}, nil
 }

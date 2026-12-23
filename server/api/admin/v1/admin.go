@@ -341,11 +341,12 @@ type TestS3Res struct {
 
 // SaveGeneralReq 保存平台基础策略配置。
 type SaveGeneralReq struct {
-	g.Meta        `path:"/admin/settings/general" method:"put" tags:"系统管理" summary:"保存平台基础策略"`
-	AllowRegister bool   `json:"allow_register"`
-	SiteTitle     string `json:"site_title"`
-	DefaultDomain string `json:"default_domain"`
-	EnableHTTPS   *bool  `json:"enable_https"`
+	g.Meta             `path:"/admin/settings/general" method:"put" tags:"系统管理" summary:"保存平台基础策略"`
+	AllowRegister      bool   `json:"allow_register"`
+	SiteTitle          string `json:"site_title"`
+	DefaultDomain      string `json:"default_domain"`
+	EnableHTTPS        *bool  `json:"enable_https"`
+	DefaultUserGroupId int64  `json:"default_user_group_id"`
 }
 
 // SaveGeneralRes 保存基础策略响应。

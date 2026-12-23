@@ -99,7 +99,10 @@ func (s *Service) Register(ctx context.Context, req *v1.RegisterReq) (*v1.Regist
 		}
 
 		defaultSlug, txErr = createDefaultWorkspaceTx(ctx, userId, username, displayName)
-		return txErr
+		if txErr != nil {
+			return txErr
+		}
+		return assignDefaultUserGroupTx(ctx, userId, systemRole)
 	})
 	if err != nil {
 		return nil, err
@@ -326,6 +329,32 @@ func createDefaultWorkspaceTx(ctx context.Context, userId int64, username, displ
 		return "", gerror.Wrap(err, "写入默认工作空间所有者关系失败")
 	}
 	return defaultSlug, nil
+}
+
+// assignDefaultUserGroupTx 按系统管理基础配置中的「新注册默认用户组」，将新注册的普通用户自动加入该用户组。
+// 若未设置（<= 0）或目标用户组已被删除，则不自动分配（未分组用户默认禁止创建应用，需管理员手动加入用户组）。
+func assignDefaultUserGroupTx(ctx context.Context, userID int64, systemRole string) error {
+	if systemRole == consts.SystemRoleSuperAdmin || userID <= 0 {
+		return nil
+	}
+	groupID := sysconfig.DefaultUserGroupID()
+	if groupID <= 0 {
+		return nil
+	}
+	var grp *entity.UserGroups
+	if err := dao.UserGroups.Ctx(ctx).Where(do.UserGroups{Id: groupID}).Scan(&grp); err != nil {
+		return gerror.Wrap(err, "查询默认注册用户组失败")
+	}
+	if grp == nil {
+		return nil
+	}
+	if _, err := dao.UserGroupMembers.Ctx(ctx).Data(do.UserGroupMembers{
+		GroupId: grp.Id,
+		UserId:  userID,
+	}).Insert(); err != nil {
+		return gerror.Wrap(err, "自动加入默认注册用户组失败")
+	}
+	return nil
 }
 
 // buildDefaultWorkspaceSlug 将用户名规范化为符合子域名规则的小写连字符 slug。

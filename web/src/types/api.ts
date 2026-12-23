@@ -509,6 +509,7 @@ export interface GeneralConfig {
   site_title: string;
   default_domain: string;
   enable_https: boolean;
+  default_user_group_id: number;
 }
 
 export interface CasdoorConfig {

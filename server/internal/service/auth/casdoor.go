@@ -214,6 +214,9 @@ func (s *Service) findOrProvisionCasdoorUser(ctx context.Context, cfg casdoor.Co
 		if _, txErr = createDefaultWorkspaceTx(ctx, userId, finalUsername, displayName); txErr != nil {
 			return txErr
 		}
+		if txErr = assignDefaultUserGroupTx(ctx, userId, systemRole); txErr != nil {
+			return txErr
+		}
 
 		created = &entity.Users{
 			Id:          userId,

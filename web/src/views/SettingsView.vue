@@ -3,6 +3,7 @@ import { onMounted, reactive, ref } from 'vue';
 import { Activity, Database, KeyRound, Plus, RefreshCw, ShieldAlert, ShieldBan, ShieldCheck, Trash2 } from 'lucide-vue-next';
 import {
   getSystemSettingsApi,
+  listAdminGroupsApi,
   saveAntiAbuseSettingsApi,
   saveCasdoorSettingsApi,
   saveGeneralSettingsApi,
@@ -13,7 +14,7 @@ import {
   testOTLPSettingsApi,
   testS3SettingsApi,
 } from '@/api/admin';
-import type { AntiAbuseConfig, AntiAbuseTodayStats, CasdoorConfig, SecurityConfig } from '@/types/api';
+import type { AdminGroupItem, AntiAbuseConfig, AntiAbuseTodayStats, CasdoorConfig, SecurityConfig } from '@/types/api';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
@@ -68,7 +69,9 @@ const generalForm = reactive({
   site_title: 'fndeck',
   default_domain: 'fn.local.test',
   enable_https: true,
+  default_user_group_id: 0,
 });
+const userGroups = ref<AdminGroupItem[]>([]);
 
 const casdoorForm = reactive<CasdoorConfig>({
   enabled: false,
@@ -127,6 +130,7 @@ function applyView(settings: Awaited<ReturnType<typeof getSystemSettingsApi>>['s
   Object.assign(s3Form, settings.s3);
   s3HasSecret.value = settings.s3_has_secret;
   Object.assign(generalForm, settings.general);
+  generalForm.default_user_group_id = Number(settings.general?.default_user_group_id || 0);
   if (settings.casdoor) {
     Object.assign(casdoorForm, settings.casdoor);
   }
@@ -145,8 +149,12 @@ function applyView(settings: Awaited<ReturnType<typeof getSystemSettingsApi>>['s
 async function loadSettings() {
   loading.value = true;
   try {
-    const res = await getSystemSettingsApi();
+    const [res, grpRes] = await Promise.all([
+      getSystemSettingsApi(),
+      listAdminGroupsApi().catch(() => ({ items: [] as AdminGroupItem[] })),
+    ]);
     applyView(res.settings);
+    userGroups.value = grpRes.items || [];
     void refreshHealth();
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '读取系统配置失败');
@@ -631,6 +639,18 @@ onMounted(() => void loadSettings());
               hint="保存后即时生效，应用默认访问格式为 <应用>-<空间>.<基础域名>（单级泛域名，适配单张通配符证书）"
             >
               <input v-model="generalForm.default_domain" class="deck-input font-mono-num" placeholder="如 fn.example.com" />
+            </FormField>
+            <FormField
+              label="新注册用户默认用户组"
+              hint="本地注册或 Casdoor 首次建号将自动加入此用户组；选择「不自动分配」时，新用户无用户组且禁止创建应用，需管理员手动分配。"
+              class="md:col-span-2"
+            >
+              <select v-model.number="generalForm.default_user_group_id" class="deck-input">
+                <option :value="0">不自动分配（新用户无用户组，禁止创建应用）</option>
+                <option v-for="g in userGroups" :key="g.id" :value="g.id">
+                  {{ g.name }}（{{ g.slug }} · 免费应用≤{{ g.quota.max_apps }}）
+                </option>
+              </select>
             </FormField>
           </div>
 

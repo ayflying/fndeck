@@ -39,10 +39,11 @@ const (
 
 // GeneralConfig 平台基础策略动态配置。
 type GeneralConfig struct {
-	AllowRegister bool   `json:"allow_register"`
-	SiteTitle     string `json:"site_title"`
-	DefaultDomain string `json:"default_domain"`
-	EnableHTTPS   bool   `json:"enable_https"`
+	AllowRegister      bool   `json:"allow_register"`
+	SiteTitle          string `json:"site_title"`
+	DefaultDomain      string `json:"default_domain"`
+	EnableHTTPS        bool   `json:"enable_https"`
+	DefaultUserGroupID int64  `json:"default_user_group_id"` // 新注册用户（含 Casdoor 首次建号）自动加入的默认用户组 ID，0 表示不自动分配
 }
 
 // SanitizedSettingsView 返回给管理 Web 的脱敏配置快照（不回显密文，标明已配置的密钥字段）。
@@ -82,6 +83,13 @@ func AllowRegister() bool {
 	generalMu.RLock()
 	defer generalMu.RUnlock()
 	return generalCfg.AllowRegister
+}
+
+// DefaultUserGroupID 返回新注册普通用户默认加入的用户组 ID（0 表示不自动分配，未分组账号禁止创建应用）。
+func DefaultUserGroupID() int64 {
+	generalMu.RLock()
+	defer generalMu.RUnlock()
+	return generalCfg.DefaultUserGroupID
 }
 
 // SiteTitle 返回当前平台名称（供登录页等公开接口动态读取）。
@@ -329,6 +337,18 @@ func (s *Service) SaveGeneral(ctx context.Context, userID int64, cfg GeneralConf
 		cfg.SiteTitle = "fndeck"
 	}
 	cfg.DefaultDomain = NormalizeBaseDomain(cfg.DefaultDomain)
+	if cfg.DefaultUserGroupID < 0 {
+		cfg.DefaultUserGroupID = 0
+	}
+	if cfg.DefaultUserGroupID > 0 {
+		cnt, err := dao.UserGroups.Ctx(ctx).Where(do.UserGroups{Id: cfg.DefaultUserGroupID}).Count()
+		if err != nil {
+			return nil, gerror.Wrap(err, "校验默认注册用户组失败")
+		}
+		if cnt == 0 {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "所选默认注册用户组不存在")
+		}
+	}
 	if err := s.saveEncrypted(ctx, KeyGeneral, userID, cfg); err != nil {
 		return nil, err
 	}

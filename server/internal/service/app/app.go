@@ -91,6 +91,10 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		if err != nil {
 			return nil, gerror.Wrap(err, "加载用户组配额策略失败")
 		}
+		// 未加入任何用户组的普通账号禁止创建应用，必须先由管理员分配用户组或在基础配置中指定默认注册用户组
+		if !effPolicy.HasGroups {
+			return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前账号尚未分配用户组，暂不允许创建应用，请联系管理员为您分配用户组")
+		}
 		// 仅对免费套餐应用校验用户组最大免费应用数上限；收费套餐应用不限制数量
 		if effPolicy.MaxApps > 0 && billing.IsFreePlan(selectedPlan) {
 			if err = billingSvc.CheckFreePlanAppQuota(ctx, authUser.UserId, effPolicy.MaxApps, []int64{ws.Id}, 0); err != nil {
