@@ -194,6 +194,10 @@ func (m *Meter) CheckCapacityIncoming(ctx context.Context, ownerUserID, appID in
 	if incomingBytes < 0 {
 		incomingBytes = 0
 	}
+	if reason := m.checkActiveSubscriptionOverage(ctx, ownerUserID, kind, incomingBytes); reason != nil {
+		m.dispatchLimitAlert(ownerUserID, appID, reason)
+		return reason
+	}
 	if appID > 0 {
 		if rule := m.getCachedDailyLimit(ctx, ownerUserID, appID); rule != nil && rule.Enabled {
 			today := m.GetTodayUsage(ctx, ownerUserID, appID)
@@ -231,7 +235,11 @@ func (m *Meter) CheckDBObjectLimit(ctx context.Context, ownerUserID, appID int64
 	needAppIdx := addingIndex && appRule != nil && appRule.Enabled && appRule.MaxDbIndexes > 0
 	needUserCol := addingCollection && globalRule != nil && globalRule.Enabled && globalRule.MaxDbCollections > 0
 	needUserIdx := addingIndex && globalRule != nil && globalRule.Enabled && globalRule.MaxDbIndexes > 0
-	if !needAppCol && !needAppIdx && !needUserCol && !needUserIdx {
+
+	sub, subQuota := m.getCachedActiveSub(ctx, ownerUserID)
+	needSubCol := addingCollection && sub != nil && !sub.OveragePayg && subQuota.QuotaDBCollections > 0
+	needSubIdx := addingIndex && sub != nil && !sub.OveragePayg && subQuota.QuotaDBIndexes > 0
+	if !needAppCol && !needAppIdx && !needUserCol && !needUserIdx && !needSubCol && !needSubIdx {
 		return nil
 	}
 
@@ -260,8 +268,26 @@ func (m *Meter) CheckDBObjectLimit(ctx context.Context, ownerUserID, appID int64
 		}
 	}
 
-	if needUserCol || needUserIdx {
+	if needUserCol || needUserIdx || needSubCol || needSubIdx {
 		colCnt, idxCnt := CountUserDBObjects(ctx, ownerUserID)
+		if needSubCol && colCnt >= subQuota.QuotaDBCollections {
+			reason := &BlockReason{
+				HTTPStatus: http.StatusTooManyRequests,
+				Code:       "PLAN_QUOTA_EXCEEDED:db_collections",
+				Message:    fmt.Sprintf("已达到当前套餐「%s」云数据库集合/数据表数量上限（%d 个），请开启「超额转按量」或升级套餐", sub.PlanName, subQuota.QuotaDBCollections),
+			}
+			m.dispatchLimitAlert(ownerUserID, 0, reason)
+			return reason
+		}
+		if needSubIdx && idxCnt >= subQuota.QuotaDBIndexes {
+			reason := &BlockReason{
+				HTTPStatus: http.StatusTooManyRequests,
+				Code:       "PLAN_QUOTA_EXCEEDED:db_indexes",
+				Message:    fmt.Sprintf("已达到当前套餐「%s」云数据库索引数量上限（%d 个），请开启「超额转按量」或升级套餐", sub.PlanName, subQuota.QuotaDBIndexes),
+			}
+			m.dispatchLimitAlert(ownerUserID, 0, reason)
+			return reason
+		}
 		if needUserCol && colCnt >= globalRule.MaxDbCollections {
 			reason := &BlockReason{
 				HTTPStatus: http.StatusTooManyRequests,

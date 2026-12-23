@@ -21,6 +21,14 @@ export interface BillingConfig {
   pool_multipliers: Record<string, number>;
 }
 
+export interface ActivePlanBrief {
+  plan_id: number;
+  plan_code: string;
+  plan_name: string;
+  period_end: string;
+  overage_payg: boolean;
+}
+
 export interface BillingAccountSummary {
   user_id: number;
   username: string;
@@ -37,6 +45,7 @@ export interface BillingAccountSummary {
   enforce_mode: string;
   billing_enabled: boolean;
   current_month_settled_cnt: number;
+  active_plan?: ActivePlanBrief | null;
 }
 
 export interface TodayUsageSnapshot {
@@ -101,159 +110,52 @@ export interface BillingLimitItem extends ResourceLimitValues {
   updated_at: string;
 }
 
-export interface ResourceLimitPreset {
-  key: string;
-  label: string;
-  limits: ResourceLimitValues;
+export interface PlanQuota {
+  quota_monthly_gbs: number;
+  quota_monthly_invocations: number;
+  quota_monthly_fn_egress_mb: number;
+  quota_db_storage_mb: number;
+  quota_daily_ru: number;
+  quota_daily_wu: number;
+  quota_db_collections: number;
+  quota_db_indexes: number;
+  quota_cloud_storage_mb: number;
+  quota_monthly_storage_download_ops: number;
+  quota_monthly_storage_upload_ops: number;
+  quota_monthly_storage_egress_mb: number;
+  quota_static_storage_mb: number;
+  quota_monthly_static_egress_mb: number;
 }
 
-// 与平台标准资源限额表对齐的 6 档快捷预设（1 GB = 1024 MB；仅用于一键填表，保存前可任意调整）
-export const RESOURCE_LIMIT_PRESETS: ResourceLimitPreset[] = [
-  {
-    key: 'free',
-    label: '免费版',
-    limits: {
-      max_daily_gbs: 0,
-      max_daily_invocations: 0,
-      max_daily_egress_mb: 0,
-      max_storage_mb: 0,
-      max_monthly_gbs: 1000,
-      max_monthly_invocations: 15000,
-      max_monthly_fn_egress_mb: 1024,
-      max_db_storage_mb: 2048,
-      max_daily_ru: 500,
-      max_daily_wu: 300,
-      max_db_collections: 100,
-      max_db_indexes: 400,
-      max_cloud_storage_mb: 5120,
-      max_monthly_storage_download_ops: 2000,
-      max_monthly_storage_upload_ops: 1000,
-      max_monthly_storage_egress_mb: 1024,
-      max_static_storage_mb: 5120,
-      max_monthly_static_egress_mb: 1024,
-    },
-  },
-  {
-    key: 'basic',
-    label: '基础版',
-    limits: {
-      max_daily_gbs: 0,
-      max_daily_invocations: 0,
-      max_daily_egress_mb: 0,
-      max_storage_mb: 0,
-      max_monthly_gbs: 10000,
-      max_monthly_invocations: 150000,
-      max_monthly_fn_egress_mb: 1024,
-      max_db_storage_mb: 2048,
-      max_daily_ru: 50000,
-      max_daily_wu: 30000,
-      max_db_collections: 100,
-      max_db_indexes: 400,
-      max_cloud_storage_mb: 8192,
-      max_monthly_storage_download_ops: 100000,
-      max_monthly_storage_upload_ops: 50000,
-      max_monthly_storage_egress_mb: 2048,
-      max_static_storage_mb: 8192,
-      max_monthly_static_egress_mb: 2048,
-    },
-  },
-  {
-    key: 'standard',
-    label: '标准版',
-    limits: {
-      max_daily_gbs: 0,
-      max_daily_invocations: 0,
-      max_daily_egress_mb: 0,
-      max_storage_mb: 0,
-      max_monthly_gbs: 200000,
-      max_monthly_invocations: 3000000,
-      max_monthly_fn_egress_mb: 20480,
-      max_db_storage_mb: 3072,
-      max_daily_ru: 250000,
-      max_daily_wu: 150000,
-      max_db_collections: 100,
-      max_db_indexes: 400,
-      max_cloud_storage_mb: 10240,
-      max_monthly_storage_download_ops: 2000000,
-      max_monthly_storage_upload_ops: 1000000,
-      max_monthly_storage_egress_mb: 10240,
-      max_static_storage_mb: 10240,
-      max_monthly_static_egress_mb: 10240,
-    },
-  },
-  {
-    key: 'pro',
-    label: '专业版',
-    limits: {
-      max_daily_gbs: 0,
-      max_daily_invocations: 0,
-      max_daily_egress_mb: 0,
-      max_storage_mb: 0,
-      max_monthly_gbs: 400000,
-      max_monthly_invocations: 6000000,
-      max_monthly_fn_egress_mb: 40960,
-      max_db_storage_mb: 5120,
-      max_daily_ru: 500000,
-      max_daily_wu: 300000,
-      max_db_collections: 100,
-      max_db_indexes: 400,
-      max_cloud_storage_mb: 51200,
-      max_monthly_storage_download_ops: 7500000,
-      max_monthly_storage_upload_ops: 3000000,
-      max_monthly_storage_egress_mb: 51200,
-      max_static_storage_mb: 51200,
-      max_monthly_static_egress_mb: 51200,
-    },
-  },
-  {
-    key: 'enterprise',
-    label: '企业版',
-    limits: {
-      max_daily_gbs: 0,
-      max_daily_invocations: 0,
-      max_daily_egress_mb: 0,
-      max_storage_mb: 0,
-      max_monthly_gbs: 1500000,
-      max_monthly_invocations: 24000000,
-      max_monthly_fn_egress_mb: 163840,
-      max_db_storage_mb: 10240,
-      max_daily_ru: 1500000,
-      max_daily_wu: 1000000,
-      max_db_collections: 100,
-      max_db_indexes: 400,
-      max_cloud_storage_mb: 102400,
-      max_monthly_storage_download_ops: 15000000,
-      max_monthly_storage_upload_ops: 6000000,
-      max_monthly_storage_egress_mb: 153600,
-      max_static_storage_mb: 102400,
-      max_monthly_static_egress_mb: 153600,
-    },
-  },
-  {
-    key: 'flagship',
-    label: '旗舰版',
-    limits: {
-      max_daily_gbs: 0,
-      max_daily_invocations: 0,
-      max_daily_egress_mb: 0,
-      max_storage_mb: 0,
-      max_monthly_gbs: 4000000,
-      max_monthly_invocations: 60000000,
-      max_monthly_fn_egress_mb: 512000,
-      max_db_storage_mb: 10240,
-      max_daily_ru: 5000000,
-      max_daily_wu: 3000000,
-      max_db_collections: 100,
-      max_db_indexes: 400,
-      max_cloud_storage_mb: 512000,
-      max_monthly_storage_download_ops: 37500000,
-      max_monthly_storage_upload_ops: 15000000,
-      max_monthly_storage_egress_mb: 512000,
-      max_static_storage_mb: 512000,
-      max_monthly_static_egress_mb: 512000,
-    },
-  },
-];
+export interface BillingPlanItem extends PlanQuota {
+  id: number;
+  code: string;
+  name: string;
+  description: string;
+  price_month_micro: number;
+  sort_order: number;
+  is_public: boolean;
+  is_enabled: boolean;
+  updated_at: string;
+}
+
+export interface UserSubscriptionView {
+  id: number;
+  user_id: number;
+  plan_id: number;
+  plan_code: string;
+  plan_name: string;
+  status: string;
+  period_start: string;
+  period_end: string;
+  days_left: number;
+  overage_payg: boolean;
+  auto_renew: boolean;
+  paid_micro: number;
+  quota: PlanQuota;
+  today: TodayUsageSnapshot;
+  period_usage: MonthUsageSnapshot;
+}
 
 export function emptyResourceLimitValues(): ResourceLimitValues {
   return {
@@ -403,6 +305,7 @@ export interface AppUsageOverview {
   month_cost_micro: number;
   billing_enabled: boolean;
   limits: AppUsageLimits;
+  active_plan?: ActivePlanBrief | null;
 }
 
 export const MICRO_PER_YUAN = 1_000_000;

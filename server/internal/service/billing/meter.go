@@ -85,6 +85,7 @@ type Meter struct {
 	acctCache      map[int64]*cachedAccountState
 	limitCache     map[string]*cachedLimitRule // "<userID>:<appID>"
 	monthBaseCache map[string]*cachedMonthBase // "<YYYY-MM>:<userID>:<appID>"
+	subCache       map[int64]*cachedActiveSub  // userID -> 当前生效包月套餐
 	storageCache   map[int64]int64             // appID -> 最近一次采样的总存储字节数
 	capacityCache  map[int64]AppCapacitySnapshot
 }
@@ -123,6 +124,7 @@ func NewMeter() *Meter {
 		acctCache:      make(map[int64]*cachedAccountState),
 		limitCache:     make(map[string]*cachedLimitRule),
 		monthBaseCache: make(map[string]*cachedMonthBase),
+		subCache:       make(map[int64]*cachedActiveSub),
 		storageCache:   make(map[int64]int64),
 		capacityCache:  make(map[int64]AppCapacitySnapshot),
 	}
@@ -132,6 +134,7 @@ func NewMeter() *Meter {
 func (m *Meter) InvalidateUserCacheLocal(userID int64) {
 	m.cacheMu.Lock()
 	delete(m.acctCache, userID)
+	delete(m.subCache, userID)
 	prefix := fmt.Sprintf("%d:", userID)
 	for k := range m.limitCache {
 		if strings.HasPrefix(k, prefix) {
@@ -649,6 +652,12 @@ func (m *Meter) CheckAllowed(ctx context.Context, ownerUserID, appID int64, kind
 
 	// 1. 强制欠费拦截模式检查（带 5 秒缓存）
 	if reason := m.checkAccountEnforce(ctx, cfg, ownerUserID); reason != nil {
+		return reason
+	}
+
+	// 1.5 包月套餐超额拦截检查（仅当用户关闭「超额转按量」且套餐对应维度已耗尽时拦截）
+	if reason := m.checkActiveSubscriptionOverage(ctx, ownerUserID, kind, 0); reason != nil {
+		m.dispatchLimitAlert(ownerUserID, appID, reason)
 		return reason
 	}
 

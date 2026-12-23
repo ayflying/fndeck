@@ -5,9 +5,12 @@ import type {
   BillingConfig,
   BillingLedgerItem,
   BillingLimitItem,
+  BillingPlanItem,
   BillingSettleResult,
   BillingUsageReport,
+  PlanQuota,
   ResourceLimitValues,
+  UserSubscriptionView,
 } from '@/types/billing';
 
 // ==================== 个人计费中心接口 ====================
@@ -45,6 +48,39 @@ export function saveBillingLimitApi(payload: SaveBillingLimitPayload) {
   return requestApi<{ limit: BillingLimitItem }>('/api/v1/billing/limits', {
     method: 'PUT',
     body: payload,
+  });
+}
+
+export function getBillingPlansApi() {
+  return requestApi<{ plans: BillingPlanItem[]; subscription: UserSubscriptionView | null }>(
+    '/api/v1/billing/plans',
+  );
+}
+
+export function subscribeBillingPlanApi(payload: {
+  plan_id: number;
+  overage_payg: boolean;
+  auto_renew: boolean;
+}) {
+  return requestApi<{ subscription: UserSubscriptionView }>('/api/v1/billing/subscription', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function updateBillingSubscriptionApi(payload: {
+  overage_payg: boolean;
+  auto_renew: boolean;
+}) {
+  return requestApi<{ subscription: UserSubscriptionView }>('/api/v1/billing/subscription', {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function cancelBillingSubscriptionApi() {
+  return requestApi<{ refund_micro: number }>('/api/v1/billing/subscription', {
+    method: 'DELETE',
   });
 }
 
@@ -97,4 +133,44 @@ export function triggerAdminBillingSettleApi(includeCurrent = false) {
     method: 'POST',
     body: { include_current: includeCurrent },
   });
+}
+
+export function listAdminBillingPlansApi() {
+  return requestApi<{ items: BillingPlanItem[] }>('/api/v1/admin/billing/plans');
+}
+
+export type SaveAdminBillingPlanPayload = PlanQuota & {
+  id: number;
+  code: string;
+  name: string;
+  description: string;
+  price_month_micro: number;
+  sort_order: number;
+  is_public: boolean;
+  is_enabled: boolean;
+};
+
+export function saveAdminBillingPlanApi(payload: SaveAdminBillingPlanPayload) {
+  return requestApi<{ plan: BillingPlanItem }>('/api/v1/admin/billing/plans', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function assignAdminUserSubscriptionApi(
+  userId: number,
+  payload: {
+    plan_id: number;
+    duration_days: number;
+    overage_payg: boolean;
+    remark?: string;
+  },
+) {
+  return requestApi<{ subscription: UserSubscriptionView | null }>(
+    `/api/v1/admin/billing/accounts/${userId}/subscription`,
+    {
+      method: 'POST',
+      body: payload,
+    },
+  );
 }

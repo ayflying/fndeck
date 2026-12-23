@@ -2,9 +2,7 @@
 import { reactive, watch } from 'vue';
 import type { AppItem } from '@/types/api';
 import {
-  RESOURCE_LIMIT_PRESETS,
   emptyResourceLimitValues,
-  type ResourceLimitPreset,
   type ResourceLimitValues,
 } from '@/types/billing';
 import type { SaveBillingLimitPayload } from '@/api/billing';
@@ -83,11 +81,6 @@ watch(
   { immediate: true },
 );
 
-function applyPreset(preset: ResourceLimitPreset) {
-  Object.assign(form, preset.limits);
-  form.enabled = true;
-}
-
 function clearAllLimits() {
   Object.assign(form, emptyResourceLimitValues());
 }
@@ -132,28 +125,15 @@ function handleSubmit() {
         </select>
       </FormField>
 
-      <!-- 一键套用参考档位 -->
+      <!-- 防刷护栏提示与快捷清空 -->
       <div
-        class="rounded-lg border p-3 space-y-2"
-        style="border-color: var(--border-line); background: var(--bg-subtle)"
+        class="rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+        style="border-color: var(--border-line); background: var(--bg-subtle); color: var(--text-muted)"
       >
-        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span class="font-medium" style="color: var(--text-primary)">一键填入参考档位（仅填表，保存前可自由调整）</span>
-          <button type="button" class="text-xs underline" style="color: var(--text-muted)" @click="clearAllLimits">
-            全部清空（不限）
-          </button>
-        </div>
-        <div class="flex flex-wrap gap-1.5">
-          <button
-            v-for="preset in RESOURCE_LIMIT_PRESETS"
-            :key="preset.key"
-            type="button"
-            class="deck-btn deck-btn-sm"
-            @click="applyPreset(preset)"
-          >
-            {{ preset.label }}
-          </button>
-        </div>
+        <span>防刷资源上限独立于包月套餐，任一维度填 0 表示不限制；触及上限时自动返回 HTTP 429。</span>
+        <button type="button" class="underline shrink-0" style="color: var(--text-primary)" @click="clearAllLimits">
+          全部清空（不限）
+        </button>
       </div>
 
       <!-- 1. 云函数（按自然月） -->

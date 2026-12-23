@@ -77,10 +77,11 @@ type AppUsageOverview struct {
 	StaticMonthRequests    int64 `json:"static_month_requests"`
 	StaticMonthEgressBytes int64 `json:"static_month_egress_bytes"`
 
-	// 汇总消费与生效限额
-	MonthCostMicro int64          `json:"month_cost_micro"`
-	BillingEnabled bool           `json:"billing_enabled"`
-	Limits         AppUsageLimits `json:"limits"`
+	// 汇总消费、生效套餐与防刷限额
+	MonthCostMicro int64            `json:"month_cost_micro"`
+	BillingEnabled bool             `json:"billing_enabled"`
+	Limits         AppUsageLimits   `json:"limits"`
+	ActivePlan     *ActivePlanBrief `json:"active_plan,omitempty"`
 }
 
 // GetAppUsageOverview 聚合指定应用当前自然月的已结算账单 + 当前小时实时增量 + 今日日桶 + 实时分域存储容量与生效限额。
@@ -181,8 +182,9 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 	res.DBTodayRU = today.DBRU
 	res.DBTodayWU = today.DBWU
 
-	// 4. 读取当前应用生效的防刷限额（优先应用级配置，未配或停用时回落账号级全局上限）
+	// 4. 读取当前应用生效的防刷限额（优先应用级配置，未配或停用时回落账号级全局上限）及账号生效套餐
 	if ownerUserID > 0 {
+		res.ActivePlan = s.GetActivePlanBrief(ctx, ownerUserID)
 		var appRule *entity.BillingDailyLimits
 		_ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{
 			UserId: ownerUserID,

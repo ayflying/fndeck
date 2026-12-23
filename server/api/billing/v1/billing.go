@@ -79,9 +79,55 @@ type SaveLimitReq struct {
 	Enabled                      bool    `json:"enabled"                                    dc:"是否启用该上限规则"`
 }
 
-// SaveLimitRes 保存每日资源上限响应。
+// SaveLimitRes 保存资源上限响应。
 type SaveLimitRes struct {
 	Limit billing.LimitItemView `json:"limit"`
+}
+
+// GetPlansReq 获取可选包月套餐列表及本人当前生效套餐与周期用量进度。
+type GetPlansReq struct {
+	g.Meta `path:"/billing/plans" method:"get" tags:"计费中心" summary:"获取包月套餐与本人订阅状态"`
+}
+
+// GetPlansRes 包月套餐列表与本人订阅状态响应。
+type GetPlansRes struct {
+	Plans        []billing.PlanView        `json:"plans"`
+	Subscription *billing.SubscriptionView `json:"subscription"`
+}
+
+// SubscribePlanReq 个人账号自助开通或升级包月套餐。
+type SubscribePlanReq struct {
+	g.Meta      `path:"/billing/subscription" method:"post" tags:"计费中心" summary:"开通或升级包月套餐"`
+	PlanId      int64 `json:"plan_id"      v:"required|min:1" dc:"目标套餐模板 ID"`
+	OveragePayg bool  `json:"overage_payg"                    dc:"超出套餐额度后是否自动转按量付费"`
+	AutoRenew   bool  `json:"auto_renew"                      dc:"到期后是否自动续订"`
+}
+
+// SubscribePlanRes 开通或升级包月套餐响应。
+type SubscribePlanRes struct {
+	Subscription billing.SubscriptionView `json:"subscription"`
+}
+
+// UpdateSubscriptionReq 更新当前生效套餐的超额转按量或自动续费开关。
+type UpdateSubscriptionReq struct {
+	g.Meta      `path:"/billing/subscription" method:"patch" tags:"计费中心" summary:"更新当前套餐超额策略与续费开关"`
+	OveragePayg bool `json:"overage_payg" dc:"超出套餐额度后是否自动转按量付费"`
+	AutoRenew   bool `json:"auto_renew"   dc:"到期后是否自动续订"`
+}
+
+// UpdateSubscriptionRes 更新套餐设置响应。
+type UpdateSubscriptionRes struct {
+	Subscription billing.SubscriptionView `json:"subscription"`
+}
+
+// CancelSubscriptionReq 退订当前生效包月套餐并按剩余天数折算退还至余额。
+type CancelSubscriptionReq struct {
+	g.Meta `path:"/billing/subscription" method:"delete" tags:"计费中心" summary:"退订当前包月套餐"`
+}
+
+// CancelSubscriptionRes 退订套餐响应。
+type CancelSubscriptionRes struct {
+	RefundMicro int64 `json:"refund_micro"`
 }
 
 // ==================== 平台超管计费管理（仅 super_admin） ====================
@@ -153,4 +199,61 @@ type AdminSettleNowReq struct {
 // AdminSettleNowRes 手动结算响应。
 type AdminSettleNowRes struct {
 	Result billing.SettleResult `json:"result"`
+}
+
+// AdminListPlansReq 超管列出全部包月套餐模板（含隐藏或停用档位）。
+type AdminListPlansReq struct {
+	g.Meta `path:"/admin/billing/plans" method:"get" tags:"计费管理" summary:"获取全部包月套餐模板"`
+}
+
+// AdminListPlansRes 套餐模板列表响应。
+type AdminListPlansRes struct {
+	Items []billing.PlanView `json:"items"`
+}
+
+// AdminSavePlanReq 超管新增或更新包月套餐模板。
+type AdminSavePlanReq struct {
+	g.Meta                         `path:"/admin/billing/plans" method:"post" tags:"计费管理" summary:"新增或更新包月套餐模板"`
+	Id                             int64   `json:"id"                                 v:"min:0"                 dc:"套餐 ID（0 表示新建）"`
+	Code                           string  `json:"code"                               v:"required|max-length:32" dc:"套餐唯一编码"`
+	Name                           string  `json:"name"                               v:"required|max-length:64" dc:"套餐名称"`
+	Description                    string  `json:"description"                        v:"max-length:255"         dc:"套餐说明"`
+	PriceMonthMicro                int64   `json:"price_month_micro"                  v:"min:0"                 dc:"包月售价（微元/月）"`
+	SortOrder                      int     `json:"sort_order"                                                   dc:"排序权重"`
+	IsPublic                       bool    `json:"is_public"                                                    dc:"是否公开展示"`
+	IsEnabled                      bool    `json:"is_enabled"                                                   dc:"是否启用"`
+	QuotaMonthlyGbs                float64 `json:"quota_monthly_gbs"                  v:"min:0"                 dc:"云函数月度 GBs"`
+	QuotaMonthlyInvocations        int64   `json:"quota_monthly_invocations"          v:"min:0"                 dc:"云函数月度调用次数"`
+	QuotaMonthlyFnEgressMb         int64   `json:"quota_monthly_fn_egress_mb"         v:"min:0"                 dc:"云函数月度出网 MB"`
+	QuotaDbStorageMb               int64   `json:"quota_db_storage_mb"                v:"min:0"                 dc:"云数据库容量 MB"`
+	QuotaDailyRu                   int64   `json:"quota_daily_ru"                     v:"min:0"                 dc:"云数据库每日 RU"`
+	QuotaDailyWu                   int64   `json:"quota_daily_wu"                     v:"min:0"                 dc:"云数据库每日 WU"`
+	QuotaDbCollections             int     `json:"quota_db_collections"               v:"min:0"                 dc:"云数据库集合数"`
+	QuotaDbIndexes                 int     `json:"quota_db_indexes"                   v:"min:0"                 dc:"云数据库索引数"`
+	QuotaCloudStorageMb            int64   `json:"quota_cloud_storage_mb"             v:"min:0"                 dc:"云存储容量 MB"`
+	QuotaMonthlyStorageDownloadOps int64   `json:"quota_monthly_storage_download_ops" v:"min:0"                 dc:"云存储月度下载次数"`
+	QuotaMonthlyStorageUploadOps   int64   `json:"quota_monthly_storage_upload_ops"   v:"min:0"                 dc:"云存储月度上传次数"`
+	QuotaMonthlyStorageEgressMb    int64   `json:"quota_monthly_storage_egress_mb"    v:"min:0"                 dc:"云存储月度出网 MB"`
+	QuotaStaticStorageMb           int64   `json:"quota_static_storage_mb"            v:"min:0"                 dc:"前端网页托管容量 MB"`
+	QuotaMonthlyStaticEgressMb     int64   `json:"quota_monthly_static_egress_mb"     v:"min:0"                 dc:"前端网页托管月度流量 MB"`
+}
+
+// AdminSavePlanRes 保存套餐模板响应。
+type AdminSavePlanRes struct {
+	Plan billing.PlanView `json:"plan"`
+}
+
+// AdminAssignSubscriptionReq 超管人工为指定个人账号分配、切换或取消包月套餐。
+type AdminAssignSubscriptionReq struct {
+	g.Meta       `path:"/admin/billing/accounts/{user_id}/subscription" method:"post" tags:"计费管理" summary:"人工分配或取消用户包月套餐"`
+	UserId       int64  `in:"path" v:"required|min:1"    dc:"目标用户 ID"`
+	PlanId       int64  `json:"plan_id"      v:"min:0"   dc:"目标套餐 ID（0 表示取消生效套餐切回纯按量）"`
+	DurationDays int    `json:"duration_days" d:"30" v:"min:1|max:3650" dc:"有效天数（默认 30 天）"`
+	OveragePayg  bool   `json:"overage_payg"             dc:"超额后是否自动转按量付费"`
+	Remark       string `json:"remark"       v:"max-length:255" dc:"操作备注"`
+}
+
+// AdminAssignSubscriptionRes 人工分配套餐响应。
+type AdminAssignSubscriptionRes struct {
+	Subscription *billing.SubscriptionView `json:"subscription"`
 }

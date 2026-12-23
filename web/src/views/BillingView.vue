@@ -30,11 +30,12 @@ import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import ResourceLimitModal from '@/components/billing/ResourceLimitModal.vue';
+import UserPlanTab from '@/components/billing/UserPlanTab.vue';
 
 const { currentWorkspace } = useSession();
 const toast = useToast();
 
-const activeTab = ref<'usage' | 'limits' | 'ledger'>('usage');
+const activeTab = ref<'plans' | 'usage' | 'limits' | 'ledger'>('plans');
 const loading = ref(false);
 
 const account = ref<BillingAccountSummary | null>(null);
@@ -211,7 +212,10 @@ onMounted(() => {
           </span>
         </div>
         <div class="text-xs" style="color: var(--text-muted)">
-          {{ account.billing_enabled ? '按量计费已开启' : '平台当前暂停计费' }}
+          <span v-if="account.active_plan">
+            当前套餐：{{ account.active_plan.plan_name }}（{{ account.active_plan.overage_payg ? '超额转按量' : '超额拦截' }}）
+          </span>
+          <span v-else>{{ account.billing_enabled ? '纯按量计费已开启' : '平台当前暂停计费' }}</span>
         </div>
       </div>
     </div>
@@ -238,7 +242,15 @@ onMounted(() => {
 
     <!-- Tab 栏 -->
     <div class="flex flex-wrap items-center justify-between gap-3 border-b pb-2" style="border-color: var(--border-line)">
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="deck-btn deck-btn-sm"
+          :class="{ 'deck-btn-primary': activeTab === 'plans' }"
+          @click="activeTab = 'plans'"
+        >
+          我的套餐
+        </button>
         <button
           type="button"
           class="deck-btn deck-btn-sm"
@@ -285,8 +297,11 @@ onMounted(() => {
       </div>
     </div>
 
+    <!-- Tab 0: 我的包月套餐 -->
+    <UserPlanTab v-if="activeTab === 'plans'" @changed="loadAll" />
+
     <!-- Tab 1: 用量与账单明细 -->
-    <div v-if="activeTab === 'usage'" class="space-y-4">
+    <div v-else-if="activeTab === 'usage'" class="space-y-4">
       <div class="deck-card p-4">
         <div class="flex items-center justify-between mb-3">
           <h3 class="text-sm font-semibold">分应用消费明细</h3>

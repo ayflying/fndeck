@@ -3,9 +3,11 @@ import { onMounted, reactive, ref } from 'vue';
 import { Coins, Play, RefreshCw, Save, Search, Sliders } from 'lucide-vue-next';
 import {
   adjustAdminBillingAccountApi,
+  assignAdminUserSubscriptionApi,
   getAdminBillingConfigApi,
   getAdminBillingOverviewApi,
   listAdminBillingAccountsApi,
+  listAdminBillingPlansApi,
   saveAdminBillingConfigApi,
   triggerAdminBillingSettleApi,
 } from '@/api/billing';
@@ -18,6 +20,7 @@ import {
   type BillingAccountSummary,
   type BillingAdminOverview,
   type BillingConfig,
+  type BillingPlanItem,
 } from '@/types/billing';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
@@ -25,16 +28,18 @@ import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
+import AdminPlanManager from '@/components/billing/AdminPlanManager.vue';
 
 const toast = useToast();
 
-const activeTab = ref<'overview' | 'accounts' | 'pricing'>('overview');
+const activeTab = ref<'overview' | 'accounts' | 'plans' | 'pricing'>('overview');
 const loading = ref(false);
 const savingCfg = ref(false);
 const settling = ref(false);
 
 const overview = ref<BillingAdminOverview | null>(null);
 const accounts = ref<BillingAccountSummary[]>([]);
+const planOptions = ref<BillingPlanItem[]>([]);
 const keyword = ref('');
 const pools = ref<NodePoolItem[]>([]);
 
@@ -71,18 +76,31 @@ const adjustForm = reactive({
   remark: '',
 });
 
+// 人工分配套餐弹框
+const assignOpen = ref(false);
+const assigning = ref(false);
+const assignTarget = ref<BillingAccountSummary | null>(null);
+const assignForm = reactive({
+  plan_id: 0,
+  duration_days: 30,
+  overage_payg: true,
+  remark: '',
+});
+
 async function loadAll() {
   loading.value = true;
   try {
-    const [ovRes, acctRes, cfgRes, nodeRes] = await Promise.all([
+    const [ovRes, acctRes, cfgRes, nodeRes, planRes] = await Promise.all([
       getAdminBillingOverviewApi(30),
       listAdminBillingAccountsApi(keyword.value),
       getAdminBillingConfigApi(),
       listNodesApi(),
+      listAdminBillingPlansApi().catch(() => ({ items: [] })),
     ]);
     overview.value = ovRes.overview;
     accounts.value = acctRes.items || [];
     pools.value = nodeRes.pools || [];
+    planOptions.value = planRes.items || [];
     applyConfig(cfgRes.config);
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '加载平台计费管理数据失败');
@@ -160,6 +178,35 @@ async function submitAdjust() {
   }
 }
 
+function openAssignPlan(acct: BillingAccountSummary) {
+  assignTarget.value = acct;
+  assignForm.plan_id = acct.active_plan?.plan_id || 0;
+  assignForm.duration_days = 30;
+  assignForm.overage_payg = acct.active_plan ? acct.active_plan.overage_payg : true;
+  assignForm.remark = '';
+  assignOpen.value = true;
+}
+
+async function submitAssignPlan() {
+  if (!assignTarget.value) return;
+  assigning.value = true;
+  try {
+    await assignAdminUserSubscriptionApi(assignTarget.value.user_id, {
+      plan_id: Number(assignForm.plan_id) || 0,
+      duration_days: Number(assignForm.duration_days) || 30,
+      overage_payg: assignForm.overage_payg,
+      remark: assignForm.remark.trim() || undefined,
+    });
+    assignOpen.value = false;
+    toast.success(`已更新 ${assignTarget.value.username} 的包月套餐状态`);
+    await searchAccounts();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '分配用户套餐失败');
+  } finally {
+    assigning.value = false;
+  }
+}
+
 async function runSettle(includeCurrent: boolean) {
   settling.value = true;
   try {
@@ -229,6 +276,14 @@ onMounted(() => {
         @click="activeTab = 'accounts'"
       >
         个人计费账户 ({{ accounts.length }})
+      </button>
+      <button
+        type="button"
+        class="deck-btn deck-btn-sm"
+        :class="{ 'deck-btn-primary': activeTab === 'plans' }"
+        @click="activeTab = 'plans'"
+      >
+        套餐模板管理 ({{ planOptions.length }})
       </button>
       <button
         type="button"
@@ -339,6 +394,7 @@ onMounted(() => {
           <thead>
             <tr>
               <th>用户</th>
+              <th>当前套餐</th>
               <th>状态</th>
               <th class="text-right">可用余额</th>
               <th class="text-right">体验金</th>
@@ -351,13 +407,22 @@ onMounted(() => {
           <tbody>
             <tr v-for="a in accounts" :key="a.user_id">
               <td class="font-medium">{{ a.username }} <span style="color: var(--text-muted)">(#{{ a.user_id }})</span></td>
+              <td>
+                <span v-if="a.active_plan" class="font-medium text-blue-600 dark:text-blue-400">
+                  {{ a.active_plan.plan_name }}
+                </span>
+                <span v-else style="color: var(--text-muted)">纯按量</span>
+              </td>
               <td><StatusBadge :value="statusValue(a.status)" :label="accountStatusText(a.status)" /></td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.balance_micro, 4) }}</td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.free_credit_micro, 4) }}</td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.credit_limit_micro, 2) }}</td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.month_consumed_micro, 4) }}</td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.current_hour_est_micro, 4) }}</td>
-              <td class="text-right">
+              <td class="text-right space-x-1.5">
+                <button type="button" class="deck-btn deck-btn-sm" @click="openAssignPlan(a)">
+                  分配套餐
+                </button>
                 <button type="button" class="deck-btn deck-btn-sm" @click="openAdjust(a)">
                   人工调账
                 </button>
@@ -368,7 +433,10 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- Tab 3: 全局单价与策略配置 -->
+    <!-- Tab 3: 套餐模板管理 -->
+    <AdminPlanManager v-else-if="activeTab === 'plans'" />
+
+    <!-- Tab 4: 全局单价与策略配置 -->
     <div v-else class="deck-card p-5 space-y-5">
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <FormField label="按量计费总开关">
@@ -529,6 +597,41 @@ onMounted(() => {
         <button type="button" class="deck-btn" @click="adjustOpen = false">取消</button>
         <button type="button" class="deck-btn deck-btn-primary" :disabled="adjusting" @click="submitAdjust">
           {{ adjusting ? '提交中...' : '确认入账' }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <!-- 人工分配套餐弹框 -->
+    <BaseModal
+      :open="assignOpen"
+      :title="`分配包月套餐：${assignTarget?.username || ''}`"
+      subtitle="后台直接生效不扣余额，选「取消套餐」可立即切回纯按量付费"
+      @close="assignOpen = false"
+    >
+      <div class="space-y-3">
+        <FormField label="目标套餐">
+          <select v-model.number="assignForm.plan_id" class="deck-select">
+            <option :value="0">无套餐（取消生效套餐，切回纯按量）</option>
+            <option v-for="p in planOptions" :key="p.id" :value="p.id">
+              {{ p.name }}（{{ p.price_month_micro > 0 ? `¥${(p.price_month_micro / MICRO_PER_YUAN).toFixed(0)}/月` : '免费' }}）
+            </option>
+          </select>
+        </FormField>
+        <FormField v-if="assignForm.plan_id > 0" label="有效天数">
+          <input v-model.number="assignForm.duration_days" type="number" min="1" max="3650" class="deck-input" />
+        </FormField>
+        <label v-if="assignForm.plan_id > 0" class="flex items-center gap-2 text-xs cursor-pointer">
+          <input v-model="assignForm.overage_payg" type="checkbox" />
+          <span>超额后自动转按量付费（取消勾选则用完套餐额度直接 429 拦截）</span>
+        </label>
+        <FormField label="备注说明">
+          <input v-model="assignForm.remark" type="text" class="deck-input" placeholder="例如：测试阶段开通基础版体验" />
+        </FormField>
+      </div>
+      <template #footer>
+        <button type="button" class="deck-btn" @click="assignOpen = false">取消</button>
+        <button type="button" class="deck-btn deck-btn-primary" :disabled="assigning" @click="submitAssignPlan">
+          {{ assigning ? '提交中...' : '确认生效' }}
         </button>
       </template>
     </BaseModal>

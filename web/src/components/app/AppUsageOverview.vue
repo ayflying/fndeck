@@ -149,6 +149,13 @@ onMounted(() => void loadOverview());
           资源周期：{{ overview.period_start }} ~ {{ overview.period_end }}
         </span>
         <span
+          v-if="overview?.active_plan"
+          class="px-2.5 py-1 rounded border font-medium"
+          style="border-color: var(--border-line); background: var(--bg-subtle); color: var(--text-primary)"
+        >
+          套餐：{{ overview.active_plan.plan_name }}（{{ overview.active_plan.overage_payg ? '超额转按量' : '超额拦截' }}）
+        </span>
+        <span
           v-if="overview && overview.billing_enabled"
           class="font-mono-num px-2.5 py-1 rounded border"
           style="border-color: var(--border-line); color: var(--text-secondary)"
@@ -375,7 +382,7 @@ onMounted(() => void loadOverview());
       :open="limitModalOpen"
       :saving="savingLimit"
       title="配置应用资源上限（防刷护栏）"
-      :subtitle="`应用 ${app.slug} · 填 0 表示不限制，可一键套用参考档位`"
+      :subtitle="`应用 ${app.slug} · 填 0 表示不限制，独立于账号包月套餐`"
       :show-scope-selector="false"
       :initial-app-id="app.id"
       :initial-enabled="limitInitialEnabled"
