@@ -212,10 +212,7 @@ onMounted(() => {
           </span>
         </div>
         <div class="text-xs" style="color: var(--text-muted)">
-          <span v-if="account.active_plan">
-            当前套餐：{{ account.active_plan.plan_name }}（{{ account.active_plan.overage_payg ? '超额转按量' : '超额拦截' }}）
-          </span>
-          <span v-else>{{ account.billing_enabled ? '纯按量计费已开启' : '平台当前暂停计费' }}</span>
+          <span>{{ account.billing_enabled ? '应用级套餐计费已开启（超额按单应用开关决定按量或拦截）' : '平台当前暂停计费' }}</span>
         </div>
       </div>
     </div>
@@ -249,7 +246,7 @@ onMounted(() => {
           :class="{ 'deck-btn-primary': activeTab === 'plans' }"
           @click="activeTab = 'plans'"
         >
-          我的套餐
+          应用套餐
         </button>
         <button
           type="button"

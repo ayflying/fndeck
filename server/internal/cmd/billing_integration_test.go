@@ -56,7 +56,7 @@ func apiJSON(t *testing.T, method, url, bearer string, body any) (int, []byte) {
 
 func cleanupBillingAndCoreTables(t *testing.T, ctx context.Context) {
 	t.Helper()
-	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE alert_events, alert_channels, app_static_sites, app_files, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, app_domains, app_crons, apps, nodes, node_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
+	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE alert_events, alert_channels, app_static_sites, app_files, app_subscriptions, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, app_domains, app_crons, apps, nodes, node_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("清理计费集成测试表失败: %v", err)
 	}
@@ -154,6 +154,36 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 	}).InsertAndGetId()
 	if err != nil {
 		t.Fatalf("创建测试应用失败: %v", err)
+	}
+
+	// 1.1 验证历史未选套餐应用自动兜底为「免费版」，再由超管分配 0 配额测试套餐并开启「超额转按量」以验证按量出账与欠费拦截
+	var zeroPlan *entity.BillingPlans
+	_ = dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Code: "test_zero_quota"}).Scan(&zeroPlan)
+	var zeroPlanID int64
+	if zeroPlan != nil {
+		zeroPlanID = zeroPlan.Id
+	} else {
+		code, planRaw := apiJSON(t, http.MethodPost, baseURL+"/api/v1/admin/billing/plans", adminToken, map[string]any{
+			"id": 0, "code": "test_zero_quota", "name": "集成测试零配额档", "description": "仅用于测试超额按量结算",
+			"price_month_micro": 0, "sort_order": 999, "is_public": false, "is_enabled": true,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("创建测试套餐模板失败 status=%d body=%s", code, string(planRaw))
+		}
+		var planEnv struct {
+			Data billingv1.AdminSavePlanRes `json:"data"`
+		}
+		_ = json.Unmarshal(planRaw, &planEnv)
+		zeroPlanID = planEnv.Data.Plan.Id
+	}
+	code, assignRaw := apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/admin/billing/apps/%d/subscription", baseURL, appID), adminToken, map[string]any{
+		"plan_id":       zeroPlanID,
+		"duration_days": 30,
+		"overage_payg":  true,
+		"remark":        "集成测试验证超额按量扣费",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("超管分配应用测试套餐失败 status=%d body=%s", code, string(assignRaw))
 	}
 
 	// 2. 超管保存按量计费配置：开启计费、设为 enforce 欠费拦截模式、设定单价
@@ -294,7 +324,95 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 	if ov.FnMonthInvocations != 6 || ov.DBTodayRU != 20 || ov.DBTodayWU != 10 ||
 		ov.StorageMonthUploadOps != 2 || ov.StorageMonthDownloadOps != 3 || ov.StorageMonthEgressBytes != 512*1024 ||
 		ov.StaticMonthRequests != 4 || ov.StaticMonthEgressBytes != 256*1024 ||
-		ov.Limits.Scope != "app" || ov.Limits.MaxDailyInvocations != 5 {
+		ov.Limits.Scope != "app" || ov.Limits.MaxDailyInvocations != 5 ||
+		ov.ActivePlan == nil || ov.ActivePlan.PlanCode != "test_zero_quota" || !ov.ActivePlan.OveragePayg {
 		t.Fatalf("应用资源概况分域数据不符合预期: %+v", ov)
+	}
+
+	// 11. 验证应用级套餐独立生命周期：默认免费版 -> 关闭/开启超额转按量开关 -> 付费升配扣款 -> 退订切回免费版并退费
+	var freePlan *entity.BillingPlans
+	var basicPlan *entity.BillingPlans
+	_ = dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Code: "free"}).Scan(&freePlan)
+	_ = dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Code: "basic"}).Scan(&basicPlan)
+	if freePlan == nil || basicPlan == nil {
+		t.Fatalf("未找到预置 free/basic 套餐模板")
+	}
+
+	// 新建第二个应用（选免费版，默认关闭超额转按量）
+	code, cRaw := apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/workspaces/%s/apps", baseURL, userWS.Slug), userToken, map[string]any{
+		"slug":         "plan-app",
+		"pool_slug":    "bill-pool",
+		"plan_id":      freePlan.Id,
+		"overage_payg": false,
+		"mode":         "code",
+		"runtime":      "node",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("网站选免费版创建应用失败 status=%d body=%s", code, string(cRaw))
+	}
+	var cEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			App struct {
+				Id         int64                    `json:"id"`
+				ActivePlan *billing.ActivePlanBrief `json:"active_plan"`
+			} `json:"app"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(cRaw, &cEnv)
+	if cEnv.Code != 0 || cEnv.Data.App.Id <= 0 || cEnv.Data.App.ActivePlan == nil || cEnv.Data.App.ActivePlan.PlanCode != "free" || cEnv.Data.App.ActivePlan.OveragePayg {
+		t.Fatalf("新建免费应用套餐信息不符: body=%s", string(cRaw))
+	}
+	planAppID := cEnv.Data.App.Id
+
+	// 用完免费版云函数调用额度（15000 次）-> 关闭超额转按量时立即 429 拦截
+	planMeta := &billing.AppOwnerMeta{AppID: planAppID, WorkspaceID: userWS.Id, OwnerUserID: userID, PoolID: poolID, MemoryMB: 256}
+	meter.RecordFunctionUsage(ctx, planMeta, freePlan.QuotaMonthlyInvocations, 1, 0, 0)
+	if reason := meter.CheckAllowed(ctx, userID, planAppID, billing.CheckKindFunction); reason == nil || reason.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("关闭超额转按量时用完免费额度应返回 429，实际=%+v", reason)
+	}
+
+	// 实时开启该应用的「超额转按量」开关 -> 立即放行
+	code, pRaw := apiJSON(t, http.MethodPatch, fmt.Sprintf("%s/api/v1/billing/apps/%d/subscription", baseURL, planAppID), userToken, map[string]any{
+		"overage_payg": true,
+		"auto_renew":   true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("开启应用超额转按量开关失败 status=%d body=%s", code, string(pRaw))
+	}
+	if reason := meter.CheckAllowed(ctx, userID, planAppID, billing.CheckKindFunction); reason != nil {
+		t.Fatalf("开启超额转按量开关后应放行请求，实际拦截=%+v", reason)
+	}
+
+	// 超管补款 10 元，升级该应用至基础版（5 元），随后退订切回免费版（验证折算退费且仍保持免费版而非无套餐）
+	_, _ = apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/admin/billing/accounts/%d/adjust", baseURL, userID), adminToken, map[string]any{
+		"entry_type": "admin_adjust", "amount_micro": 10_000_000, "remark": "升级测试补款",
+	})
+	code, upRaw := apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/billing/apps/%d/subscription", baseURL, planAppID), userToken, map[string]any{
+		"plan_id": basicPlan.Id, "overage_payg": true, "auto_renew": false,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("升级应用至基础版失败 status=%d body=%s", code, string(upRaw))
+	}
+	var upEnv struct {
+		Code int `json:"code"`
+		Data billingv1.SubscribeAppPlanRes `json:"data"`
+	}
+	_ = json.Unmarshal(upRaw, &upEnv)
+	if upEnv.Code != 0 || upEnv.Data.Subscription.PlanCode != "basic" {
+		t.Fatalf("升级基础版响应不符: %s", string(upRaw))
+	}
+
+	code, dgRaw := apiJSON(t, http.MethodDelete, fmt.Sprintf("%s/api/v1/billing/apps/%d/subscription", baseURL, planAppID), userToken, nil)
+	if code != http.StatusOK {
+		t.Fatalf("退订切回免费版失败 status=%d body=%s", code, string(dgRaw))
+	}
+	var dgEnv struct {
+		Code int `json:"code"`
+		Data billingv1.DowngradeAppSubscriptionRes `json:"data"`
+	}
+	_ = json.Unmarshal(dgRaw, &dgEnv)
+	if dgEnv.Code != 0 || dgEnv.Data.RefundMicro <= 0 || dgEnv.Data.Subscription == nil || dgEnv.Data.Subscription.PlanCode != "free" {
+		t.Fatalf("退订后应折算退费并立即切回免费版，实际=%s", string(dgRaw))
 	}
 }

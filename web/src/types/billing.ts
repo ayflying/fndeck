@@ -25,8 +25,12 @@ export interface ActivePlanBrief {
   plan_id: number;
   plan_code: string;
   plan_name: string;
+  period_start: string;
   period_end: string;
+  days_left: number;
   overage_payg: boolean;
+  auto_renew: boolean;
+  paid_micro: number;
 }
 
 export interface BillingAccountSummary {
@@ -45,7 +49,6 @@ export interface BillingAccountSummary {
   enforce_mode: string;
   billing_enabled: boolean;
   current_month_settled_cnt: number;
-  active_plan?: ActivePlanBrief | null;
 }
 
 export interface TodayUsageSnapshot {
@@ -139,12 +142,18 @@ export interface BillingPlanItem extends PlanQuota {
   updated_at: string;
 }
 
-export interface UserSubscriptionView {
+export interface AppSubscriptionView {
   id: number;
+  app_id: number;
+  workspace_slug: string;
+  app_slug: string;
+  app_label: string;
   user_id: number;
+  username?: string;
   plan_id: number;
   plan_code: string;
   plan_name: string;
+  price_month_micro: number;
   status: string;
   period_start: string;
   period_end: string;

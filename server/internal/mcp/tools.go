@@ -27,25 +27,6 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "create_app",
-			"description": "在指定工作空间和节点池创建迷你应用，自动分配泛域名与内置轻量数据层",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"name", "mode", "pool"},
-				"properties": map[string]any{
-					"workspace":       map[string]any{"type": "string", "description": "可选工作空间 slug（默认使用个人或 PAT 绑定空间）"},
-					"name":            map[string]any{"type": "string", "description": "应用短名（小写字母数字连字符）"},
-					"mode":            map[string]any{"type": "string", "enum": []string{"code", "image"}},
-					"pool":            map[string]any{"type": "string", "description": "目标节点池 slug"},
-					"runtime":         map[string]any{"type": "string", "enum": []string{"node", "bun", "python"}},
-					"auth_mode":       map[string]any{"type": "string", "enum": []string{"public", "token"}},
-					"enable_postgres": map[string]any{"type": "boolean"},
-					"min_scale":       map[string]any{"type": "integer"},
-					"max_scale":       map[string]any{"type": "integer"},
-				},
-			},
-		},
-		{
 			"name":        "list_apps",
 			"description": "列出工作空间内已有应用、公网地址、当前状态与运行副本数",
 			"inputSchema": map[string]any{
@@ -217,46 +198,6 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return nil, err
 		}
 		return s.nodeSvc.List(ctx, &nodev1.ListReq{WorkspaceSlug: ws})
-
-	case "create_app":
-		var args struct {
-			Workspace      string `json:"workspace"`
-			Name           string `json:"name"`
-			Mode           string `json:"mode"`
-			Pool           string `json:"pool"`
-			Runtime        string `json:"runtime"`
-			AuthMode       string `json:"auth_mode"`
-			EnablePostgres bool   `json:"enable_postgres"`
-			MinScale       *int   `json:"min_scale"`
-			MaxScale       *int   `json:"max_scale"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return nil, gerror.Wrap(err, "解析 create_app 参数失败")
-		}
-		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
-		if err != nil {
-			return nil, err
-		}
-		var sc *appv1.ScaleConfig
-		if args.MinScale != nil || args.MaxScale != nil {
-			sc = &appv1.ScaleConfig{}
-			if args.MinScale != nil {
-				sc.MinScale = *args.MinScale
-			}
-			if args.MaxScale != nil {
-				sc.MaxScale = *args.MaxScale
-			}
-		}
-		return s.appSvc.Create(ctx, &appv1.CreateReq{
-			Ws:             ws,
-			Slug:           args.Name,
-			PoolSlug:       args.Pool,
-			Mode:           args.Mode,
-			Runtime:        args.Runtime,
-			AuthMode:       args.AuthMode,
-			EnablePostgres: args.EnablePostgres,
-			ScaleConfig:    sc,
-		})
 
 	case "list_apps":
 		var args struct {

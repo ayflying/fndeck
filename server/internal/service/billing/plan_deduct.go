@@ -11,14 +11,14 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 )
 
-// cachedActiveSub 缓存个人用户当前生效套餐及其快照，避免网关/数据层高频请求反复查库。
+// cachedActiveSub 缓存单个应用当前生效套餐及其配额快照，避免网关/数据层高频请求反复查库。
 type cachedActiveSub struct {
-	sub       *entity.UserSubscriptions
+	sub       *entity.AppSubscriptions
 	quota     PlanQuota
 	expiresAt time.Time
 }
 
-// SubscriptionAllowance 记录个人账号在当前结算小时前仍剩余的可免费抵扣套餐额度。
+// SubscriptionAllowance 记录单个应用在当前结算小时前仍剩余的可免费抵扣套餐额度。
 type SubscriptionAllowance struct {
 	RemMonthlyGBs                float64
 	RemMonthlyInvocations        int64
@@ -111,26 +111,23 @@ func ConsumeRemainingAllowance(rem *SubscriptionAllowance, u UsageMetrics) Usage
 	return out
 }
 
-// loadUserAllowanceForHour 加载指定用户在目标结算小时前仍剩余的套餐免费抵扣额度（无生效套餐时返回 nil）。
-func (s *Service) loadUserAllowanceForHour(ctx context.Context, userID int64, targetHour time.Time) *SubscriptionAllowance {
-	var sub *entity.UserSubscriptions
-	if err := dao.UserSubscriptions.Ctx(ctx).
-		Where(do.UserSubscriptions{UserId: userID, Status: SubStatusActive}).
-		Scan(&sub); err != nil || sub == nil {
+// loadAppAllowanceForHour 加载指定应用在目标结算小时前仍剩余的套餐免费抵扣额度。
+// 若应用缺失或周期到期，先按默认免费版规则刷新生效订阅，再按该应用在本周期内的历史用量核算剩余额度。
+func (s *Service) loadAppAllowanceForHour(ctx context.Context, appID int64, targetHour time.Time) *SubscriptionAllowance {
+	sub, err := s.loadAndEnsureAppActiveSub(ctx, appID)
+	if err != nil || sub == nil || sub.PeriodStart == nil || sub.PeriodEnd == nil {
 		return nil
 	}
-	if sub.PeriodStart == nil || sub.PeriodEnd == nil {
-		return nil
-	}
-	if targetHour.Before(sub.PeriodStart.Time) || !targetHour.Before(sub.PeriodEnd.Time) {
+	// 小时桶粒度为 [targetHour, targetHour+1h)，只要与套餐有效周期 [PeriodStart, PeriodEnd) 有交集即纳入免费抵扣
+	if !targetHour.Add(time.Hour).After(sub.PeriodStart.Time) || !targetHour.Before(sub.PeriodEnd.Time) {
 		return nil
 	}
 
 	cols := dao.BillingUsageHourly.Columns()
 	var periodRows []*entity.BillingUsageHourly
 	_ = dao.BillingUsageHourly.Ctx(ctx).
-		Where(do.BillingUsageHourly{UserId: userID}).
-		WhereGTE(cols.HourBucket, sub.PeriodStart.Time).
+		Where(do.BillingUsageHourly{AppId: appID}).
+		WhereGTE(cols.HourBucket, sub.PeriodStart.Time.Truncate(time.Hour)).
 		WhereLT(cols.HourBucket, targetHour).
 		Scan(&periodRows)
 
@@ -158,10 +155,13 @@ func (s *Service) loadUserAllowanceForHour(ctx context.Context, userID int64, ta
 	return &rem
 }
 
-// GetPeriodUsageForUser 汇总个人账号在指定套餐周期 [periodStart, periodEnd) 内的累计用量（含当前未结算小时增量与分域实时容量）。
-func (m *Meter) GetPeriodUsageForUser(ctx context.Context, userID int64, periodStart, periodEnd time.Time) MonthUsageSnapshot {
+// GetPeriodUsageForApp 汇总单个应用在指定套餐周期 [periodStart, periodEnd) 内的累计用量（含当前未结算小时增量与分域实时容量）。
+func (m *Meter) GetPeriodUsageForApp(ctx context.Context, appID int64, periodStart, periodEnd time.Time) MonthUsageSnapshot {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if appID <= 0 {
+		return MonthUsageSnapshot{}
 	}
 	now := time.Now()
 	curHour := now.Truncate(time.Hour)
@@ -176,8 +176,8 @@ func (m *Meter) GetPeriodUsageForUser(ctx context.Context, userID int64, periodS
 		cols := dao.BillingUsageHourly.Columns()
 		var rows []*entity.BillingUsageHourly
 		if err := dao.BillingUsageHourly.Ctx(ctx).
-			Where(do.BillingUsageHourly{UserId: userID}).
-			WhereGTE(cols.HourBucket, periodStart).
+			Where(do.BillingUsageHourly{AppId: appID}).
+			WhereGTE(cols.HourBucket, periodStart.Truncate(time.Hour)).
 			WhereLT(cols.HourBucket, periodEnd).
 			Scan(&rows); err != nil {
 			return
@@ -197,9 +197,10 @@ func (m *Meter) GetPeriodUsageForUser(ctx context.Context, userID int64, periodS
 		}
 	}()
 
-	if !curSettled && !curHour.Before(periodStart) && curHour.Before(periodEnd) {
+	// 当前未结算整点小时桶 [curHour, curHour+1h) 只要与套餐周期有交集即合并实时增量
+	if !curSettled && curHour.Add(time.Hour).After(periodStart) && curHour.Before(periodEnd) {
 		for _, item := range m.SnapshotHourUsages(ctx, curHour) {
-			if item.UserID != userID {
+			if item.AppID != appID {
 				continue
 			}
 			snap.FnInvocations += item.FnInvocations
@@ -213,44 +214,39 @@ func (m *Meter) GetPeriodUsageForUser(ctx context.Context, userID int64, periodS
 		}
 	}
 
-	capSnap := m.sumUserCapacity(ctx, userID)
+	capSnap := m.GetAppCapacity(appID)
 	snap.DBStorageBytes = capSnap.DBBytes
 	snap.StorageBytes = capSnap.StorageBytes
 	snap.StaticBytes = capSnap.StaticBytes
 	return snap
 }
 
-func (m *Meter) getCachedActiveSub(ctx context.Context, userID int64) (*entity.UserSubscriptions, PlanQuota) {
-	if userID <= 0 {
+func (m *Meter) getCachedActiveAppSub(ctx context.Context, appID int64) (*entity.AppSubscriptions, PlanQuota) {
+	if appID <= 0 {
 		return nil, PlanQuota{}
 	}
 	now := time.Now()
 	m.cacheMu.RLock()
-	if hit, ok := m.subCache[userID]; ok && now.Before(hit.expiresAt) {
+	if hit, ok := m.appSubCache[appID]; ok && now.Before(hit.expiresAt) {
 		m.cacheMu.RUnlock()
 		return hit.sub, hit.quota
 	}
 	m.cacheMu.RUnlock()
 
-	var sub *entity.UserSubscriptions
+	var sub *entity.AppSubscriptions
 	func() {
 		defer func() { _ = recover() }()
-		_ = dao.UserSubscriptions.Ctx(ctx).
-			Where(do.UserSubscriptions{UserId: userID, Status: SubStatusActive}).
-			Scan(&sub)
+		sub, _ = (&Service{meter: m}).loadAndEnsureAppActiveSub(ctx, appID)
 	}()
-	if sub != nil && sub.PeriodEnd != nil && now.After(sub.PeriodEnd.Time) {
-		sub = nil
-	}
 	var quota PlanQuota
 	if sub != nil {
 		quota = parseQuotaSnapshot(sub.QuotaSnapshotJson)
 	}
 	m.cacheMu.Lock()
-	if m.subCache == nil {
-		m.subCache = make(map[int64]*cachedActiveSub)
+	if m.appSubCache == nil {
+		m.appSubCache = make(map[int64]*cachedActiveSub)
 	}
-	m.subCache[userID] = &cachedActiveSub{
+	m.appSubCache[appID] = &cachedActiveSub{
 		sub:       sub,
 		quota:     quota,
 		expiresAt: now.Add(5 * time.Second),
@@ -259,68 +255,71 @@ func (m *Meter) getCachedActiveSub(ctx context.Context, userID int64) (*entity.U
 	return sub, quota
 }
 
-// CheckSubscriptionOverageRule 纯函数校验：当用户关闭「超额转按量」时，任一维度用完套餐额度即返回 429 拦截。
+// CheckSubscriptionOverageRule 纯函数校验：当应用关闭「超额转按量」时，任一维度用完套餐额度即返回 429 拦截。
 func CheckSubscriptionOverageRule(planName string, overagePayg bool, quota PlanQuota, today TodayUsageSnapshot, period MonthUsageSnapshot, kind string, incomingBytes int64) *BlockReason {
 	if overagePayg {
 		return nil
 	}
 	const mb = int64(1024 * 1024)
-	tip := fmt.Sprintf("，请开启「超额转按量」或升级高于「%s」的套餐", planName)
+	tip := fmt.Sprintf("，请在该应用套餐设置中开启「超额转按量」或升级高于「%s」的套餐", planName)
 
 	switch kind {
 	case CheckKindFunction:
 		if quota.QuotaMonthlyInvocations > 0 && period.FnInvocations >= quota.QuotaMonthlyInvocations {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_invocations", Message: fmt.Sprintf("已用完当前套餐「%s」本月云函数调用次数额度（%d 次）%s", planName, quota.QuotaMonthlyInvocations, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_invocations", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云函数调用次数额度（%d 次）%s", planName, quota.QuotaMonthlyInvocations, tip)}
 		}
 		if quota.QuotaMonthlyGBs > 0 && period.FnGBs >= quota.QuotaMonthlyGBs {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_gbs", Message: fmt.Sprintf("已用完当前套餐「%s」本月云函数资源额度（%.2f GBs）%s", planName, quota.QuotaMonthlyGBs, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_gbs", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云函数资源额度（%.2f GBs）%s", planName, quota.QuotaMonthlyGBs, tip)}
 		}
 		if quota.QuotaMonthlyFnEgressMB > 0 && period.FnEgressBytes >= quota.QuotaMonthlyFnEgressMB*mb {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_egress", Message: fmt.Sprintf("已用完当前套餐「%s」本月云函数出网流量额度（%d MB）%s", planName, quota.QuotaMonthlyFnEgressMB, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_egress", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云函数出网流量额度（%d MB）%s", planName, quota.QuotaMonthlyFnEgressMB, tip)}
 		}
 	case CheckKindDataRead:
 		if quota.QuotaDailyRU > 0 && today.DBRU >= quota.QuotaDailyRU {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:db_ru", Message: fmt.Sprintf("已用完当前套餐「%s」今日云数据库读操作额度（%d RU）%s", planName, quota.QuotaDailyRU, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:db_ru", Message: fmt.Sprintf("该应用已用完当前套餐「%s」今日云数据库读操作额度（%d RU）%s", planName, quota.QuotaDailyRU, tip)}
 		}
 	case CheckKindDataWrite:
 		if quota.QuotaDailyWU > 0 && today.DBWU >= quota.QuotaDailyWU {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:db_wu", Message: fmt.Sprintf("已用完当前套餐「%s」今日云数据库写操作额度（%d WU）%s", planName, quota.QuotaDailyWU, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:db_wu", Message: fmt.Sprintf("该应用已用完当前套餐「%s」今日云数据库写操作额度（%d WU）%s", planName, quota.QuotaDailyWU, tip)}
 		}
 		if quota.QuotaDBStorageMB > 0 && period.DBStorageBytes+incomingBytes >= quota.QuotaDBStorageMB*mb {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:db_storage", Message: fmt.Sprintf("已达到当前套餐「%s」云数据库容量上限（%d MB）%s", planName, quota.QuotaDBStorageMB, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:db_storage", Message: fmt.Sprintf("该应用已达到当前套餐「%s」云数据库容量上限（%d MB）%s", planName, quota.QuotaDBStorageMB, tip)}
 		}
 	case CheckKindStorageUpload:
 		if quota.QuotaMonthlyStorageUploadOps > 0 && period.StorageUploadOps >= quota.QuotaMonthlyStorageUploadOps {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:storage_upload_ops", Message: fmt.Sprintf("已用完当前套餐「%s」本月云存储上传次数额度（%d 次）%s", planName, quota.QuotaMonthlyStorageUploadOps, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:storage_upload_ops", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云存储上传次数额度（%d 次）%s", planName, quota.QuotaMonthlyStorageUploadOps, tip)}
 		}
 		if quota.QuotaCloudStorageMB > 0 && period.StorageBytes+incomingBytes > quota.QuotaCloudStorageMB*mb {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:cloud_storage", Message: fmt.Sprintf("写入后将超出当前套餐「%s」云存储容量上限（%d MB）%s", planName, quota.QuotaCloudStorageMB, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:cloud_storage", Message: fmt.Sprintf("写入后将超出该应用当前套餐「%s」云存储容量上限（%d MB）%s", planName, quota.QuotaCloudStorageMB, tip)}
 		}
 	case CheckKindStorageDownload:
 		if quota.QuotaMonthlyStorageDownloadOps > 0 && period.StorageDownloadOps >= quota.QuotaMonthlyStorageDownloadOps {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:storage_download_ops", Message: fmt.Sprintf("已用完当前套餐「%s」本月云存储下载次数额度（%d 次）%s", planName, quota.QuotaMonthlyStorageDownloadOps, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:storage_download_ops", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云存储下载次数额度（%d 次）%s", planName, quota.QuotaMonthlyStorageDownloadOps, tip)}
 		}
 		if quota.QuotaMonthlyStorageEgressMB > 0 && period.StorageEgressBytes >= quota.QuotaMonthlyStorageEgressMB*mb {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:storage_egress", Message: fmt.Sprintf("已用完当前套餐「%s」本月云存储出网流量额度（%d MB）%s", planName, quota.QuotaMonthlyStorageEgressMB, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:storage_egress", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云存储出网流量额度（%d MB）%s", planName, quota.QuotaMonthlyStorageEgressMB, tip)}
 		}
 	case CheckKindStaticRead:
 		if quota.QuotaMonthlyStaticEgressMB > 0 && period.StaticEgressBytes >= quota.QuotaMonthlyStaticEgressMB*mb {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:static_egress", Message: fmt.Sprintf("已用完当前套餐「%s」本月前端网页托管出网流量额度（%d MB）%s", planName, quota.QuotaMonthlyStaticEgressMB, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:static_egress", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期前端网页托管出网流量额度（%d MB）%s", planName, quota.QuotaMonthlyStaticEgressMB, tip)}
 		}
 	case CheckKindStaticWrite:
 		if quota.QuotaStaticStorageMB > 0 && incomingBytes > quota.QuotaStaticStorageMB*mb {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:static_storage", Message: fmt.Sprintf("本次静态站点体积将超出当前套餐「%s」前端托管容量上限（%d MB）%s", planName, quota.QuotaStaticStorageMB, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:static_storage", Message: fmt.Sprintf("本次静态站点体积将超出该应用当前套餐「%s」前端托管容量上限（%d MB）%s", planName, quota.QuotaStaticStorageMB, tip)}
 		}
 	}
 	return nil
 }
 
-func (m *Meter) checkActiveSubscriptionOverage(ctx context.Context, ownerUserID int64, kind string, incomingBytes int64) *BlockReason {
-	sub, quota := m.getCachedActiveSub(ctx, ownerUserID)
+func (m *Meter) checkActiveSubscriptionOverage(ctx context.Context, ownerUserID, appID int64, kind string, incomingBytes int64) *BlockReason {
+	if appID <= 0 {
+		return nil
+	}
+	sub, quota := m.getCachedActiveAppSub(ctx, appID)
 	if sub == nil || sub.OveragePayg {
 		return nil
 	}
-	today := m.GetTodayUsage(ctx, ownerUserID, 0)
-	period := m.GetPeriodUsageForUser(ctx, ownerUserID, sub.PeriodStart.Time, sub.PeriodEnd.Time)
+	today := m.GetTodayUsage(ctx, ownerUserID, appID)
+	period := m.GetPeriodUsageForApp(ctx, appID, sub.PeriodStart.Time, sub.PeriodEnd.Time)
 	return CheckSubscriptionOverageRule(sub.PlanName, sub.OveragePayg, quota, today, period, kind, incomingBytes)
 }

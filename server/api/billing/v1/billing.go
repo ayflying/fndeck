@@ -84,50 +84,55 @@ type SaveLimitRes struct {
 	Limit billing.LimitItemView `json:"limit"`
 }
 
-// GetPlansReq 获取可选包月套餐列表及本人当前生效套餐与周期用量进度。
+// GetPlansReq 获取可选应用包月套餐模板列表及本人名下各应用当前生效套餐与周期用量进度。
 type GetPlansReq struct {
-	g.Meta `path:"/billing/plans" method:"get" tags:"计费中心" summary:"获取包月套餐与本人订阅状态"`
+	g.Meta `path:"/billing/plans" method:"get" tags:"计费中心" summary:"获取应用包月套餐模板与名下应用订阅状态"`
+	AppId  int64 `in:"query" json:"app_id" v:"min:0" dc:"可选：按指定应用 ID 筛选"`
 }
 
-// GetPlansRes 包月套餐列表与本人订阅状态响应。
+// GetPlansRes 应用包月套餐模板列表与各应用订阅状态响应。
 type GetPlansRes struct {
-	Plans        []billing.PlanView        `json:"plans"`
-	Subscription *billing.SubscriptionView `json:"subscription"`
+	Plans         []billing.PlanView            `json:"plans"`
+	Subscriptions []billing.AppSubscriptionView `json:"subscriptions"`
 }
 
-// SubscribePlanReq 个人账号自助开通或升级包月套餐。
-type SubscribePlanReq struct {
-	g.Meta      `path:"/billing/subscription" method:"post" tags:"计费中心" summary:"开通或升级包月套餐"`
+// SubscribeAppPlanReq 为指定应用升级或切换包月套餐。
+type SubscribeAppPlanReq struct {
+	g.Meta      `path:"/billing/apps/{app_id}/subscription" method:"post" tags:"计费中心" summary:"升级或切换应用包月套餐"`
+	AppId       int64 `in:"path" v:"required|min:1" dc:"目标应用 ID"`
 	PlanId      int64 `json:"plan_id"      v:"required|min:1" dc:"目标套餐模板 ID"`
 	OveragePayg bool  `json:"overage_payg"                    dc:"超出套餐额度后是否自动转按量付费"`
 	AutoRenew   bool  `json:"auto_renew"                      dc:"到期后是否自动续订"`
 }
 
-// SubscribePlanRes 开通或升级包月套餐响应。
-type SubscribePlanRes struct {
-	Subscription billing.SubscriptionView `json:"subscription"`
+// SubscribeAppPlanRes 升级或切换应用包月套餐响应。
+type SubscribeAppPlanRes struct {
+	Subscription billing.AppSubscriptionView `json:"subscription"`
 }
 
-// UpdateSubscriptionReq 更新当前生效套餐的超额转按量或自动续费开关。
-type UpdateSubscriptionReq struct {
-	g.Meta      `path:"/billing/subscription" method:"patch" tags:"计费中心" summary:"更新当前套餐超额策略与续费开关"`
-	OveragePayg bool `json:"overage_payg" dc:"超出套餐额度后是否自动转按量付费"`
-	AutoRenew   bool `json:"auto_renew"   dc:"到期后是否自动续订"`
+// UpdateAppSubscriptionReq 更新指定应用当前生效套餐的超额转按量或自动续费开关。
+type UpdateAppSubscriptionReq struct {
+	g.Meta      `path:"/billing/apps/{app_id}/subscription" method:"patch" tags:"计费中心" summary:"更新应用套餐超额策略与续费开关"`
+	AppId       int64 `in:"path" v:"required|min:1" dc:"目标应用 ID"`
+	OveragePayg bool  `json:"overage_payg" dc:"超出套餐额度后是否自动转按量付费"`
+	AutoRenew   bool  `json:"auto_renew"   dc:"到期后是否自动续订"`
 }
 
-// UpdateSubscriptionRes 更新套餐设置响应。
-type UpdateSubscriptionRes struct {
-	Subscription billing.SubscriptionView `json:"subscription"`
+// UpdateAppSubscriptionRes 更新应用套餐设置响应。
+type UpdateAppSubscriptionRes struct {
+	Subscription billing.AppSubscriptionView `json:"subscription"`
 }
 
-// CancelSubscriptionReq 退订当前生效包月套餐并按剩余天数折算退还至余额。
-type CancelSubscriptionReq struct {
-	g.Meta `path:"/billing/subscription" method:"delete" tags:"计费中心" summary:"退订当前包月套餐"`
+// DowngradeAppSubscriptionReq 退订指定应用的付费套餐（按剩余天数折算退还至余额）并自动切回免费版套餐。
+type DowngradeAppSubscriptionReq struct {
+	g.Meta `path:"/billing/apps/{app_id}/subscription" method:"delete" tags:"计费中心" summary:"退订应用付费套餐并切回免费版"`
+	AppId  int64 `in:"path" v:"required|min:1" dc:"目标应用 ID"`
 }
 
-// CancelSubscriptionRes 退订套餐响应。
-type CancelSubscriptionRes struct {
-	RefundMicro int64 `json:"refund_micro"`
+// DowngradeAppSubscriptionRes 退订应用付费套餐并切回免费版响应。
+type DowngradeAppSubscriptionRes struct {
+	RefundMicro  int64                        `json:"refund_micro"`
+	Subscription *billing.AppSubscriptionView `json:"subscription"`
 }
 
 // ==================== 平台超管计费管理（仅 super_admin） ====================
@@ -243,17 +248,28 @@ type AdminSavePlanRes struct {
 	Plan billing.PlanView `json:"plan"`
 }
 
-// AdminAssignSubscriptionReq 超管人工为指定个人账号分配、切换或取消包月套餐。
-type AdminAssignSubscriptionReq struct {
-	g.Meta       `path:"/admin/billing/accounts/{user_id}/subscription" method:"post" tags:"计费管理" summary:"人工分配或取消用户包月套餐"`
-	UserId       int64  `in:"path" v:"required|min:1"    dc:"目标用户 ID"`
-	PlanId       int64  `json:"plan_id"      v:"min:0"   dc:"目标套餐 ID（0 表示取消生效套餐切回纯按量）"`
+// AdminListAppSubscriptionsReq 超管列出全平台全部应用的当前生效套餐订阅。
+type AdminListAppSubscriptionsReq struct {
+	g.Meta  `path:"/admin/billing/app-subscriptions" method:"get" tags:"计费管理" summary:"获取全平台应用套餐列表"`
+	Keyword string `in:"query" json:"keyword" dc:"按应用短名/工作空间/用户名筛选"`
+}
+
+// AdminListAppSubscriptionsRes 全平台应用套餐列表响应。
+type AdminListAppSubscriptionsRes struct {
+	Items []billing.AppSubscriptionView `json:"items"`
+}
+
+// AdminAssignAppSubscriptionReq 超管人工为指定应用分配或切换包月套餐（必须指定有效套餐）。
+type AdminAssignAppSubscriptionReq struct {
+	g.Meta       `path:"/admin/billing/apps/{app_id}/subscription" method:"post" tags:"计费管理" summary:"人工分配或切换应用包月套餐"`
+	AppId        int64  `in:"path" v:"required|min:1"    dc:"目标应用 ID"`
+	PlanId       int64  `json:"plan_id"      v:"required|min:1" dc:"目标套餐 ID（必填，所有应用必须归属明确套餐）"`
 	DurationDays int    `json:"duration_days" d:"30" v:"min:1|max:3650" dc:"有效天数（默认 30 天）"`
 	OveragePayg  bool   `json:"overage_payg"             dc:"超额后是否自动转按量付费"`
 	Remark       string `json:"remark"       v:"max-length:255" dc:"操作备注"`
 }
 
-// AdminAssignSubscriptionRes 人工分配套餐响应。
-type AdminAssignSubscriptionRes struct {
-	Subscription *billing.SubscriptionView `json:"subscription"`
+// AdminAssignAppSubscriptionRes 人工分配应用套餐响应。
+type AdminAssignAppSubscriptionRes struct {
+	Subscription *billing.AppSubscriptionView `json:"subscription"`
 }

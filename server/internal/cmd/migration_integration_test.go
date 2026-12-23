@@ -221,10 +221,16 @@ func TestCrossPoolMigrationPGAndRedisRetryRollbackIntegration(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// 4. 在 pool-alpha 创建开启独立 PG 的应用并发布代码
+	// 4. 查询默认免费版套餐，并在 pool-alpha 创建开启独立 PG 的应用并发布代码
+	var freePlan *entity.BillingPlans
+	if err := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Code: "free"}).Scan(&freePlan); err != nil || freePlan == nil {
+		t.Fatalf("查询默认免费版套餐失败: %v", err)
+	}
 	_, createRes := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/migadmin/apps", adminJWT, map[string]any{
 		"slug":            "shop-app",
 		"pool_slug":       "pool-alpha",
+		"plan_id":         freePlan.Id,
+		"overage_payg":    true,
 		"mode":            consts.AppModeCode,
 		"runtime":         consts.RuntimeNode,
 		"enable_postgres": true,

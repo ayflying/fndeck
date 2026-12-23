@@ -1,0 +1,265 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue';
+import { Check, Crown } from 'lucide-vue-next';
+import {
+  downgradeAppSubscriptionApi,
+  getBillingPlansApi,
+  subscribeAppPlanApi,
+  updateAppSubscriptionApi,
+} from '@/api/billing';
+import {
+  MICRO_PER_YUAN,
+  formatMicroYuan,
+  type AppSubscriptionView,
+  type BillingPlanItem,
+} from '@/types/billing';
+import { useToast } from '@/composables/useToast';
+import BaseModal from '@/components/ui/BaseModal.vue';
+
+const props = defineProps<{
+  open: boolean;
+  appId: number;
+  appSlug: string;
+}>();
+
+const emit = defineEmits<{
+  (e: 'close'): void;
+  (e: 'changed'): void;
+}>();
+
+const toast = useToast();
+const loading = ref(false);
+const plans = ref<BillingPlanItem[]>([]);
+const subscription = ref<AppSubscriptionView | null>(null);
+const submittingPlanId = ref<number | null>(null);
+const updatingToggle = ref(false);
+const downgrading = ref(false);
+
+const currentPlanPrice = computed(() => {
+  if (!subscription.value) return 0;
+  const hit = plans.value.find((p) => p.id === subscription.value?.plan_id);
+  return hit ? hit.price_month_micro : subscription.value.price_month_micro || 0;
+});
+
+const isFreePlan = computed(
+  () => !subscription.value || subscription.value.plan_code === 'free' || currentPlanPrice.value <= 0,
+);
+
+async function loadData() {
+  if (!props.appId) return;
+  loading.value = true;
+  try {
+    const res = await getBillingPlansApi(props.appId);
+    plans.value = res.plans || [];
+    subscription.value = (res.subscriptions || [])[0] || null;
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '加载应用套餐信息失败');
+  } finally {
+    loading.value = false;
+  }
+}
+
+watch(
+  () => [props.open, props.appId],
+  ([isOpen]) => {
+    if (isOpen) void loadData();
+  },
+);
+
+async function toggleOverage(checked: boolean) {
+  if (!subscription.value) return;
+  updatingToggle.value = true;
+  try {
+    const res = await updateAppSubscriptionApi(props.appId, {
+      overage_payg: checked,
+      auto_renew: subscription.value.auto_renew,
+    });
+    subscription.value = res.subscription;
+    toast.success(checked ? '已开启超额自动转按量计费' : '已关闭超额转按量（用完套餐额度将直接拦截）');
+    emit('changed');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '更新超额开关失败');
+  } finally {
+    updatingToggle.value = false;
+  }
+}
+
+async function handleUpgrade(plan: BillingPlanItem) {
+  if (!subscription.value) return;
+  const actionLabel = plan.price_month_micro > 0 ? `升级至「${plan.name}」` : `切换至「${plan.name}」`;
+  if (!window.confirm(`确定将应用「${props.appSlug}」${actionLabel}吗？付费套餐将优先扣除体验金与余额（升级自动按原套餐剩余天数抵扣差价）。`)) {
+    return;
+  }
+  submittingPlanId.value = plan.id;
+  try {
+    const res = await subscribeAppPlanApi(props.appId, {
+      plan_id: plan.id,
+      overage_payg: subscription.value.overage_payg,
+      auto_renew: plan.price_month_micro === 0 ? true : subscription.value.auto_renew,
+    });
+    subscription.value = res.subscription;
+    toast.success(`应用「${props.appSlug}」已成功生效套餐「${plan.name}」`);
+    emit('changed');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '切换应用套餐失败');
+  } finally {
+    submittingPlanId.value = null;
+  }
+}
+
+async function handleDowngradeToFree() {
+  if (!subscription.value || isFreePlan.value) return;
+  if (
+    !window.confirm(
+      `确定将应用「${props.appSlug}」退订当前付费套餐「${subscription.value.plan_name}」并切回「免费版」吗？未使用的已付金额将按剩余天数折算退还至账户余额。`,
+    )
+  ) {
+    return;
+  }
+  downgrading.value = true;
+  try {
+    const res = await downgradeAppSubscriptionApi(props.appId);
+    subscription.value = res.subscription;
+    const refundText = res.refund_micro > 0 ? `，已折算退还 ${formatMicroYuan(res.refund_micro, 2)} 至余额` : '';
+    toast.success(`已切回免费版套餐${refundText}`);
+    emit('changed');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '退订切回免费版失败');
+  } finally {
+    downgrading.value = false;
+  }
+}
+
+function formatPriceYuan(micro: number): string {
+  if (!micro || micro <= 0) return '免费';
+  const y = micro / MICRO_PER_YUAN;
+  return Number.isInteger(y) ? `¥${y}/月` : `¥${y.toFixed(2)}/月`;
+}
+
+function formatQuotaCount(n: number): string {
+  if (!n || n <= 0) return '不限';
+  if (n >= 10000) return `${(n / 10000).toFixed(2).replace(/\.?0+$/, '')}万`;
+  return n.toLocaleString('zh-CN');
+}
+
+function formatQuotaMB(mb: number): string {
+  if (!mb || mb <= 0) return '不限';
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2).replace(/\.?0+$/, '')} GB`;
+  return `${mb} MB`;
+}
+</script>
+
+<template>
+  <BaseModal
+    :open="open"
+    :title="`应用套餐管理：${appSlug}`"
+    subtitle="套餐独立绑定当前应用；没有纯按量套餐，每个应用默认至少为免费版，可自由开关「超额转按量」"
+    width="lg"
+    @close="emit('close')"
+  >
+    <div v-if="loading && plans.length === 0" class="py-8 text-center text-xs" style="color: var(--text-muted)">
+      正在加载应用套餐配置...
+    </div>
+
+    <div v-else class="space-y-4">
+      <!-- 当前应用套餐摘要 + 超额开关 -->
+      <div
+        v-if="subscription"
+        class="rounded-lg border p-3.5 flex flex-wrap items-center justify-between gap-3"
+        style="border-color: var(--border-line); background: var(--bg-subtle)"
+      >
+        <div class="space-y-0.5 text-xs">
+          <div class="flex items-center gap-1.5 font-semibold" style="color: var(--text-primary)">
+            <Crown class="w-4 h-4 text-amber-500" />
+            <span>当前生效：{{ subscription.plan_name }}</span>
+          </div>
+          <div style="color: var(--text-muted)">
+            有效期：{{ subscription.period_start }} ~ {{ subscription.period_end }}（剩余 {{ subscription.days_left }} 天）
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-3">
+          <label class="flex items-center gap-1.5 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              :checked="subscription.overage_payg"
+              :disabled="updatingToggle"
+              @change="toggleOverage(($event.target as HTMLInputElement).checked)"
+            />
+            <span>套餐用超后转按量计费</span>
+          </label>
+          <button
+            v-if="!isFreePlan"
+            type="button"
+            class="deck-btn deck-btn-sm"
+            :disabled="downgrading"
+            @click="handleDowngradeToFree"
+          >
+            {{ downgrading ? '处理中...' : '退订切回免费版' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 套餐选配网格 -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+        <div
+          v-for="plan in plans"
+          :key="plan.id"
+          class="rounded-lg border p-3.5 flex flex-col justify-between gap-3"
+          :style="{
+            borderColor: subscription?.plan_id === plan.id ? 'var(--accent)' : 'var(--border-line)',
+          }"
+        >
+          <div class="space-y-2">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="text-sm font-bold">{{ plan.name }}</div>
+                <div class="text-[11px]" style="color: var(--text-muted)">{{ plan.description || plan.code }}</div>
+              </div>
+              <div class="text-sm font-bold font-mono-num shrink-0" style="color: var(--accent)">
+                {{ formatPriceYuan(plan.price_month_micro) }}
+              </div>
+            </div>
+            <div class="border-t pt-2 space-y-1 text-[11px] font-mono-num" style="border-color: var(--border-line); color: var(--text-muted)">
+              <div>云函数：{{ formatQuotaCount(plan.quota_monthly_gbs) }} GBs · {{ formatQuotaCount(plan.quota_monthly_invocations) }}次 · {{ formatQuotaMB(plan.quota_monthly_fn_egress_mb) }}</div>
+              <div>数据库：{{ formatQuotaMB(plan.quota_db_storage_mb) }} · 日 {{ formatQuotaCount(plan.quota_daily_ru) }}RU / {{ formatQuotaCount(plan.quota_daily_wu) }}WU</div>
+              <div>云存储：{{ formatQuotaMB(plan.quota_cloud_storage_mb) }} · 流量 {{ formatQuotaMB(plan.quota_monthly_storage_egress_mb) }}</div>
+              <div>静态托管：{{ formatQuotaMB(plan.quota_static_storage_mb) }} · 流量 {{ formatQuotaMB(plan.quota_monthly_static_egress_mb) }}</div>
+            </div>
+          </div>
+
+          <button
+            v-if="subscription?.plan_id === plan.id"
+            type="button"
+            class="deck-btn deck-btn-sm w-full justify-center"
+            disabled
+          >
+            <Check class="w-3.5 h-3.5" />
+            当前生效中
+          </button>
+          <button
+            v-else-if="plan.price_month_micro < currentPlanPrice"
+            type="button"
+            class="deck-btn deck-btn-sm w-full justify-center"
+            disabled
+          >
+            {{ plan.code === 'free' ? '请点上方「退订切回免费版」' : '周期内不支持直接降配' }}
+          </button>
+          <button
+            v-else
+            type="button"
+            class="deck-btn deck-btn-sm deck-btn-primary w-full justify-center"
+            :disabled="submittingPlanId === plan.id"
+            @click="handleUpgrade(plan)"
+          >
+            {{ submittingPlanId === plan.id ? '处理中...' : `升级至${plan.name}` }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <template #footer>
+      <button type="button" class="deck-btn" @click="emit('close')">关闭</button>
+    </template>
+  </BaseModal>
+</template>

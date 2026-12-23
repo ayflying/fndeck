@@ -20,10 +20,13 @@ import (
 )
 
 const (
-	// 个人套餐订阅状态
+	// 应用套餐订阅状态
 	SubStatusActive    = "active"
 	SubStatusExpired   = "expired"
 	SubStatusCancelled = "cancelled"
+
+	// 默认免费版套餐编码
+	FreePlanCode = "free"
 
 	defaultPlanDurationDays = 30
 )
@@ -60,32 +63,42 @@ type PlanView struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
-// SubscriptionView 表示个人账号当前生效的包月套餐订阅及本周期用量进度。
-type SubscriptionView struct {
-	Id          int64              `json:"id"`
-	UserID      int64              `json:"user_id"`
-	PlanID      int64              `json:"plan_id"`
-	PlanCode    string             `json:"plan_code"`
-	PlanName    string             `json:"plan_name"`
-	Status      string             `json:"status"`
-	PeriodStart string             `json:"period_start"`
-	PeriodEnd   string             `json:"period_end"`
-	DaysLeft    int                `json:"days_left"`
-	OveragePayg bool               `json:"overage_payg"`
-	AutoRenew   bool               `json:"auto_renew"`
-	PaidMicro   int64              `json:"paid_micro"`
-	Quota       PlanQuota          `json:"quota"`
-	Today       TodayUsageSnapshot `json:"today"`
-	PeriodUsage MonthUsageSnapshot `json:"period_usage"`
+// AppSubscriptionView 表示单个应用当前生效的包月套餐订阅及本周期用量进度。
+type AppSubscriptionView struct {
+	Id            int64              `json:"id"`
+	AppID         int64              `json:"app_id"`
+	WorkspaceSlug string             `json:"workspace_slug"`
+	AppSlug       string             `json:"app_slug"`
+	AppLabel      string             `json:"app_label"`
+	UserID        int64              `json:"user_id"`
+	Username      string             `json:"username,omitempty"`
+	PlanID        int64              `json:"plan_id"`
+	PlanCode      string             `json:"plan_code"`
+	PlanName      string             `json:"plan_name"`
+	PriceMonth    int64              `json:"price_month_micro"`
+	Status        string             `json:"status"`
+	PeriodStart   string             `json:"period_start"`
+	PeriodEnd     string             `json:"period_end"`
+	DaysLeft      int                `json:"days_left"`
+	OveragePayg   bool               `json:"overage_payg"`
+	AutoRenew     bool               `json:"auto_renew"`
+	PaidMicro     int64              `json:"paid_micro"`
+	Quota         PlanQuota          `json:"quota"`
+	Today         TodayUsageSnapshot `json:"today"`
+	PeriodUsage   MonthUsageSnapshot `json:"period_usage"`
 }
 
-// ActivePlanBrief 用于账户概览与应用详情页轻量展示当前套餐标签。
+// ActivePlanBrief 用于应用列表与应用详情页轻量展示当前生效的应用套餐标签。
 type ActivePlanBrief struct {
 	PlanID      int64  `json:"plan_id"`
 	PlanCode    string `json:"plan_code"`
 	PlanName    string `json:"plan_name"`
+	PeriodStart string `json:"period_start"`
 	PeriodEnd   string `json:"period_end"`
+	DaysLeft    int    `json:"days_left"`
 	OveragePayg bool   `json:"overage_payg"`
+	AutoRenew   bool   `json:"auto_renew"`
+	PaidMicro   int64  `json:"paid_micro"`
 }
 
 // SavePlanInput 表示超管新建或更新套餐模板的参数。
@@ -101,17 +114,18 @@ type SavePlanInput struct {
 	PlanQuota
 }
 
-// SubscribePlanInput 表示个人用户开通或升配套餐的参数。
-type SubscribePlanInput struct {
+// SubscribeAppPlanInput 表示为指定应用开通或升级包月套餐的参数。
+type SubscribeAppPlanInput struct {
+	AppID       int64
 	PlanID      int64
 	OveragePayg bool
 	AutoRenew   bool
 }
 
-// AdminAssignSubscriptionInput 表示超管为指定用户人工分配或取消套餐的参数。
-type AdminAssignSubscriptionInput struct {
-	PlanID       int64 // 0 表示取消当前生效套餐切回纯按量
-	DurationDays int   // 默认 30 天
+// AdminAssignAppSubscriptionInput 表示超管为指定应用人工分配/切换套餐的参数（必须指定有效套餐）。
+type AdminAssignAppSubscriptionInput struct {
+	PlanID       int64
+	DurationDays int // 默认 30 天
 	OveragePayg  bool
 	Remark       string
 }
@@ -165,6 +179,17 @@ func toPlanView(p *entity.BillingPlans) PlanView {
 	}
 }
 
+func calcDaysLeft(periodEnd *gtime.Time) int {
+	if periodEnd == nil {
+		return 0
+	}
+	days := int(math.Ceil(periodEnd.Time.Sub(time.Now()).Hours() / 24.0))
+	if days < 0 {
+		return 0
+	}
+	return days
+}
+
 // ListPlans 列出包月套餐模板（publicOnly=true 时仅返回公开且启用的套餐供普通用户选配）。
 func (s *Service) ListPlans(ctx context.Context, publicOnly bool) ([]PlanView, error) {
 	m := dao.BillingPlans.Ctx(ctx)
@@ -182,130 +207,547 @@ func (s *Service) ListPlans(ctx context.Context, publicOnly bool) ([]PlanView, e
 	return out, nil
 }
 
-// GetUserSubscription 查询个人账号当前生效套餐订阅及本周期已用进度（无生效套餐或已到期返回 nil）。
-func (s *Service) GetUserSubscription(ctx context.Context, userID int64) (*SubscriptionView, error) {
-	if userID <= 0 {
-		return nil, nil
+// findDefaultFreePlan 查询平台默认免费版套餐模板（优先 code='free'，兜底任意售价为 0 的启用套餐）。
+func (s *Service) findDefaultFreePlan(ctx context.Context) (*entity.BillingPlans, error) {
+	var plan *entity.BillingPlans
+	if err := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Code: FreePlanCode}).Scan(&plan); err != nil {
+		return nil, gerror.Wrap(err, "查询默认免费套餐失败")
 	}
-	sub, err := s.loadAndRefreshActiveSub(ctx, userID)
-	if err != nil || sub == nil {
+	if plan != nil {
+		return plan, nil
+	}
+	if err := dao.BillingPlans.Ctx(ctx).
+		Where(do.BillingPlans{PriceMonthMicro: 0, IsEnabled: true}).
+		OrderAsc(dao.BillingPlans.Columns().SortOrder).
+		OrderAsc(dao.BillingPlans.Columns().Id).
+		Scan(&plan); err != nil {
+		return nil, gerror.Wrap(err, "查询零价兜底套餐失败")
+	}
+	if plan == nil {
+		return nil, gerror.NewCode(gcode.CodeInternalError, "系统尚未初始化默认免费套餐模板")
+	}
+	return plan, nil
+}
+
+// ValidatePlanForNewApp 在新建应用前校验所选套餐有效性及所属用户余额是否充足（确保不产生无套餐或扣款失败的脏应用）。
+func (s *Service) ValidatePlanForNewApp(ctx context.Context, ownerUserID, planID int64, isSuperAdmin bool) (*entity.BillingPlans, error) {
+	if planID <= 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "创建应用必须先选择一个应用套餐")
+	}
+	var plan *entity.BillingPlans
+	if err := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Id: planID}).Scan(&plan); err != nil || plan == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "所选套餐不存在")
+	}
+	if !plan.IsEnabled || (!isSuperAdmin && !plan.IsPublic) {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该套餐暂未开放选用")
+	}
+	if plan.PriceMonthMicro > 0 {
+		acct, err := s.EnsureAccount(ctx, ownerUserID)
+		if err != nil {
+			return nil, err
+		}
+		if acct.Status == AccountStatusFrozen {
+			return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "计费账户已被冻结，暂无法开通付费套餐")
+		}
+		avail := acct.BalanceMicro + acct.FreeCreditMicro + acct.CreditLimitMicro
+		if avail < plan.PriceMonthMicro {
+			return nil, gerror.NewCodef(
+				gcode.CodeBusinessValidationFailed,
+				"账户可用额度不足（所选套餐「%s」需 ¥%.2f，当前可用 ¥%.2f），请先补充额度或选择免费版",
+				plan.Name, float64(plan.PriceMonthMicro)/1e6, float64(avail)/1e6,
+			)
+		}
+	}
+	return plan, nil
+}
+
+// BindInitialAppSubscription 为新创建的应用绑定初始套餐并完成扣款（免费套餐零扣款并默认开启自动顺延周期）。
+func (s *Service) BindInitialAppSubscription(
+	ctx context.Context,
+	appID, ownerUserID, operatorUserID int64,
+	appLabel string,
+	planID int64,
+	overagePayg bool,
+	isSuperAdmin bool,
+) (*ActivePlanBrief, error) {
+	plan, err := s.ValidatePlanForNewApp(ctx, ownerUserID, planID, isSuperAdmin)
+	if err != nil {
 		return nil, err
 	}
-
-	quota := parseQuotaSnapshot(sub.QuotaSnapshotJson)
-	now := time.Now()
-	daysLeft := int(math.Ceil(sub.PeriodEnd.Time.Sub(now).Hours() / 24.0))
-	if daysLeft < 0 {
-		daysLeft = 0
+	if plan.PriceMonthMicro > 0 {
+		if _, err = s.EnsureAccount(ctx, ownerUserID); err != nil {
+			return nil, err
+		}
 	}
 
-	periodUsage := s.meter.GetPeriodUsageForUser(ctx, userID, sub.PeriodStart.Time, sub.PeriodEnd.Time)
-	periodUsage.DBCollections, periodUsage.DBIndexes = CountUserDBObjects(ctx, userID)
+	now := time.Now()
+	periodEnd := now.AddDate(0, 0, defaultPlanDurationDays)
+	quotaBytes, _ := json.Marshal(planQuotaFromEntity(plan))
+	autoRenew := plan.PriceMonthMicro == 0
+	refKey := fmt.Sprintf("plan_init:%s:app%d:%d", plan.Code, appID, now.UnixNano())
 
-	return &SubscriptionView{
-		Id:          sub.Id,
-		UserID:      sub.UserId,
-		PlanID:      sub.PlanId,
-		PlanCode:    sub.PlanCode,
-		PlanName:    sub.PlanName,
-		Status:      sub.Status,
-		PeriodStart: sub.PeriodStart.Format("Y-m-d H:i:s"),
-		PeriodEnd:   sub.PeriodEnd.Format("Y-m-d H:i:s"),
-		DaysLeft:    daysLeft,
-		OveragePayg: sub.OveragePayg,
-		AutoRenew:   sub.AutoRenew,
-		PaidMicro:   sub.PaidMicro,
-		Quota:       quota,
-		Today:       s.meter.GetTodayUsage(ctx, userID, 0),
-		PeriodUsage: periodUsage,
+	err = dao.AppSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
+		if plan.PriceMonthMicro > 0 {
+			if err := s.deductPlanFeeTx(ctx, tx, ownerUserID, operatorUserID, plan.PriceMonthMicro, refKey,
+				fmt.Sprintf("创建应用「%s」开通包月套餐「%s」（30天）", appLabel, plan.Name)); err != nil {
+				return err
+			}
+		}
+		_, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).Data(do.AppSubscriptions{
+			AppId:             appID,
+			UserId:            ownerUserID,
+			PlanId:            plan.Id,
+			PlanCode:          plan.Code,
+			PlanName:          plan.Name,
+			Status:            SubStatusActive,
+			PeriodStart:       gtime.New(now),
+			PeriodEnd:         gtime.New(periodEnd),
+			OveragePayg:       overagePayg,
+			AutoRenew:         autoRenew,
+			PaidMicro:         plan.PriceMonthMicro,
+			QuotaSnapshotJson: string(quotaBytes),
+		}).Insert()
+		return err
+	})
+	if err != nil {
+		return nil, gerror.Wrap(err, "绑定应用初始套餐失败")
+	}
+
+	s.meter.InvalidateAppSubscriptionCache(appID)
+	s.meter.InvalidateUserCache(ownerUserID)
+	return &ActivePlanBrief{
+		PlanID:      plan.Id,
+		PlanCode:    plan.Code,
+		PlanName:    plan.Name,
+		PeriodStart: gtime.New(now).Format("Y-m-d H:i:s"),
+		PeriodEnd:   gtime.New(periodEnd).Format("Y-m-d H:i:s"),
+		DaysLeft:    defaultPlanDurationDays,
+		OveragePayg: overagePayg,
+		AutoRenew:   autoRenew,
+		PaidMicro:   plan.PriceMonthMicro,
 	}, nil
 }
 
-// GetActivePlanBrief 返回指定用户当前生效套餐的轻量摘要（供账户与列表视图展示）。
-func (s *Service) GetActivePlanBrief(ctx context.Context, userID int64) *ActivePlanBrief {
-	sub, err := s.loadAndRefreshActiveSub(ctx, userID)
+// deductPlanFeeTx 在事务内按“先扣体验金、再扣正式余额”扣除套餐费用并记录不可变资金流水。
+func (s *Service) deductPlanFeeTx(ctx context.Context, tx gdb.TX, ownerUserID, operatorUserID, payableMicro int64, refKey, remark string) error {
+	var acct *entity.UserBillingAccounts
+	if err := dao.UserBillingAccounts.Ctx(ctx).TX(tx).
+		Where(do.UserBillingAccounts{UserId: ownerUserID}).
+		LockUpdate().
+		Scan(&acct); err != nil || acct == nil {
+		return gerror.New("锁定个人计费账户失败")
+	}
+	if acct.Status == AccountStatusFrozen {
+		return gerror.NewCode(gcode.CodeBusinessValidationFailed, "账户已被冻结，暂无法开通付费套餐")
+	}
+	avail := acct.BalanceMicro + acct.FreeCreditMicro + acct.CreditLimitMicro
+	if avail < payableMicro {
+		return gerror.NewCodef(
+			gcode.CodeBusinessValidationFailed,
+			"账户可用额度不足（需 ¥%.2f，当前可用 ¥%.2f），请联系管理员补充额度",
+			float64(payableMicro)/1e6, float64(avail)/1e6,
+		)
+	}
+
+	freeDeduct := int64(0)
+	if acct.FreeCreditMicro > 0 {
+		if acct.FreeCreditMicro >= payableMicro {
+			freeDeduct = payableMicro
+		} else {
+			freeDeduct = acct.FreeCreditMicro
+		}
+	}
+	balDeduct := payableMicro - freeDeduct
+	newFree := acct.FreeCreditMicro - freeDeduct
+	newBal := acct.BalanceMicro - balDeduct
+	newTotal := acct.TotalConsumedMicro + payableMicro
+
+	if _, err := dao.UserBillingAccounts.Ctx(ctx).TX(tx).
+		Where(do.UserBillingAccounts{Id: acct.Id}).
+		Data(do.UserBillingAccounts{
+			BalanceMicro:       newBal,
+			FreeCreditMicro:    newFree,
+			TotalConsumedMicro: newTotal,
+		}).Update(); err != nil {
+		return err
+	}
+
+	_, err := dao.BillingLedger.Ctx(ctx).TX(tx).Data(do.BillingLedger{
+		UserId:               ownerUserID,
+		EntryType:            LedgerTypePlanPurchase,
+		AmountMicro:          -balDeduct,
+		FreeCreditDeltaMicro: -freeDeduct,
+		BalanceAfterMicro:    newBal,
+		FreeCreditAfterMicro: newFree,
+		RefKey:               refKey,
+		OperatorUserId:       operatorUserID,
+		Remark:               remark,
+	}).Insert()
+	return err
+}
+
+// loadAndEnsureAppActiveSub 加载应用当前 active 套餐；若已到期或历史遗漏未分配，自动顺延或回落至「免费版」，确保任何应用始终归属明确套餐。
+func (s *Service) loadAndEnsureAppActiveSub(ctx context.Context, appID int64) (*entity.AppSubscriptions, error) {
+	if appID <= 0 {
+		return nil, nil
+	}
+	var sub *entity.AppSubscriptions
+	if err := dao.AppSubscriptions.Ctx(ctx).
+		Where(do.AppSubscriptions{AppId: appID, Status: SubStatusActive}).
+		Scan(&sub); err != nil {
+		return nil, gerror.Wrap(err, "查询应用当前套餐失败")
+	}
+	now := time.Now()
+	if sub != nil && (sub.PeriodEnd == nil || !now.After(sub.PeriodEnd.Time)) {
+		return sub, nil
+	}
+
+	// 查询应用与所属空间所有者，若应用已被删除则不自动补建
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&appRec); err != nil || appRec == nil {
+		return nil, err
+	}
+	var ws *entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws); err != nil || ws == nil {
+		return nil, err
+	}
+
+	freePlan, err := s.findDefaultFreePlan(ctx)
+	if err != nil {
+		return nil, err
+	}
+	quotaBytes, _ := json.Marshal(planQuotaFromEntity(freePlan))
+	periodEnd := now.AddDate(0, 0, defaultPlanDurationDays)
+	keepOverage := false
+	if sub != nil {
+		keepOverage = sub.OveragePayg
+	}
+
+	err = dao.AppSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
+		var cur *entity.AppSubscriptions
+		_ = dao.AppSubscriptions.Ctx(ctx).TX(tx).
+			Where(do.AppSubscriptions{AppId: appID, Status: SubStatusActive}).
+			LockUpdate().
+			Scan(&cur)
+		if cur != nil && (cur.PeriodEnd == nil || !now.After(cur.PeriodEnd.Time)) {
+			sub = cur
+			return nil
+		}
+		if cur != nil {
+			keepOverage = cur.OveragePayg
+			if _, updErr := dao.AppSubscriptions.Ctx(ctx).TX(tx).
+				Where(do.AppSubscriptions{Id: cur.Id}).
+				Data(do.AppSubscriptions{Status: SubStatusExpired}).
+				Update(); updErr != nil {
+				return updErr
+			}
+		}
+		_, insErr := dao.AppSubscriptions.Ctx(ctx).TX(tx).Data(do.AppSubscriptions{
+			AppId:             appID,
+			UserId:            ws.OwnerUserId,
+			PlanId:            freePlan.Id,
+			PlanCode:          freePlan.Code,
+			PlanName:          freePlan.Name,
+			Status:            SubStatusActive,
+			PeriodStart:       gtime.New(now),
+			PeriodEnd:         gtime.New(periodEnd),
+			OveragePayg:       keepOverage,
+			AutoRenew:         true,
+			PaidMicro:         0,
+			QuotaSnapshotJson: string(quotaBytes),
+		}).Insert()
+		if insErr != nil {
+			return insErr
+		}
+		return dao.AppSubscriptions.Ctx(ctx).TX(tx).
+			Where(do.AppSubscriptions{AppId: appID, Status: SubStatusActive}).
+			Scan(&sub)
+	})
+	if err != nil {
+		// 并发触发唯一索引冲突时兜底重读
+		var retry *entity.AppSubscriptions
+		if readErr := dao.AppSubscriptions.Ctx(ctx).
+			Where(do.AppSubscriptions{AppId: appID, Status: SubStatusActive}).
+			Scan(&retry); readErr == nil && retry != nil {
+			return retry, nil
+		}
+		return nil, gerror.Wrap(err, "刷新应用默认免费套餐失败")
+	}
+	s.meter.InvalidateAppSubscriptionCache(appID)
+	return sub, nil
+}
+
+// GetAppActivePlanBrief 返回单个应用当前生效套餐的轻量摘要（供应用列表与详情页展示）。
+func (s *Service) GetAppActivePlanBrief(ctx context.Context, appID int64) *ActivePlanBrief {
+	sub, err := s.loadAndEnsureAppActiveSub(ctx, appID)
 	if err != nil || sub == nil {
 		return nil
+	}
+	return toActivePlanBrief(sub)
+}
+
+// BatchGetAppActivePlanBriefs 批量获取多个应用的当前生效套餐轻量摘要（用于应用列表页，缺失自动补齐免费版）。
+func (s *Service) BatchGetAppActivePlanBriefs(ctx context.Context, appIDs []int64) map[int64]*ActivePlanBrief {
+	out := make(map[int64]*ActivePlanBrief, len(appIDs))
+	if len(appIDs) == 0 {
+		return out
+	}
+	var subs []*entity.AppSubscriptions
+	_ = dao.AppSubscriptions.Ctx(ctx).
+		WhereIn(dao.AppSubscriptions.Columns().AppId, appIDs).
+		Where(do.AppSubscriptions{Status: SubStatusActive}).
+		Scan(&subs)
+
+	now := time.Now()
+	for _, sub := range subs {
+		if sub.PeriodEnd != nil && now.After(sub.PeriodEnd.Time) {
+			continue
+		}
+		out[sub.AppId] = toActivePlanBrief(sub)
+	}
+	// 对缺失或已到期的应用逐一触发默认免费版刷新，确保前端永不出现“无套餐”空白
+	for _, appID := range appIDs {
+		if _, ok := out[appID]; !ok {
+			if brief := s.GetAppActivePlanBrief(ctx, appID); brief != nil {
+				out[appID] = brief
+			}
+		}
+	}
+	return out
+}
+
+func toActivePlanBrief(sub *entity.AppSubscriptions) *ActivePlanBrief {
+	if sub == nil {
+		return nil
+	}
+	pStart := ""
+	if sub.PeriodStart != nil {
+		pStart = sub.PeriodStart.Format("Y-m-d H:i:s")
+	}
+	pEnd := ""
+	if sub.PeriodEnd != nil {
+		pEnd = sub.PeriodEnd.Format("Y-m-d H:i:s")
 	}
 	return &ActivePlanBrief{
 		PlanID:      sub.PlanId,
 		PlanCode:    sub.PlanCode,
 		PlanName:    sub.PlanName,
-		PeriodEnd:   sub.PeriodEnd.Format("Y-m-d H:i:s"),
+		PeriodStart: pStart,
+		PeriodEnd:   pEnd,
+		DaysLeft:    calcDaysLeft(sub.PeriodEnd),
 		OveragePayg: sub.OveragePayg,
+		AutoRenew:   sub.AutoRenew,
+		PaidMicro:   sub.PaidMicro,
 	}
 }
 
-// loadAndRefreshActiveSub 加载用户当前 active 订阅；若已超过 period_end 则顺手自动标为 expired。
-func (s *Service) loadAndRefreshActiveSub(ctx context.Context, userID int64) (*entity.UserSubscriptions, error) {
-	var sub *entity.UserSubscriptions
-	if err := dao.UserSubscriptions.Ctx(ctx).
-		Where(do.UserSubscriptions{UserId: userID, Status: SubStatusActive}).
-		Scan(&sub); err != nil {
-		return nil, gerror.Wrap(err, "查询用户当前订阅失败")
+func (s *Service) buildAppSubscriptionView(ctx context.Context, sub *entity.AppSubscriptions, appRec *entity.Apps, wsSlug, username string, planPriceMap map[int64]int64) AppSubscriptionView {
+	quota := parseQuotaSnapshot(sub.QuotaSnapshotJson)
+	var periodStart, periodEnd time.Time
+	if sub.PeriodStart != nil {
+		periodStart = sub.PeriodStart.Time
 	}
-	if sub == nil {
-		return nil, nil
+	if sub.PeriodEnd != nil {
+		periodEnd = sub.PeriodEnd.Time
 	}
-	if sub.PeriodEnd != nil && time.Now().After(sub.PeriodEnd.Time) {
-		_, _ = dao.UserSubscriptions.Ctx(ctx).
-			Where(do.UserSubscriptions{Id: sub.Id}).
-			Data(do.UserSubscriptions{Status: SubStatusExpired}).
-			Update()
-		s.meter.InvalidateUserCache(userID)
-		return nil, nil
+	periodUsage := s.meter.GetPeriodUsageForApp(ctx, sub.AppId, periodStart, periodEnd)
+	if appRec != nil {
+		periodUsage.DBCollections, periodUsage.DBIndexes = CountAppDBObjects(ctx, appRec)
 	}
-	return sub, nil
+
+	appSlug := ""
+	if appRec != nil {
+		appSlug = appRec.Slug
+	}
+	appLabel := fmt.Sprintf("应用 #%d", sub.AppId)
+	if wsSlug != "" && appSlug != "" {
+		appLabel = wsSlug + "/" + appSlug
+	} else if appSlug != "" {
+		appLabel = appSlug
+	}
+
+	priceMonth := planPriceMap[sub.PlanId]
+	return AppSubscriptionView{
+		Id:            sub.Id,
+		AppID:         sub.AppId,
+		WorkspaceSlug: wsSlug,
+		AppSlug:       appSlug,
+		AppLabel:      appLabel,
+		UserID:        sub.UserId,
+		Username:      username,
+		PlanID:        sub.PlanId,
+		PlanCode:      sub.PlanCode,
+		PlanName:      sub.PlanName,
+		PriceMonth:    priceMonth,
+		Status:        sub.Status,
+		PeriodStart:   sub.PeriodStart.Format("Y-m-d H:i:s"),
+		PeriodEnd:     sub.PeriodEnd.Format("Y-m-d H:i:s"),
+		DaysLeft:      calcDaysLeft(sub.PeriodEnd),
+		OveragePayg:   sub.OveragePayg,
+		AutoRenew:     sub.AutoRenew,
+		PaidMicro:     sub.PaidMicro,
+		Quota:         quota,
+		Today:         s.meter.GetTodayUsage(ctx, sub.UserId, sub.AppId),
+		PeriodUsage:   periodUsage,
+	}
 }
 
-// SubscribePlan 个人用户自助开通或升配包月套餐（扣减个人账户体验金/余额，记录不可变账本流水）。
-func (s *Service) SubscribePlan(ctx context.Context, userID int64, in SubscribePlanInput) (*SubscriptionView, error) {
-	if userID <= 0 || in.PlanID <= 0 {
-		return nil, gerror.NewCode(gcode.CodeValidationFailed, "请选择有效的包月套餐")
+func (s *Service) loadPlanPriceMap(ctx context.Context) map[int64]int64 {
+	var plans []*entity.BillingPlans
+	_ = dao.BillingPlans.Ctx(ctx).Scan(&plans)
+	out := make(map[int64]int64, len(plans))
+	for _, p := range plans {
+		out[p.Id] = p.PriceMonthMicro
 	}
+	return out
+}
+
+// GetAppSubscription 查询单个应用的生效套餐订阅详情及本周期已用进度（校验调用方为应用归属空间所有者或超管）。
+func (s *Service) GetAppSubscription(ctx context.Context, appID int64) (*AppSubscriptionView, error) {
+	if appID <= 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "无效的应用 ID")
+	}
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&appRec); err != nil || appRec == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "目标应用不存在")
+	}
+	var ws *entity.Workspaces
+	_ = dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws)
+	wsSlug := ""
+	if ws != nil {
+		wsSlug = ws.Slug
+	}
+	sub, err := s.loadAndEnsureAppActiveSub(ctx, appID)
+	if err != nil || sub == nil {
+		return nil, err
+	}
+	priceMap := s.loadPlanPriceMap(ctx)
+	view := s.buildAppSubscriptionView(ctx, sub, appRec, wsSlug, "", priceMap)
+	return &view, nil
+}
+
+// ListUserAppSubscriptions 列出指定用户所拥有工作空间下全部应用的当前生效套餐订阅与用量进度。
+func (s *Service) ListUserAppSubscriptions(ctx context.Context, userID, filterAppID int64) ([]AppSubscriptionView, error) {
+	if userID <= 0 {
+		return []AppSubscriptionView{}, nil
+	}
+	var wsList []*entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{OwnerUserId: userID}).Scan(&wsList); err != nil {
+		return nil, gerror.Wrap(err, "查询用户工作空间失败")
+	}
+	if len(wsList) == 0 {
+		return []AppSubscriptionView{}, nil
+	}
+	wsMap := make(map[int64]string, len(wsList))
+	wsIDs := make([]int64, 0, len(wsList))
+	for _, ws := range wsList {
+		wsMap[ws.Id] = ws.Slug
+		wsIDs = append(wsIDs, ws.Id)
+	}
+
+	appQuery := dao.Apps.Ctx(ctx).WhereIn(dao.Apps.Columns().WorkspaceId, wsIDs)
+	if filterAppID > 0 {
+		appQuery = appQuery.Where(do.Apps{Id: filterAppID})
+	}
+	var apps []*entity.Apps
+	if err := appQuery.OrderDesc(dao.Apps.Columns().Id).Scan(&apps); err != nil {
+		return nil, gerror.Wrap(err, "查询用户名下应用列表失败")
+	}
+	priceMap := s.loadPlanPriceMap(ctx)
+	out := make([]AppSubscriptionView, 0, len(apps))
+	for _, a := range apps {
+		sub, err := s.loadAndEnsureAppActiveSub(ctx, a.Id)
+		if err != nil || sub == nil {
+			continue
+		}
+		out = append(out, s.buildAppSubscriptionView(ctx, sub, a, wsMap[a.WorkspaceId], "", priceMap))
+	}
+	return out, nil
+}
+
+// resolveOwnedAppForBilling 校验目标应用归属当前用户所拥有工作空间（防止非所有者误扣空间所有者余额）。
+func (s *Service) resolveOwnedAppForBilling(ctx context.Context, userID, appID int64, isSuperAdmin bool) (*entity.Apps, *entity.Workspaces, error) {
+	if appID <= 0 {
+		return nil, nil, gerror.NewCode(gcode.CodeValidationFailed, "无效的应用 ID")
+	}
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&appRec); err != nil || appRec == nil {
+		return nil, nil, gerror.NewCode(gcode.CodeNotFound, "目标应用不存在")
+	}
+	var ws *entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws); err != nil || ws == nil {
+		return nil, nil, gerror.NewCode(gcode.CodeNotFound, "应用所属工作空间不存在")
+	}
+	if !isSuperAdmin && ws.OwnerUserId != userID {
+		return nil, nil, gerror.NewCode(gcode.CodeNotAuthorized, "仅应用所属工作空间所有者可变更应用套餐配置")
+	}
+	return appRec, ws, nil
+}
+
+// SubscribeAppPlan 为指定应用升级或切换包月套餐（扣减应用所属空间所有者的体验金/余额，按剩余天数抵扣原套餐残值）。
+func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, isSuperAdmin bool, in SubscribeAppPlanInput) (*AppSubscriptionView, error) {
+	if in.AppID <= 0 || in.PlanID <= 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "请选择有效的应用与目标套餐")
+	}
+	appRec, ws, err := s.resolveOwnedAppForBilling(ctx, operatorUserID, in.AppID, isSuperAdmin)
+	if err != nil {
+		return nil, err
+	}
+	ownerUserID := ws.OwnerUserId
+	appLabel := ws.Slug + "/" + appRec.Slug
+
 	var plan *entity.BillingPlans
 	if err := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Id: in.PlanID}).Scan(&plan); err != nil || plan == nil {
 		return nil, gerror.NewCode(gcode.CodeNotFound, "目标套餐不存在")
 	}
-	if !plan.IsEnabled || !plan.IsPublic {
+	if !plan.IsEnabled || (!isSuperAdmin && !plan.IsPublic) {
 		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该套餐暂未开放自助开通")
 	}
-	if _, err := s.EnsureAccount(ctx, userID); err != nil {
+	if _, err := s.EnsureAccount(ctx, ownerUserID); err != nil {
+		return nil, err
+	}
+
+	// 确保当前应用已有最新生效状态（处理到期自动回落）
+	if _, err := s.loadAndEnsureAppActiveSub(ctx, appRec.Id); err != nil {
 		return nil, err
 	}
 
 	now := time.Now()
 	periodEnd := now.AddDate(0, 0, defaultPlanDurationDays)
 	quotaBytes, _ := json.Marshal(planQuotaFromEntity(plan))
-	refKey := fmt.Sprintf("plan:%s:u%d:%d", plan.Code, userID, now.UnixNano())
+	refKey := fmt.Sprintf("plan:%s:app%d:%d", plan.Code, appRec.Id, now.UnixNano())
+	autoRenew := in.AutoRenew
+	if plan.PriceMonthMicro == 0 {
+		autoRenew = true
+	}
 
-	err := dao.UserSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
-		var curSub *entity.UserSubscriptions
-		_ = dao.UserSubscriptions.Ctx(ctx).TX(tx).
-			Where(do.UserSubscriptions{UserId: userID, Status: SubStatusActive}).
+	err = dao.AppSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
+		var curSub *entity.AppSubscriptions
+		_ = dao.AppSubscriptions.Ctx(ctx).TX(tx).
+			Where(do.AppSubscriptions{AppId: appRec.Id, Status: SubStatusActive}).
 			LockUpdate().
 			Scan(&curSub)
 
 		if curSub != nil && curSub.PeriodEnd != nil && now.After(curSub.PeriodEnd.Time) {
-			if _, err := dao.UserSubscriptions.Ctx(ctx).TX(tx).
-				Where(do.UserSubscriptions{Id: curSub.Id}).
-				Data(do.UserSubscriptions{Status: SubStatusExpired}).
+			if _, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).
+				Where(do.AppSubscriptions{Id: curSub.Id}).
+				Data(do.AppSubscriptions{Status: SubStatusExpired}).
 				Update(); err != nil {
 				return err
 			}
 			curSub = nil
 		}
 
-		// 若当前已在同档生效中则拒绝重复购买；若是付费套餐则仅支持升配至更高价档位（降配需先退订）
+		// 若已在同档生效中则拒绝重复购买；周期内不允许直接降配至更低档付费套餐（降回免费版请走专用退订降级入口）
 		var residualMicro int64
 		if curSub != nil {
 			if curSub.PlanId == plan.Id {
-				return gerror.NewCode(gcode.CodeBusinessValidationFailed, "您当前已处于该套餐生效期内，无需重复开通")
+				return gerror.NewCode(gcode.CodeBusinessValidationFailed, "该应用当前已处于所选套餐生效期内，无需重复开通")
 			}
 			var curPlan *entity.BillingPlans
 			_ = dao.BillingPlans.Ctx(ctx).TX(tx).Where(do.BillingPlans{Id: curSub.PlanId}).Scan(&curPlan)
 			if curPlan != nil && plan.PriceMonthMicro < curPlan.PriceMonthMicro {
-				return gerror.NewCode(gcode.CodeBusinessValidationFailed, "周期内不支持直接降配至更低档位，如需切换请先退订当前套餐")
+				return gerror.NewCode(gcode.CodeBusinessValidationFailed, "周期内不支持直接降配至更低档位，如需降低成本请先退订付费套餐切回免费版")
 			}
 			if curSub.PaidMicro > 0 && curSub.PeriodStart != nil && curSub.PeriodEnd != nil {
 				totalDur := curSub.PeriodEnd.Time.Sub(curSub.PeriodStart.Time).Seconds()
@@ -314,9 +756,9 @@ func (s *Service) SubscribePlan(ctx context.Context, userID int64, in SubscribeP
 					residualMicro = int64(math.Floor(float64(curSub.PaidMicro) * (remDur / totalDur)))
 				}
 			}
-			if _, err := dao.UserSubscriptions.Ctx(ctx).TX(tx).
-				Where(do.UserSubscriptions{Id: curSub.Id}).
-				Data(do.UserSubscriptions{Status: SubStatusCancelled}).
+			if _, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).
+				Where(do.AppSubscriptions{Id: curSub.Id}).
+				Data(do.AppSubscriptions{Status: SubStatusCancelled}).
 				Update(); err != nil {
 				return err
 			}
@@ -328,65 +770,20 @@ func (s *Service) SubscribePlan(ctx context.Context, userID int64, in SubscribeP
 		}
 
 		if payableMicro > 0 {
-			var acct *entity.UserBillingAccounts
-			if err := dao.UserBillingAccounts.Ctx(ctx).TX(tx).
-				Where(do.UserBillingAccounts{UserId: userID}).
-				LockUpdate().
-				Scan(&acct); err != nil || acct == nil {
-				return gerror.New("锁定个人计费账户失败")
-			}
-			if acct.Status == AccountStatusFrozen {
-				return gerror.NewCode(gcode.CodeBusinessValidationFailed, "账户已被冻结，暂无法开通套餐")
-			}
-			avail := acct.BalanceMicro + acct.FreeCreditMicro + acct.CreditLimitMicro
-			if avail < payableMicro {
-				return gerror.NewCodef(gcode.CodeBusinessValidationFailed, "账户可用额度不足（需 ¥%.2f，当前可用 ¥%.2f），请联系管理员补充额度", float64(payableMicro)/1e6, float64(avail)/1e6)
-			}
-
-			freeDeduct := int64(0)
-			if acct.FreeCreditMicro > 0 {
-				if acct.FreeCreditMicro >= payableMicro {
-					freeDeduct = payableMicro
-				} else {
-					freeDeduct = acct.FreeCreditMicro
-				}
-			}
-			balDeduct := payableMicro - freeDeduct
-			newFree := acct.FreeCreditMicro - freeDeduct
-			newBal := acct.BalanceMicro - balDeduct
-			newTotal := acct.TotalConsumedMicro + payableMicro
-
-			if _, err := dao.UserBillingAccounts.Ctx(ctx).TX(tx).
-				Where(do.UserBillingAccounts{Id: acct.Id}).
-				Data(do.UserBillingAccounts{
-					BalanceMicro:       newBal,
-					FreeCreditMicro:    newFree,
-					TotalConsumedMicro: newTotal,
-				}).Update(); err != nil {
-				return err
-			}
-
-			remark := fmt.Sprintf("开通包月套餐「%s」（30天）", plan.Name)
+			remark := fmt.Sprintf("应用「%s」开通包月套餐「%s」（30天）", appLabel, plan.Name)
 			if curSub != nil && residualMicro > 0 {
-				remark = fmt.Sprintf("升级包月套餐「%s → %s」（已抵扣原套餐剩余 ¥%.2f）", curSub.PlanName, plan.Name, float64(residualMicro)/1e6)
+				remark = fmt.Sprintf("应用「%s」升级套餐「%s → %s」（已抵扣原套餐剩余 ¥%.2f）", appLabel, curSub.PlanName, plan.Name, float64(residualMicro)/1e6)
+			} else if curSub != nil {
+				remark = fmt.Sprintf("应用「%s」升级套餐「%s → %s」（30天）", appLabel, curSub.PlanName, plan.Name)
 			}
-			if _, err := dao.BillingLedger.Ctx(ctx).TX(tx).Data(do.BillingLedger{
-				UserId:               userID,
-				EntryType:            LedgerTypePlanPurchase,
-				AmountMicro:          -balDeduct,
-				FreeCreditDeltaMicro: -freeDeduct,
-				BalanceAfterMicro:    newBal,
-				FreeCreditAfterMicro: newFree,
-				RefKey:               refKey,
-				OperatorUserId:       userID,
-				Remark:               remark,
-			}).Insert(); err != nil {
+			if err := s.deductPlanFeeTx(ctx, tx, ownerUserID, operatorUserID, payableMicro, refKey, remark); err != nil {
 				return err
 			}
 		}
 
-		_, err := dao.UserSubscriptions.Ctx(ctx).TX(tx).Data(do.UserSubscriptions{
-			UserId:            userID,
+		_, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).Data(do.AppSubscriptions{
+			AppId:             appRec.Id,
+			UserId:            ownerUserID,
 			PlanId:            plan.Id,
 			PlanCode:          plan.Code,
 			PlanName:          plan.Name,
@@ -394,7 +791,7 @@ func (s *Service) SubscribePlan(ctx context.Context, userID int64, in SubscribeP
 			PeriodStart:       gtime.New(now),
 			PeriodEnd:         gtime.New(periodEnd),
 			OveragePayg:       in.OveragePayg,
-			AutoRenew:         in.AutoRenew,
+			AutoRenew:         autoRenew,
 			PaidMicro:         plan.PriceMonthMicro,
 			QuotaSnapshotJson: string(quotaBytes),
 		}).Insert()
@@ -404,48 +801,74 @@ func (s *Service) SubscribePlan(ctx context.Context, userID int64, in SubscribeP
 		return nil, err
 	}
 
-	s.meter.InvalidateUserCache(userID)
-	audit.Record(ctx, "billing.subscription.subscribe", "user_subscription", fmt.Sprintf("u%d/%s", userID, plan.Code), map[string]any{
+	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
+	s.meter.InvalidateUserCache(ownerUserID)
+	audit.Record(ctx, "billing.app_subscription.subscribe", "app_subscription", fmt.Sprintf("app%d(%s)/%s", appRec.Id, appLabel, plan.Code), map[string]any{
+		"app_id":       appRec.Id,
 		"plan_id":      plan.Id,
 		"plan_code":    plan.Code,
 		"overage_payg": in.OveragePayg,
-		"auto_renew":   in.AutoRenew,
+		"auto_renew":   autoRenew,
 	})
-	return s.GetUserSubscription(ctx, userID)
+	return s.GetAppSubscription(ctx, appRec.Id)
 }
 
-// UpdateSubscriptionSettings 实时更新当前生效套餐的“超额转按量”与“自动续费”开关。
-func (s *Service) UpdateSubscriptionSettings(ctx context.Context, userID int64, overagePayg, autoRenew bool) (*SubscriptionView, error) {
-	sub, err := s.loadAndRefreshActiveSub(ctx, userID)
+// UpdateAppSubscriptionSettings 实时更新指定应用当前生效套餐的「超额转按量」与「自动续费」开关。
+func (s *Service) UpdateAppSubscriptionSettings(ctx context.Context, operatorUserID int64, isSuperAdmin bool, appID int64, overagePayg, autoRenew bool) (*AppSubscriptionView, error) {
+	appRec, ws, err := s.resolveOwnedAppForBilling(ctx, operatorUserID, appID, isSuperAdmin)
 	if err != nil {
 		return nil, err
 	}
-	if sub == nil {
-		return nil, gerror.NewCode(gcode.CodeNotFound, "当前没有生效中的包月套餐")
+	sub, err := s.loadAndEnsureAppActiveSub(ctx, appRec.Id)
+	if err != nil || sub == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "未找到该应用的生效套餐")
 	}
-	if _, err = dao.UserSubscriptions.Ctx(ctx).
-		Where(do.UserSubscriptions{Id: sub.Id}).
-		Data(do.UserSubscriptions{
+	if sub.PlanCode == FreePlanCode {
+		autoRenew = true
+	}
+	if _, err = dao.AppSubscriptions.Ctx(ctx).
+		Where(do.AppSubscriptions{Id: sub.Id}).
+		Data(do.AppSubscriptions{
 			OveragePayg: overagePayg,
 			AutoRenew:   autoRenew,
 		}).Update(); err != nil {
-		return nil, gerror.Wrap(err, "更新套餐配置失败")
+		return nil, gerror.Wrap(err, "更新应用套餐超额开关失败")
 	}
-	s.meter.InvalidateUserCache(userID)
-	return s.GetUserSubscription(ctx, userID)
+	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
+	s.meter.InvalidateUserCache(ws.OwnerUserId)
+	audit.Record(ctx, "billing.app_subscription.settings", "app_subscription", fmt.Sprintf("app%d(%s/%s)", appRec.Id, ws.Slug, appRec.Slug), map[string]any{
+		"app_id":       appRec.Id,
+		"overage_payg": overagePayg,
+		"auto_renew":   autoRenew,
+	})
+	return s.GetAppSubscription(ctx, appRec.Id)
 }
 
-// CancelSubscription 退订当前生效套餐并按剩余有效天数折算退还至个人账户余额（切回纯按量付费）。
-func (s *Service) CancelSubscription(ctx context.Context, userID int64) (int64, error) {
-	sub, err := s.loadAndRefreshActiveSub(ctx, userID)
+// DowngradeAppSubscriptionToFree 退订指定应用的付费套餐，按剩余天数折算退还至个人账户余额，并立即切换回默认「免费版」（平台不存在无套餐/纯按量模式）。
+func (s *Service) DowngradeAppSubscriptionToFree(ctx context.Context, operatorUserID int64, isSuperAdmin bool, appID int64) (int64, *AppSubscriptionView, error) {
+	appRec, ws, err := s.resolveOwnedAppForBilling(ctx, operatorUserID, appID, isSuperAdmin)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	if sub == nil {
-		return 0, gerror.NewCode(gcode.CodeNotFound, "当前没有生效中的包月套餐")
+	ownerUserID := ws.OwnerUserId
+	appLabel := ws.Slug + "/" + appRec.Slug
+
+	sub, err := s.loadAndEnsureAppActiveSub(ctx, appRec.Id)
+	if err != nil || sub == nil {
+		return 0, nil, gerror.NewCode(gcode.CodeNotFound, "未找到该应用的生效套餐")
+	}
+	freePlan, err := s.findDefaultFreePlan(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	if sub.PlanId == freePlan.Id || sub.PlanCode == FreePlanCode {
+		return 0, nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该应用当前已处于免费版套餐，无需退订")
 	}
 
 	now := time.Now()
+	periodEnd := now.AddDate(0, 0, defaultPlanDurationDays)
+	freeQuotaBytes, _ := json.Marshal(planQuotaFromEntity(freePlan))
+
 	var refundMicro int64
 	if sub.PaidMicro > 0 && sub.PeriodStart != nil && sub.PeriodEnd != nil {
 		totalDur := sub.PeriodEnd.Time.Sub(sub.PeriodStart.Time).Seconds()
@@ -455,20 +878,20 @@ func (s *Service) CancelSubscription(ctx context.Context, userID int64) (int64, 
 		}
 	}
 
-	err = dao.UserSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
-		if _, err := dao.UserSubscriptions.Ctx(ctx).TX(tx).
-			Where(do.UserSubscriptions{Id: sub.Id}).
-			Data(do.UserSubscriptions{Status: SubStatusCancelled}).
+	err = dao.AppSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
+		if _, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).
+			Where(do.AppSubscriptions{Id: sub.Id}).
+			Data(do.AppSubscriptions{Status: SubStatusCancelled}).
 			Update(); err != nil {
 			return err
 		}
 		if refundMicro > 0 {
-			if _, err := s.EnsureAccount(ctx, userID); err != nil {
+			if _, err := s.EnsureAccount(ctx, ownerUserID); err != nil {
 				return err
 			}
 			var acct *entity.UserBillingAccounts
 			if err := dao.UserBillingAccounts.Ctx(ctx).TX(tx).
-				Where(do.UserBillingAccounts{UserId: userID}).
+				Where(do.UserBillingAccounts{UserId: ownerUserID}).
 				LockUpdate().
 				Scan(&acct); err != nil || acct == nil {
 				return gerror.New("锁定个人计费账户失败")
@@ -481,31 +904,50 @@ func (s *Service) CancelSubscription(ctx context.Context, userID int64) (int64, 
 				return err
 			}
 			if _, err := dao.BillingLedger.Ctx(ctx).TX(tx).Data(do.BillingLedger{
-				UserId:               userID,
+				UserId:               ownerUserID,
 				EntryType:            LedgerTypePlanRefund,
 				AmountMicro:          refundMicro,
 				FreeCreditDeltaMicro: 0,
 				BalanceAfterMicro:    newBal,
 				FreeCreditAfterMicro: acct.FreeCreditMicro,
-				RefKey:               fmt.Sprintf("plan_refund:sub%d:%d", sub.Id, now.UnixNano()),
-				OperatorUserId:       userID,
-				Remark:               fmt.Sprintf("退订包月套餐「%s」按剩余天数折算退还", sub.PlanName),
+				RefKey:               fmt.Sprintf("plan_refund:appsub%d:%d", sub.Id, now.UnixNano()),
+				OperatorUserId:       operatorUserID,
+				Remark:               fmt.Sprintf("应用「%s」退订套餐「%s」切回免费版，按剩余天数折算退还", appLabel, sub.PlanName),
 			}).Insert(); err != nil {
 				return err
 			}
 		}
-		return nil
+
+		// 立即切回默认免费版（保留原超额转按量开关设置）
+		_, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).Data(do.AppSubscriptions{
+			AppId:             appRec.Id,
+			UserId:            ownerUserID,
+			PlanId:            freePlan.Id,
+			PlanCode:          freePlan.Code,
+			PlanName:          freePlan.Name,
+			Status:            SubStatusActive,
+			PeriodStart:       gtime.New(now),
+			PeriodEnd:         gtime.New(periodEnd),
+			OveragePayg:       sub.OveragePayg,
+			AutoRenew:         true,
+			PaidMicro:         0,
+			QuotaSnapshotJson: string(freeQuotaBytes),
+		}).Insert()
+		return err
 	})
 	if err != nil {
-		return 0, gerror.Wrap(err, "退订包月套餐失败")
+		return 0, nil, gerror.Wrap(err, "退订应用付费套餐失败")
 	}
 
-	s.meter.InvalidateUserCache(userID)
-	audit.Record(ctx, "billing.subscription.cancel", "user_subscription", fmt.Sprintf("u%d/%s", userID, sub.PlanCode), map[string]any{
+	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
+	s.meter.InvalidateUserCache(ownerUserID)
+	audit.Record(ctx, "billing.app_subscription.downgrade_free", "app_subscription", fmt.Sprintf("app%d(%s)/%s", appRec.Id, appLabel, sub.PlanCode), map[string]any{
+		"app_id":          appRec.Id,
 		"subscription_id": sub.Id,
 		"refund_micro":    refundMicro,
 	})
-	return refundMicro, nil
+	newSub, err := s.GetAppSubscription(ctx, appRec.Id)
+	return refundMicro, newSub, err
 }
 
 // AdminSavePlan 由超管创建或修改包月套餐模板（价格、状态与十四项配额）。
@@ -583,30 +1025,77 @@ func (s *Service) AdminSavePlan(ctx context.Context, operatorUserID int64, in Sa
 	return &view, nil
 }
 
-// AdminAssignSubscription 由超管直接为指定用户分配/切换包月套餐（不扣余额，适合测试与线下协议开通；PlanID=0 表示取消套餐切回纯按量）。
-func (s *Service) AdminAssignSubscription(ctx context.Context, operatorUserID, targetUserID int64, in AdminAssignSubscriptionInput) (*SubscriptionView, error) {
-	if targetUserID <= 0 {
-		return nil, gerror.NewCode(gcode.CodeValidationFailed, "目标用户 ID 不合法")
+// AdminListAppSubscriptions 超管查看全平台全部未删除应用的当前生效套餐列表（支持按应用名/空间名/用户名筛选）。
+func (s *Service) AdminListAppSubscriptions(ctx context.Context, keyword string) ([]AppSubscriptionView, error) {
+	var apps []*entity.Apps
+	if err := dao.Apps.Ctx(ctx).OrderDesc(dao.Apps.Columns().Id).Scan(&apps); err != nil {
+		return nil, gerror.Wrap(err, "查询全平台应用列表失败")
 	}
-	var userRec *entity.Users
-	if err := dao.Users.Ctx(ctx).Where(do.Users{Id: targetUserID}).Scan(&userRec); err != nil || userRec == nil {
-		return nil, gerror.NewCode(gcode.CodeNotFound, "目标用户不存在")
+	if len(apps) == 0 {
+		return []AppSubscriptionView{}, nil
 	}
 
-	if in.PlanID <= 0 {
-		_, err := dao.UserSubscriptions.Ctx(ctx).
-			Where(do.UserSubscriptions{UserId: targetUserID, Status: SubStatusActive}).
-			Data(do.UserSubscriptions{Status: SubStatusCancelled}).
-			Update()
-		if err != nil {
-			return nil, gerror.Wrap(err, "取消用户生效套餐失败")
+	var wsList []*entity.Workspaces
+	_ = dao.Workspaces.Ctx(ctx).Scan(&wsList)
+	wsByID := make(map[int64]*entity.Workspaces, len(wsList))
+	for _, ws := range wsList {
+		wsByID[ws.Id] = ws
+	}
+
+	var users []*entity.Users
+	_ = dao.Users.Ctx(ctx).Scan(&users)
+	userByID := make(map[int64]*entity.Users, len(users))
+	for _, u := range users {
+		userByID[u.Id] = u
+	}
+
+	priceMap := s.loadPlanPriceMap(ctx)
+	kw := strings.ToLower(strings.TrimSpace(keyword))
+
+	out := make([]AppSubscriptionView, 0, len(apps))
+	for _, a := range apps {
+		ws := wsByID[a.WorkspaceId]
+		wsSlug := ""
+		username := ""
+		if ws != nil {
+			wsSlug = ws.Slug
+			if u := userByID[ws.OwnerUserId]; u != nil {
+				username = u.Username
+			}
 		}
-		s.meter.InvalidateUserCache(targetUserID)
-		audit.Record(ctx, "billing.subscription.admin_clear", "user_subscription", fmt.Sprintf("u%d", targetUserID), map[string]any{
-			"operator_id": operatorUserID,
-			"remark":      strings.TrimSpace(in.Remark),
-		})
-		return nil, nil
+		if kw != "" {
+			match := strings.Contains(strings.ToLower(a.Slug), kw) ||
+				strings.Contains(strings.ToLower(wsSlug), kw) ||
+				strings.Contains(strings.ToLower(username), kw)
+			if !match {
+				continue
+			}
+		}
+		sub, err := s.loadAndEnsureAppActiveSub(ctx, a.Id)
+		if err != nil || sub == nil {
+			continue
+		}
+		out = append(out, s.buildAppSubscriptionView(ctx, sub, a, wsSlug, username, priceMap))
+	}
+	return out, nil
+}
+
+// AdminAssignAppSubscription 由超管直接为指定应用分配/切换包月套餐（不扣余额；不存在无套餐选项，必须指定有效套餐 ID）。
+func (s *Service) AdminAssignAppSubscription(ctx context.Context, operatorUserID, targetAppID int64, in AdminAssignAppSubscriptionInput) (*AppSubscriptionView, error) {
+	if targetAppID <= 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "目标应用 ID 不合法")
+	}
+	if in.PlanID <= 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "所有应用必须绑定一个有效套餐（不支持无套餐纯按量模式）")
+	}
+
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: targetAppID}).Scan(&appRec); err != nil || appRec == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "目标应用不存在")
+	}
+	var ws *entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws); err != nil || ws == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "目标应用所属工作空间不存在")
 	}
 
 	var plan *entity.BillingPlans
@@ -623,16 +1112,18 @@ func (s *Service) AdminAssignSubscription(ctx context.Context, operatorUserID, t
 	now := time.Now()
 	periodEnd := now.AddDate(0, 0, days)
 	quotaBytes, _ := json.Marshal(planQuotaFromEntity(plan))
+	autoRenew := plan.PriceMonthMicro == 0
 
-	err := dao.UserSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
-		if _, err := dao.UserSubscriptions.Ctx(ctx).TX(tx).
-			Where(do.UserSubscriptions{UserId: targetUserID, Status: SubStatusActive}).
-			Data(do.UserSubscriptions{Status: SubStatusCancelled}).
+	err := dao.AppSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
+		if _, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).
+			Where(do.AppSubscriptions{AppId: targetAppID, Status: SubStatusActive}).
+			Data(do.AppSubscriptions{Status: SubStatusCancelled}).
 			Update(); err != nil {
 			return err
 		}
-		_, err := dao.UserSubscriptions.Ctx(ctx).TX(tx).Data(do.UserSubscriptions{
-			UserId:            targetUserID,
+		_, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).Data(do.AppSubscriptions{
+			AppId:             targetAppID,
+			UserId:            ws.OwnerUserId,
 			PlanId:            plan.Id,
 			PlanCode:          plan.Code,
 			PlanName:          plan.Name,
@@ -640,23 +1131,25 @@ func (s *Service) AdminAssignSubscription(ctx context.Context, operatorUserID, t
 			PeriodStart:       gtime.New(now),
 			PeriodEnd:         gtime.New(periodEnd),
 			OveragePayg:       in.OveragePayg,
-			AutoRenew:         false,
+			AutoRenew:         autoRenew,
 			PaidMicro:         0,
 			QuotaSnapshotJson: string(quotaBytes),
 		}).Insert()
 		return err
 	})
 	if err != nil {
-		return nil, gerror.Wrap(err, "分配用户套餐失败")
+		return nil, gerror.Wrap(err, "分配应用套餐失败")
 	}
 
-	s.meter.InvalidateUserCache(targetUserID)
-	audit.Record(ctx, "billing.subscription.admin_assign", "user_subscription", fmt.Sprintf("u%d/%s", targetUserID, plan.Code), map[string]any{
+	s.meter.InvalidateAppSubscriptionCache(targetAppID)
+	s.meter.InvalidateUserCache(ws.OwnerUserId)
+	audit.Record(ctx, "billing.app_subscription.admin_assign", "app_subscription", fmt.Sprintf("app%d(%s/%s)/%s", targetAppID, ws.Slug, appRec.Slug, plan.Code), map[string]any{
 		"operator_id":   operatorUserID,
+		"app_id":        targetAppID,
 		"plan_id":       plan.Id,
 		"duration_days": days,
 		"overage_payg":  in.OveragePayg,
 		"remark":        strings.TrimSpace(in.Remark),
 	})
-	return s.GetUserSubscription(ctx, targetUserID)
+	return s.GetAppSubscription(ctx, targetAppID)
 }

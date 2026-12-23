@@ -72,7 +72,7 @@
 
 | 方法 | 路径 | 说明 | 权限要求 |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/apps` | 创建迷你应用（指定名称、运行轨道 `code`/`image`、运行时 `node`/`bun`/`python`、节点池、访问模式、是否开启 PG Schema） | `developer+` |
+| `POST` | `/apps` | 创建迷你应用（**仅限网站管理台登录会话调用**，禁止 PAT/MCP 创建；必须先选定应用套餐 `plan_id` 并可选开关超额转按量 `overage_payg`，指定名称、运行轨道 `code`/`image`、运行时 `node`/`bun`/`python`、节点池、访问模式、是否开启 PG Schema） | `developer+`（仅 Web JWT） |
 | `GET` | `/apps` | 列出空间内应用、公网 URL、状态与当前副本数 | `viewer+` |
 | `GET` | `/apps/{app}` | 查看应用详情、版本历史、配额与存储连接状态 | `viewer+` |
 | `GET` | `/apps/{app}/usage-overview` | 查询应用自然月与今日的四栏资源概况（云函数、云数据库、内置云存储、前端网页托管）及生效防刷上限 | `viewer+` |
@@ -133,13 +133,12 @@
 
 Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PAT 鉴权；同时 CLI 提供 `fndeckctl mcp stdio` 桥接本地 Stdio 模式）。
 
-### 5.1 12 个核心工具定义
+### 5.1 11 个核心工具定义
 
 | 工具名 | 必填参数 | 可选参数 | 返回关键字段 |
 | :--- | :--- | :--- | :--- |
 | `list_nodes` | 无 | `workspace` | 有权使用的节点池列表、驱动类型、在线节点数、剩余配额 |
-| `create_app` | `name`, `mode`(`code`/`image`), `pool` | `runtime`(`node`/`bun`/`python`), `auth_mode`(`public`/`token`), `enable_postgres`, `min_scale`, `max_scale` | `app_id`, `url`, `data_enabled`, `postgres_enabled` |
-| `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`） |
+| `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`, `active_plan`） |
 | `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `chunked_upload`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，支持大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 整包直传或分片上传） |
 | `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码兼容主流无服务器函数、FastAPI / Flask 与原生 WebSocket `export default { fetch(req, envOrServer, ctx), websocket }` 标准写法，支持通过 `ctx.upgrade(req, { data })` 或 `server.upgrade(req, { data })` 在升级阶段鉴权与注入初始上下文） |
 | `deploy_image` | `app`, `image` | `port`(默认 `8080`), `command`, `note` | `release_id`, `status`, `url` |
@@ -150,10 +149,10 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `manage_cron` | `app`, `action`(`list`/`create`/`update`/`delete`/`run`) | `cron_id`, `name`, `schedule`, `timezone`, `http_method`, `target_path`, `payload_json`, `enabled` | 定时任务配置或立即手动触发的状态码、耗时与响应体预览 |
 | `deploy_static` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `spa_fallback`(默认 `true`), `note` | 前端静态网页托管版本号、文件总数与总字节数（零容器直出，混合部署时 `/api/*` 与 WebSocket `Upgrade` 握手自动透传后端） |
 
-> 高危或低频运维操作（销毁应用、版本回滚、自定义域名绑定与云存储文件管理）统一收敛到 Web 管理台与 REST API，不通过 MCP 暴露给 AI，降低上下文占用与误操作风险。
+> 涉及计费选择或高危/低频运维操作（**创建应用与套餐选择**、销毁应用、版本回滚、自定义域名绑定与云存储文件管理）统一收敛到 Web 管理台，不通过 MCP 暴露给 AI，降低误操作与意外扣费风险。
 
 ### 5.2 AI 典型端到端调用流（“单机秒变联网”闭环）
-1. AI 调用 `list_nodes` → 选中可用节点池（如 `public-k3s` 或 `private-nas`）。
-2. AI 调用 `create_app(name="score-board", mode="code", runtime="node", pool="public-k3s")` → 立刻拿到公网地址 `https://score-board.me.fn.example.com`。
+1. 开发者先在 Web 管理台选择应用套餐（默认免费版，可开关超额转按量）新建应用 `score-board`，拿到公网地址 `https://score-board-me.fn.example.com`。
+2. AI 调用 `list_apps` 确认目标应用与运行轨道。
 3. AI 调用 `deploy_code` 提交 40 行后端接口代码（内部通过 `FNDECK_DATA_URL` 存取排行榜）。
 4. AI 直接请求公网地址自测；若接口报错，调用 `get_logs` 拿到报错堆栈 → 修复代码再次 `deploy_code` → 调用 `query_kv` 核验数据落库 → 把可用接口地址嵌入前端单机项目完成交付。

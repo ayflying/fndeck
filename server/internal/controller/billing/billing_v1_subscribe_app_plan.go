@@ -8,12 +8,13 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 )
 
-func (c *ControllerV1) SubscribePlan(ctx context.Context, req *v1.SubscribePlanReq) (res *v1.SubscribePlanRes, err error) {
+func (c *ControllerV1) SubscribeAppPlan(ctx context.Context, req *v1.SubscribeAppPlanReq) (res *v1.SubscribeAppPlanRes, err error) {
 	u, err := bizctx.MustAuthUser(ctx)
 	if err != nil {
 		return nil, err
 	}
-	sub, err := c.svc.SubscribePlan(ctx, u.UserId, svcBilling.SubscribePlanInput{
+	sub, err := c.svc.SubscribeAppPlan(ctx, u.UserId, u.IsSuperAdmin(), svcBilling.SubscribeAppPlanInput{
+		AppID:       req.AppId,
 		PlanID:      req.PlanId,
 		OveragePayg: req.OveragePayg,
 		AutoRenew:   req.AutoRenew,
@@ -21,5 +22,5 @@ func (c *ControllerV1) SubscribePlan(ctx context.Context, req *v1.SubscribePlanR
 	if err != nil {
 		return nil, err
 	}
-	return &v1.SubscribePlanRes{Subscription: *sub}, nil
+	return &v1.SubscribeAppPlanRes{Subscription: *sub}, nil
 }

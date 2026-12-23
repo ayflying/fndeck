@@ -1,3 +1,5 @@
+import type { ActivePlanBrief } from './billing';
+
 // 全站前后端 API 契约 TypeScript 类型单一来源定义
 
 export interface HealthInfo {
@@ -275,6 +277,7 @@ export interface AppItem {
   replicas: number;
   rate_limit_qps: number;
   scale_config: ScaleConfig;
+  active_plan?: ActivePlanBrief | null;
   created_at: string;
 }
 

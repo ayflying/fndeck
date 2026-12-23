@@ -34,6 +34,8 @@ export function createAppApi(
   payload: {
     slug: string;
     pool_slug: string;
+    plan_id: number;
+    overage_payg?: boolean;
     mode: string;
     runtime?: string;
     auth_mode?: string;

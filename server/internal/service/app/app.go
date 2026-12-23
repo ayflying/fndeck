@@ -69,6 +69,16 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	if err != nil {
 		return nil, err
 	}
+	// 创建应用涉及套餐选择与费用确认，禁止通过 PAT（MCP/CLI）直接创建，统一要求在网站管理台操作
+	if authUser.AuthType == consts.AuthTypePAT {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "创建应用必须在网站管理台先选择套餐后新建，不支持通过 PAT 或 MCP 创建")
+	}
+	// 前置校验所选套餐有效性及账户可用额度，避免创建失败或扣款不足产生脏应用
+	billingSvc := billing.New()
+	selectedPlan, err := billingSvc.ValidatePlanForNewApp(ctx, ws.OwnerUserId, req.PlanId, authUser.IsSuperAdmin())
+	if err != nil {
+		return nil, err
+	}
 
 	if req.Mode == consts.AppModeCode && req.Runtime == "" {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码热加载轨道必须指定 runtime（node、bun 或 python）")
@@ -264,13 +274,37 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		}
 	}
 
+	// 绑定应用初始包月套餐并完成扣款（失败则彻底回滚刚建的应用与 PG 资源，确保不存在无套餐应用）
+	activePlan, err := billingSvc.BindInitialAppSubscription(
+		ctx,
+		appID,
+		ws.OwnerUserId,
+		authUser.UserId,
+		ws.Slug+"/"+slug,
+		selectedPlan.Id,
+		req.OveragePayg,
+		authUser.IsSuperAdmin(),
+	)
+	if err != nil {
+		var rollbackApp *entity.Apps
+		if _ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&rollbackApp); rollbackApp != nil {
+			s.purgeAppAllResources(ctx, ws, rollbackApp)
+		}
+		_, _ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Delete()
+		return nil, err
+	}
+
 	var created *entity.Apps
 	_ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&created)
 	item := s.toAppItem(created, ws.Slug, pool.Slug, pool.DriverType)
 	item.PgSchemaName = pgSchemaName
+	item.ActivePlan = activePlan
 
 	audit.Record(ctx, "app.create", "app", ws.Slug+"/"+slug, map[string]any{
 		"pool_slug":       pool.Slug,
+		"plan_id":         selectedPlan.Id,
+		"plan_code":       selectedPlan.Code,
+		"overage_payg":    req.OveragePayg,
 		"mode":            req.Mode,
 		"runtime":         req.Runtime,
 		"enable_postgres": req.EnablePostgres,
@@ -298,6 +332,12 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 	}
 
 	poolMap := s.loadPoolMap(ctx)
+	appIDs := make([]int64, 0, len(apps))
+	for _, a := range apps {
+		appIDs = append(appIDs, a.Id)
+	}
+	planBriefMap := billing.New().BatchGetAppActivePlanBriefs(ctx, appIDs)
+
 	items := make([]v1.AppItem, 0, len(apps))
 	for _, a := range apps {
 		p := poolMap[a.PoolId]
@@ -305,7 +345,9 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 		if p != nil {
 			pSlug, driverType = p.Slug, p.DriverType
 		}
-		items = append(items, s.toAppItem(a, ws.Slug, pSlug, driverType))
+		item := s.toAppItem(a, ws.Slug, pSlug, driverType)
+		item.ActivePlan = planBriefMap[a.Id]
+		items = append(items, item)
 	}
 	return &v1.ListRes{Items: items}, nil
 }
@@ -333,8 +375,10 @@ func (s *Service) Detail(ctx context.Context, req *v1.DetailReq) (*v1.DetailRes,
 	if err != nil {
 		return nil, err
 	}
+	appItem := s.toAppItem(appRec, ws.Slug, pool.Slug, pool.DriverType)
+	appItem.ActivePlan = billing.New().GetAppActivePlanBrief(ctx, appRec.Id)
 	return &v1.DetailRes{
-		App:      s.toAppItem(appRec, ws.Slug, pool.Slug, pool.DriverType),
+		App:      appItem,
 		Releases: relItems,
 		EnvKeys:  envKeys,
 	}, nil
@@ -452,8 +496,10 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		"rate_limit_qps": refreshed.RateLimitQps,
 	})
 
+	updatedItem := s.toAppItem(refreshed, ws.Slug, newPool.Slug, newPool.DriverType)
+	updatedItem.ActivePlan = billing.New().GetAppActivePlanBrief(ctx, refreshed.Id)
 	return &v1.UpdateRes{
-		App:         s.toAppItem(refreshed, ws.Slug, newPool.Slug, newPool.DriverType),
+		App:         updatedItem,
 		AccessToken: plainAccessToken,
 	}, nil
 }

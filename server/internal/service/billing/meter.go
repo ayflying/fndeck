@@ -85,7 +85,7 @@ type Meter struct {
 	acctCache      map[int64]*cachedAccountState
 	limitCache     map[string]*cachedLimitRule // "<userID>:<appID>"
 	monthBaseCache map[string]*cachedMonthBase // "<YYYY-MM>:<userID>:<appID>"
-	subCache       map[int64]*cachedActiveSub  // userID -> 当前生效包月套餐
+	appSubCache    map[int64]*cachedActiveSub  // appID -> 当前生效应用包月套餐
 	storageCache   map[int64]int64             // appID -> 最近一次采样的总存储字节数
 	capacityCache  map[int64]AppCapacitySnapshot
 }
@@ -124,7 +124,7 @@ func NewMeter() *Meter {
 		acctCache:      make(map[int64]*cachedAccountState),
 		limitCache:     make(map[string]*cachedLimitRule),
 		monthBaseCache: make(map[string]*cachedMonthBase),
-		subCache:       make(map[int64]*cachedActiveSub),
+		appSubCache:    make(map[int64]*cachedActiveSub),
 		storageCache:   make(map[int64]int64),
 		capacityCache:  make(map[int64]AppCapacitySnapshot),
 	}
@@ -134,7 +134,11 @@ func NewMeter() *Meter {
 func (m *Meter) InvalidateUserCacheLocal(userID int64) {
 	m.cacheMu.Lock()
 	delete(m.acctCache, userID)
-	delete(m.subCache, userID)
+	for appID, hit := range m.appSubCache {
+		if hit == nil || hit.sub == nil || hit.sub.UserId == userID {
+			delete(m.appSubCache, appID)
+		}
+	}
 	prefix := fmt.Sprintf("%d:", userID)
 	for k := range m.limitCache {
 		if strings.HasPrefix(k, prefix) {
@@ -208,13 +212,24 @@ func (m *Meter) GetAppStorageBytes(appID int64) int64 {
 	return v
 }
 
-// PurgeAppCache 在应用销毁后清理该应用在计费采集器中的元数据与容量缓存，防止残留内存占用。
+// InvalidateAppSubscriptionCache 主动失效单个应用在本地进程内的套餐订阅缓存。
+func (m *Meter) InvalidateAppSubscriptionCache(appID int64) {
+	if appID <= 0 {
+		return
+	}
+	m.cacheMu.Lock()
+	delete(m.appSubCache, appID)
+	m.cacheMu.Unlock()
+}
+
+// PurgeAppCache 在应用销毁后清理该应用在计费采集器中的元数据、套餐与容量缓存，防止残留内存占用。
 func (m *Meter) PurgeAppCache(appID int64) {
 	if appID <= 0 {
 		return
 	}
 	m.cacheMu.Lock()
 	delete(m.appMetaCache, appID)
+	delete(m.appSubCache, appID)
 	delete(m.storageCache, appID)
 	delete(m.capacityCache, appID)
 	m.cacheMu.Unlock()
@@ -655,8 +670,8 @@ func (m *Meter) CheckAllowed(ctx context.Context, ownerUserID, appID int64, kind
 		return reason
 	}
 
-	// 1.5 包月套餐超额拦截检查（仅当用户关闭「超额转按量」且套餐对应维度已耗尽时拦截）
-	if reason := m.checkActiveSubscriptionOverage(ctx, ownerUserID, kind, 0); reason != nil {
+	// 1.5 应用级包月套餐超额拦截检查（仅当该应用关闭「超额转按量」且套餐对应维度已耗尽时拦截）
+	if reason := m.checkActiveSubscriptionOverage(ctx, ownerUserID, appID, kind, 0); reason != nil {
 		m.dispatchLimitAlert(ownerUserID, appID, reason)
 		return reason
 	}

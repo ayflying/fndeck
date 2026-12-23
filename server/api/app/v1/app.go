@@ -38,9 +38,10 @@ type AppItem struct {
 	ActiveReleaseId int64       `json:"active_release_id" dc:"当前生效发布版本 ID"`
 	Status          string      `json:"status"            dc:"运行状态"`
 	Replicas        int         `json:"replicas"          dc:"当前活跃副本数"`
-	RateLimitQps    int         `json:"rate_limit_qps"    dc:"网关 QPS 限流阈值"`
-	ScaleConfig     ScaleConfig `json:"scale_config"      dc:"扩缩容与资源上限配置"`
-	CreatedAt       string      `json:"created_at"        dc:"创建时间"`
+	RateLimitQps    int                      `json:"rate_limit_qps"    dc:"网关 QPS 限流阈值"`
+	ScaleConfig     ScaleConfig              `json:"scale_config"      dc:"扩缩容与资源上限配置"`
+	ActivePlan      *billing.ActivePlanBrief `json:"active_plan,omitempty" dc:"当前生效的应用包月套餐摘要"`
+	CreatedAt       string                   `json:"created_at"        dc:"创建时间"`
 }
 
 // ReleaseItem 发布版本摘要。
@@ -58,12 +59,14 @@ type ReleaseItem struct {
 	CreatedAt     string `json:"created_at"     dc:"创建时间"`
 }
 
-// CreateReq 创建迷你应用请求。
+// CreateReq 创建迷你应用请求（必须在网站端先选择应用套餐后提交）。
 type CreateReq struct {
 	g.Meta         `path:"/workspaces/{ws}/apps" method:"post" tags:"应用管理" summary:"创建迷你应用"`
 	Ws             string       `in:"path" v:"required"                                                       dc:"工作空间 slug"`
 	Slug           string       `json:"slug"            v:"required|length:2,32|regex:^[a-z0-9][a-z0-9-]*[a-z0-9]$" dc:"应用短名"`
 	PoolSlug       string       `json:"pool_slug"       v:"required|max-length:64"                            dc:"目标节点池 slug"`
+	PlanId         int64        `json:"plan_id"         v:"required|min:1"                                    dc:"必选：应用包月套餐 ID"`
+	OveragePayg    bool         `json:"overage_payg"                                                          dc:"可选：套餐额度用超后是否自动转按量计费（默认关闭）"`
 	Mode           string       `json:"mode"            v:"required|in:code,image"                            dc:"运行轨道（code / image）"`
 	Runtime        string       `json:"runtime"         v:"in:node,bun,python,"                               dc:"代码运行时（mode=code 必填：node / bun / python）"`
 	AuthMode       string       `json:"auth_mode"       v:"in:public,token,"                                  dc:"公网访问控制"`

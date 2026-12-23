@@ -8,15 +8,15 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao/internal"
 )
 
-// userSubscriptionsDao is the data access object for the table user_subscriptions.
+// appSubscriptionsDao is the data access object for the table app_subscriptions.
 // You can define custom methods on it to extend its functionality as needed.
-type userSubscriptionsDao struct {
-	*internal.UserSubscriptionsDao
+type appSubscriptionsDao struct {
+	*internal.AppSubscriptionsDao
 }
 
 var (
-	// UserSubscriptions is a globally accessible object for table user_subscriptions operations.
-	UserSubscriptions = userSubscriptionsDao{internal.NewUserSubscriptionsDao()}
+	// AppSubscriptions is a globally accessible object for table app_subscriptions operations.
+	AppSubscriptions = appSubscriptionsDao{internal.NewAppSubscriptionsDao()}
 )
 
 // Add your custom methods and functionality below.

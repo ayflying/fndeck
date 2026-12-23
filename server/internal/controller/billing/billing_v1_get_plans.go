@@ -16,12 +16,12 @@ func (c *ControllerV1) GetPlans(ctx context.Context, req *v1.GetPlansReq) (res *
 	if err != nil {
 		return nil, err
 	}
-	sub, err := c.svc.GetUserSubscription(ctx, u.UserId)
+	subs, err := c.svc.ListUserAppSubscriptions(ctx, u.UserId, req.AppId)
 	if err != nil {
 		return nil, err
 	}
 	return &v1.GetPlansRes{
-		Plans:        plans,
-		Subscription: sub,
+		Plans:         plans,
+		Subscriptions: subs,
 	}, nil
 }

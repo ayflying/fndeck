@@ -7,13 +7,12 @@ import (
 	"testing"
 )
 
-// TestToolDefinitionsPreciselyTwelve 验证 MCP 工具清单保持精简的 12 个核心工具（含大包短效直传 prepare_deploy_upload），
-// 且已移除的高危/低频工具（delete_app / rollback_app / manage_domain / manage_files）不再暴露。
-func TestToolDefinitionsPreciselyTwelve(t *testing.T) {
+// TestToolDefinitionsPreciselyEleven 验证 MCP 工具清单保持精简的 11 个核心工具（含大包短效直传 prepare_deploy_upload），
+// 且已移除的创建/高危/低频工具（create_app / delete_app / rollback_app / manage_domain / manage_files）不再暴露。
+func TestToolDefinitionsPreciselyEleven(t *testing.T) {
 	defs := toolDefinitions()
 	wantNames := []string{
 		"list_nodes",
-		"create_app",
 		"list_apps",
 		"prepare_deploy_upload",
 		"deploy_code",
@@ -49,7 +48,7 @@ func TestToolDefinitionsPreciselyTwelve(t *testing.T) {
 	}
 
 	srv := New()
-	for _, removed := range []string{"delete_app", "rollback_app", "manage_domain", "manage_files"} {
+	for _, removed := range []string{"create_app", "delete_app", "rollback_app", "manage_domain", "manage_files"} {
 		if _, ok := seen[removed]; ok {
 			t.Fatalf("已移除的 MCP 工具不应继续暴露: %s", removed)
 		}

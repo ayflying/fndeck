@@ -1,5 +1,6 @@
 import { requestApi } from '@/api/http';
 import type {
+  AppSubscriptionView,
   BillingAccountSummary,
   BillingAdminOverview,
   BillingConfig,
@@ -10,7 +11,6 @@ import type {
   BillingUsageReport,
   PlanQuota,
   ResourceLimitValues,
-  UserSubscriptionView,
 } from '@/types/billing';
 
 // ==================== 个人计费中心接口 ====================
@@ -51,37 +51,53 @@ export function saveBillingLimitApi(payload: SaveBillingLimitPayload) {
   });
 }
 
-export function getBillingPlansApi() {
-  return requestApi<{ plans: BillingPlanItem[]; subscription: UserSubscriptionView | null }>(
-    '/api/v1/billing/plans',
+export function getBillingPlansApi(appId?: number) {
+  const suffix = appId && appId > 0 ? `?app_id=${appId}` : '';
+  return requestApi<{ plans: BillingPlanItem[]; subscriptions: AppSubscriptionView[] }>(
+    `/api/v1/billing/plans${suffix}`,
   );
 }
 
-export function subscribeBillingPlanApi(payload: {
-  plan_id: number;
-  overage_payg: boolean;
-  auto_renew: boolean;
-}) {
-  return requestApi<{ subscription: UserSubscriptionView }>('/api/v1/billing/subscription', {
-    method: 'POST',
-    body: payload,
-  });
+export function subscribeAppPlanApi(
+  appId: number,
+  payload: {
+    plan_id: number;
+    overage_payg: boolean;
+    auto_renew: boolean;
+  },
+) {
+  return requestApi<{ subscription: AppSubscriptionView }>(
+    `/api/v1/billing/apps/${appId}/subscription`,
+    {
+      method: 'POST',
+      body: payload,
+    },
+  );
 }
 
-export function updateBillingSubscriptionApi(payload: {
-  overage_payg: boolean;
-  auto_renew: boolean;
-}) {
-  return requestApi<{ subscription: UserSubscriptionView }>('/api/v1/billing/subscription', {
-    method: 'PATCH',
-    body: payload,
-  });
+export function updateAppSubscriptionApi(
+  appId: number,
+  payload: {
+    overage_payg: boolean;
+    auto_renew: boolean;
+  },
+) {
+  return requestApi<{ subscription: AppSubscriptionView }>(
+    `/api/v1/billing/apps/${appId}/subscription`,
+    {
+      method: 'PATCH',
+      body: payload,
+    },
+  );
 }
 
-export function cancelBillingSubscriptionApi() {
-  return requestApi<{ refund_micro: number }>('/api/v1/billing/subscription', {
-    method: 'DELETE',
-  });
+export function downgradeAppSubscriptionApi(appId: number) {
+  return requestApi<{ refund_micro: number; subscription: AppSubscriptionView | null }>(
+    `/api/v1/billing/apps/${appId}/subscription`,
+    {
+      method: 'DELETE',
+    },
+  );
 }
 
 // ==================== 平台超管计费管理接口 ====================
@@ -157,8 +173,15 @@ export function saveAdminBillingPlanApi(payload: SaveAdminBillingPlanPayload) {
   });
 }
 
-export function assignAdminUserSubscriptionApi(
-  userId: number,
+export function listAdminAppSubscriptionsApi(keyword = '') {
+  const suffix = keyword.trim() ? `?keyword=${encodeURIComponent(keyword.trim())}` : '';
+  return requestApi<{ items: AppSubscriptionView[] }>(
+    `/api/v1/admin/billing/app-subscriptions${suffix}`,
+  );
+}
+
+export function assignAdminAppSubscriptionApi(
+  appId: number,
   payload: {
     plan_id: number;
     duration_days: number;
@@ -166,8 +189,8 @@ export function assignAdminUserSubscriptionApi(
     remark?: string;
   },
 ) {
-  return requestApi<{ subscription: UserSubscriptionView | null }>(
-    `/api/v1/admin/billing/accounts/${userId}/subscription`,
+  return requestApi<{ subscription: AppSubscriptionView | null }>(
+    `/api/v1/admin/billing/apps/${appId}/subscription`,
     {
       method: 'POST',
       body: payload,

@@ -117,7 +117,7 @@ func (f *fakeAgentDriver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPa
 
 func cleanupAllTables(t *testing.T, ctx context.Context) {
 	t.Helper()
-	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE app_migrations, alert_events, alert_channels, app_static_sites, app_files, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, apps, nodes, node_pools, data_nodes, data_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
+	_, err := g.DB().Exec(ctx, "TRUNCATE TABLE app_migrations, alert_events, alert_channels, app_static_sites, app_files, app_subscriptions, billing_ledger, billing_usage_hourly, billing_daily_limits, user_billing_accounts, app_collection_items, app_kv, app_envs, app_releases, apps, nodes, node_pools, data_nodes, data_pools, api_tokens, workspace_members, workspaces, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("清理全量测试表失败: %v", err)
 	}
@@ -218,7 +218,7 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("普通用户只能看到 public-k3s，实际=%+v", bobNodes.Data.Pools)
 	}
 	_, bobPrivApp := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/bob/apps", bobJWT, map[string]any{
-		"slug": "bad-app", "pool_slug": "private-docker", "mode": "code", "runtime": "node",
+		"slug": "bad-app", "pool_slug": "private-docker", "plan_id": 1, "mode": "code", "runtime": "node",
 	})
 	if bobPrivApp.Code == 0 {
 		t.Fatalf("普通用户不应被允许在 admin_only 节点池创建应用")
@@ -266,7 +266,7 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatal("未获授权的节点历史不应可见")
 	}
 
-	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 12 工具闭环
+	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 11 工具闭环（应用须在网站端选套餐新建，禁止 MCP/PAT 创建）
 	_, patRes := doJSON[tokenv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/tokens", aliceJWT, map[string]any{
 		"name": "ai-agent", "workspace_slug": "alice", "scopes": []string{consts.ScopeAll},
 	})
@@ -278,29 +278,66 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	toolsResp := callMCP(t, baseURL, aiPAT, "tools/list", map[string]any{})
 	tools := toolsResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 12 {
-		t.Fatalf("MCP 工具数量应为 12，实际=%d", len(tools))
+	if len(tools) != 11 {
+		t.Fatalf("MCP 工具数量应为 11，实际=%d", len(tools))
 	}
 
-	// 通过 MCP create_app 创建开启独立 PG Schema 且 token 保护的应用
-	createCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
-		"name": "create_app",
-		"arguments": map[string]any{
-			"name": "score-board", "mode": "code", "runtime": "node", "pool": "private-docker",
-			"auth_mode": "token", "enable_postgres": true,
-		},
+	// 验证 MCP create_app 已被移除
+	removedCreateCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name":      "create_app",
+		"arguments": map[string]any{"name": "should-fail", "mode": "code", "runtime": "node", "pool": "private-docker"},
 	})
-	createResult := createCall["result"].(map[string]any)
-	if createResult["isError"].(bool) {
-		t.Fatalf("MCP create_app 失败: %+v", createResult)
+	if resObj, ok := removedCreateCall["result"].(map[string]any); ok {
+		if isErr, _ := resObj["isError"].(bool); !isErr {
+			t.Fatalf("已移除的 MCP create_app 不应调用成功: %+v", removedCreateCall)
+		}
 	}
-	structuredCreate := createResult["structuredContent"].(map[string]any)
-	appAccessToken := structuredCreate["access_token"].(string)
-	appObj := structuredCreate["app"].(map[string]any)
-	appID := int64(appObj["id"].(float64))
-	pgSchemaName := appObj["pg_schema_name"].(string)
-	if pgSchemaName == "" || appAccessToken == "" {
-		t.Fatalf("未返回独立 PG Schema 或访问令牌: %+v", structuredCreate)
+
+	// 查询可选套餐列表获取免费版 plan_id
+	_, plansRes := doJSON[map[string]any](t, baseURL, http.MethodGet, "/api/v1/billing/plans", aliceJWT, nil)
+	if plansRes.Code != 0 {
+		t.Fatalf("查询套餐列表失败: %+v", plansRes)
+	}
+	rawPlans, _ := plansRes.Data["plans"].([]any)
+	var freePlanID int64
+	for _, rp := range rawPlans {
+		m, _ := rp.(map[string]any)
+		if m["code"] == "free" {
+			freePlanID = int64(m["id"].(float64))
+			break
+		}
+	}
+	if freePlanID <= 0 {
+		t.Fatalf("未找到默认免费版套餐: %+v", plansRes.Data)
+	}
+
+	// 验证不选套餐或使用 PAT 均无法创建应用
+	_, noPlanRes := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps", aliceJWT, map[string]any{
+		"slug": "no-plan-app", "pool_slug": "private-docker", "mode": "code", "runtime": "node",
+	})
+	if noPlanRes.Code == 0 {
+		t.Fatalf("未选择套餐时不应允许创建应用")
+	}
+	_, patCreateRes := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps", aiPAT, map[string]any{
+		"slug": "pat-app", "pool_slug": "private-docker", "plan_id": freePlanID, "mode": "code", "runtime": "node",
+	})
+	if patCreateRes.Code == 0 {
+		t.Fatalf("PAT 不应允许直接创建应用（必须在网站管理台新建）")
+	}
+
+	// 通过网站登录态 JWT 选择免费版套餐创建开启独立 PG Schema 且 token 保护的应用
+	_, createAppRes := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps", aliceJWT, map[string]any{
+		"slug": "score-board", "pool_slug": "private-docker", "plan_id": freePlanID, "overage_payg": true,
+		"mode": "code", "runtime": "node", "auth_mode": "token", "enable_postgres": true,
+	})
+	if createAppRes.Code != 0 {
+		t.Fatalf("网站端选套餐创建应用失败: %+v", createAppRes)
+	}
+	appAccessToken := createAppRes.Data.AccessToken
+	appID := createAppRes.Data.App.Id
+	pgSchemaName := createAppRes.Data.App.PgSchemaName
+	if pgSchemaName == "" || appAccessToken == "" || createAppRes.Data.App.ActivePlan == nil || createAppRes.Data.App.ActivePlan.PlanCode != "free" {
+		t.Fatalf("未返回独立 PG Schema、访问令牌或生效免费套餐: %+v", createAppRes.Data)
 	}
 
 	// 设置加密环境变量（OPENAI_API_KEY）

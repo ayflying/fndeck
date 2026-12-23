@@ -233,9 +233,9 @@
 - `billing_usage_hourly`（小时级用量与账单明细表：记录云函数 4 项、数据层 3 项，以及迁移 `000008` 拆分的云存储 4 项 `storage_bytes / storage_upload_ops / storage_download_ops / storage_egress_bytes` 与前端静态托管 3 项 `static_bytes / static_requests / static_egress_bytes`、节点池倍率及单价快照）
 - `billing_ledger`（不可变资金与调账流水表：记录按量扣费、体验金发放、人工调账及未来充值/套餐交易）
 
-二期包月套餐（迁移 `000011` 已落地）：
+二期应用级包月套餐（迁移 `000011` / `000012` 已落地）：
 - `billing_plans`（包月套餐模板表：预置免费版/基础版/标准版/专业版/企业版/旗舰版 6 档，支持超管后台热改售价与四大类十四项配额）
-- `user_subscriptions`（个人账号包月套餐订阅表：通过部分唯一索引 `uk_user_subscriptions_active` 保证单账号同时最多生效 1 个套餐，记录周期、配额快照、`overage_payg` 超额转按量开关与自动续费标记）
+- `app_subscriptions`（应用级包月套餐订阅表：通过部分唯一索引 `uk_app_subscriptions_active` 保证每个应用同时有且仅有 1 个生效套餐，存量未选应用默认归属「免费版」；记录周期、配额快照、`overage_payg` 超额转按量开关与自动续费标记；原 `user_subscriptions` 已在 `000012` 移除）
 - 远期在线支付预留表 `billing_orders`，详见 [计费与商业化设计](BILLING.md)。
 
 ---

@@ -153,9 +153,9 @@ defineExpose({ reload: loadPlans, plans });
   <div class="deck-card p-4 space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h3 class="text-sm font-semibold">包月套餐模板（账号级订阅）</h3>
+        <h3 class="text-sm font-semibold">包月套餐模板（应用级订阅）</h3>
         <p class="text-xs mt-0.5" style="color: var(--text-muted)">
-          修改模板仅影响后续新购或续订，已生效在期用户的配额按购买时刻快照锁定。
+          修改模板仅影响后续新建应用或升级续订，已生效在期应用的配额按购买时刻快照锁定。
         </p>
       </div>
       <div class="flex items-center gap-2">

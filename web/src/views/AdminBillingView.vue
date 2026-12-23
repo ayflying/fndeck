@@ -3,9 +3,10 @@ import { onMounted, reactive, ref } from 'vue';
 import { Coins, Play, RefreshCw, Save, Search, Sliders } from 'lucide-vue-next';
 import {
   adjustAdminBillingAccountApi,
-  assignAdminUserSubscriptionApi,
+  assignAdminAppSubscriptionApi,
   getAdminBillingConfigApi,
   getAdminBillingOverviewApi,
+  listAdminAppSubscriptionsApi,
   listAdminBillingAccountsApi,
   listAdminBillingPlansApi,
   saveAdminBillingConfigApi,
@@ -17,6 +18,7 @@ import {
   MICRO_PER_YUAN,
   accountStatusText,
   formatMicroYuan,
+  type AppSubscriptionView,
   type BillingAccountSummary,
   type BillingAdminOverview,
   type BillingConfig,
@@ -32,15 +34,17 @@ import AdminPlanManager from '@/components/billing/AdminPlanManager.vue';
 
 const toast = useToast();
 
-const activeTab = ref<'overview' | 'accounts' | 'plans' | 'pricing'>('overview');
+const activeTab = ref<'overview' | 'accounts' | 'app_plans' | 'plans' | 'pricing'>('overview');
 const loading = ref(false);
 const savingCfg = ref(false);
 const settling = ref(false);
 
 const overview = ref<BillingAdminOverview | null>(null);
 const accounts = ref<BillingAccountSummary[]>([]);
+const appSubs = ref<AppSubscriptionView[]>([]);
 const planOptions = ref<BillingPlanItem[]>([]);
 const keyword = ref('');
+const appSubKeyword = ref('');
 const pools = ref<NodePoolItem[]>([]);
 
 const cfgForm = reactive<BillingConfig>({
@@ -76,29 +80,31 @@ const adjustForm = reactive({
   remark: '',
 });
 
-// 人工分配套餐弹框
+// 人工分配应用套餐弹框
 const assignOpen = ref(false);
 const assigning = ref(false);
-const assignTarget = ref<BillingAccountSummary | null>(null);
+const assignTarget = ref<AppSubscriptionView | null>(null);
 const assignForm = reactive({
   plan_id: 0,
   duration_days: 30,
-  overage_payg: true,
+  overage_payg: false,
   remark: '',
 });
 
 async function loadAll() {
   loading.value = true;
   try {
-    const [ovRes, acctRes, cfgRes, nodeRes, planRes] = await Promise.all([
+    const [ovRes, acctRes, appSubRes, cfgRes, nodeRes, planRes] = await Promise.all([
       getAdminBillingOverviewApi(30),
       listAdminBillingAccountsApi(keyword.value),
+      listAdminAppSubscriptionsApi(appSubKeyword.value).catch(() => ({ items: [] })),
       getAdminBillingConfigApi(),
       listNodesApi(),
       listAdminBillingPlansApi().catch(() => ({ items: [] })),
     ]);
     overview.value = ovRes.overview;
     accounts.value = acctRes.items || [];
+    appSubs.value = appSubRes.items || [];
     pools.value = nodeRes.pools || [];
     planOptions.value = planRes.items || [];
     applyConfig(cfgRes.config);
@@ -178,30 +184,43 @@ async function submitAdjust() {
   }
 }
 
-function openAssignPlan(acct: BillingAccountSummary) {
-  assignTarget.value = acct;
-  assignForm.plan_id = acct.active_plan?.plan_id || 0;
+async function searchAppSubs() {
+  try {
+    const res = await listAdminAppSubscriptionsApi(appSubKeyword.value);
+    appSubs.value = res.items || [];
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '筛选应用套餐列表失败');
+  }
+}
+
+function openAssignPlan(sub: AppSubscriptionView) {
+  assignTarget.value = sub;
+  assignForm.plan_id = sub.plan_id || (planOptions.value[0]?.id ?? 0);
   assignForm.duration_days = 30;
-  assignForm.overage_payg = acct.active_plan ? acct.active_plan.overage_payg : true;
+  assignForm.overage_payg = sub.overage_payg;
   assignForm.remark = '';
   assignOpen.value = true;
 }
 
 async function submitAssignPlan() {
   if (!assignTarget.value) return;
+  if (!assignForm.plan_id || assignForm.plan_id <= 0) {
+    toast.error('必须为应用选择一个有效套餐');
+    return;
+  }
   assigning.value = true;
   try {
-    await assignAdminUserSubscriptionApi(assignTarget.value.user_id, {
-      plan_id: Number(assignForm.plan_id) || 0,
+    await assignAdminAppSubscriptionApi(assignTarget.value.app_id, {
+      plan_id: Number(assignForm.plan_id),
       duration_days: Number(assignForm.duration_days) || 30,
       overage_payg: assignForm.overage_payg,
       remark: assignForm.remark.trim() || undefined,
     });
     assignOpen.value = false;
-    toast.success(`已更新 ${assignTarget.value.username} 的包月套餐状态`);
-    await searchAccounts();
+    toast.success(`已更新应用 ${assignTarget.value.app_label} 的包月套餐`);
+    await searchAppSubs();
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '分配用户套餐失败');
+    toast.error(err instanceof Error ? err.message : '分配应用套餐失败');
   } finally {
     assigning.value = false;
   }
@@ -276,6 +295,14 @@ onMounted(() => {
         @click="activeTab = 'accounts'"
       >
         个人计费账户 ({{ accounts.length }})
+      </button>
+      <button
+        type="button"
+        class="deck-btn deck-btn-sm"
+        :class="{ 'deck-btn-primary': activeTab === 'app_plans' }"
+        @click="activeTab = 'app_plans'"
+      >
+        应用套餐分配 ({{ appSubs.length }})
       </button>
       <button
         type="button"
@@ -394,7 +421,6 @@ onMounted(() => {
           <thead>
             <tr>
               <th>用户</th>
-              <th>当前套餐</th>
               <th>状态</th>
               <th class="text-right">可用余额</th>
               <th class="text-right">体验金</th>
@@ -407,22 +433,13 @@ onMounted(() => {
           <tbody>
             <tr v-for="a in accounts" :key="a.user_id">
               <td class="font-medium">{{ a.username }} <span style="color: var(--text-muted)">(#{{ a.user_id }})</span></td>
-              <td>
-                <span v-if="a.active_plan" class="font-medium text-blue-600 dark:text-blue-400">
-                  {{ a.active_plan.plan_name }}
-                </span>
-                <span v-else style="color: var(--text-muted)">纯按量</span>
-              </td>
               <td><StatusBadge :value="statusValue(a.status)" :label="accountStatusText(a.status)" /></td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.balance_micro, 4) }}</td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.free_credit_micro, 4) }}</td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.credit_limit_micro, 2) }}</td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.month_consumed_micro, 4) }}</td>
               <td class="text-right font-mono">{{ formatMicroYuan(a.current_hour_est_micro, 4) }}</td>
-              <td class="text-right space-x-1.5">
-                <button type="button" class="deck-btn deck-btn-sm" @click="openAssignPlan(a)">
-                  分配套餐
-                </button>
+              <td class="text-right">
                 <button type="button" class="deck-btn deck-btn-sm" @click="openAdjust(a)">
                   人工调账
                 </button>
@@ -431,6 +448,58 @@ onMounted(() => {
           </tbody>
         </table>
       </div>
+    </div>
+
+    <!-- Tab 2.5: 应用套餐分配 -->
+    <div v-else-if="activeTab === 'app_plans'" class="deck-card p-4 space-y-4">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative flex-1 max-w-xs">
+          <input
+            v-model="appSubKeyword"
+            type="text"
+            class="deck-input !pl-8"
+            placeholder="搜索应用名 / 空间 / 所属用户"
+            @keyup.enter="searchAppSubs"
+          />
+          <Search class="size-4 absolute left-2.5 top-2.5" style="color: var(--text-muted)" />
+        </div>
+        <button type="button" class="deck-btn deck-btn-sm" @click="searchAppSubs">查询</button>
+      </div>
+
+      <div v-if="appSubs.length > 0" class="overflow-x-auto">
+        <table class="deck-table w-full text-xs">
+          <thead>
+            <tr>
+              <th>应用（空间/标识）</th>
+              <th>所属用户</th>
+              <th>当前套餐</th>
+              <th>超额策略</th>
+              <th>有效期截止</th>
+              <th class="text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="s in appSubs" :key="s.app_id">
+              <td class="font-mono font-medium">{{ s.app_label }} <span style="color: var(--text-muted)">(#{{ s.app_id }})</span></td>
+              <td>{{ s.username || `#${s.user_id}` }}</td>
+              <td class="font-medium text-blue-600 dark:text-blue-400">{{ s.plan_name }}</td>
+              <td>
+                <StatusBadge
+                  :value="s.overage_payg ? 'enabled' : 'disabled'"
+                  :label="s.overage_payg ? '超额转按量' : '超额拦截 429'"
+                />
+              </td>
+              <td class="font-mono">{{ s.period_end }}（剩 {{ s.days_left }} 天）</td>
+              <td class="text-right">
+                <button type="button" class="deck-btn deck-btn-sm" @click="openAssignPlan(s)">
+                  分配套餐
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <EmptyState v-else title="暂无匹配的应用套餐记录" />
     </div>
 
     <!-- Tab 3: 套餐模板管理 -->
@@ -601,31 +670,30 @@ onMounted(() => {
       </template>
     </BaseModal>
 
-    <!-- 人工分配套餐弹框 -->
+    <!-- 人工分配应用套餐弹框 -->
     <BaseModal
       :open="assignOpen"
-      :title="`分配包月套餐：${assignTarget?.username || ''}`"
-      subtitle="后台直接生效不扣余额，选「取消套餐」可立即切回纯按量付费"
+      :title="`分配应用套餐：${assignTarget?.app_label || ''}`"
+      subtitle="后台直接生效不扣余额；每个应用必须归属明确套餐（不支持无套餐纯按量模式）"
       @close="assignOpen = false"
     >
       <div class="space-y-3">
-        <FormField label="目标套餐">
+        <FormField label="目标套餐" required>
           <select v-model.number="assignForm.plan_id" class="deck-select">
-            <option :value="0">无套餐（取消生效套餐，切回纯按量）</option>
             <option v-for="p in planOptions" :key="p.id" :value="p.id">
               {{ p.name }}（{{ p.price_month_micro > 0 ? `¥${(p.price_month_micro / MICRO_PER_YUAN).toFixed(0)}/月` : '免费' }}）
             </option>
           </select>
         </FormField>
-        <FormField v-if="assignForm.plan_id > 0" label="有效天数">
+        <FormField label="有效天数">
           <input v-model.number="assignForm.duration_days" type="number" min="1" max="3650" class="deck-input" />
         </FormField>
-        <label v-if="assignForm.plan_id > 0" class="flex items-center gap-2 text-xs cursor-pointer">
+        <label class="flex items-center gap-2 text-xs cursor-pointer">
           <input v-model="assignForm.overage_payg" type="checkbox" />
           <span>超额后自动转按量付费（取消勾选则用完套餐额度直接 429 拦截）</span>
         </label>
         <FormField label="备注说明">
-          <input v-model="assignForm.remark" type="text" class="deck-input" placeholder="例如：测试阶段开通基础版体验" />
+          <input v-model="assignForm.remark" type="text" class="deck-input" placeholder="例如：测试阶段为应用开通基础版体验" />
         </FormField>
       </div>
       <template #footer>

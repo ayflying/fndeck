@@ -31,10 +31,9 @@ type AccountSummary struct {
 	CurrentHourEstMicro    int64  `json:"current_hour_est_micro"`
 	Status                 string `json:"status"`
 	OverdueSince           string `json:"overdue_since"`
-	EnforceMode            string           `json:"enforce_mode"`
-	BillingEnabled         bool             `json:"billing_enabled"`
-	CurrentMonthSettledCnt int              `json:"current_month_settled_cnt"`
-	ActivePlan             *ActivePlanBrief `json:"active_plan,omitempty"`
+	EnforceMode            string `json:"enforce_mode"`
+	BillingEnabled         bool   `json:"billing_enabled"`
+	CurrentMonthSettledCnt int    `json:"current_month_settled_cnt"`
 }
 
 // LimitItemView 表示一条资源防刷上限规则及今日/本月实时已用进度。
@@ -231,7 +230,6 @@ func (s *Service) GetAccountSummary(ctx context.Context, userID int64) (*Account
 		EnforceMode:            cfg.EnforceMode,
 		BillingEnabled:         cfg.Enabled,
 		CurrentMonthSettledCnt: len(monthRows),
-		ActivePlan:             s.GetActivePlanBrief(ctx, userID),
 	}
 	if userRec != nil {
 		summary.Username = userRec.Username
@@ -249,7 +247,6 @@ func (s *Service) estimateCurrentHourCostForUser(ctx context.Context, userID int
 	}
 	now := time.Now()
 	curHour := now.Truncate(time.Hour)
-	allowance := s.loadUserAllowanceForHour(ctx, userID, curHour)
 	items := s.meter.SnapshotHourUsages(ctx, now)
 	var total int64
 	for _, item := range items {
@@ -261,6 +258,7 @@ func (s *Service) estimateCurrentHourCostForUser(ctx context.Context, userID int
 		u.DBStorageBytes = capSnap.DBBytes
 		u.StorageBytes = capSnap.StorageBytes
 		u.StaticBytes = capSnap.StaticBytes
+		allowance := s.loadAppAllowanceForHour(ctx, item.AppID, curHour)
 		billable := ConsumeRemainingAllowance(allowance, u)
 		mult := cfg.PoolMultiplier(fmt.Sprintf("%d", item.PoolID))
 		cost := CalculateHourlyCost(billable, cfg, mult)
@@ -515,22 +513,6 @@ func (s *Service) AdminListAccounts(ctx context.Context, keyword string) ([]Acco
 		monthByUser[r.UserId] += r.CostTotalMicro
 	}
 
-	var activeSubs []*entity.UserSubscriptions
-	_ = dao.UserSubscriptions.Ctx(ctx).Where(do.UserSubscriptions{Status: SubStatusActive}).Scan(&activeSubs)
-	subByUser := make(map[int64]*ActivePlanBrief, len(activeSubs))
-	for _, sb := range activeSubs {
-		if sb.PeriodEnd != nil && now.After(sb.PeriodEnd.Time) {
-			continue
-		}
-		subByUser[sb.UserId] = &ActivePlanBrief{
-			PlanID:      sb.PlanId,
-			PlanCode:    sb.PlanCode,
-			PlanName:    sb.PlanName,
-			PeriodEnd:   sb.PeriodEnd.Format("Y-m-d H:i:s"),
-			OveragePayg: sb.OveragePayg,
-		}
-	}
-
 	cfg := CurrentConfig()
 	out := make([]AccountSummary, 0, len(users))
 	for _, u := range users {
@@ -543,7 +525,6 @@ func (s *Service) AdminListAccounts(ctx context.Context, keyword string) ([]Acco
 			CurrentHourEstMicro: s.estimateCurrentHourCostForUser(ctx, u.Id, cfg),
 			EnforceMode:         cfg.EnforceMode,
 			BillingEnabled:      cfg.Enabled,
-			ActivePlan:          subByUser[u.Id],
 		}
 		if a := acctByUser[u.Id]; a != nil {
 			item.BalanceMicro = a.BalanceMicro

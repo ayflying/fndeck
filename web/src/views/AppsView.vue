@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
 import type { AppItem, NodePoolItem } from '@/types/api';
-import { createAppApi, deleteAppApi, listAppsApi } from '@/api/apps';
+import { deleteAppApi, listAppsApi } from '@/api/apps';
 import { listNodesApi } from '@/api/nodes';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
@@ -11,9 +11,8 @@ import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
-import BaseModal from '@/components/ui/BaseModal.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
-import FormField from '@/components/ui/FormField.vue';
+import AppCreateModal from '@/components/app/AppCreateModal.vue';
 
 const router = useRouter();
 const { currentWorkspace } = useSession();
@@ -26,20 +25,8 @@ const keyword = ref('');
 const statusFilter = ref('');
 const poolFilter = ref('');
 
-// 创建应用小弹框
+// 创建应用弹窗（须先选择应用套餐）
 const createOpen = ref(false);
-const creating = ref(false);
-const createdAccessToken = ref('');
-const createForm = reactive({
-  slug: '',
-  pool_slug: '',
-  mode: 'code',
-  runtime: 'node',
-  auth_mode: 'public',
-  enable_postgres: false,
-  min_scale: 0,
-  max_scale: 5,
-});
 
 // 删除确认弹框
 const deleteTarget = ref<AppItem | null>(null);
@@ -65,9 +52,6 @@ async function loadData() {
     ]);
     apps.value = appRes.items || [];
     pools.value = nodeRes.pools || [];
-    if (!createForm.pool_slug && pools.value.length > 0) {
-      createForm.pool_slug = pools.value[0].slug;
-    }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '加载应用列表失败');
   } finally {
@@ -75,67 +59,11 @@ async function loadData() {
   }
 }
 
-function openCreateModal() {
-  createForm.slug = '';
-  createForm.mode = 'code';
-  createForm.runtime = 'node';
-  createForm.auth_mode = 'public';
-  createForm.enable_postgres = false;
-  createForm.min_scale = 0;
-  createForm.max_scale = 5;
-  createdAccessToken.value = '';
-  createOpen.value = true;
-}
-
-const SLUG_RE = /^[a-z0-9][a-z0-9-]*[a-z0-9]$/;
-
-const slugError = computed(() => {
-  const s = createForm.slug.trim();
-  if (!s) return '';
-  if (s.length < 2 || s.length > 32) return '应用短名需为 2~32 位字符';
-  if (!SLUG_RE.test(s)) return '仅支持小写字母、数字和短横线，且不能以短横线开头或结尾';
-  return '';
-});
-
-function handleSlugInput(e: Event) {
-  const target = e.target as HTMLInputElement;
-  createForm.slug = target.value.toLowerCase();
-}
-
-async function handleCreate() {
-  if (!currentWorkspace.value) return;
-  const normalizedSlug = createForm.slug.trim().toLowerCase();
-  createForm.slug = normalizedSlug;
-  if (!SLUG_RE.test(normalizedSlug) || normalizedSlug.length < 2 || normalizedSlug.length > 32) {
-    toast.error('应用短名（slug）仅支持 2~32 位小写字母、数字和短横线，且不能以短横线开头或结尾');
-    return;
-  }
-  creating.value = true;
-  try {
-    const res = await createAppApi(currentWorkspace.value, {
-      slug: normalizedSlug,
-      pool_slug: createForm.pool_slug,
-      mode: createForm.mode,
-      runtime: createForm.mode === 'code' ? createForm.runtime : '',
-      auth_mode: createForm.auth_mode,
-      enable_postgres: createForm.enable_postgres,
-      scale_config: {
-        min_scale: Number(createForm.min_scale),
-        max_scale: Number(createForm.max_scale),
-      },
-    });
-    toast.success(`应用 ${res.app.slug} 创建成功`);
-    await loadData();
-    if (res.access_token) {
-      createdAccessToken.value = res.access_token;
-    } else {
-      createOpen.value = false;
-      void router.push(`/apps/${res.app.slug}`);
-    }
-  } catch (err) {
-    toast.error(err instanceof Error ? err.message : '创建应用失败');
-  } finally {
-    creating.value = false;
+async function handleAppCreated(app: AppItem, hasToken: boolean) {
+  await loadData();
+  if (!hasToken) {
+    createOpen.value = false;
+    void router.push(`/apps/${app.slug}`);
   }
 }
 
@@ -174,7 +102,7 @@ onMounted(() => {
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
         </button>
-        <button type="button" class="deck-btn deck-btn-primary" @click="openCreateModal">
+        <button type="button" class="deck-btn deck-btn-primary" @click="createOpen = true">
           <Plus class="w-3.5 h-3.5" />
           创建应用
         </button>
@@ -205,9 +133,9 @@ onMounted(() => {
       <EmptyState
         v-if="!loading && filteredApps.length === 0"
         title="暂无符合条件的应用"
-        description="点击右上角「创建应用」几秒钟上线一个新云函数或容器服务"
+        description="点击右上角「创建应用」选择套餐并上线一个新云函数或容器服务"
       >
-        <button type="button" class="deck-btn deck-btn-primary" @click="openCreateModal">
+        <button type="button" class="deck-btn deck-btn-primary" @click="createOpen = true">
           <Plus class="w-3.5 h-3.5" />
           立即创建应用
         </button>
@@ -218,6 +146,7 @@ onMounted(() => {
           <thead>
             <tr>
               <th>应用名称</th>
+              <th>当前套餐</th>
               <th>访问地址</th>
               <th>运行轨道</th>
               <th>节点池 / 驱动</th>
@@ -237,6 +166,16 @@ onMounted(() => {
                 >
                   {{ item.slug }}
                 </RouterLink>
+              </td>
+              <td>
+                <div class="flex flex-col gap-0.5 text-xs">
+                  <span class="font-medium" style="color: var(--text-primary)">
+                    {{ item.active_plan?.plan_name || '免费版' }}
+                  </span>
+                  <span class="text-[11px]" style="color: var(--text-muted)">
+                    {{ item.active_plan?.overage_payg ? '超额转按量' : '超额拦截' }}
+                  </span>
+                </div>
               </td>
               <td>
                 <CopyBlock :content="item.url" inline />
@@ -283,101 +222,15 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 创建应用小弹框 -->
-    <BaseModal
+    <!-- 网站端创建应用弹窗（必选套餐 + 超额转按量开关） -->
+    <AppCreateModal
       :open="createOpen"
-      title="创建迷你应用"
-      subtitle="创建后自动分配独立泛域名与内置 KV 数据令牌"
-      width="md"
+      :workspace="currentWorkspace"
+      :pools="pools"
       @close="createOpen = false"
-    >
-      <div v-if="createdAccessToken" class="flex flex-col gap-3">
-        <p class="text-sm" style="color: var(--ok)">
-          应用已创建成功！请立即保存一次性访问令牌（关闭后不再明文展示）：
-        </p>
-        <CopyBlock label="应用访问令牌 (X-Fndeck-Token / Bearer)" :content="createdAccessToken" />
-      </div>
-
-      <form v-else class="flex flex-col gap-3.5" @submit.prevent="handleCreate">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          <FormField
-            label="应用短名 (slug)"
-            required
-            :hint="slugError ? '' : '仅支持小写字母、数字、短横线（2~32 位，输入大写将自动转小写）'"
-            :error="slugError"
-          >
-            <input
-              :value="createForm.slug"
-              class="deck-input font-mono-num"
-              required
-              placeholder="score-board"
-              @input="handleSlugInput"
-            />
-          </FormField>
-          <FormField label="目标节点池" required>
-            <select v-model="createForm.pool_slug" class="deck-select" required>
-              <option v-for="p in pools" :key="p.id" :value="p.slug">
-                {{ p.name }} ({{ p.driver_type }})
-              </option>
-            </select>
-          </FormField>
-        </div>
-
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          <FormField label="运行轨道" required>
-            <select v-model="createForm.mode" class="deck-select">
-              <option value="code">代码热加载 (code)</option>
-              <option value="image">自定义镜像 (image)</option>
-            </select>
-          </FormField>
-          <FormField v-if="createForm.mode === 'code'" label="代码运行时" required>
-            <select v-model="createForm.runtime" class="deck-select">
-              <option value="node">Node.js</option>
-              <option value="bun">Bun (JS/TS)</option>
-              <option value="python">Python</option>
-            </select>
-          </FormField>
-          <FormField label="公网访问控制">
-            <select v-model="createForm.auth_mode" class="deck-select">
-              <option value="public">公开访问 (public)</option>
-              <option value="token">令牌访问 (token)</option>
-            </select>
-          </FormField>
-        </div>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          <FormField label="最小实例数 (0 为缩容到零)">
-            <input v-model.number="createForm.min_scale" type="number" min="0" max="5" class="deck-input font-mono-num" />
-          </FormField>
-          <FormField label="最大实例数 (Docker 固定 1)">
-            <input v-model.number="createForm.max_scale" type="number" min="1" max="20" class="deck-input font-mono-num" />
-          </FormField>
-        </div>
-
-        <label class="flex items-center gap-2 text-xs cursor-pointer pt-1">
-          <input v-model="createForm.enable_postgres" type="checkbox" />
-          <span>同时开通独立 PostgreSQL Schema（支持免驱动 /data/v1/sql 与 DATABASE_URL）</span>
-        </label>
-      </form>
-
-      <template #footer>
-        <template v-if="createdAccessToken">
-          <button
-            type="button"
-            class="deck-btn deck-btn-primary"
-            @click="createOpen = false; router.push(`/apps/${createForm.slug.trim()}`)"
-          >
-            进入应用工作区
-          </button>
-        </template>
-        <template v-else>
-          <button type="button" class="deck-btn" @click="createOpen = false">取消</button>
-          <button type="button" class="deck-btn deck-btn-primary" :disabled="creating" @click="handleCreate">
-            {{ creating ? '创建中...' : '创建应用' }}
-          </button>
-        </template>
-      </template>
-    </BaseModal>
+      @created="handleAppCreated"
+      @enter="(slug) => router.push(`/apps/${slug}`)"
+    />
 
     <!-- 删除确认弹框 -->
     <ConfirmModal

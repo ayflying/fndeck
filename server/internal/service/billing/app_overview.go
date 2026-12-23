@@ -167,8 +167,10 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 				u.DBStorageBytes = liveCap.DBBytes
 				u.StorageBytes = liveCap.StorageBytes
 				u.StaticBytes = liveCap.StaticBytes
+				allowance := s.loadAppAllowanceForHour(ctx, appRec.Id, curHourBucket)
+				billable := ConsumeRemainingAllowance(allowance, u)
 				mult := cfg.PoolMultiplier(fmt.Sprintf("%d", appRec.PoolId))
-				res.MonthCostMicro += CalculateHourlyCost(u, cfg, mult).CostTotalMicro
+				res.MonthCostMicro += CalculateHourlyCost(billable, cfg, mult).CostTotalMicro
 			}
 			break
 		}
@@ -182,9 +184,9 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 	res.DBTodayRU = today.DBRU
 	res.DBTodayWU = today.DBWU
 
-	// 4. 读取当前应用生效的防刷限额（优先应用级配置，未配或停用时回落账号级全局上限）及账号生效套餐
+	// 4. 读取当前应用生效的独立包月套餐及防刷限额（优先应用级配置，未配或停用时回落账号级全局上限）
+	res.ActivePlan = s.GetAppActivePlanBrief(ctx, appRec.Id)
 	if ownerUserID > 0 {
-		res.ActivePlan = s.GetActivePlanBrief(ctx, ownerUserID)
 		var appRule *entity.BillingDailyLimits
 		_ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{
 			UserId: ownerUserID,

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import { RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
+import { Crown, RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
 import type { AppItem } from '@/types/api';
 import {
   emptyResourceLimitValues,
@@ -10,9 +10,14 @@ import {
   type ResourceLimitValues,
 } from '@/types/billing';
 import { getAppUsageOverviewApi } from '@/api/apps';
-import { saveBillingLimitApi, type SaveBillingLimitPayload } from '@/api/billing';
+import {
+  saveBillingLimitApi,
+  updateAppSubscriptionApi,
+  type SaveBillingLimitPayload,
+} from '@/api/billing';
 import { useToast } from '@/composables/useToast';
 import ResourceLimitModal from '@/components/billing/ResourceLimitModal.vue';
+import AppPlanModal from '@/components/app/AppPlanModal.vue';
 import UsageRingGauge from './UsageRingGauge.vue';
 import UsageMetricBar from './UsageMetricBar.vue';
 
@@ -30,6 +35,28 @@ const limitModalOpen = ref(false);
 const savingLimit = ref(false);
 const limitInitialEnabled = ref(true);
 const limitInitialValues = ref<Partial<ResourceLimitValues>>(emptyResourceLimitValues());
+
+// 应用套餐管理弹窗与超额转按量实时开关
+const planModalOpen = ref(false);
+const togglingOverage = ref(false);
+
+async function toggleOveragePayg(checked: boolean) {
+  const plan = overview.value?.active_plan;
+  if (!plan || !props.app?.id) return;
+  togglingOverage.value = true;
+  try {
+    await updateAppSubscriptionApi(props.app.id, {
+      overage_payg: checked,
+      auto_renew: plan.auto_renew,
+    });
+    toast.success(checked ? '已开启超额自动转按量计费' : '已关闭超额转按量（用完套餐额度直接拦截）');
+    await loadOverview();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '更新超额转按量开关失败');
+  } finally {
+    togglingOverage.value = false;
+  }
+}
 
 async function loadOverview() {
   if (!props.workspace || !props.app?.slug) return;
@@ -150,11 +177,25 @@ onMounted(() => void loadOverview());
         </span>
         <span
           v-if="overview?.active_plan"
-          class="px-2.5 py-1 rounded border font-medium"
+          class="inline-flex items-center gap-2 px-2.5 py-1 rounded border font-medium"
           style="border-color: var(--border-line); background: var(--bg-subtle); color: var(--text-primary)"
         >
-          套餐：{{ overview.active_plan.plan_name }}（{{ overview.active_plan.overage_payg ? '超额转按量' : '超额拦截' }}）
+          <Crown class="w-3.5 h-3.5 text-amber-500" />
+          <span>套餐：{{ overview.active_plan.plan_name }}</span>
+          <label class="inline-flex items-center gap-1 font-normal cursor-pointer pl-1 border-l" style="border-color: var(--border-line); color: var(--text-secondary)">
+            <input
+              type="checkbox"
+              :checked="overview.active_plan.overage_payg"
+              :disabled="togglingOverage"
+              @change="toggleOveragePayg(($event.target as HTMLInputElement).checked)"
+            />
+            <span>超额转按量</span>
+          </label>
         </span>
+        <button type="button" class="deck-btn deck-btn-sm" @click="planModalOpen = true">
+          <Crown class="w-3.5 h-3.5 text-amber-500" />
+          切换套餐
+        </button>
         <span
           v-if="overview && overview.billing_enabled"
           class="font-mono-num px-2.5 py-1 rounded border"
@@ -382,13 +423,22 @@ onMounted(() => void loadOverview());
       :open="limitModalOpen"
       :saving="savingLimit"
       title="配置应用资源上限（防刷护栏）"
-      :subtitle="`应用 ${app.slug} · 填 0 表示不限制，独立于账号包月套餐`"
+      :subtitle="`应用 ${app.slug} · 填 0 表示不限制，独立于应用包月套餐`"
       :show-scope-selector="false"
       :initial-app-id="app.id"
       :initial-enabled="limitInitialEnabled"
       :initial-values="limitInitialValues"
       @close="limitModalOpen = false"
       @submit="submitLimit"
+    />
+
+    <!-- 应用级套餐切换与超额策略管理弹窗 -->
+    <AppPlanModal
+      :open="planModalOpen"
+      :app-id="app.id"
+      :app-slug="app.slug"
+      @close="planModalOpen = false"
+      @changed="loadOverview"
     />
   </section>
 </template>

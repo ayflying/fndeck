@@ -349,11 +349,9 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 	pricingSnapBytes, _ := json.Marshal(cfg)
 	pricingSnap := string(pricingSnapBytes)
 
-	// 按个人用户汇总本小时待扣款总额（按应用 ID 排序确保同账号多应用抵扣套餐额度顺序确定）
+	// 按个人用户汇总本小时待扣款总额（每个应用独立核算并免费抵扣自身包月套餐剩余额度）
 	userChargeTotals := make(map[int64]int64)
 	userAppCounts := make(map[int64]int)
-	userAllowances := make(map[int64]*SubscriptionAllowance)
-	userAllowanceLoaded := make(map[int64]bool)
 
 	appIDs := make([]int64, 0, len(mergedByApp))
 	for appID := range mergedByApp {
@@ -378,13 +376,9 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 			continue
 		}
 
-		if !userAllowanceLoaded[item.UserID] {
-			userAllowances[item.UserID] = s.loadUserAllowanceForHour(ctx, item.UserID, bucket)
-			userAllowanceLoaded[item.UserID] = true
-		}
-
-		// 若该用户持有生效包月套餐，优先免费抵扣套餐内剩余额度，仅对超出套餐部分按量计价
-		billable := ConsumeRemainingAllowance(userAllowances[item.UserID], item.UsageMetrics)
+		// 优先免费抵扣该应用独立包月套餐内剩余额度，仅对超出套餐部分按量计价
+		appAllowance := s.loadAppAllowanceForHour(ctx, item.AppID, bucket)
+		billable := ConsumeRemainingAllowance(appAllowance, item.UsageMetrics)
 		mult := cfg.PoolMultiplier(fmt.Sprintf("%d", item.PoolID))
 		cost := CalculateHourlyCost(billable, cfg, mult)
 

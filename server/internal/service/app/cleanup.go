@@ -73,8 +73,12 @@ func (s *Service) purgeAppAllResources(ctx context.Context, ws *entity.Workspace
 	_ = dao.AppCrons.Ctx(ctx).Where(do.AppCrons{AppId: appID}).Scan(&crons)
 	_, _ = dao.AppCrons.Ctx(ctx).Where(do.AppCrons{AppId: appID}).Delete()
 
-	// 8. 清理该应用的独立每日防刷上限规则与计费内存缓存
+	// 8. 清理该应用的独立每日防刷上限规则、终止生效中的应用套餐订阅与计费内存缓存
 	_, _ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{AppId: appID}).Delete()
+	_, _ = dao.AppSubscriptions.Ctx(ctx).
+		Where(do.AppSubscriptions{AppId: appID, Status: billing.SubStatusActive}).
+		Data(do.AppSubscriptions{Status: billing.SubStatusCancelled}).
+		Update()
 	billing.DefaultMeter().PurgeAppCache(appID)
 	if ws != nil && ws.OwnerUserId > 0 {
 		billing.DefaultMeter().InvalidateUserCache(ws.OwnerUserId)
