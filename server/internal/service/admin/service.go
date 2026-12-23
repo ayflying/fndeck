@@ -10,6 +10,7 @@ import (
 	v1 "github.com/ayflying/fndeck/server/api/admin/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
@@ -143,6 +144,28 @@ func (s *Service) SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (*v1.
 		"enable_https":   enableHTTPS,
 	})
 	return &v1.SaveGeneralRes{Settings: *view}, nil
+}
+
+// SaveAntiAbuse 保存并热生效平台全局防刷与统一单用户防刷配置（仅 super_admin）。
+func (s *Service) SaveAntiAbuse(ctx context.Context, req *v1.SaveAntiAbuseReq) (*v1.SaveAntiAbuseRes, error) {
+	actor, err := requireSuperAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.cfgSvc.SaveAntiAbuse(ctx, actor.UserId, billing.AntiAbuseConfig{
+		Enabled: req.Enabled,
+		Global:  req.Global,
+		PerUser: req.PerUser,
+	})
+	if err != nil {
+		return nil, err
+	}
+	audit.Record(ctx, "settings.anti_abuse.save", "settings", "anti_abuse", map[string]any{
+		"enabled":  view.AntiAbuse.Enabled,
+		"global":   view.AntiAbuse.Global,
+		"per_user": view.AntiAbuse.PerUser,
+	})
+	return &v1.SaveAntiAbuseRes{Settings: *view}, nil
 }
 
 // SaveCasdoor 保存并热生效 Casdoor 单点登录配置（仅 super_admin）。

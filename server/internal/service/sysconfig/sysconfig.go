@@ -25,11 +25,12 @@ import (
 )
 
 const (
-	KeyOTLP    = "otlp"
-	KeyS3      = "s3"
-	KeyGeneral = "general"
-	KeyBilling = "billing"
-	KeyCasdoor = "casdoor"
+	KeyOTLP      = "otlp"
+	KeyS3        = "s3"
+	KeyGeneral   = "general"
+	KeyBilling   = "billing"
+	KeyCasdoor   = "casdoor"
+	KeyAntiAbuse = "anti_abuse"
 
 	maskedPlaceholder = "********"
 )
@@ -44,13 +45,15 @@ type GeneralConfig struct {
 
 // SanitizedSettingsView 返回给管理 Web 的脱敏配置快照（不回显密文，标明已配置的密钥字段）。
 type SanitizedSettingsView struct {
-	OTLP             telemetry.OTLPConfig `json:"otlp"`
-	OTLPKeysSet      []string             `json:"otlp_header_keys_set"`
-	S3               artifact.S3Config    `json:"s3"`
-	S3HasSecret      bool                 `json:"s3_has_secret"`
-	General          GeneralConfig        `json:"general"`
-	Casdoor          casdoor.Config       `json:"casdoor"`
-	CasdoorHasSecret bool                 `json:"casdoor_has_secret"`
+	OTLP             telemetry.OTLPConfig        `json:"otlp"`
+	OTLPKeysSet      []string                    `json:"otlp_header_keys_set"`
+	S3               artifact.S3Config           `json:"s3"`
+	S3HasSecret      bool                        `json:"s3_has_secret"`
+	General          GeneralConfig               `json:"general"`
+	Casdoor          casdoor.Config              `json:"casdoor"`
+	CasdoorHasSecret bool                        `json:"casdoor_has_secret"`
+	AntiAbuse        billing.AntiAbuseConfig     `json:"anti_abuse"`
+	AntiAbuseToday   billing.AntiAbuseTodayStats `json:"anti_abuse_today"`
 }
 
 var (
@@ -164,6 +167,10 @@ func (s *Service) Bootstrap(ctx context.Context) {
 		casdoor.ApplyConfig(cdCfg)
 		g.Log().Infof(ctx, "已从系统管理加载 Casdoor 认证配置（enabled=%v, disable_local_user_login=%v）", cdCfg.Enabled, cdCfg.DisableLocalUserLogin)
 	}
+	if aaCfg, ok := s.loadAntiAbuse(ctx); ok {
+		billing.ApplyAntiAbuseConfig(aaCfg)
+		g.Log().Infof(ctx, "已从系统管理加载平台防刷配置（enabled=%v, global_qps=%d, user_qps=%d）", aaCfg.Enabled, aaCfg.Global.MaxQPS, aaCfg.PerUser.MaxQPS)
+	}
 }
 
 // ReloadKey 根据集群广播按需热重载单个配置分片（多副本下确保全部 Hub 实例内存配置实时一致）。
@@ -188,6 +195,10 @@ func (s *Service) ReloadKey(ctx context.Context, key string) {
 	case KeyCasdoor:
 		if cdCfg, ok := s.loadCasdoor(ctx); ok {
 			casdoor.ApplyConfig(cdCfg)
+		}
+	case KeyAntiAbuse:
+		if aaCfg, ok := s.loadAntiAbuse(ctx); ok {
+			billing.ApplyAntiAbuseConfig(aaCfg)
 		}
 	default:
 		s.Bootstrap(ctx)
@@ -236,6 +247,11 @@ func (s *Service) GetAll(ctx context.Context) (*SanitizedSettingsView, error) {
 		cdCfg.ClientSecret = ""
 	}
 
+	aaCfg, hasAA := s.loadAntiAbuse(ctx)
+	if !hasAA {
+		aaCfg = billing.CurrentAntiAbuseConfig()
+	}
+
 	return &SanitizedSettingsView{
 		OTLP:             otlpCfg,
 		OTLPKeysSet:      setKeys,
@@ -244,6 +260,8 @@ func (s *Service) GetAll(ctx context.Context) (*SanitizedSettingsView, error) {
 		General:          genCfg,
 		Casdoor:          cdCfg,
 		CasdoorHasSecret: cdHasSecret,
+		AntiAbuse:        billing.NormalizeAntiAbuseConfig(aaCfg),
+		AntiAbuseToday:   billing.DefaultMeter().GetGlobalTodayStats(ctx),
 	}, nil
 }
 
@@ -320,6 +338,23 @@ func (s *Service) SaveCasdoor(ctx context.Context, userID int64, incoming casdoo
 func (s *Service) TestCasdoor(ctx context.Context, incoming casdoor.Config) (string, error) {
 	merged := casdoor.NormalizeConfig(s.mergeCasdoorSecret(ctx, incoming))
 	return casdoor.TestConnection(ctx, merged)
+}
+
+// SaveAntiAbuse 保存并热生效平台全局防刷与统一单用户防刷配置，同步广播集群各 Hub 副本。
+func (s *Service) SaveAntiAbuse(ctx context.Context, userID int64, incoming billing.AntiAbuseConfig) (*SanitizedSettingsView, error) {
+	norm := billing.NormalizeAntiAbuseConfig(incoming)
+	if err := s.saveEncrypted(ctx, KeyAntiAbuse, userID, norm); err != nil {
+		return nil, err
+	}
+	billing.ApplyAntiAbuseConfig(norm)
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyAntiAbuse)
+	return s.GetAll(ctx)
+}
+
+func (s *Service) loadAntiAbuse(ctx context.Context) (billing.AntiAbuseConfig, bool) {
+	cfg := billing.DefaultAntiAbuseConfig()
+	ok := s.loadEncrypted(ctx, KeyAntiAbuse, &cfg)
+	return cfg, ok
 }
 
 // GetBillingConfig 读取当前按量计费配置（未持久化时返回默认推荐配置）。

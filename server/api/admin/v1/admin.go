@@ -4,6 +4,7 @@ import (
 	"github.com/gogf/gf/v2/frame/g"
 
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/casdoor"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
@@ -347,6 +348,19 @@ type SaveGeneralReq struct {
 
 // SaveGeneralRes 保存基础策略响应。
 type SaveGeneralRes struct {
+	Settings sysconfig.SanitizedSettingsView `json:"settings"`
+}
+
+// SaveAntiAbuseReq 保存并热生效平台防刷保护配置（全局总上限 + 统一单用户上限，独立于计费开关）。
+type SaveAntiAbuseReq struct {
+	g.Meta  `path:"/admin/settings/anti-abuse" method:"put" tags:"系统管理" summary:"保存平台防刷保护配置"`
+	Enabled bool                    `json:"enabled"`
+	Global  billing.AntiAbuseLimits `json:"global"`
+	PerUser billing.AntiAbuseLimits `json:"per_user"`
+}
+
+// SaveAntiAbuseRes 保存平台防刷保护配置响应。
+type SaveAntiAbuseRes struct {
 	Settings sysconfig.SanitizedSettingsView `json:"settings"`
 }
 

@@ -530,6 +530,28 @@ export interface AuthPublicConfig {
   disable_local_user_login: boolean;
 }
 
+export interface AntiAbuseLimits {
+  max_qps: number;
+  max_daily_requests: number;
+  max_daily_egress_mb: number;
+  max_daily_fn_gbs: number;
+  max_daily_data_ops: number;
+}
+
+export interface AntiAbuseConfig {
+  enabled: boolean;
+  global: AntiAbuseLimits;
+  per_user: AntiAbuseLimits;
+}
+
+export interface AntiAbuseTodayStats {
+  date: string;
+  total_requests: number;
+  total_egress_bytes: number;
+  total_fn_gbs: number;
+  total_data_ops: number;
+}
+
 export interface SystemSettingsView {
   otlp: OTLPConfig;
   otlp_header_keys_set: string[];
@@ -538,6 +560,8 @@ export interface SystemSettingsView {
   general: GeneralConfig;
   casdoor: CasdoorConfig;
   casdoor_has_secret: boolean;
+  anti_abuse: AntiAbuseConfig;
+  anti_abuse_today?: AntiAbuseTodayStats;
 }
 
 export interface AppDomainItem {

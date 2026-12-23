@@ -1,6 +1,7 @@
 import type {
   AdminGroupItem,
   AdminUserItem,
+  AntiAbuseConfig,
   AuditLogItem,
   CasdoorConfig,
   GeneralConfig,
@@ -134,6 +135,13 @@ export function testS3SettingsApi(payload: Partial<S3Config>) {
 
 export function saveGeneralSettingsApi(payload: GeneralConfig) {
   return requestApi<{ settings: SystemSettingsView }>('/api/v1/admin/settings/general', {
+    method: 'PUT',
+    body: payload,
+  });
+}
+
+export function saveAntiAbuseSettingsApi(payload: AntiAbuseConfig) {
+  return requestApi<{ settings: SystemSettingsView }>('/api/v1/admin/settings/anti-abuse', {
     method: 'PUT',
     body: payload,
   });

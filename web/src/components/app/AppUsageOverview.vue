@@ -87,15 +87,12 @@ const activeLimits = computed(() => {
 });
 
 const limitScopeLabel = computed(() => {
-  const l = activeLimits.value;
-  if (!l) return '';
-  if (l.scope === 'plan') {
-    return `套餐「${l.ceiling_plan_name || overview.value?.active_plan?.plan_name || '免费版'}」限额（用完即拦截）`;
+  const plan = overview.value?.active_plan;
+  const name = activeLimits.value?.ceiling_plan_name || plan?.plan_name || '免费版';
+  if (plan?.overage_payg) {
+    return `套餐「${name}」配额（超额自动转按量计费）`;
   }
-  if (l.scope === 'default_plan') {
-    return `超额按量防刷上限（对齐最高套餐「${l.ceiling_plan_name || '旗舰版'}」）`;
-  }
-  return l.scope === 'account' ? '超额按量防刷上限（账号全局）' : '超额按量防刷上限（应用规则）';
+  return `套餐「${name}」配额（用完即拦截）`;
 });
 
 const maxDBBytes = computed(() => {

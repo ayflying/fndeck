@@ -223,18 +223,31 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 	meter.RecordStorageDownload(ctx, appID, 3, 512*1024)
 	meter.RecordStaticUsage(ctx, meta, 4, 256*1024)
 
-	// 5. 普通用户设置每日调用次数上限为 5，验证 CheckAllowed 立即返回 429
-	code, raw = apiJSON(t, http.MethodPut, baseURL+"/api/v1/billing/limits", userToken, map[string]any{
-		"app_id":                appID,
-		"max_daily_invocations": 5,
-		"enabled":               true,
+	// 5. 超管通过系统管理配置统一单用户防刷每日请求上限为 5，验证 CheckAllowed 立即返回 429，随后恢复默认宽松防刷配置
+	code, raw = apiJSON(t, http.MethodPut, baseURL+"/api/v1/admin/settings/anti-abuse", adminToken, map[string]any{
+		"enabled": true,
+		"global": map[string]any{
+			"max_qps": 0, "max_daily_requests": 100000, "max_daily_egress_mb": 0, "max_daily_fn_gbs": 0, "max_daily_data_ops": 0,
+		},
+		"per_user": map[string]any{
+			"max_qps": 0, "max_daily_requests": 5, "max_daily_egress_mb": 0, "max_daily_fn_gbs": 0, "max_daily_data_ops": 0,
+		},
 	})
 	if code != http.StatusOK {
-		t.Fatalf("用户设置每日上限失败 status=%d body=%s", code, string(raw))
+		t.Fatalf("超管设置系统防刷保护失败 status=%d body=%s", code, string(raw))
 	}
 	if reason := meter.CheckAllowed(ctx, userID, appID, billing.CheckKindFunction); reason == nil || reason.HTTPStatus != http.StatusTooManyRequests {
-		t.Fatalf("超过每日调用上限应返回 429，实际: %+v", reason)
+		t.Fatalf("超过系统防刷单用户每日请求上限应返回 429，实际: %+v", reason)
 	}
+	_, _ = apiJSON(t, http.MethodPut, baseURL+"/api/v1/admin/settings/anti-abuse", adminToken, map[string]any{
+		"enabled": true,
+		"global": map[string]any{
+			"max_qps": 0, "max_daily_requests": 0, "max_daily_egress_mb": 0, "max_daily_fn_gbs": 0, "max_daily_data_ops": 0,
+		},
+		"per_user": map[string]any{
+			"max_qps": 0, "max_daily_requests": 0, "max_daily_egress_mb": 0, "max_daily_fn_gbs": 0, "max_daily_data_ops": 0,
+		},
+	})
 
 	// 6. 超管手动触发当前小时结算，验证幂等出账与体验金优先扣减
 	code, raw = apiJSON(t, http.MethodPost, baseURL+"/api/v1/admin/billing/settle-now", adminToken, map[string]any{

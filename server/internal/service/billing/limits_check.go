@@ -182,8 +182,11 @@ func CheckFullRule(rule *entity.BillingDailyLimits, today TodayUsageSnapshot, mo
 	return checkRuleFull(rule, today, month, kind, "测试", 0)
 }
 
-// CheckCapacityIncoming 在写入云存储文件或发布静态站点前，连同本次待写入字节一起校验是否超限，避免单次大文件穿透配额。
+// CheckCapacityIncoming 在写入云存储文件或发布静态站点前，执行独立防刷检查、账户欠费检查与当前应用套餐容量校验。
 func (m *Meter) CheckCapacityIncoming(ctx context.Context, ownerUserID, appID int64, kind string, incomingBytes int64) *BlockReason {
+	if reason := m.CheckAntiAbuse(ctx, ownerUserID, kind); reason != nil {
+		return reason
+	}
 	cfg := CurrentConfig()
 	if !cfg.Enabled || ownerUserID <= 0 {
 		return nil
@@ -198,124 +201,41 @@ func (m *Meter) CheckCapacityIncoming(ctx context.Context, ownerUserID, appID in
 		m.dispatchLimitAlert(ownerUserID, appID, reason)
 		return reason
 	}
-	ceiling := m.GetHighestPlanCeiling(ctx)
-	if appID > 0 {
-		customAppRule := m.getCachedDailyLimit(ctx, ownerUserID, appID)
-		effAppRule := MergeLimitRuleWithCeiling(customAppRule, ceiling.Quota)
-		scopeLabel := "应用"
-		if customAppRule == nil || !customAppRule.Enabled {
-			scopeLabel = defaultCeilingScopeLabel(ceiling)
-		}
-		today := m.GetTodayUsage(ctx, ownerUserID, appID)
-		month := m.GetMonthUsage(ctx, ownerUserID, appID)
-		if reason := checkRuleFull(effAppRule, today, month, kind, scopeLabel, incomingBytes); reason != nil {
-			m.dispatchLimitAlert(ownerUserID, appID, reason)
-			return reason
-		}
-	}
-	if rule := m.getCachedDailyLimit(ctx, ownerUserID, 0); rule != nil && rule.Enabled {
-		today := m.GetTodayUsage(ctx, ownerUserID, 0)
-		month := m.GetMonthUsage(ctx, ownerUserID, 0)
-		if reason := checkRuleFull(rule, today, month, kind, "个人账号", incomingBytes); reason != nil {
-			m.dispatchLimitAlert(ownerUserID, 0, reason)
-			return reason
-		}
-	}
 	return nil
 }
 
-// CheckDBObjectLimit 在创建新集合、CREATE TABLE 或 CREATE INDEX 前实时校验集合/表数量与索引数量上限。
+// CheckDBObjectLimit 在创建新集合、CREATE TABLE 或 CREATE INDEX 前校验应用生效套餐的集合/表数量与索引数量上限。
 func (m *Meter) CheckDBObjectLimit(ctx context.Context, ownerUserID, appID int64, addingCollection, addingIndex bool) *BlockReason {
 	cfg := CurrentConfig()
-	if !cfg.Enabled || ownerUserID <= 0 || (!addingCollection && !addingIndex) {
+	if !cfg.Enabled || ownerUserID <= 0 || appID <= 0 || (!addingCollection && !addingIndex) {
 		return nil
 	}
-	var appRule, globalRule *entity.BillingDailyLimits
-	ceiling := m.GetHighestPlanCeiling(ctx)
-	if appID > 0 {
-		appRule = MergeLimitRuleWithCeiling(m.getCachedDailyLimit(ctx, ownerUserID, appID), ceiling.Quota)
-	}
-	globalRule = m.getCachedDailyLimit(ctx, ownerUserID, 0)
-
-	needAppCol := addingCollection && appRule != nil && appRule.Enabled && appRule.MaxDbCollections > 0
-	needAppIdx := addingIndex && appRule != nil && appRule.Enabled && appRule.MaxDbIndexes > 0
-	needUserCol := addingCollection && globalRule != nil && globalRule.Enabled && globalRule.MaxDbCollections > 0
-	needUserIdx := addingIndex && globalRule != nil && globalRule.Enabled && globalRule.MaxDbIndexes > 0
-
-	var (
-		sub      *entity.AppSubscriptions
-		subQuota PlanQuota
-	)
-	if appID > 0 {
-		sub, subQuota = m.getCachedActiveAppSub(ctx, appID)
-	}
+	sub, subQuota := m.getCachedActiveAppSub(ctx, appID)
 	needSubCol := addingCollection && sub != nil && !sub.OveragePayg && subQuota.QuotaDBCollections > 0
 	needSubIdx := addingIndex && sub != nil && !sub.OveragePayg && subQuota.QuotaDBIndexes > 0
-	if !needAppCol && !needAppIdx && !needUserCol && !needUserIdx && !needSubCol && !needSubIdx {
+	if !needSubCol && !needSubIdx {
 		return nil
 	}
 
-	if needAppCol || needAppIdx || needSubCol || needSubIdx {
-		var appRec *entity.Apps
-		if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&appRec); err == nil && appRec != nil {
-			colCnt, idxCnt := CountAppDBObjects(ctx, appRec)
-			if needSubCol && colCnt >= subQuota.QuotaDBCollections {
-				reason := &BlockReason{
-					HTTPStatus: http.StatusTooManyRequests,
-					Code:       "PLAN_QUOTA_EXCEEDED:db_collections",
-					Message:    fmt.Sprintf("该应用已达到当前套餐「%s」云数据库集合/数据表数量上限（%d 个），请开启「超额转按量」或升级套餐", sub.PlanName, subQuota.QuotaDBCollections),
-				}
-				m.dispatchLimitAlert(ownerUserID, appID, reason)
-				return reason
-			}
-			if needSubIdx && idxCnt >= subQuota.QuotaDBIndexes {
-				reason := &BlockReason{
-					HTTPStatus: http.StatusTooManyRequests,
-					Code:       "PLAN_QUOTA_EXCEEDED:db_indexes",
-					Message:    fmt.Sprintf("该应用已达到当前套餐「%s」云数据库索引数量上限（%d 个），请开启「超额转按量」或升级套餐", sub.PlanName, subQuota.QuotaDBIndexes),
-				}
-				m.dispatchLimitAlert(ownerUserID, appID, reason)
-				return reason
-			}
-			if needAppCol && colCnt >= appRule.MaxDbCollections {
-				reason := &BlockReason{
-					HTTPStatus: http.StatusTooManyRequests,
-					Code:       "DB_OBJECT_LIMIT_EXCEEDED:collections",
-					Message:    fmt.Sprintf("已达到应用云数据库集合/数据表数量上限（%d 个），请清理无用集合/表或调高上限", appRule.MaxDbCollections),
-				}
-				m.dispatchLimitAlert(ownerUserID, appID, reason)
-				return reason
-			}
-			if needAppIdx && idxCnt >= appRule.MaxDbIndexes {
-				reason := &BlockReason{
-					HTTPStatus: http.StatusTooManyRequests,
-					Code:       "DB_OBJECT_LIMIT_EXCEEDED:indexes",
-					Message:    fmt.Sprintf("已达到应用云数据库索引数量上限（%d 个），请清理无用索引或调高上限", appRule.MaxDbIndexes),
-				}
-				m.dispatchLimitAlert(ownerUserID, appID, reason)
-				return reason
-			}
-		}
-	}
-
-	if needUserCol || needUserIdx {
-		colCnt, idxCnt := CountUserDBObjects(ctx, ownerUserID)
-		if needUserCol && colCnt >= globalRule.MaxDbCollections {
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&appRec); err == nil && appRec != nil {
+		colCnt, idxCnt := CountAppDBObjects(ctx, appRec)
+		if needSubCol && colCnt >= subQuota.QuotaDBCollections {
 			reason := &BlockReason{
 				HTTPStatus: http.StatusTooManyRequests,
-				Code:       "DB_OBJECT_LIMIT_EXCEEDED:collections",
-				Message:    fmt.Sprintf("已达到个人账号云数据库集合/数据表数量上限（%d 个），请清理无用集合/表或调高上限", globalRule.MaxDbCollections),
+				Code:       "PLAN_QUOTA_EXCEEDED:db_collections",
+				Message:    fmt.Sprintf("该应用已达到当前套餐「%s」云数据库集合/数据表数量上限（%d 个），请开启「超额转按量」或升级套餐", sub.PlanName, subQuota.QuotaDBCollections),
 			}
-			m.dispatchLimitAlert(ownerUserID, 0, reason)
+			m.dispatchLimitAlert(ownerUserID, appID, reason)
 			return reason
 		}
-		if needUserIdx && idxCnt >= globalRule.MaxDbIndexes {
+		if needSubIdx && idxCnt >= subQuota.QuotaDBIndexes {
 			reason := &BlockReason{
 				HTTPStatus: http.StatusTooManyRequests,
-				Code:       "DB_OBJECT_LIMIT_EXCEEDED:indexes",
-				Message:    fmt.Sprintf("已达到个人账号云数据库索引数量上限（%d 个），请清理无用索引或调高上限", globalRule.MaxDbIndexes),
+				Code:       "PLAN_QUOTA_EXCEEDED:db_indexes",
+				Message:    fmt.Sprintf("该应用已达到当前套餐「%s」云数据库索引数量上限（%d 个），请开启「超额转按量」或升级套餐", sub.PlanName, subQuota.QuotaDBIndexes),
 			}
-			m.dispatchLimitAlert(ownerUserID, 0, reason)
+			m.dispatchLimitAlert(ownerUserID, appID, reason)
 			return reason
 		}
 	}

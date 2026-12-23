@@ -185,41 +185,12 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 	res.DBTodayRU = today.DBRU
 	res.DBTodayWU = today.DBWU
 
-	// 4. 读取当前应用生效的独立包月套餐及限额：
-	// - 关闭「超额转按量」时，资源限额直接展示当前生效套餐自身配额（用完即拦截）；
-	// - 开启「超额转按量」时，套餐用超后自动按量续费，展示生效的防刷兜底上限（默认与最高套餐一致）。
+	// 4. 读取当前应用生效的独立包月套餐与套餐配额（资源概况统一按该应用自身生效套餐展示额度；防刷保护由系统管理独立负责）
 	res.ActivePlan = s.GetAppActivePlanBrief(ctx, appRec.Id)
-	activeSub, _ := s.loadAndEnsureAppActiveSub(ctx, appRec.Id)
-	if activeSub != nil && !activeSub.OveragePayg {
+	if activeSub, _ := s.loadAndEnsureAppActiveSub(ctx, appRec.Id); activeSub != nil {
 		planQuota := parseQuotaSnapshot(activeSub.QuotaSnapshotJson)
 		res.Limits = toAppUsageLimits("plan", LimitRuleFromPlanQuota(planQuota))
 		res.Limits.CeilingPlanName = activeSub.PlanName
-	} else {
-		ceiling := s.GetHighestPlanCeiling(ctx)
-		res.Limits = toAppUsageLimits("default_plan", LimitRuleFromPlanQuota(ceiling.Quota))
-		res.Limits.CeilingPlanName = ceiling.PlanName
-		if ownerUserID > 0 {
-			var appRule *entity.BillingDailyLimits
-			_ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{
-				UserId: ownerUserID,
-				AppId:  appRec.Id,
-			}).Scan(&appRule)
-
-			if appRule != nil && appRule.Enabled && hasAnyLimitValue(appRule) {
-				res.Limits = toAppUsageLimits("app", MergeLimitRuleWithCeiling(appRule, ceiling.Quota))
-				res.Limits.CeilingPlanName = ceiling.PlanName
-			} else {
-				var globalRule *entity.BillingDailyLimits
-				_ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{
-					UserId: ownerUserID,
-					AppId:  0,
-				}).Scan(&globalRule)
-				if globalRule != nil && globalRule.Enabled && hasAnyLimitValue(globalRule) {
-					res.Limits = toAppUsageLimits("account", MergeLimitRuleWithCeiling(globalRule, ceiling.Quota))
-					res.Limits.CeilingPlanName = ceiling.PlanName
-				}
-			}
-		}
 	}
 
 	return res, nil

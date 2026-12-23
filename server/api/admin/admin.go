@@ -26,6 +26,7 @@ type IAdminV1 interface {
 	SaveS3(ctx context.Context, req *v1.SaveS3Req) (res *v1.SaveS3Res, err error)
 	TestS3(ctx context.Context, req *v1.TestS3Req) (res *v1.TestS3Res, err error)
 	SaveGeneral(ctx context.Context, req *v1.SaveGeneralReq) (res *v1.SaveGeneralRes, err error)
+	SaveAntiAbuse(ctx context.Context, req *v1.SaveAntiAbuseReq) (res *v1.SaveAntiAbuseRes, err error)
 	SaveCasdoor(ctx context.Context, req *v1.SaveCasdoorReq) (res *v1.SaveCasdoorRes, err error)
 	TestCasdoor(ctx context.Context, req *v1.TestCasdoorReq) (res *v1.TestCasdoorRes, err error)
 	ListAuditLogs(ctx context.Context, req *v1.ListAuditLogsReq) (res *v1.ListAuditLogsRes, err error)

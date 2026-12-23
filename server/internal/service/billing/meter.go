@@ -75,9 +75,16 @@ type TodayUsageSnapshot struct {
 type Meter struct {
 	mu sync.RWMutex
 	// 无 Redis 时的进程内小时桶与日桶缓冲
-	memHourly map[string]map[int64]*HourAppUsage // hourKey -> appID -> usage
-	memDailyU map[string]map[int64]*TodayUsageSnapshot
-	memDailyA map[string]map[int64]*TodayUsageSnapshot
+	memHourly      map[string]map[int64]*HourAppUsage // hourKey -> appID -> usage
+	memDailyGlobal map[string]*TodayUsageSnapshot     // dayKey -> 全平台总计
+	memDailyU      map[string]map[int64]*TodayUsageSnapshot
+	memDailyA      map[string]map[int64]*TodayUsageSnapshot
+
+	// 无 Redis 时的进程内秒级 QPS 防刷计数器
+	qpsMu           sync.Mutex
+	qpsGlobal       map[int64]int64
+	qpsUser         map[string]int64
+	qpsLastPruneSec int64
 
 	// 轻量短期缓存（5 秒 TTL），避免高并发请求反复穿透 PostgreSQL
 	cacheMu        sync.RWMutex
@@ -118,9 +125,10 @@ func DefaultMeter() *Meter {
 // NewMeter 创建独立计费采集器（单元测试可直接实例化，不污染全局状态）。
 func NewMeter() *Meter {
 	return &Meter{
-		memHourly:     make(map[string]map[int64]*HourAppUsage),
-		memDailyU:     make(map[string]map[int64]*TodayUsageSnapshot),
-		memDailyA:     make(map[string]map[int64]*TodayUsageSnapshot),
+		memHourly:      make(map[string]map[int64]*HourAppUsage),
+		memDailyGlobal: make(map[string]*TodayUsageSnapshot),
+		memDailyU:      make(map[string]map[int64]*TodayUsageSnapshot),
+		memDailyA:      make(map[string]map[int64]*TodayUsageSnapshot),
 		appMetaCache:   make(map[int64]*AppOwnerMeta),
 		acctCache:      make(map[int64]*cachedAccountState),
 		limitCache:     make(map[string]*cachedLimitRule),
@@ -271,11 +279,12 @@ func (m *Meter) ResolveAppOwnerMeta(ctx context.Context, appID int64) (*AppOwner
 }
 
 // RecordFunctionUsage 记录一次云函数调用的活跃用量（或常驻保活量）。
+// 计费或防刷任一开关开启即记录实时桶，确保关闭计费时防刷保护依然有效。
 func (m *Meter) RecordFunctionUsage(ctx context.Context, meta *AppOwnerMeta, invocations int64, gbs, idleGBs float64, egressBytes int64) {
 	if meta == nil || meta.AppID <= 0 || meta.OwnerUserID <= 0 {
 		return
 	}
-	if !CurrentConfig().Enabled {
+	if !CurrentConfig().Enabled && !CurrentAntiAbuseConfig().Enabled {
 		return
 	}
 	m.recordDelta(ctx, time.Now(), meta, UsageMetrics{
@@ -291,7 +300,7 @@ func (m *Meter) RecordDataUsage(ctx context.Context, appID, ru, wu int64) {
 	if appID <= 0 || (ru <= 0 && wu <= 0) {
 		return
 	}
-	if !CurrentConfig().Enabled {
+	if !CurrentConfig().Enabled && !CurrentAntiAbuseConfig().Enabled {
 		return
 	}
 	meta, err := m.ResolveAppOwnerMeta(ctx, appID)
@@ -309,7 +318,7 @@ func (m *Meter) RecordStorageUpload(ctx context.Context, appID, ops int64) {
 	if appID <= 0 || ops <= 0 {
 		return
 	}
-	if !CurrentConfig().Enabled {
+	if !CurrentConfig().Enabled && !CurrentAntiAbuseConfig().Enabled {
 		return
 	}
 	meta, err := m.ResolveAppOwnerMeta(ctx, appID)
@@ -326,7 +335,7 @@ func (m *Meter) RecordStorageDownload(ctx context.Context, appID, ops, egressByt
 	if appID <= 0 || (ops <= 0 && egressBytes <= 0) {
 		return
 	}
-	if !CurrentConfig().Enabled {
+	if !CurrentConfig().Enabled && !CurrentAntiAbuseConfig().Enabled {
 		return
 	}
 	meta, err := m.ResolveAppOwnerMeta(ctx, appID)
@@ -344,7 +353,7 @@ func (m *Meter) RecordStaticUsage(ctx context.Context, meta *AppOwnerMeta, reque
 	if meta == nil || meta.AppID <= 0 || meta.OwnerUserID <= 0 || (requests <= 0 && egressBytes <= 0) {
 		return
 	}
-	if !CurrentConfig().Enabled {
+	if !CurrentConfig().Enabled && !CurrentAntiAbuseConfig().Enabled {
 		return
 	}
 	m.recordDelta(ctx, time.Now(), meta, UsageMetrics{
@@ -425,6 +434,24 @@ func (m *Meter) recordDeltaMemory(hourKey, dayKey string, meta *AppOwnerMeta, de
 	}
 	addDaily(m.memDailyU, meta.OwnerUserID)
 	addDaily(m.memDailyA, meta.AppID)
+	if m.memDailyGlobal == nil {
+		m.memDailyGlobal = make(map[string]*TodayUsageSnapshot)
+	}
+	gCur, exists := m.memDailyGlobal[dayKey]
+	if !exists {
+		gCur = &TodayUsageSnapshot{}
+		m.memDailyGlobal[dayKey] = gCur
+	}
+	gCur.FnInvocations += delta.FnInvocations
+	gCur.FnGBs += delta.FnGBs
+	gCur.FnEgressBytes += delta.FnEgressBytes
+	gCur.DBRU += delta.DBRU
+	gCur.DBWU += delta.DBWU
+	gCur.StorageUploadOps += delta.StorageUploadOps
+	gCur.StorageDownloadOps += delta.StorageDownloadOps
+	gCur.StorageEgressBytes += delta.StorageEgressBytes
+	gCur.StaticRequests += delta.StaticRequests
+	gCur.StaticEgressBytes += delta.StaticEgressBytes
 
 	// 清理超过 3 天前的旧内存桶，防止单机长跑内存膨胀
 	if len(m.memHourly) > 72 {
@@ -447,6 +474,11 @@ func (m *Meter) recordDeltaMemory(hourKey, dayKey string, meta *AppOwnerMeta, de
 				delete(m.memDailyA, k)
 			}
 		}
+		for k := range m.memDailyGlobal {
+			if k < cutoff {
+				delete(m.memDailyGlobal, k)
+			}
+		}
 	}
 }
 
@@ -454,6 +486,7 @@ func (m *Meter) recordDeltaRedis(ctx context.Context, rdb redis.UniversalClient,
 	// 注意 Redis Cluster 兼容性：同槽位不跨片打包，分别执行普通单键 Pipeline
 	hSetKey := fmt.Sprintf("fnd:bill:hset:%s", hourKey)
 	hAppKey := fmt.Sprintf("fnd:bill:h:%s:app:%d", hourKey, meta.AppID)
+	dGlobalKey := fmt.Sprintf("fnd:bill:d:%s:global", dayKey)
 	dUserKey := fmt.Sprintf("fnd:bill:d:%s:u:%d", dayKey, meta.OwnerUserID)
 	dAppKey := fmt.Sprintf("fnd:bill:d:%s:app:%d", dayKey, meta.AppID)
 
@@ -468,11 +501,13 @@ func (m *Meter) recordDeltaRedis(ctx context.Context, rdb redis.UniversalClient,
 	)
 	if delta.FnInvocations != 0 {
 		pipe.HIncrBy(ctx, hAppKey, "fn_invocations", delta.FnInvocations)
+		pipe.HIncrBy(ctx, dGlobalKey, "fn_invocations", delta.FnInvocations)
 		pipe.HIncrBy(ctx, dUserKey, "fn_invocations", delta.FnInvocations)
 		pipe.HIncrBy(ctx, dAppKey, "fn_invocations", delta.FnInvocations)
 	}
 	if delta.FnGBs != 0 {
 		pipe.HIncrByFloat(ctx, hAppKey, "fn_gbs", delta.FnGBs)
+		pipe.HIncrByFloat(ctx, dGlobalKey, "fn_gbs", delta.FnGBs)
 		pipe.HIncrByFloat(ctx, dUserKey, "fn_gbs", delta.FnGBs)
 		pipe.HIncrByFloat(ctx, dAppKey, "fn_gbs", delta.FnGBs)
 	}
@@ -481,44 +516,53 @@ func (m *Meter) recordDeltaRedis(ctx context.Context, rdb redis.UniversalClient,
 	}
 	if delta.FnEgressBytes != 0 {
 		pipe.HIncrBy(ctx, hAppKey, "fn_egress_bytes", delta.FnEgressBytes)
+		pipe.HIncrBy(ctx, dGlobalKey, "fn_egress_bytes", delta.FnEgressBytes)
 		pipe.HIncrBy(ctx, dUserKey, "fn_egress_bytes", delta.FnEgressBytes)
 		pipe.HIncrBy(ctx, dAppKey, "fn_egress_bytes", delta.FnEgressBytes)
 	}
 	if delta.DBRU != 0 {
 		pipe.HIncrBy(ctx, hAppKey, "db_ru", delta.DBRU)
+		pipe.HIncrBy(ctx, dGlobalKey, "db_ru", delta.DBRU)
 		pipe.HIncrBy(ctx, dUserKey, "db_ru", delta.DBRU)
 		pipe.HIncrBy(ctx, dAppKey, "db_ru", delta.DBRU)
 	}
 	if delta.DBWU != 0 {
 		pipe.HIncrBy(ctx, hAppKey, "db_wu", delta.DBWU)
+		pipe.HIncrBy(ctx, dGlobalKey, "db_wu", delta.DBWU)
 		pipe.HIncrBy(ctx, dUserKey, "db_wu", delta.DBWU)
 		pipe.HIncrBy(ctx, dAppKey, "db_wu", delta.DBWU)
 	}
 	if delta.StorageUploadOps != 0 {
 		pipe.HIncrBy(ctx, hAppKey, "storage_upload_ops", delta.StorageUploadOps)
+		pipe.HIncrBy(ctx, dGlobalKey, "storage_upload_ops", delta.StorageUploadOps)
 		pipe.HIncrBy(ctx, dUserKey, "storage_upload_ops", delta.StorageUploadOps)
 		pipe.HIncrBy(ctx, dAppKey, "storage_upload_ops", delta.StorageUploadOps)
 	}
 	if delta.StorageDownloadOps != 0 {
 		pipe.HIncrBy(ctx, hAppKey, "storage_download_ops", delta.StorageDownloadOps)
+		pipe.HIncrBy(ctx, dGlobalKey, "storage_download_ops", delta.StorageDownloadOps)
 		pipe.HIncrBy(ctx, dUserKey, "storage_download_ops", delta.StorageDownloadOps)
 		pipe.HIncrBy(ctx, dAppKey, "storage_download_ops", delta.StorageDownloadOps)
 	}
 	if delta.StorageEgressBytes != 0 {
 		pipe.HIncrBy(ctx, hAppKey, "storage_egress_bytes", delta.StorageEgressBytes)
+		pipe.HIncrBy(ctx, dGlobalKey, "storage_egress_bytes", delta.StorageEgressBytes)
 		pipe.HIncrBy(ctx, dUserKey, "storage_egress_bytes", delta.StorageEgressBytes)
 		pipe.HIncrBy(ctx, dAppKey, "storage_egress_bytes", delta.StorageEgressBytes)
 	}
 	if delta.StaticRequests != 0 {
 		pipe.HIncrBy(ctx, hAppKey, "static_requests", delta.StaticRequests)
+		pipe.HIncrBy(ctx, dGlobalKey, "static_requests", delta.StaticRequests)
 		pipe.HIncrBy(ctx, dUserKey, "static_requests", delta.StaticRequests)
 		pipe.HIncrBy(ctx, dAppKey, "static_requests", delta.StaticRequests)
 	}
 	if delta.StaticEgressBytes != 0 {
 		pipe.HIncrBy(ctx, hAppKey, "static_egress_bytes", delta.StaticEgressBytes)
+		pipe.HIncrBy(ctx, dGlobalKey, "static_egress_bytes", delta.StaticEgressBytes)
 		pipe.HIncrBy(ctx, dUserKey, "static_egress_bytes", delta.StaticEgressBytes)
 		pipe.HIncrBy(ctx, dAppKey, "static_egress_bytes", delta.StaticEgressBytes)
 	}
+	pipe.Expire(ctx, dGlobalKey, 48*time.Hour)
 	pipe.Expire(ctx, hAppKey, 48*time.Hour)
 	pipe.Expire(ctx, dUserKey, 48*time.Hour)
 	pipe.Expire(ctx, dAppKey, 48*time.Hour)
@@ -589,6 +633,68 @@ func (m *Meter) snapshotHourRedis(ctx context.Context, rdb redis.UniversalClient
 	return out
 }
 
+// GetGlobalTodayUsage 读取全平台所有用户今日实时累计用量（用于系统管理全局防刷上限校验与展示）。
+func (m *Meter) GetGlobalTodayUsage(ctx context.Context) TodayUsageSnapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dayKey := formatDayKey(time.Now())
+	var snap TodayUsageSnapshot
+	if rdb := redisclient.Default(); rdb != nil {
+		key := fmt.Sprintf("fnd:bill:d:%s:global", dayKey)
+		if vals, err := rdb.HGetAll(ctx, key).Result(); err == nil && len(vals) > 0 {
+			snap.FnInvocations = parseInt64(vals["fn_invocations"])
+			snap.FnGBs = parseFloat64(vals["fn_gbs"])
+			snap.FnEgressBytes = parseInt64(vals["fn_egress_bytes"])
+			snap.DBRU = parseInt64(vals["db_ru"])
+			snap.DBWU = parseInt64(vals["db_wu"])
+			snap.StorageUploadOps = parseInt64(vals["storage_upload_ops"])
+			snap.StorageDownloadOps = parseInt64(vals["storage_download_ops"])
+			snap.StorageEgressBytes = parseInt64(vals["storage_egress_bytes"])
+			snap.StaticRequests = parseInt64(vals["static_requests"])
+			snap.StaticEgressBytes = parseInt64(vals["static_egress_bytes"])
+		}
+		return snap
+	}
+	m.mu.RLock()
+	if cur, ok := m.memDailyGlobal[dayKey]; ok && cur != nil {
+		snap = *cur
+	}
+	m.mu.RUnlock()
+	return snap
+}
+
+// GetUserTodayCounters 仅从 Redis 或进程内存日桶读取指定用户的今日高频计数器（零数据库查询，供高并发防刷热路径调用）。
+func (m *Meter) GetUserTodayCounters(ctx context.Context, userID int64) TodayUsageSnapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dayKey := formatDayKey(time.Now())
+	var snap TodayUsageSnapshot
+	if rdb := redisclient.Default(); rdb != nil {
+		key := fmt.Sprintf("fnd:bill:d:%s:u:%d", dayKey, userID)
+		if vals, err := rdb.HGetAll(ctx, key).Result(); err == nil && len(vals) > 0 {
+			snap.FnInvocations = parseInt64(vals["fn_invocations"])
+			snap.FnGBs = parseFloat64(vals["fn_gbs"])
+			snap.FnEgressBytes = parseInt64(vals["fn_egress_bytes"])
+			snap.DBRU = parseInt64(vals["db_ru"])
+			snap.DBWU = parseInt64(vals["db_wu"])
+			snap.StorageUploadOps = parseInt64(vals["storage_upload_ops"])
+			snap.StorageDownloadOps = parseInt64(vals["storage_download_ops"])
+			snap.StorageEgressBytes = parseInt64(vals["storage_egress_bytes"])
+			snap.StaticRequests = parseInt64(vals["static_requests"])
+			snap.StaticEgressBytes = parseInt64(vals["static_egress_bytes"])
+		}
+		return snap
+	}
+	m.mu.RLock()
+	if dMap, ok := m.memDailyU[dayKey]; ok && dMap[userID] != nil {
+		snap = *dMap[userID]
+	}
+	m.mu.RUnlock()
+	return snap
+}
+
 // GetTodayUsage 读取指定个人账号（appID=0）或单个应用的今日实时累计用量。
 func (m *Meter) GetTodayUsage(ctx context.Context, userID, appID int64) TodayUsageSnapshot {
 	if ctx == nil {
@@ -636,6 +742,7 @@ func (m *Meter) GetTodayUsage(ctx context.Context, userID, appID int64) TodayUsa
 }
 
 func (m *Meter) sumUserStorageBytes(ctx context.Context, userID int64) int64 {
+	defer func() { _ = recover() }()
 	// 从缓存的 appStorage 中按工作空间归属快速累加
 	var wsList []*entity.Workspaces
 	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{OwnerUserId: userID}).Scan(&wsList); err != nil || len(wsList) == 0 {
@@ -658,48 +765,30 @@ func (m *Meter) sumUserStorageBytes(ctx context.Context, userID int64) int64 {
 	return total
 }
 
-// CheckAllowed 在网关、数据层、云存储或静态托管入口执行欠费拦截与全维度资源上限防刷校验。
-// 返回 nil 表示放行；返回非 nil 时调用方直接按 BlockReason.HTTPStatus 拒绝请求。
+// CheckAllowed 在网关、数据层、云存储或静态托管入口依次执行：
+// 1. 系统防刷保护（独立于计费开关，按平台全局总上限 + 统一单用户上限熔断，返回 429）；
+// 2. 账户欠费拦截（仅计费开启且 enforce 模式时返回 402）；
+// 3. 应用生效套餐额度拦截（仅关闭「超额转按量」且套餐耗尽时返回 429）。
 func (m *Meter) CheckAllowed(ctx context.Context, ownerUserID, appID int64, kind string) *BlockReason {
+	// 1. 独立系统防刷保护（全局总上限 -> 单用户统一上限）
+	if reason := m.CheckAntiAbuse(ctx, ownerUserID, kind); reason != nil {
+		return reason
+	}
+
 	cfg := CurrentConfig()
 	if !cfg.Enabled || ownerUserID <= 0 {
 		return nil
 	}
 
-	// 1. 强制欠费拦截模式检查（带 5 秒缓存）
+	// 2. 强制欠费拦截模式检查（带 5 秒缓存）
 	if reason := m.checkAccountEnforce(ctx, cfg, ownerUserID); reason != nil {
 		return reason
 	}
 
-	// 1.5 应用级包月套餐超额拦截检查（仅当该应用关闭「超额转按量」且套餐对应维度已耗尽时拦截）
+	// 3. 应用级包月套餐超额拦截检查（仅当该应用关闭「超额转按量」且套餐对应维度已耗尽时拦截）
 	if reason := m.checkActiveSubscriptionOverage(ctx, ownerUserID, appID, kind, 0); reason != nil {
 		m.dispatchLimitAlert(ownerUserID, appID, reason)
 		return reason
-	}
-
-	// 2. 资源上限防刷校验（单应用默认与平台最高套餐一致，用户可填更严格阈值；同时支持个人账号级全局上限）
-	ceiling := m.GetHighestPlanCeiling(ctx)
-	if appID > 0 {
-		customAppRule := m.getCachedDailyLimit(ctx, ownerUserID, appID)
-		effAppRule := MergeLimitRuleWithCeiling(customAppRule, ceiling.Quota)
-		scopeLabel := "应用"
-		if customAppRule == nil || !customAppRule.Enabled {
-			scopeLabel = defaultCeilingScopeLabel(ceiling)
-		}
-		today := m.GetTodayUsage(ctx, ownerUserID, appID)
-		month := m.GetMonthUsage(ctx, ownerUserID, appID)
-		if reason := checkRuleFull(effAppRule, today, month, kind, scopeLabel, 0); reason != nil {
-			m.dispatchLimitAlert(ownerUserID, appID, reason)
-			return reason
-		}
-	}
-	if rule := m.getCachedDailyLimit(ctx, ownerUserID, 0); rule != nil && rule.Enabled {
-		today := m.GetTodayUsage(ctx, ownerUserID, 0)
-		month := m.GetMonthUsage(ctx, ownerUserID, 0)
-		if reason := checkRuleFull(rule, today, month, kind, "个人账号", 0); reason != nil {
-			m.dispatchLimitAlert(ownerUserID, 0, reason)
-			return reason
-		}
 	}
 	return nil
 }

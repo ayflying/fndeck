@@ -46,7 +46,8 @@
 | `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发 Agent 接入令牌并登记新节点（指定归属节点池、名称、架构与直连地址） | `super_admin` |
 | `POST` | `/api/v1/admin/nodes/{id}/bootstrap-token` | 再次获取尚未连接成功节点的接入令牌与编排（支持主动重置；首次连接成功后自动焚毁密文并禁止回显） | `super_admin` |
 | `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、归属节点池、CPU 架构、直连入口地址；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
-| `GET` | `/api/v1/admin/settings` | 读取系统动态配置快照（OTLP / S3 / Casdoor / 平台基础策略，敏感密钥脱敏） | `super_admin` |
+| `GET` | `/api/v1/admin/settings` | 读取系统动态配置快照（平台基础策略 / 防刷保护 / OTLP / S3 / Casdoor，敏感密钥脱敏，附平台今日防刷消耗汇总） | `super_admin` |
+| `PUT` | `/api/v1/admin/settings/anti-abuse` | 保存并热生效平台防刷保护配置（独立于计费开关，支持配置平台全局总上限与单用户统一上限 5 项高频指标并广播多副本） | `super_admin` |
 | `PUT` | `/api/v1/admin/settings/casdoor` | 保存并热生效 Casdoor 单点登录配置（AES-256-GCM 加密存库并广播多副本） | `super_admin` |
 | `POST` | `/api/v1/admin/settings/casdoor/test` | 探测 Casdoor OIDC 发现端点连通性与证书格式 | `super_admin` |
 | `GET` | `/api/v1/nodes` | 查看当前空间有权调度的在线节点池及健康概览（附算力节点实时 CPU/内存/磁盘摘要） | `viewer+` |

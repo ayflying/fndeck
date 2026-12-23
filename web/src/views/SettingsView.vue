@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue';
-import { Activity, Database, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-vue-next';
+import { Activity, Database, KeyRound, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-vue-next';
 import {
   getSystemSettingsApi,
+  saveAntiAbuseSettingsApi,
   saveCasdoorSettingsApi,
   saveGeneralSettingsApi,
   saveOTLPSettingsApi,
@@ -11,18 +12,19 @@ import {
   testOTLPSettingsApi,
   testS3SettingsApi,
 } from '@/api/admin';
-import type { CasdoorConfig } from '@/types/api';
+import type { AntiAbuseConfig, AntiAbuseTodayStats, CasdoorConfig } from '@/types/api';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import FormField from '@/components/ui/FormField.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import CasdoorSettingsPanel from '@/components/settings/CasdoorSettingsPanel.vue';
+import AntiAbuseSettingsPanel from '@/components/settings/AntiAbuseSettingsPanel.vue';
 
 const { health, refreshHealth } = useSession();
 const toast = useToast();
 
-const activeSection = ref<'general' | 'otlp' | 's3' | 'casdoor'>('general');
+const activeSection = ref<'general' | 'anti_abuse' | 'otlp' | 's3' | 'casdoor'>('general');
 const loading = ref(false);
 const saving = ref(false);
 const testing = ref(false);
@@ -79,6 +81,25 @@ const casdoorForm = reactive<CasdoorConfig>({
   disable_local_user_login: false,
 });
 
+const antiAbuseForm = reactive<AntiAbuseConfig>({
+  enabled: true,
+  global: {
+    max_qps: 500,
+    max_daily_requests: 20000000,
+    max_daily_egress_mb: 204800,
+    max_daily_fn_gbs: 2000000,
+    max_daily_data_ops: 20000000,
+  },
+  per_user: {
+    max_qps: 50,
+    max_daily_requests: 2000000,
+    max_daily_egress_mb: 20480,
+    max_daily_fn_gbs: 200000,
+    max_daily_data_ops: 2000000,
+  },
+});
+const antiAbuseToday = ref<AntiAbuseTodayStats | null>(null);
+
 function applyView(settings: Awaited<ReturnType<typeof getSystemSettingsApi>>['settings']) {
   Object.assign(otlpForm, settings.otlp);
   otlpHeaders.value = Object.entries(settings.otlp.headers || {}).map(([key, value]) => ({
@@ -92,6 +113,12 @@ function applyView(settings: Awaited<ReturnType<typeof getSystemSettingsApi>>['s
     Object.assign(casdoorForm, settings.casdoor);
   }
   casdoorHasSecret.value = Boolean(settings.casdoor_has_secret);
+  if (settings.anti_abuse) {
+    antiAbuseForm.enabled = Boolean(settings.anti_abuse.enabled);
+    Object.assign(antiAbuseForm.global, settings.anti_abuse.global);
+    Object.assign(antiAbuseForm.per_user, settings.anti_abuse.per_user);
+  }
+  antiAbuseToday.value = settings.anti_abuse_today || null;
 }
 
 async function loadSettings() {
@@ -189,6 +216,21 @@ async function saveGeneral() {
   }
 }
 
+async function saveAntiAbuse(payload: AntiAbuseConfig) {
+  saving.value = true;
+  try {
+    const res = await saveAntiAbuseSettingsApi(payload);
+    applyView(res.settings);
+    toast.success(
+      payload.enabled ? '平台防刷保护配置已保存并全集群热生效' : '已关闭平台防刷保护开关',
+    );
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '保存防刷保护配置失败');
+  } finally {
+    saving.value = false;
+  }
+}
+
 async function saveCasdoor(payload: CasdoorConfig) {
   saving.value = true;
   try {
@@ -223,7 +265,7 @@ onMounted(() => void loadSettings());
   <div class="w-full flex flex-col gap-4">
     <PageHeader
       title="系统管理"
-      subtitle="动态配置 OTLP 可观测性、S3 对象存储、Casdoor 单点登录与平台基础策略，全部 AES-256-GCM 加密存库并热生效"
+      subtitle="动态配置平台基础策略、防刷保护、OTLP 可观测性、S3 对象存储与 Casdoor 单点登录，全部 AES-256-GCM 加密存库并热生效"
     >
       <template #actions>
         <button type="button" class="deck-btn" :disabled="loading" @click="loadSettings">
@@ -247,6 +289,24 @@ onMounted(() => void loadSettings());
           @click="activeSection = 'general'"
         >
           <span class="inline-flex items-center gap-2"><ShieldCheck class="w-4 h-4" /> 平台基础策略</span>
+        </button>
+
+        <button
+          type="button"
+          class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+          :aria-pressed="activeSection === 'anti_abuse'"
+          :style="
+            activeSection === 'anti_abuse'
+              ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+              : { color: 'var(--text-secondary)' }
+          "
+          @click="activeSection = 'anti_abuse'"
+        >
+          <span class="inline-flex items-center gap-2"><ShieldAlert class="w-4 h-4" /> 防刷保护</span>
+          <StatusBadge
+            :value="antiAbuseForm.enabled ? 'enabled' : 'disabled'"
+            :label="antiAbuseForm.enabled ? '已开' : '关闭'"
+          />
         </button>
 
         <button
@@ -299,8 +359,17 @@ onMounted(() => void loadSettings());
       </nav>
 
       <div>
+        <!-- 平台防刷保护（全局总上限 + 统一单用户上限） -->
+        <AntiAbuseSettingsPanel
+          v-if="activeSection === 'anti_abuse'"
+          :model-value="antiAbuseForm"
+          :today-stats="antiAbuseToday"
+          :saving="saving"
+          @save="saveAntiAbuse"
+        />
+
         <!-- OTLP 日志与指标配置 -->
-        <div v-if="activeSection === 'otlp'" class="deck-panel p-5 flex flex-col gap-4">
+        <div v-else-if="activeSection === 'otlp'" class="deck-panel p-5 flex flex-col gap-4">
           <div class="flex items-center justify-between gap-3 border-b pb-3" style="border-color: var(--border-line)">
             <div>
               <h2 class="text-sm font-semibold">OTLP 日志与指标上报配置</h2>
