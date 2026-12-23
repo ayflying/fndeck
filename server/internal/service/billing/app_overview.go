@@ -185,30 +185,39 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 	res.DBTodayRU = today.DBRU
 	res.DBTodayWU = today.DBWU
 
-	// 4. 读取当前应用生效的独立包月套餐及防刷限额（默认与平台最高套餐一致；优先应用级配置，其次账号全局，未配项自动由最高套餐兜底）
+	// 4. 读取当前应用生效的独立包月套餐及限额：
+	// - 关闭「超额转按量」时，资源限额直接展示当前生效套餐自身配额（用完即拦截）；
+	// - 开启「超额转按量」时，套餐用超后自动按量续费，展示生效的防刷兜底上限（默认与最高套餐一致）。
 	res.ActivePlan = s.GetAppActivePlanBrief(ctx, appRec.Id)
-	ceiling := s.GetHighestPlanCeiling(ctx)
-	res.Limits = toAppUsageLimits("default_plan", LimitRuleFromPlanQuota(ceiling.Quota))
-	res.Limits.CeilingPlanName = ceiling.PlanName
-	if ownerUserID > 0 {
-		var appRule *entity.BillingDailyLimits
-		_ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{
-			UserId: ownerUserID,
-			AppId:  appRec.Id,
-		}).Scan(&appRule)
-
-		if appRule != nil && appRule.Enabled && hasAnyLimitValue(appRule) {
-			res.Limits = toAppUsageLimits("app", MergeLimitRuleWithCeiling(appRule, ceiling.Quota))
-			res.Limits.CeilingPlanName = ceiling.PlanName
-		} else {
-			var globalRule *entity.BillingDailyLimits
+	activeSub, _ := s.loadAndEnsureAppActiveSub(ctx, appRec.Id)
+	if activeSub != nil && !activeSub.OveragePayg {
+		planQuota := parseQuotaSnapshot(activeSub.QuotaSnapshotJson)
+		res.Limits = toAppUsageLimits("plan", LimitRuleFromPlanQuota(planQuota))
+		res.Limits.CeilingPlanName = activeSub.PlanName
+	} else {
+		ceiling := s.GetHighestPlanCeiling(ctx)
+		res.Limits = toAppUsageLimits("default_plan", LimitRuleFromPlanQuota(ceiling.Quota))
+		res.Limits.CeilingPlanName = ceiling.PlanName
+		if ownerUserID > 0 {
+			var appRule *entity.BillingDailyLimits
 			_ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{
 				UserId: ownerUserID,
-				AppId:  0,
-			}).Scan(&globalRule)
-			if globalRule != nil && globalRule.Enabled && hasAnyLimitValue(globalRule) {
-				res.Limits = toAppUsageLimits("account", MergeLimitRuleWithCeiling(globalRule, ceiling.Quota))
+				AppId:  appRec.Id,
+			}).Scan(&appRule)
+
+			if appRule != nil && appRule.Enabled && hasAnyLimitValue(appRule) {
+				res.Limits = toAppUsageLimits("app", MergeLimitRuleWithCeiling(appRule, ceiling.Quota))
 				res.Limits.CeilingPlanName = ceiling.PlanName
+			} else {
+				var globalRule *entity.BillingDailyLimits
+				_ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{
+					UserId: ownerUserID,
+					AppId:  0,
+				}).Scan(&globalRule)
+				if globalRule != nil && globalRule.Enabled && hasAnyLimitValue(globalRule) {
+					res.Limits = toAppUsageLimits("account", MergeLimitRuleWithCeiling(globalRule, ceiling.Quota))
+					res.Limits.CeilingPlanName = ceiling.PlanName
+				}
 			}
 		}
 	}

@@ -1,22 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import { Crown, RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
+import { Crown, RefreshCw } from 'lucide-vue-next';
 import type { AppItem } from '@/types/api';
 import {
-  emptyResourceLimitValues,
   formatBytes,
   formatMicroYuan,
   type AppUsageOverview,
-  type ResourceLimitValues,
 } from '@/types/billing';
 import { getAppUsageOverviewApi } from '@/api/apps';
-import {
-  saveBillingLimitApi,
-  updateAppSubscriptionApi,
-  type SaveBillingLimitPayload,
-} from '@/api/billing';
+import { updateAppSubscriptionApi } from '@/api/billing';
 import { useToast } from '@/composables/useToast';
-import ResourceLimitModal from '@/components/billing/ResourceLimitModal.vue';
 import AppPlanModal from '@/components/app/AppPlanModal.vue';
 import UsageRingGauge from './UsageRingGauge.vue';
 import UsageMetricBar from './UsageMetricBar.vue';
@@ -29,12 +22,6 @@ const props = defineProps<{
 const toast = useToast();
 const loading = ref(false);
 const overview = ref<AppUsageOverview | null>(null);
-
-// 应用级资源上限快速配置弹框（复用通用四大类十四项组件）
-const limitModalOpen = ref(false);
-const savingLimit = ref(false);
-const limitInitialEnabled = ref(true);
-const limitInitialValues = ref<Partial<ResourceLimitValues>>(emptyResourceLimitValues());
 
 // 应用套餐管理弹窗与超额转按量实时开关
 const planModalOpen = ref(false);
@@ -71,35 +58,6 @@ async function loadOverview() {
   }
 }
 
-function openLimitModal() {
-  const lim = overview.value?.limits;
-  if (lim && lim.scope === 'app') {
-    limitInitialValues.value = { ...lim };
-    limitInitialEnabled.value = lim.enabled;
-  } else {
-    limitInitialValues.value = emptyResourceLimitValues();
-    limitInitialEnabled.value = true;
-  }
-  limitModalOpen.value = true;
-}
-
-async function submitLimit(payload: SaveBillingLimitPayload) {
-  savingLimit.value = true;
-  try {
-    await saveBillingLimitApi({
-      ...payload,
-      app_id: props.app.id,
-    });
-    toast.success('应用资源上限已保存并实时生效');
-    limitModalOpen.value = false;
-    await loadOverview();
-  } catch (err) {
-    toast.error(err instanceof Error ? err.message : '保存资源上限失败');
-  } finally {
-    savingLimit.value = false;
-  }
-}
-
 function formatGBs(v: number): string {
   const n = v || 0;
   if (n >= 1000) return `${n.toFixed(1)} GBs`;
@@ -131,10 +89,13 @@ const activeLimits = computed(() => {
 const limitScopeLabel = computed(() => {
   const l = activeLimits.value;
   if (!l) return '';
-  if (l.scope === 'default_plan') {
-    return `默认防刷（最高套餐「${l.ceiling_plan_name || '旗舰版'}」）`;
+  if (l.scope === 'plan') {
+    return `套餐「${l.ceiling_plan_name || overview.value?.active_plan?.plan_name || '免费版'}」限额（用完即拦截）`;
   }
-  return l.scope === 'account' ? '账号全局' : '应用自定义';
+  if (l.scope === 'default_plan') {
+    return `超额按量防刷上限（对齐最高套餐「${l.ceiling_plan_name || '旗舰版'}」）`;
+  }
+  return l.scope === 'account' ? '超额按量防刷上限（账号全局）' : '超额按量防刷上限（应用规则）';
 });
 
 const maxDBBytes = computed(() => {
@@ -206,10 +167,6 @@ onMounted(() => void loadOverview());
         >
           本月预估 {{ formatMicroYuan(overview.month_cost_micro, 4) }}
         </span>
-        <button type="button" class="deck-btn deck-btn-sm" @click="openLimitModal">
-          <SlidersHorizontal class="w-3.5 h-3.5" />
-          配置上限
-        </button>
         <button type="button" class="deck-btn deck-btn-sm" :disabled="loading" @click="loadOverview">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
@@ -415,25 +372,11 @@ onMounted(() => void loadOverview());
             label="静态访问次数"
             period-tag="本月"
             :summary-text="`本月已用 ${formatCount(overview.static_month_requests)}次`"
-            :hint="limitScopeLabel ? `当前生效防刷规则：${limitScopeLabel}资源上限` : ''"
+            :hint="limitScopeLabel ? `当前生效限额：${limitScopeLabel}` : ''"
           />
         </div>
       </div>
     </div>
-
-    <!-- 应用级资源上限快捷配置弹窗（四大类十四项） -->
-    <ResourceLimitModal
-      :open="limitModalOpen"
-      :saving="savingLimit"
-      title="配置应用防刷资源上限"
-      :subtitle="`应用 ${app.slug} · 默认上限与最高套餐「${overview?.limits?.ceiling_plan_name || '旗舰版'}」一致，填 0 表示沿用最高套餐上限`"
-      :show-scope-selector="false"
-      :initial-app-id="app.id"
-      :initial-enabled="limitInitialEnabled"
-      :initial-values="limitInitialValues"
-      @close="limitModalOpen = false"
-      @submit="submitLimit"
-    />
 
     <!-- 应用级套餐切换与超额策略管理弹窗 -->
     <AppPlanModal

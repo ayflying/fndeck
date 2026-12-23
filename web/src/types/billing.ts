@@ -286,7 +286,7 @@ export interface HighestPlanCeiling {
 }
 
 export interface AppUsageLimits extends ResourceLimitValues {
-  scope: 'app' | 'account' | 'default_plan' | 'none' | string;
+  scope: 'plan' | 'app' | 'account' | 'default_plan' | 'none' | string;
   ceiling_plan_name?: string;
   enabled: boolean;
 }
