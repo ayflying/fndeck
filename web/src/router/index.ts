@@ -18,6 +18,14 @@ import AdminBillingView from '@/views/AdminBillingView.vue';
 import AlertsView from '@/views/AlertsView.vue';
 import AppReleaseEditorView from '@/views/AppReleaseEditorView.vue';
 
+// 统一构造带工作空间（用户名）与应用标识的详情页路径，避免不同用户同名应用 URL 冲突
+export function appDetailPath(workspace: string, slug: string): string {
+  const ws = workspace.trim();
+  const app = slug.trim();
+  if (!ws) return `/apps/${encodeURIComponent(app)}`;
+  return `/apps/${encodeURIComponent(ws)}/${encodeURIComponent(app)}`;
+}
+
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
@@ -34,8 +42,11 @@ const router = createRouter({
       children: [
         { path: 'dashboard', name: 'dashboard', component: DashboardView },
         { path: 'apps', name: 'apps', component: AppsView },
-        { path: 'apps/:slug', name: 'app-detail', component: AppDetailView },
-        { path: 'apps/:slug/releases/editor', name: 'app-release-editor', component: AppReleaseEditorView },
+        { path: 'apps/:workspace/:slug/releases/editor', name: 'app-release-editor', component: AppReleaseEditorView },
+        { path: 'apps/:workspace/:slug', name: 'app-detail', component: AppDetailView },
+        // 兼容旧版不带工作空间/用户名参数的书签链接，进入时自动补全当前空间并规范化地址栏
+        { path: 'apps/:slug/releases/editor', name: 'app-release-editor-legacy', component: AppReleaseEditorView },
+        { path: 'apps/:slug', name: 'app-detail-legacy', component: AppDetailView },
         { path: 'nodes/compute/:id(\\d+)', name: 'compute-node-detail', component: ComputeNodeDetailView },
         { path: 'nodes/:engine(pg|redis)/:id(\\d+)', name: 'data-node-detail', component: DataNodeDetailView },
         { path: 'nodes/:tab(compute|pg|redis)?', name: 'nodes', component: NodesView },
@@ -79,7 +90,7 @@ const router = createRouter({
 });
 
 router.beforeEach(async (to) => {
-  const { user, initialized, isSuperAdmin, initSession } = useSession();
+  const { user, initialized, isSuperAdmin, currentWorkspace, initSession } = useSession();
   if (!initialized.value) {
     await initSession();
   }
@@ -100,6 +111,25 @@ router.beforeEach(async (to) => {
   }
   if (to.meta.superAdmin && !isSuperAdmin.value) {
     return '/dashboard';
+  }
+  // 旧版不带工作空间（用户名）参数的应用 URL 自动重定向至标准 /apps/:workspace/:slug
+  if (to.name === 'app-detail-legacy') {
+    const ws = String(to.query.workspace || currentWorkspace.value || '').trim();
+    const slug = String(to.params.slug || '').trim();
+    if (ws && slug) {
+      const nextQuery = { ...to.query };
+      delete nextQuery.workspace;
+      return { name: 'app-detail', params: { workspace: ws, slug }, query: nextQuery, replace: true };
+    }
+  }
+  if (to.name === 'app-release-editor-legacy') {
+    const ws = String(to.query.workspace || currentWorkspace.value || '').trim();
+    const slug = String(to.params.slug || '').trim();
+    if (ws && slug) {
+      const nextQuery = { ...to.query };
+      delete nextQuery.workspace;
+      return { name: 'app-release-editor', params: { workspace: ws, slug }, query: nextQuery, replace: true };
+    }
   }
   return true;
 });

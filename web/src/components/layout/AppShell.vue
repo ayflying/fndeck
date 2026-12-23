@@ -73,6 +73,15 @@ const activeTopPath = computed(() => {
 function handleWorkspaceChange(ev: Event) {
   const val = (ev.target as HTMLSelectElement).value;
   setCurrentWorkspace(val);
+  // 若当前正停留在某个工作空间的应用详情或代码编辑页，切换空间后回到应用列表避免跨空间同名错位
+  if (
+    route.name === 'app-detail' ||
+    route.name === 'app-detail-legacy' ||
+    route.name === 'app-release-editor' ||
+    route.name === 'app-release-editor-legacy'
+  ) {
+    void router.push('/apps');
+  }
 }
 
 function handleLogout() {

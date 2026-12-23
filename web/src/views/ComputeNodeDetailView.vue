@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
+import { appDetailPath } from '@/router';
 import { Activity, Cpu, HardDrive, Network, RefreshCw, Server } from 'lucide-vue-next';
 import type { EChartsCoreOption } from 'echarts/core';
 import type { ComputeNodeDetailRes } from '@/types/api';
@@ -271,12 +272,14 @@ onMounted(() => void loadDetail());
               <tr v-for="app in detail.hosted_apps" :key="app.app_id">
                 <td class="font-mono-num text-xs font-medium">
                   <RouterLink
-                    :to="`/apps/${app.app_slug}`"
+                    v-if="app.workspace_slug"
+                    :to="appDetailPath(app.workspace_slug, app.app_slug)"
                     class="hover:underline"
                     style="color: var(--accent)"
                   >
                     {{ app.app_slug }}
                   </RouterLink>
+                  <span v-else>{{ app.app_slug }}</span>
                 </td>
                 <td class="font-mono-num text-xs">{{ app.workspace_slug || '-' }}</td>
                 <td class="font-mono-num text-xs">{{ app.mode }}</td>

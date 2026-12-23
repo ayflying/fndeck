@@ -4,6 +4,7 @@ import { ExternalLink, RefreshCw, Boxes, ArrowRight } from 'lucide-vue-next';
 import type { DashboardData } from '@/types/api';
 import { fetchDashboardApi } from '@/api/dashboard';
 import { useSession } from '@/composables/useSession';
+import { appDetailPath } from '@/router';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import MiniTrendChart from '@/components/ui/MiniTrendChart.vue';
@@ -124,8 +125,7 @@ onUnmounted(() => {
               <tbody>
                 <tr v-for="item in data.traffic.top_apps" :key="`${item.workspace}/${item.app}`">
                   <td>
-                    <RouterLink v-if="item.workspace === currentWorkspace" :to="`/apps/${item.app}`">{{ item.app }}</RouterLink>
-                    <span v-else>{{ item.app }}</span>
+                    <RouterLink :to="appDetailPath(item.workspace, item.app)">{{ item.app }}</RouterLink>
                     <small class="block">{{ item.workspace }}</small>
                   </td>
                   <td>{{ item.requests.toLocaleString('zh-CN') }}<div class="track"><div :style="{ width: `${100*item.requests/Math.max(1,data.traffic.top_apps[0].requests)}%` }" /></div></td>
@@ -141,7 +141,7 @@ onUnmounted(() => {
           <EmptyState v-if="!data.recent_events?.length" title="暂无部署记录" description="发布代码或镜像后，这里会显示部署结果。" />
           <article v-for="(ev, i) in data.recent_events" :key="i" class="event">
             <div class="flex items-center gap-2">
-              <RouterLink v-if="ev.app" class="truncate" :to="`/apps/${ev.app}`">{{ ev.title }}</RouterLink>
+              <RouterLink v-if="ev.app && (ev.workspace || currentWorkspace)" class="truncate" :to="appDetailPath(ev.workspace || currentWorkspace, ev.app)">{{ ev.title }}</RouterLink>
               <span v-else class="truncate">{{ ev.title }}</span>
               <StatusBadge :value="ev.status" />
             </div>

@@ -25,9 +25,11 @@ import AppMigrateModal from '@/components/app/AppMigrateModal.vue';
 
 const route = useRoute();
 const router = useRouter();
-const { currentWorkspace } = useSession();
+const { currentWorkspace, workspaces, setCurrentWorkspace } = useSession();
 const toast = useToast();
 
+// 优先从 URL 路径读取所属工作空间（用户名），确保不同用户同名应用互不串扰
+const appWorkspace = computed(() => String(route.params.workspace || currentWorkspace.value || ''));
 const appSlug = computed(() => String(route.params.slug || ''));
 const activeTab = ref<'overview' | 'releases' | 'static' | 'files' | 'env' | 'domains' | 'crons' | 'logs' | 'kv' | 'sql'>((route.query.tab as any) || 'overview');
 const detail = ref<AppDetailRes | null>(null);
@@ -76,9 +78,9 @@ function startMigrationPolling() {
 }
 
 async function pollMigrationStatus() {
-  if (!currentWorkspace.value || !appSlug.value) return;
+  if (!appWorkspace.value || !appSlug.value) return;
   try {
-    const res = await listAppMigrationsApi(currentWorkspace.value, appSlug.value);
+    const res = await listAppMigrationsApi(appWorkspace.value, appSlug.value);
     activeMigration.value = res.active;
     recentMigrations.value = res.items || [];
 
@@ -108,16 +110,16 @@ async function pollMigrationStatus() {
 }
 
 async function loadDetail(skipMigFetch = false) {
-  if (!currentWorkspace.value || !appSlug.value) return;
+  if (!appWorkspace.value || !appSlug.value) return;
   loading.value = true;
   try {
     const [det, nodeRes, dash, migRes] = await Promise.all([
-      getAppDetailApi(currentWorkspace.value, appSlug.value),
-      listNodesApi(currentWorkspace.value),
-      fetchDashboardApi(currentWorkspace.value, 15).catch(() => null),
+      getAppDetailApi(appWorkspace.value, appSlug.value),
+      listNodesApi(appWorkspace.value),
+      fetchDashboardApi(appWorkspace.value, 15).catch(() => null),
       skipMigFetch
         ? Promise.resolve(null)
-        : listAppMigrationsApi(currentWorkspace.value, appSlug.value).catch(() => null),
+        : listAppMigrationsApi(appWorkspace.value, appSlug.value).catch(() => null),
     ]);
     detail.value = det;
     pools.value = nodeRes.pools || [];
@@ -154,10 +156,10 @@ function handleMigrationStarted(mig: AppMigrationItem) {
 }
 
 async function handleDelete() {
-  if (!currentWorkspace.value || !appSlug.value || isMigrating.value) return;
+  if (!appWorkspace.value || !appSlug.value || isMigrating.value) return;
   deleting.value = true;
   try {
-    await deleteAppApi(currentWorkspace.value, appSlug.value);
+    await deleteAppApi(appWorkspace.value, appSlug.value);
     toast.success(`应用 ${appSlug.value} 已销毁`);
     deleteOpen.value = false;
     void router.push('/apps');
@@ -168,14 +170,26 @@ async function handleDelete() {
   }
 }
 
-watch([currentWorkspace, appSlug], () => {
-  stopMigrationPolling();
-  lastTrackedMigId = 0;
-  activeMigration.value = null;
-  recentMigrations.value = [];
+watch(
+  [appWorkspace, appSlug],
+  ([ws]) => {
+    // 若 URL 指定的空间在当前用户可见空间列表中，同步顶部空间选择器保持一致
+    if (ws && ws !== currentWorkspace.value && workspaces.value.some((w) => w.slug === ws)) {
+      setCurrentWorkspace(ws);
+    }
+    stopMigrationPolling();
+    lastTrackedMigId = 0;
+    activeMigration.value = null;
+    recentMigrations.value = [];
+    void loadDetail();
+  },
+);
+onMounted(() => {
+  if (appWorkspace.value && appWorkspace.value !== currentWorkspace.value && workspaces.value.some((w) => w.slug === appWorkspace.value)) {
+    setCurrentWorkspace(appWorkspace.value);
+  }
   void loadDetail();
 });
-onMounted(() => void loadDetail());
 onUnmounted(() => stopMigrationPolling());
 </script>
 
@@ -183,7 +197,7 @@ onUnmounted(() => stopMigrationPolling());
   <div class="w-full flex flex-col gap-4">
     <PageHeader
       :title="detail?.app.slug || appSlug"
-      :subtitle="detail ? `${detail.app.url} · 节点池 ${detail.app.pool_slug}` : '加载应用工作区...'"
+      :subtitle="detail ? `空间 ${appWorkspace} · ${detail.app.url} · 节点池 ${detail.app.pool_slug}` : `空间 ${appWorkspace || '-'} · 加载应用工作区...`"
       back-to="/apps"
     >
       <template #badges>
@@ -274,60 +288,60 @@ onUnmounted(() => stopMigrationPolling());
     <template v-if="detail">
       <AppOverviewTab
         v-if="activeTab === 'overview'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app="detail.app"
         :pools="pools"
         @updated="loadDetail()"
       />
       <AppReleasesTab
         v-else-if="activeTab === 'releases'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app="detail.app"
         :releases="detail.releases"
         @updated="loadDetail()"
       />
       <AppStaticTab
         v-else-if="activeTab === 'static'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app="detail.app"
         @updated="loadDetail()"
       />
       <AppFilesTab
         v-else-if="activeTab === 'files'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app-slug="detail.app.slug"
       />
       <AppEnvTab
         v-else-if="activeTab === 'env'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app-slug="detail.app.slug"
         :env-keys="detail.env_keys"
         @updated="loadDetail()"
       />
       <AppDomainsTab
         v-else-if="activeTab === 'domains'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app="detail.app"
       />
       <AppCronsTab
         v-else-if="activeTab === 'crons'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app="detail.app"
       />
       <AppLogsTab
         v-else-if="activeTab === 'logs'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app-slug="detail.app.slug"
         :otlp-external-url-tpl="otlpExternalUrlTpl"
       />
       <AppKVTab
         v-else-if="activeTab === 'kv'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app-slug="detail.app.slug"
       />
       <AppSQLTab
         v-else-if="activeTab === 'sql'"
-        :workspace="currentWorkspace"
+        :workspace="appWorkspace"
         :app="detail.app"
         @updated="loadDetail()"
       />
@@ -336,7 +350,7 @@ onUnmounted(() => stopMigrationPolling());
     <AppMigrateModal
       v-if="detail"
       :open="migrateOpen"
-      :workspace="currentWorkspace"
+      :workspace="appWorkspace"
       :app="detail.app"
       :pools="pools"
       :active-migration="activeMigration"

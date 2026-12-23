@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { appDetailPath } from '@/router';
 import {
   Activity,
   ArrowLeftRight,
@@ -557,12 +558,14 @@ onMounted(() => void loadDetail());
               <tr v-for="app in detail.bound_apps" :key="app.app_id">
                 <td class="font-mono-num text-xs font-medium">
                   <RouterLink
-                    :to="`/apps/${app.app_slug}`"
+                    v-if="app.workspace_slug"
+                    :to="appDetailPath(app.workspace_slug, app.app_slug)"
                     class="hover:underline"
                     style="color: var(--accent)"
                   >
                     {{ app.app_slug }}
                   </RouterLink>
+                  <span v-else>{{ app.app_slug }}</span>
                 </td>
                 <td class="font-mono-num text-xs">{{ app.workspace_slug || '-' }}</td>
                 <td v-if="engineType === 'pg'" class="font-mono-num text-xs">{{ app.pg_schema_name || '-' }}</td>

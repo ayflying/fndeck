@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
+import { appDetailPath } from '@/router';
 import { Crown, Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
 import type { AppItem, NodePoolItem } from '@/types/api';
 import { deleteAppApi, listAppsApi } from '@/api/apps';
@@ -67,7 +68,7 @@ async function handleAppCreated(app: AppItem, hasToken: boolean) {
   await loadData();
   if (!hasToken) {
     createOpen.value = false;
-    void router.push(`/apps/${app.slug}`);
+    void router.push(appDetailPath(app.workspace_slug || currentWorkspace.value, app.slug));
   }
 }
 
@@ -164,7 +165,7 @@ onMounted(() => {
             <tr v-for="item in filteredApps" :key="item.id">
               <td>
                 <RouterLink
-                  :to="`/apps/${item.slug}`"
+                  :to="appDetailPath(item.workspace_slug || currentWorkspace, item.slug)"
                   class="font-mono-num font-semibold hover:underline"
                   style="color: var(--text-primary)"
                 >
@@ -218,7 +219,10 @@ onMounted(() => {
               </td>
               <td>
                 <div class="flex items-center gap-2">
-                  <RouterLink :to="`/apps/${item.slug}`" class="deck-btn deck-btn-sm">
+                  <RouterLink
+                    :to="appDetailPath(item.workspace_slug || currentWorkspace, item.slug)"
+                    class="deck-btn deck-btn-sm"
+                  >
                     管理
                   </RouterLink>
                   <button
@@ -244,7 +248,7 @@ onMounted(() => {
       :pools="pools"
       @close="createOpen = false"
       @created="handleAppCreated"
-      @enter="(slug) => router.push(`/apps/${slug}`)"
+      @enter="(slug) => router.push(appDetailPath(currentWorkspace, slug))"
     />
 
     <!-- 应用套餐配置弹窗（升级 / 降级 / 超额转按量开关） -->
