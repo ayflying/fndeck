@@ -76,7 +76,9 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 	cleanupBillingAndCoreTables(t, ctx)
 	t.Cleanup(func() {
 		cleanupBillingAndCoreTables(t, ctx)
+		_, _ = g.DB().Exec(ctx, "DELETE FROM system_settings WHERE setting_key IN ('billing', 'anti_abuse')")
 		billing.ApplyConfig(billing.DefaultConfig())
+		billing.ApplyAntiAbuseConfig(billing.DefaultAntiAbuseConfig())
 	})
 
 	s := g.Server("fndeck-test-billing")
@@ -337,7 +339,7 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 	if ov.FnMonthInvocations != 6 || ov.DBTodayRU != 20 || ov.DBTodayWU != 10 ||
 		ov.StorageMonthUploadOps != 2 || ov.StorageMonthDownloadOps != 3 || ov.StorageMonthEgressBytes != 512*1024 ||
 		ov.StaticMonthRequests != 4 || ov.StaticMonthEgressBytes != 256*1024 ||
-		ov.Limits.Scope != "app" || ov.Limits.MaxDailyInvocations != 5 ||
+		ov.Limits.Scope != "plan" || ov.Limits.CeilingPlanName != "集成测试零配额档" ||
 		ov.ActivePlan == nil || ov.ActivePlan.PlanCode != "test_zero_quota" || !ov.ActivePlan.OveragePayg {
 		t.Fatalf("应用资源概况分域数据不符合预期: %+v", ov)
 	}
