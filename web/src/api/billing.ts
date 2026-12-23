@@ -9,6 +9,7 @@ import type {
   BillingPlanItem,
   BillingSettleResult,
   BillingUsageReport,
+  HighestPlanCeiling,
   PlanQuota,
   ResourceLimitValues,
 } from '@/types/billing';
@@ -36,7 +37,9 @@ export function listBillingLedgerApi(limit = 30, offset = 0) {
 }
 
 export function listBillingLimitsApi() {
-  return requestApi<{ items: BillingLimitItem[] }>('/api/v1/billing/limits');
+  return requestApi<{ items: BillingLimitItem[]; highest_plan?: HighestPlanCeiling }>(
+    '/api/v1/billing/limits',
+  );
 }
 
 export type SaveBillingLimitPayload = Partial<ResourceLimitValues> & {

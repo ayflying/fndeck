@@ -131,7 +131,10 @@ const activeLimits = computed(() => {
 const limitScopeLabel = computed(() => {
   const l = activeLimits.value;
   if (!l) return '';
-  return l.scope === 'account' ? '账号全局' : '应用';
+  if (l.scope === 'default_plan') {
+    return `默认防刷（最高套餐「${l.ceiling_plan_name || '旗舰版'}」）`;
+  }
+  return l.scope === 'account' ? '账号全局' : '应用自定义';
 });
 
 const maxDBBytes = computed(() => {
@@ -422,8 +425,8 @@ onMounted(() => void loadOverview());
     <ResourceLimitModal
       :open="limitModalOpen"
       :saving="savingLimit"
-      title="配置应用资源上限（防刷护栏）"
-      :subtitle="`应用 ${app.slug} · 填 0 表示不限制，独立于应用包月套餐`"
+      title="配置应用防刷资源上限"
+      :subtitle="`应用 ${app.slug} · 默认上限与最高套餐「${overview?.limits?.ceiling_plan_name || '旗舰版'}」一致，填 0 表示沿用最高套餐上限`"
       :show-scope-selector="false"
       :initial-app-id="app.id"
       :initial-enabled="limitInitialEnabled"

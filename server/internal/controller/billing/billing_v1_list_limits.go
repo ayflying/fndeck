@@ -16,5 +16,8 @@ func (c *ControllerV1) ListLimits(ctx context.Context, req *v1.ListLimitsReq) (r
 	if err != nil {
 		return nil, err
 	}
-	return &v1.ListLimitsRes{Items: items}, nil
+	return &v1.ListLimitsRes{
+		Items:       items,
+		HighestPlan: c.svc.GetHighestPlanCeiling(ctx),
+	}, nil
 }

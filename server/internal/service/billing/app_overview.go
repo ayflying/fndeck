@@ -15,9 +15,10 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
-// AppUsageLimits 描述当前应用生效的限额配置（支持应用独立上限或继承账号全局上限）。
+// AppUsageLimits 描述当前应用生效的限额配置（默认与平台最高套餐一致，支持应用独立上限或继承账号全局上限）。
 type AppUsageLimits struct {
-	Scope                        string  `json:"scope"`                            // app / account / none
+	Scope                        string  `json:"scope"`                            // app / account / default_plan
+	CeilingPlanName              string  `json:"ceiling_plan_name,omitempty"`      // 默认防刷基线所对齐的最高套餐名称
 	Enabled                      bool    `json:"enabled"`                          // 生效规则是否启用
 	MaxDailyGBs                  float64 `json:"max_daily_gbs"`                    // [兼容] 每日云函数资源上限（GBs，0 不限）
 	MaxDailyInvocations          int64   `json:"max_daily_invocations"`            // [兼容] 每日云函数调用上限（0 不限）
@@ -184,8 +185,11 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 	res.DBTodayRU = today.DBRU
 	res.DBTodayWU = today.DBWU
 
-	// 4. 读取当前应用生效的独立包月套餐及防刷限额（优先应用级配置，未配或停用时回落账号级全局上限）
+	// 4. 读取当前应用生效的独立包月套餐及防刷限额（默认与平台最高套餐一致；优先应用级配置，其次账号全局，未配项自动由最高套餐兜底）
 	res.ActivePlan = s.GetAppActivePlanBrief(ctx, appRec.Id)
+	ceiling := s.GetHighestPlanCeiling(ctx)
+	res.Limits = toAppUsageLimits("default_plan", LimitRuleFromPlanQuota(ceiling.Quota))
+	res.Limits.CeilingPlanName = ceiling.PlanName
 	if ownerUserID > 0 {
 		var appRule *entity.BillingDailyLimits
 		_ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{
@@ -194,7 +198,8 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 		}).Scan(&appRule)
 
 		if appRule != nil && appRule.Enabled && hasAnyLimitValue(appRule) {
-			res.Limits = toAppUsageLimits("app", appRule)
+			res.Limits = toAppUsageLimits("app", MergeLimitRuleWithCeiling(appRule, ceiling.Quota))
+			res.Limits.CeilingPlanName = ceiling.PlanName
 		} else {
 			var globalRule *entity.BillingDailyLimits
 			_ = dao.BillingDailyLimits.Ctx(ctx).Where(do.BillingDailyLimits{
@@ -202,9 +207,8 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 				AppId:  0,
 			}).Scan(&globalRule)
 			if globalRule != nil && globalRule.Enabled && hasAnyLimitValue(globalRule) {
-				res.Limits = toAppUsageLimits("account", globalRule)
-			} else if appRule != nil {
-				res.Limits = toAppUsageLimits("app", appRule)
+				res.Limits = toAppUsageLimits("account", MergeLimitRuleWithCeiling(globalRule, ceiling.Quota))
+				res.Limits.CeilingPlanName = ceiling.PlanName
 			}
 		}
 	}

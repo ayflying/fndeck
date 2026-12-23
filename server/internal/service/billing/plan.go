@@ -1015,6 +1015,7 @@ func (s *Service) AdminSavePlan(ctx context.Context, operatorUserID int64, in Sa
 	if err := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Id: targetID}).Scan(&saved); err != nil || saved == nil {
 		return nil, gerror.New("读取保存后的套餐模板失败")
 	}
+	s.meter.InvalidateHighestPlanCache()
 	audit.Record(ctx, "billing.plan.save", "billing_plan", code, map[string]any{
 		"operator_id":       operatorUserID,
 		"plan_id":           targetID,

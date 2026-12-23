@@ -84,9 +84,10 @@ type Meter struct {
 	appMetaCache   map[int64]*AppOwnerMeta
 	acctCache      map[int64]*cachedAccountState
 	limitCache     map[string]*cachedLimitRule // "<userID>:<appID>"
-	monthBaseCache map[string]*cachedMonthBase // "<YYYY-MM>:<userID>:<appID>"
-	appSubCache    map[int64]*cachedActiveSub  // appID -> 当前生效应用包月套餐
-	storageCache   map[int64]int64             // appID -> 最近一次采样的总存储字节数
+	monthBaseCache   map[string]*cachedMonthBase // "<YYYY-MM>:<userID>:<appID>"
+	appSubCache      map[int64]*cachedActiveSub  // appID -> 当前生效应用包月套餐
+	highestPlanCache *cachedHighestPlan          // 平台最高套餐防刷上限基线缓存
+	storageCache     map[int64]int64             // appID -> 最近一次采样的总存储字节数
 	capacityCache  map[int64]AppCapacitySnapshot
 }
 
@@ -676,15 +677,20 @@ func (m *Meter) CheckAllowed(ctx context.Context, ownerUserID, appID int64, kind
 		return reason
 	}
 
-	// 2. 资源上限防刷校验（先校验应用级上限，再校验个人账号级全局上限；同时支持月度、每日 RU/WU 与分域容量）
+	// 2. 资源上限防刷校验（单应用默认与平台最高套餐一致，用户可填更严格阈值；同时支持个人账号级全局上限）
+	ceiling := m.GetHighestPlanCeiling(ctx)
 	if appID > 0 {
-		if rule := m.getCachedDailyLimit(ctx, ownerUserID, appID); rule != nil && rule.Enabled {
-			today := m.GetTodayUsage(ctx, ownerUserID, appID)
-			month := m.GetMonthUsage(ctx, ownerUserID, appID)
-			if reason := checkRuleFull(rule, today, month, kind, "应用", 0); reason != nil {
-				m.dispatchLimitAlert(ownerUserID, appID, reason)
-				return reason
-			}
+		customAppRule := m.getCachedDailyLimit(ctx, ownerUserID, appID)
+		effAppRule := MergeLimitRuleWithCeiling(customAppRule, ceiling.Quota)
+		scopeLabel := "应用"
+		if customAppRule == nil || !customAppRule.Enabled {
+			scopeLabel = defaultCeilingScopeLabel(ceiling)
+		}
+		today := m.GetTodayUsage(ctx, ownerUserID, appID)
+		month := m.GetMonthUsage(ctx, ownerUserID, appID)
+		if reason := checkRuleFull(effAppRule, today, month, kind, scopeLabel, 0); reason != nil {
+			m.dispatchLimitAlert(ownerUserID, appID, reason)
+			return reason
 		}
 	}
 	if rule := m.getCachedDailyLimit(ctx, ownerUserID, 0); rule != nil && rule.Enabled {

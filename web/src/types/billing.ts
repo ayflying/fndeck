@@ -278,8 +278,16 @@ export interface BillingSettleResult {
   skipped_already: boolean;
 }
 
+export interface HighestPlanCeiling {
+  plan_id: number;
+  plan_code: string;
+  plan_name: string;
+  quota: PlanQuota;
+}
+
 export interface AppUsageLimits extends ResourceLimitValues {
-  scope: 'app' | 'account' | 'none' | string;
+  scope: 'app' | 'account' | 'default_plan' | 'none' | string;
+  ceiling_plan_name?: string;
   enabled: boolean;
 }
 

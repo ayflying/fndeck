@@ -198,14 +198,19 @@ func (m *Meter) CheckCapacityIncoming(ctx context.Context, ownerUserID, appID in
 		m.dispatchLimitAlert(ownerUserID, appID, reason)
 		return reason
 	}
+	ceiling := m.GetHighestPlanCeiling(ctx)
 	if appID > 0 {
-		if rule := m.getCachedDailyLimit(ctx, ownerUserID, appID); rule != nil && rule.Enabled {
-			today := m.GetTodayUsage(ctx, ownerUserID, appID)
-			month := m.GetMonthUsage(ctx, ownerUserID, appID)
-			if reason := checkRuleFull(rule, today, month, kind, "应用", incomingBytes); reason != nil {
-				m.dispatchLimitAlert(ownerUserID, appID, reason)
-				return reason
-			}
+		customAppRule := m.getCachedDailyLimit(ctx, ownerUserID, appID)
+		effAppRule := MergeLimitRuleWithCeiling(customAppRule, ceiling.Quota)
+		scopeLabel := "应用"
+		if customAppRule == nil || !customAppRule.Enabled {
+			scopeLabel = defaultCeilingScopeLabel(ceiling)
+		}
+		today := m.GetTodayUsage(ctx, ownerUserID, appID)
+		month := m.GetMonthUsage(ctx, ownerUserID, appID)
+		if reason := checkRuleFull(effAppRule, today, month, kind, scopeLabel, incomingBytes); reason != nil {
+			m.dispatchLimitAlert(ownerUserID, appID, reason)
+			return reason
 		}
 	}
 	if rule := m.getCachedDailyLimit(ctx, ownerUserID, 0); rule != nil && rule.Enabled {
@@ -226,8 +231,9 @@ func (m *Meter) CheckDBObjectLimit(ctx context.Context, ownerUserID, appID int64
 		return nil
 	}
 	var appRule, globalRule *entity.BillingDailyLimits
+	ceiling := m.GetHighestPlanCeiling(ctx)
 	if appID > 0 {
-		appRule = m.getCachedDailyLimit(ctx, ownerUserID, appID)
+		appRule = MergeLimitRuleWithCeiling(m.getCachedDailyLimit(ctx, ownerUserID, appID), ceiling.Quota)
 	}
 	globalRule = m.getCachedDailyLimit(ctx, ownerUserID, 0)
 

@@ -49,9 +49,10 @@ type ListLimitsReq struct {
 	g.Meta `path:"/billing/limits" method:"get" tags:"计费中心" summary:"查询每日资源上限及今日进度"`
 }
 
-// ListLimitsRes 每日资源上限列表响应。
+// ListLimitsRes 每日资源上限列表响应（附带平台当前最高套餐防刷基线）。
 type ListLimitsRes struct {
-	Items []billing.LimitItemView `json:"items"`
+	Items       []billing.LimitItemView    `json:"items"`
+	HighestPlan billing.HighestPlanCeiling `json:"highest_plan"`
 }
 
 // SaveLimitReq 新增或更新个人账号级（app_id=0）或单应用级资源防刷上限（覆盖云函数、云数据库、云存储、前端网页托管四大类）。

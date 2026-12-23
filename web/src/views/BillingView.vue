@@ -22,6 +22,7 @@ import {
   type BillingLedgerItem,
   type BillingLimitItem,
   type BillingUsageReport,
+  type HighestPlanCeiling,
   type ResourceLimitValues,
 } from '@/types/billing';
 import { useSession } from '@/composables/useSession';
@@ -42,6 +43,7 @@ const account = ref<BillingAccountSummary | null>(null);
 const pricing = ref<BillingConfig | null>(null);
 const usageReport = ref<BillingUsageReport | null>(null);
 const limits = ref<BillingLimitItem[]>([]);
+const highestPlan = ref<HighestPlanCeiling | null>(null);
 const ledger = ref<BillingLedgerItem[]>([]);
 const ledgerTotal = ref(0);
 const workspaceApps = ref<AppItem[]>([]);
@@ -69,6 +71,7 @@ async function loadAll() {
     pricing.value = acctRes.pricing;
     usageReport.value = usageRes.report;
     limits.value = limitRes.items || [];
+    highestPlan.value = limitRes.highest_plan || null;
     ledger.value = ledgerRes.items || [];
     ledgerTotal.value = ledgerRes.total || 0;
 
@@ -115,6 +118,7 @@ async function submitLimit(payload: SaveBillingLimitPayload) {
     toast.success('资源上限已保存并实时生效');
     const res = await listBillingLimitsApi();
     limits.value = res.items || [];
+    highestPlan.value = res.highest_plan || highestPlan.value;
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '保存资源上限失败');
   } finally {
@@ -122,16 +126,20 @@ async function submitLimit(payload: SaveBillingLimitPayload) {
   }
 }
 
-function formatLimitMB(mb?: number): string {
-  if (!mb || mb <= 0) return '不限';
-  if (mb >= 1024) return `${(mb / 1024).toFixed(2).replace(/\.?0+$/, '')} GB`;
-  return `${mb} MB`;
+function formatLimitMB(mb?: number, fallbackMB?: number): string {
+  const val = mb && mb > 0 ? mb : fallbackMB || 0;
+  if (!val || val <= 0) return '不限';
+  const suffix = (!mb || mb <= 0) && fallbackMB ? '（默认）' : '';
+  if (val >= 1024) return `${(val / 1024).toFixed(2).replace(/\.?0+$/, '')} GB${suffix}`;
+  return `${val} MB${suffix}`;
 }
 
-function formatLimitCount(n?: number): string {
-  if (!n || n <= 0) return '不限';
-  if (n >= 10000) return `${(n / 10000).toFixed(2).replace(/\.?0+$/, '')}万`;
-  return n.toLocaleString('zh-CN');
+function formatLimitCount(n?: number, fallback?: number): string {
+  const val = n && n > 0 ? n : fallback || 0;
+  if (!val || val <= 0) return '不限';
+  const suffix = (!n || n <= 0) && fallback ? '（默认）' : '';
+  if (val >= 10000) return `${(val / 10000).toFixed(2).replace(/\.?0+$/, '')}万${suffix}`;
+  return `${val.toLocaleString('zh-CN')}${suffix}`;
 }
 
 function statusValue(st?: string): string {
@@ -373,8 +381,15 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- Tab 2: 每日资源上限 -->
-    <div v-else-if="activeTab === 'limits'" class="deck-card p-4">
+    <!-- Tab 2: 资源上限（防刷） -->
+    <div v-else-if="activeTab === 'limits'" class="deck-card p-4 space-y-3">
+      <div
+        v-if="highestPlan"
+        class="rounded-lg border px-3 py-2 text-xs"
+        style="border-color: var(--border-line); background: var(--bg-subtle); color: var(--text-muted)"
+      >
+        默认防刷资源上限与平台最高套餐「<strong style="color: var(--text-primary)">{{ highestPlan.plan_name }}</strong>」一致；自定义规则中填 0 或未配置的维度自动沿用最高套餐上限。
+      </div>
       <div class="overflow-x-auto">
         <table class="deck-table w-full text-xs">
           <thead>
@@ -395,23 +410,23 @@ onMounted(() => {
                 <StatusBadge :value="item.enabled ? 'enabled' : 'disabled'" :label="item.enabled ? '启用' : '停用'" />
               </td>
               <td class="space-y-0.5 font-mono-num">
-                <div>GBs: {{ (item.month?.fn_gbs || 0).toFixed(2) }} / {{ formatLimitCount(item.max_monthly_gbs) }}</div>
-                <div>调用: {{ formatLimitCount(item.month?.fn_invocations || 0) }} / {{ formatLimitCount(item.max_monthly_invocations) }}</div>
-                <div>出网: {{ formatBytes(item.month?.fn_egress_bytes || 0) }} / {{ formatLimitMB(item.max_monthly_fn_egress_mb) }}</div>
+                <div>GBs: {{ (item.month?.fn_gbs || 0).toFixed(2) }} / {{ formatLimitCount(item.max_monthly_gbs, highestPlan?.quota.quota_monthly_gbs) }}</div>
+                <div>调用: {{ formatLimitCount(item.month?.fn_invocations || 0) }} / {{ formatLimitCount(item.max_monthly_invocations, highestPlan?.quota.quota_monthly_invocations) }}</div>
+                <div>出网: {{ formatBytes(item.month?.fn_egress_bytes || 0) }} / {{ formatLimitMB(item.max_monthly_fn_egress_mb, highestPlan?.quota.quota_monthly_fn_egress_mb) }}</div>
               </td>
               <td class="space-y-0.5 font-mono-num">
-                <div>容量: {{ formatBytes(item.month?.db_storage_bytes || 0) }} / {{ formatLimitMB(item.max_db_storage_mb || item.max_storage_mb) }}</div>
-                <div>日 RU/WU: {{ item.today.db_ru }}/{{ formatLimitCount(item.max_daily_ru) }} · {{ item.today.db_wu }}/{{ formatLimitCount(item.max_daily_wu) }}</div>
-                <div>集合/索引: {{ item.month?.db_collections || 0 }}/{{ item.max_db_collections || '不限' }} · {{ item.month?.db_indexes || 0 }}/{{ item.max_db_indexes || '不限' }}</div>
+                <div>容量: {{ formatBytes(item.month?.db_storage_bytes || 0) }} / {{ formatLimitMB(item.max_db_storage_mb || item.max_storage_mb, highestPlan?.quota.quota_db_storage_mb) }}</div>
+                <div>日 RU/WU: {{ item.today.db_ru }}/{{ formatLimitCount(item.max_daily_ru, highestPlan?.quota.quota_daily_ru) }} · {{ item.today.db_wu }}/{{ formatLimitCount(item.max_daily_wu, highestPlan?.quota.quota_daily_wu) }}</div>
+                <div>集合/索引: {{ item.month?.db_collections || 0 }}/{{ formatLimitCount(item.max_db_collections, highestPlan?.quota.quota_db_collections) }} · {{ item.month?.db_indexes || 0 }}/{{ formatLimitCount(item.max_db_indexes, highestPlan?.quota.quota_db_indexes) }}</div>
               </td>
               <td class="space-y-0.5 font-mono-num">
-                <div>容量: {{ formatBytes(item.month?.storage_bytes || 0) }} / {{ formatLimitMB(item.max_cloud_storage_mb) }}</div>
-                <div>上/下: {{ item.month?.storage_upload_ops || 0 }}/{{ formatLimitCount(item.max_monthly_storage_upload_ops) }} · {{ item.month?.storage_download_ops || 0 }}/{{ formatLimitCount(item.max_monthly_storage_download_ops) }}</div>
-                <div>出网: {{ formatBytes(item.month?.storage_egress_bytes || 0) }} / {{ formatLimitMB(item.max_monthly_storage_egress_mb) }}</div>
+                <div>容量: {{ formatBytes(item.month?.storage_bytes || 0) }} / {{ formatLimitMB(item.max_cloud_storage_mb, highestPlan?.quota.quota_cloud_storage_mb) }}</div>
+                <div>上/下: {{ item.month?.storage_upload_ops || 0 }}/{{ formatLimitCount(item.max_monthly_storage_upload_ops, highestPlan?.quota.quota_monthly_storage_upload_ops) }} · {{ item.month?.storage_download_ops || 0 }}/{{ formatLimitCount(item.max_monthly_storage_download_ops, highestPlan?.quota.quota_monthly_storage_download_ops) }}</div>
+                <div>出网: {{ formatBytes(item.month?.storage_egress_bytes || 0) }} / {{ formatLimitMB(item.max_monthly_storage_egress_mb, highestPlan?.quota.quota_monthly_storage_egress_mb) }}</div>
               </td>
               <td class="space-y-0.5 font-mono-num">
-                <div>容量: {{ formatBytes(item.month?.static_bytes || 0) }} / {{ formatLimitMB(item.max_static_storage_mb) }}</div>
-                <div>流量: {{ formatBytes(item.month?.static_egress_bytes || 0) }} / {{ formatLimitMB(item.max_monthly_static_egress_mb) }}</div>
+                <div>容量: {{ formatBytes(item.month?.static_bytes || 0) }} / {{ formatLimitMB(item.max_static_storage_mb, highestPlan?.quota.quota_static_storage_mb) }}</div>
+                <div>流量: {{ formatBytes(item.month?.static_egress_bytes || 0) }} / {{ formatLimitMB(item.max_monthly_static_egress_mb, highestPlan?.quota.quota_monthly_static_egress_mb) }}</div>
               </td>
               <td class="text-right">
                 <button type="button" class="deck-btn deck-btn-sm" @click="openEditLimit(item)">
@@ -461,6 +476,7 @@ onMounted(() => {
       :saving="savingLimit"
       :show-scope-selector="true"
       :apps="workspaceApps"
+      :highest-plan="highestPlan"
       :initial-app-id="limitInitialAppId"
       :initial-enabled="limitInitialEnabled"
       :initial-values="limitInitialValues"

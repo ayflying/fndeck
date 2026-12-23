@@ -3,6 +3,8 @@ package billing
 import (
 	"net/http"
 	"testing"
+
+	"github.com/ayflying/fndeck/server/internal/model/entity"
 )
 
 func TestSubscriptionQuotaDeductionWithinAndOverQuota(t *testing.T) {
@@ -108,5 +110,54 @@ func TestSubscriptionOveragePaygSwitch(t *testing.T) {
 	}
 	if r := CheckSubscriptionOverageRule("免费版", false, quota, today, period, CheckKindStaticRead, 0); r == nil || r.Code != "PLAN_QUOTA_EXCEEDED:static_egress" {
 		t.Fatalf("关闭超额转按量时静态托管流量超额应 429: %+v", r)
+	}
+}
+
+func TestDefaultAntiAbuseLimitMatchesHighestPlan(t *testing.T) {
+	ceiling := HighestPlanCeiling{
+		PlanCode: "flagship",
+		PlanName: "旗舰版",
+		Quota:    DefaultHighestPlanQuota(),
+	}
+
+	// 1. 未配置自定义防刷上限时，默认全量对齐最高套餐（旗舰版）十四项配额
+	effDefault := MergeLimitRuleWithCeiling(nil, ceiling.Quota)
+	if !effDefault.Enabled ||
+		effDefault.MaxMonthlyInvocations != ceiling.Quota.QuotaMonthlyInvocations ||
+		effDefault.MaxMonthlyGbs != ceiling.Quota.QuotaMonthlyGBs ||
+		effDefault.MaxDailyRu != ceiling.Quota.QuotaDailyRU ||
+		effDefault.MaxCloudStorageMb != ceiling.Quota.QuotaCloudStorageMB ||
+		effDefault.MaxStaticStorageMb != ceiling.Quota.QuotaStaticStorageMB {
+		t.Fatalf("默认防刷上限应与最高套餐完全一致: got=%+v want=%+v", effDefault, ceiling.Quota)
+	}
+	if r := CheckFullRule(effDefault, TodayUsageSnapshot{}, MonthUsageSnapshot{FnInvocations: ceiling.Quota.QuotaMonthlyInvocations}, CheckKindFunction); r == nil || r.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("达到最高套餐默认防刷上限应返回 429: %+v", r)
+	}
+
+	// 2. 自定义更严格阈值优先生效，填 0 或高于最高套餐的维度自动回落至最高套餐上限
+	custom := &entity.BillingDailyLimits{
+		Enabled:               true,
+		MaxMonthlyInvocations: 1000,                             // 更严格 -> 保留 1000
+		MaxDailyRu:            0,                                // 未填 -> 沿用最高套餐 5,000,000
+		MaxCloudStorageMb:     ceiling.Quota.QuotaCloudStorageMB + 9999, // 超高 -> 钳制到最高套餐
+	}
+	effMerged := MergeLimitRuleWithCeiling(custom, ceiling.Quota)
+	if effMerged.MaxMonthlyInvocations != 1000 ||
+		effMerged.MaxDailyRu != ceiling.Quota.QuotaDailyRU ||
+		effMerged.MaxCloudStorageMb != ceiling.Quota.QuotaCloudStorageMB {
+		t.Fatalf("合并自定义与最高套餐防刷上限不符: %+v", effMerged)
+	}
+
+	// 3. 保存防刷上限校验：填 0 或小于等于最高套餐通过，超过最高套餐拒绝
+	if err := ValidateLimitInputAgainstCeiling(SaveLimitInput{
+		MaxMonthlyInvocations: ceiling.Quota.QuotaMonthlyInvocations,
+		MaxDailyRU:            0,
+	}, ceiling); err != nil {
+		t.Fatalf("不超过最高套餐的防刷配置应通过校验: %v", err)
+	}
+	if err := ValidateLimitInputAgainstCeiling(SaveLimitInput{
+		MaxMonthlyInvocations: ceiling.Quota.QuotaMonthlyInvocations + 1,
+	}, ceiling); err == nil {
+		t.Fatalf("超过最高套餐的防刷配置应被拒绝")
 	}
 }

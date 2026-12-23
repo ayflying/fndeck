@@ -403,6 +403,10 @@ func (s *Service) SaveLimit(ctx context.Context, userID int64, in SaveLimitInput
 		in.MaxMonthlyStorageEgressMB < 0 || in.MaxStaticStorageMB < 0 || in.MaxMonthlyStaticEgressMB < 0 {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "资源上限值不能为负数")
 	}
+	// 防刷资源上限不可超过平台最高套餐对应维度（0 表示沿用最高套餐默认上限）
+	if err := ValidateLimitInputAgainstCeiling(in, s.GetHighestPlanCeiling(ctx)); err != nil {
+		return nil, err
+	}
 	// 如果指定了具体应用，校验该应用归属于当前用户所拥有的工作空间
 	if in.AppID > 0 {
 		meta, err := s.meter.ResolveAppOwnerMeta(ctx, in.AppID)
