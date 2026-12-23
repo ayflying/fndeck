@@ -15,6 +15,7 @@ import {
 } from '@/types/billing';
 import { useToast } from '@/composables/useToast';
 import BaseModal from '@/components/ui/BaseModal.vue';
+import HelpTip from '@/components/ui/HelpTip.vue';
 
 const props = defineProps<{
   open: boolean;
@@ -214,6 +215,14 @@ function formatQuotaMB(mb: number): string {
             />
             <span>套餐用超后转按量计费</span>
           </label>
+          <HelpTip
+            title="套餐用超后转按量计费"
+            :lines="[
+              '勾选后：任一项套餐配额用满时自动转为按量计费，从个人账户体验金/余额扣减，业务不中断。',
+              '关闭后：用完套餐额度即直接拦截对应请求（HTTP 429），不产生额外按量扣费。',
+            ]"
+            aria-label="查看超额转按量说明"
+          />
           <button
             v-if="!isFreePlan"
             type="button"
@@ -224,6 +233,45 @@ function formatQuotaMB(mb: number): string {
             {{ downgrading ? '处理中...' : '退订切回免费版' }}
           </button>
         </div>
+      </div>
+
+      <!-- 计量单位快捷说明 -->
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]" style="color: var(--text-muted)">
+        <span class="inline-flex items-center gap-1">
+          <span>云函数 GBs</span>
+          <HelpTip
+            title="云函数使用量（GBs）"
+            :lines="[
+              '公式：有效活跃副本数 × 配置内存（GB）× 容器活跃时长（秒）。',
+              '同应用多条 HTTP / WebSocket 并发连接共享容器时只计 1 份，不按连接数叠加，且不计冷启动唤醒等待。',
+            ]"
+            example="例：256 MB 应用连续活跃 1 小时 = 0.25 × 3600 = 900 GBs。"
+            aria-label="查看 GBs 说明"
+          />
+        </span>
+        <span class="inline-flex items-center gap-1">
+          <span>数据库 RU / WU</span>
+          <HelpTip
+            title="数据库读写单位（RU / WU）"
+            :lines="[
+              'RU（读操作）：每 4 KB 向上取整计 1 RU，覆盖 KV/集合读取与只读 SQL。',
+              'WU（写操作）：每 1 KB 向上取整计 1 WU，覆盖 KV/集合写入删除与写 SQL。',
+              'RU 与 WU 额度均在每日 00:00 自动重置。',
+            ]"
+            aria-label="查看 RU 与 WU 说明"
+          />
+        </span>
+        <span class="inline-flex items-center gap-1">
+          <span>出网流量</span>
+          <HelpTip
+            title="出网流量说明"
+            :lines="[
+              '云函数、云存储、前端网页托管三类出网流量分开统计、各自独立抵扣套餐额度。',
+              '仅统计服务端返回客户端的下行响应体积，入站上传流量不计入出网流量。',
+            ]"
+            aria-label="查看出网流量说明"
+          />
+        </span>
       </div>
 
       <!-- 套餐选配网格 -->

@@ -96,6 +96,7 @@ type Meter struct {
 	highestPlanCache *cachedHighestPlan          // 平台最高套餐防刷上限基线缓存
 	storageCache     map[int64]int64             // appID -> 最近一次采样的总存储字节数
 	capacityCache  map[int64]AppCapacitySnapshot
+	active         *activeTracker              // 进程内同应用并发去重活跃窗口追踪器
 }
 
 type cachedAccountState struct {
@@ -136,6 +137,7 @@ func NewMeter() *Meter {
 		appSubCache:    make(map[int64]*cachedActiveSub),
 		storageCache:   make(map[int64]int64),
 		capacityCache:  make(map[int64]AppCapacitySnapshot),
+		active:         newActiveTracker(),
 	}
 }
 

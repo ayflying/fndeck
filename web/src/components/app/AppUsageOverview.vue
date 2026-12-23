@@ -11,6 +11,7 @@ import { getAppUsageOverviewApi } from '@/api/apps';
 import { updateAppSubscriptionApi } from '@/api/billing';
 import { useToast } from '@/composables/useToast';
 import AppPlanModal from '@/components/app/AppPlanModal.vue';
+import HelpTip from '@/components/ui/HelpTip.vue';
 import UsageRingGauge from './UsageRingGauge.vue';
 import UsageMetricBar from './UsageMetricBar.vue';
 
@@ -152,6 +153,14 @@ onMounted(() => void loadOverview());
             />
             <span>超额转按量</span>
           </label>
+          <HelpTip
+            title="超额转按量计费"
+            :lines="[
+              '勾选后：当应用某项套餐额度用满时，超出部分自动按量计费（从账户体验金或余额扣减），服务不中断。',
+              '取消勾选：达到套餐限额后直接拦截请求（返回 429），避免产生计划外按量费用。',
+            ]"
+            aria-label="查看超额转按量说明"
+          />
         </span>
         <button type="button" class="deck-btn deck-btn-sm" @click="planModalOpen = true">
           <Crown class="w-3.5 h-3.5 text-amber-500" />
@@ -187,6 +196,13 @@ onMounted(() => void loadOverview());
           title="云函数使用量"
           caption="本月已用"
           :value-text="formatGBs(overview.fn_month_gbs)"
+          tip-title="云函数使用量（GBs）如何计算？"
+          :tip-lines="[
+            '公式：有效活跃副本数 × 实例配置内存（GB）× 容器实际活跃时长（秒）。',
+            '同应用并发去重：同一容器同时承载多条 HTTP / WebSocket / SSE 并发连接时，只按容器活跃并集计 1 份，不按连接数叠加。',
+            '剔除冷启动等待：休眠容器唤醒耗时不计费；前端静态网页直出也不消耗本项额度。',
+          ]"
+          tip-example="例：256 MB（0.25 GB）应用 10 人同时在线 10 分钟 = 0.25 × 600 = 150 GBs。"
           :limit-text="
             activeLimits?.max_monthly_gbs
               ? `总限额 ${formatCount(activeLimits.max_monthly_gbs)} GBs`
@@ -206,6 +222,10 @@ onMounted(() => void loadOverview());
           <UsageMetricBar
             label="调用次数"
             period-tag="本月"
+            :tip-lines="[
+              '每次成功转发至后端应用容器的 HTTP 请求或 WebSocket 握手记为 1 次调用。',
+              '前端静态网页直出、以及被网关限流/鉴权拦截的请求均不计入调用次数。',
+            ]"
             :percent="
               activeLimits?.max_monthly_invocations
                 ? pct(overview.fn_month_invocations, activeLimits.max_monthly_invocations)
@@ -222,6 +242,10 @@ onMounted(() => void loadOverview());
           <UsageMetricBar
             label="出网流量"
             period-tag="本月"
+            :tip-lines="[
+              '统计后端云函数返回给客户端的响应体下行流量（1 GB = 1024 MB）。',
+              '请求入站流量不计费；内置云存储与前端网页托管的流量单独核算，不重复计入此处。',
+            ]"
             :percent="
               activeLimits?.max_monthly_fn_egress_mb
                 ? pct(overview.fn_month_egress_bytes, activeLimits.max_monthly_fn_egress_mb * 1024 * 1024)
@@ -244,6 +268,10 @@ onMounted(() => void loadOverview());
           title="云数据库容量"
           caption="当前容量"
           :value-text="formatBytes(overview.db_storage_bytes)"
+          :tip-lines="[
+            '实时汇总当前应用在内置数据层的磁盘占用，包含：KV 键值存储、轻量集合文档（Collections）及已开通的独立 PostgreSQL Schema。',
+            '清理无用表数据或过期 KV 后，当前占用容量会自动下降。',
+          ]"
           :limit-text="
             maxDBBytes > 0
               ? `总限额 ${formatMB(activeLimits!.max_db_storage_mb || activeLimits!.max_storage_mb)}`
@@ -257,6 +285,12 @@ onMounted(() => void loadOverview());
           <UsageMetricBar
             label="读操作使用量"
             period-tag="每日"
+            tip-title="读操作使用量（RU）说明"
+            :tip-lines="[
+              'RU（Read Unit）为内置数据库读操作计量单位：按单次读取返回数据量每 4 KB 向上取整（不足 4 KB 计 1 RU）。',
+              '覆盖 KV 读取/列表、集合查询以及经网关执行的只读 SQL（SELECT / SHOW / EXPLAIN）；每日 00:00 自动清零重置。',
+            ]"
+            tip-example="例：读取 1 条 6 KB 文档计 2 RU；读取 500 B 键值计 1 RU。"
             :percent="pct(overview.db_today_ru, activeLimits?.max_daily_ru || 0)"
             :summary-text="
               activeLimits?.max_daily_ru
@@ -267,6 +301,12 @@ onMounted(() => void loadOverview());
           <UsageMetricBar
             label="写操作使用量"
             period-tag="每日"
+            tip-title="写操作使用量（WU）说明"
+            :tip-lines="[
+              'WU（Write Unit）为内置数据库写操作计量单位：按单次写入数据量每 1 KB 向上取整（不足 1 KB 计 1 WU）。',
+              '覆盖 KV 写入/删除、集合增删改以及经网关执行的写入 SQL；每日 00:00 自动清零重置。',
+            ]"
+            tip-example="例：写入 2.5 KB 数据计 3 WU；写入或删除 200 B 计 1 WU。"
             :percent="pct(overview.db_today_wu, activeLimits?.max_daily_wu || 0)"
             :summary-text="
               activeLimits?.max_daily_wu
@@ -296,6 +336,10 @@ onMounted(() => void loadOverview());
           title="内置云存储容量"
           caption="当前容量"
           :value-text="formatBytes(overview.storage_bytes)"
+          :tip-lines="[
+            '存放应用运行期与控制台上传的业务文件（图片、音视频、导出附件等）的实际体积。',
+            '支持公开直链或签名访问，与「前端网页托管」相互独立、各自计量。',
+          ]"
           :limit-text="
             maxCloudStorageBytes > 0
               ? `总限额 ${formatMB(activeLimits!.max_cloud_storage_mb)}`
@@ -345,6 +389,10 @@ onMounted(() => void loadOverview());
           title="前端网页托管"
           caption="当前容量"
           :value-text="formatBytes(overview.static_bytes)"
+          :tip-lines="[
+            '仅统计当前生效静态站点的文件总大小（单活目录，重新发布自动替换旧文件，不保留历史副本占空间）。',
+            '访问静态页面由网关直接输出，不启动后端容器，不消耗云函数 GBs 与调用次数。',
+          ]"
           :limit-text="
             maxStaticBytes > 0
               ? `总限额 ${formatMB(activeLimits!.max_static_storage_mb)}`

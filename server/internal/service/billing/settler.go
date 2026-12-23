@@ -59,14 +59,22 @@ func runBackgroundLoop(ctx context.Context) {
 	minTicker := time.NewTicker(1 * time.Minute)
 	defer minTicker.Stop()
 
+	// 每 30 秒将正在运行的长连接/活跃窗口切片写入计费桶，保证实时看板可见且整点边界精确拆分
+	activeFlushTicker := time.NewTicker(30 * time.Second)
+	defer activeFlushTicker.Stop()
+
 	lastSettledHour := ""
 	lastStorageSample := time.Now()
 
 	for {
 		select {
 		case <-ctx.Done():
+			DefaultMeter().FlushActiveApps(context.Background())
 			return
+		case <-activeFlushTicker.C:
+			DefaultMeter().FlushActiveApps(ctx)
 		case now := <-minTicker.C:
+			DefaultMeter().FlushActiveApps(ctx)
 			if !CurrentConfig().Enabled {
 				continue
 			}
@@ -294,6 +302,9 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 		res.SkippedAlready = true
 		return res, nil
 	}
+
+	// 结算前先刷盘一次仍在进行的活跃窗口，保证跨整点的长连接准确归属上一小时
+	s.meter.FlushActiveApps(ctx)
 
 	// 先采样一次最新分域存储容量，将有存储占用但当小时无请求的应用也纳入结算
 	capsByApp := s.SampleAllAppCapacities(ctx)

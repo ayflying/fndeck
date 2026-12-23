@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import HelpTip from '@/components/ui/HelpTip.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -8,9 +9,15 @@ const props = withDefaults(
     valueText: string;
     limitText: string;
     percent?: number | null;
+    tipTitle?: string;
+    tipLines?: string[];
+    tipExample?: string;
   }>(),
   {
     percent: null,
+    tipTitle: '',
+    tipLines: undefined,
+    tipExample: '',
   },
 );
 
@@ -37,8 +44,15 @@ const statusColor = computed(() => {
 
 <template>
   <div class="flex flex-col items-center gap-2.5">
-    <h3 class="text-xs font-semibold tracking-tight" style="color: var(--text-primary)">
-      {{ title }}
+    <h3 class="text-xs font-semibold tracking-tight inline-flex items-center gap-1" style="color: var(--text-primary)">
+      <span>{{ title }}</span>
+      <HelpTip
+        v-if="tipLines && tipLines.length > 0"
+        :title="tipTitle || title"
+        :lines="tipLines"
+        :example="tipExample"
+        :aria-label="`查看${title}说明`"
+      />
     </h3>
 
     <div class="relative w-[164px] h-[164px] flex items-center justify-center">

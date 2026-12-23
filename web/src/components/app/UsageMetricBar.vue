@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import HelpTip from '@/components/ui/HelpTip.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -8,10 +9,16 @@ const props = withDefaults(
     summaryText: string;
     percent?: number | null;
     hint?: string;
+    tipTitle?: string;
+    tipLines?: string[];
+    tipExample?: string;
   }>(),
   {
     percent: null,
     hint: '',
+    tipTitle: '',
+    tipLines: undefined,
+    tipExample: '',
   },
 );
 
@@ -38,6 +45,13 @@ const barColor = computed(() => {
         <span class="text-xs font-medium truncate" style="color: var(--text-primary)">
           {{ label }}
         </span>
+        <HelpTip
+          v-if="tipLines && tipLines.length > 0"
+          :title="tipTitle || label"
+          :lines="tipLines"
+          :example="tipExample"
+          :aria-label="`查看${label}说明`"
+        />
         <span
           class="text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0"
           style="background: var(--ok-soft); color: var(--ok)"

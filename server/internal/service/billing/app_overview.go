@@ -147,6 +147,8 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 	res.StaticFileCount = staticFileCnt
 
 	if !currentHourSettled {
+		// 刷新前先将当前在途活跃窗口（如正在进行的 WebSocket）切片入桶，保证刷新立即可见
+		s.meter.FlushActiveApps(ctx)
 		for _, item := range s.meter.SnapshotHourUsages(ctx, curHourBucket) {
 			if item.AppID != appRec.Id {
 				continue
