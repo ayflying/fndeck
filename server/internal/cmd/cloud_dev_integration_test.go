@@ -133,12 +133,20 @@ func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 		t.Fatalf("已移除的 static 轨道不应创建成功: body=%s", string(badRaw))
 	}
 
+	// 查询默认免费版套餐 ID（创建应用必须先选择套餐）
+	var freePlan *entity.BillingPlans
+	if err := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Code: "free"}).Scan(&freePlan); err != nil || freePlan == nil {
+		t.Fatalf("查询默认免费版套餐失败: %v", err)
+	}
+
 	// 2.1 创建常规 code 应用（暂不发布后端代码、节点池也无在线节点，仍可零容器部署与访问静态网页）
 	code, raw = apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/workspaces/%s/apps", baseURL, ws), token, map[string]any{
-		"slug":      "my-site",
-		"pool_slug": "default-pool",
-		"mode":      "code",
-		"runtime":   "node",
+		"slug":         "my-site",
+		"pool_slug":    "default-pool",
+		"plan_id":      freePlan.Id,
+		"overage_payg": false,
+		"mode":         "code",
+		"runtime":      "node",
 	})
 	if code != http.StatusOK {
 		t.Fatalf("创建应用失败 status=%d body=%s", code, string(raw))
@@ -239,7 +247,7 @@ func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 		t.Fatalf("未发后端且未命中静态文件时应返回 404，实际 %d", missResp.StatusCode)
 	}
 
-	// 5. 验证主动告警通知：起本地 Webhook 接收端 -> 创建渠道 -> 发送测试告警 -> 核验收到真实请求并落库历史
+	// 5. 验证主动告警通知：先核验默认防 SSRF 拦截本机回环地址，再在测试环境显式放行本地测试桩完成真实投递闭环
 	var receivedCnt atomic.Int32
 	var receivedBody string
 	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +259,17 @@ func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 	}))
 	defer hookSrv.Close()
 
+	blockedCode, blockedRaw := apiJSON(t, http.MethodPost, baseURL+"/api/v1/alerts/channels", token, map[string]any{
+		"name":         "应被拦截的本机 SSRF Webhook",
+		"channel_type": "webhook",
+		"webhook_url":  hookSrv.URL,
+		"enabled":      true,
+	})
+	if blockedCode == http.StatusOK {
+		t.Fatalf("默认配置下应拦截指向 127.0.0.1 的告警 Webhook（防 SSRF），实际放行 body=%s", string(blockedRaw))
+	}
+
+	t.Setenv("FNDECK_ALLOW_PRIVATE_WEBHOOKS", "true")
 	code, raw = apiJSON(t, http.MethodPost, baseURL+"/api/v1/alerts/channels", token, map[string]any{
 		"name":             "本地测试 Webhook",
 		"channel_type":     "markdown",
