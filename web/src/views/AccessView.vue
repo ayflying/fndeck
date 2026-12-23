@@ -20,6 +20,13 @@ import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 
+const props = withDefaults(
+  defineProps<{
+    embedded?: boolean;
+  }>(),
+  { embedded: false },
+);
+
 const { currentWorkspace, isSuperAdmin, syncWorkspaceSelection, setCurrentWorkspace } = useSession();
 const toast = useToast();
 
@@ -190,6 +197,7 @@ onMounted(() => void loadData());
 <template>
   <div class="w-full flex flex-col gap-4">
     <PageHeader
+      v-if="!props.embedded"
       title="空间与访问令牌"
       :subtitle="`当前空间 ${currentWorkspace} · 团队协作角色与面向 AI / CLI 的 PAT 令牌`"
     >
@@ -208,6 +216,25 @@ onMounted(() => void loadData());
         </button>
       </template>
     </PageHeader>
+    <div v-else class="deck-panel px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="text-xs" style="color: var(--text-muted)">
+        当前空间 <strong class="font-mono-num" style="color: var(--text-primary)">{{ currentWorkspace || '-' }}</strong> · 管理团队协作角色与面向 AI / CLI 的 PAT 令牌
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" class="deck-btn deck-btn-sm" :disabled="loading" @click="loadData">
+          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
+          刷新
+        </button>
+        <button type="button" class="deck-btn deck-btn-sm" @click="wsOpen = true">
+          <Plus class="w-3.5 h-3.5" />
+          新建空间
+        </button>
+        <button type="button" class="deck-btn deck-btn-sm deck-btn-primary" @click="openPatModal">
+          <KeyRound class="w-3.5 h-3.5" />
+          创建 PAT / MCP 令牌
+        </button>
+      </div>
+    </div>
 
     <!-- 空间成员表 -->
     <div class="deck-panel overflow-hidden">

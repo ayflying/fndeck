@@ -57,6 +57,36 @@ type MeRes struct {
 	PATScopes      []string    `json:"pat_scopes"       dc:"PAT 授权范围列表"`
 }
 
+// UpdateProfileReq 当前登录用户自助修改个人资料（用户名、昵称、邮箱、头像地址与可选改密）。
+type UpdateProfileReq struct {
+	g.Meta          `path:"/auth/me" method:"patch" tags:"认证" summary:"更新当前登录用户个人资料"`
+	Username        *string `json:"username"         v:"length:3,32|regex:^[a-zA-Z0-9_-]+$" dc:"新的登录用户名（3-32位字母数字下划线或连字符）"`
+	DisplayName     *string `json:"display_name"     v:"max-length:64"                      dc:"显示昵称"`
+	Email           *string `json:"email"            v:"email|max-length:128"               dc:"邮箱地址"`
+	AvatarUrl       *string `json:"avatar_url"       v:"max-length:512"                     dc:"头像地址（支持 https URL、站内上传路径或置空）"`
+	CurrentPassword *string `json:"current_password" v:"max-length:72"                      dc:"修改密码时必填的当前密码"`
+	NewPassword     *string `json:"new_password"     v:"length:8,72"                        dc:"新登录密码（8-72位）"`
+}
+
+// UpdateProfileRes 更新个人资料响应（用户名变更时同步下发新 JWT）。
+type UpdateProfileRes struct {
+	User        UserProfile `json:"user"                   dc:"更新后的用户信息"`
+	AccessToken string      `json:"access_token,omitempty" dc:"用户名变更时同步刷新的 JWT 访问令牌"`
+	ExpiresIn   int64       `json:"expires_in,omitempty"   dc:"新令牌有效期（秒）"`
+}
+
+// UploadAvatarReq 当前登录用户上传本地图片作为头像（支持 png/jpeg/webp/gif，最大 1MB）。
+type UploadAvatarReq struct {
+	g.Meta      `path:"/auth/me/avatar" method:"post" tags:"认证" summary:"上传当前登录用户头像"`
+	ImageBase64 string `json:"image_base64" v:"required" dc:"图片 Base64 数据（支持 data:image/...;base64, 前缀）"`
+}
+
+// UploadAvatarRes 上传用户头像响应。
+type UploadAvatarRes struct {
+	AvatarUrl string      `json:"avatar_url" dc:"持久化后的头像访问地址"`
+	User      UserProfile `json:"user"       dc:"更新后的用户信息"`
+}
+
 // AuthConfigReq 获取登录页公开认证配置请求（免鉴权）。
 type AuthConfigReq struct {
 	g.Meta `path:"/auth/config" method:"get" tags:"认证" summary:"获取登录页公开认证策略（含 Casdoor 开关）"`

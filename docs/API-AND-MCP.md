@@ -31,6 +31,9 @@
 | `GET` | `/api/v1/auth/config` | 获取登录页公开认证策略（站点标题、自助注册开关、Casdoor 开关与普通用户本地登录开关） | 公开 |
 | `GET` | `/api/v1/auth/casdoor/authorize` | 签发防 CSRF state 并返回 Casdoor OAuth2 授权跳转地址 | 公开 |
 | `POST` | `/api/v1/auth/casdoor/callback` | 校验 OAuth2 回调并换取 Casdoor 身份，按相同邮箱（大小写无关）自动绑定已有本地账号或按配置建号后签发 JWT | 公开 |
+| `PATCH` | `/api/v1/auth/me` | 修改当前登录用户个人资料（用户名、显示昵称、邮箱、头像地址与登录密码，用户名变更自动下发新 JWT） | 已登录（仅 Web JWT） |
+| `POST` | `/api/v1/auth/me/avatar` | 上传当前登录用户头像图片（支持 PNG/JPEG/WebP/GIF，最大 1MB，写入统一对象存储/本地卷） | 已登录（仅 Web JWT） |
+| `GET` | `/api/v1/auth/avatars/{filename}` | 读取站内上传的用户头像图片（严格文件名白名单与强缓存） | 公开 |
 | `GET` | `/api/v1/workspaces` | 列出当前用户所属工作空间与角色 | 已登录 |
 | `POST` | `/api/v1/workspaces/{ws}/members` | 邀请成员并分配角色（`developer` / `viewer`） | `workspace_owner` |
 | `POST` | `/api/v1/tokens` | 创建受限 PAT（明文仅创建时返回一次） | 已登录 |

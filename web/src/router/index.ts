@@ -8,7 +8,7 @@ import AppDetailView from '@/views/AppDetailView.vue';
 import NodesView from '@/views/NodesView.vue';
 import DataNodeDetailView from '@/views/DataNodeDetailView.vue';
 import ComputeNodeDetailView from '@/views/ComputeNodeDetailView.vue';
-import AccessView from '@/views/AccessView.vue';
+import ProfileView from '@/views/ProfileView.vue';
 import UsersView from '@/views/UsersView.vue';
 import GroupsView from '@/views/GroupsView.vue';
 import SettingsView from '@/views/SettingsView.vue';
@@ -50,7 +50,9 @@ const router = createRouter({
         { path: 'nodes/compute/:id(\\d+)', name: 'compute-node-detail', component: ComputeNodeDetailView },
         { path: 'nodes/:engine(pg|redis)/:id(\\d+)', name: 'data-node-detail', component: DataNodeDetailView },
         { path: 'nodes/:tab(compute|pg|redis)?', name: 'nodes', component: NodesView },
-        { path: 'access', name: 'access', component: AccessView },
+        { path: 'profile', name: 'profile', component: ProfileView },
+        // 兼容旧版 /access 链接，统一收敛至用户设置「空间与令牌」导航
+        { path: 'access', name: 'access', redirect: { name: 'profile', query: { tab: 'access' } } },
         { path: 'billing', name: 'billing', component: BillingView },
         { path: 'alerts', name: 'alerts', component: AlertsView },
         {

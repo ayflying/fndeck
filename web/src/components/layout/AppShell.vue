@@ -8,7 +8,6 @@ import {
   Box,
   Coins,
   FileClock,
-  KeyRound,
   LogOut,
   Menu,
   Moon,
@@ -41,7 +40,6 @@ const mainNav = [
   { name: 'dashboard', path: '/dashboard', label: '仪表盘', icon: Activity },
   { name: 'apps', path: '/apps', label: '应用管理', icon: Box },
   { name: 'nodes', path: '/nodes', label: '节点与池', icon: Server },
-  { name: 'access', path: '/access', label: '空间与令牌', icon: KeyRound },
   { name: 'billing', path: '/billing', label: '计费账单', icon: Wallet },
   { name: 'alerts', path: '/alerts', label: '告警通知', icon: Bell },
 ];
@@ -141,32 +139,40 @@ function handleLogout() {
         </div>
       </div>
 
-      <!-- 底部当前用户信息与退出 -->
-      <div class="shell-user p-4 border-t border-white/10 xl:flex items-center gap-3 shrink-0" :class="menuOpen ? 'flex' : 'hidden'">
-        <img
-          v-if="user?.avatar_url && !avatarLoadFailed"
-          :src="user.avatar_url"
-          :alt="user?.display_name || user?.username || '用户头像'"
-          referrerpolicy="no-referrer"
-          class="size-9 rounded-full object-cover shrink-0 bg-slate-800"
-          @error="avatarLoadFailed = true"
-        />
-        <span
-          v-else
-          aria-hidden="true"
-          class="size-9 grid place-items-center rounded-full bg-blue-400/20 text-blue-100 font-semibold shrink-0"
-        >{{ (user?.display_name || user?.username || '').slice(0, 1) }}</span>
-        <div class="min-w-0 flex-1">
-          <div class="text-sm font-medium text-slate-100 truncate">
-            {{ user?.display_name || user?.username }}
+      <!-- 底部当前用户信息（点击进入用户设置：个人资料 / 空间与令牌）与退出 -->
+      <div class="shell-user p-3 border-t border-white/10 xl:flex items-center gap-2 shrink-0" :class="menuOpen ? 'flex' : 'hidden'">
+        <RouterLink
+          to="/profile"
+          class="flex items-center gap-3 min-w-0 flex-1 rounded-lg px-2 py-1.5 transition-colors hover:bg-slate-800/80"
+          :class="{ 'bg-slate-800/90': route.path.startsWith('/profile') }"
+          title="点击进入用户设置（修改资料、头像、空间与令牌）"
+          @click="menuOpen = false"
+        >
+          <img
+            v-if="user?.avatar_url && !avatarLoadFailed"
+            :src="user.avatar_url"
+            :alt="user?.display_name || user?.username || '用户头像'"
+            referrerpolicy="no-referrer"
+            class="size-9 rounded-full object-cover shrink-0 bg-slate-800"
+            @error="avatarLoadFailed = true"
+          />
+          <span
+            v-else
+            aria-hidden="true"
+            class="size-9 grid place-items-center rounded-full bg-blue-400/20 text-blue-100 font-semibold shrink-0"
+          >{{ (user?.display_name || user?.username || '').slice(0, 1) }}</span>
+          <div class="min-w-0 flex-1">
+            <div class="text-sm font-medium text-slate-100 truncate">
+              {{ user?.display_name || user?.username }}
+            </div>
+            <div class="text-[12px] text-slate-400 truncate">
+              {{ isSuperAdmin ? '超级管理员' : '普通用户' }} · 用户设置
+            </div>
           </div>
-          <div class="text-[12px] text-slate-400 truncate">
-            {{ isSuperAdmin ? '超级管理员' : '普通用户' }}
-          </div>
-        </div>
+        </RouterLink>
         <button
           type="button"
-          class="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-100 cursor-pointer"
+          class="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-100 cursor-pointer shrink-0"
           title="退出登录"
           @click="handleLogout"
         >

@@ -130,6 +130,13 @@ export function useSession() {
     await applyAuthResult(res);
   }
 
+  function updateUser(nextUser: UserInfo, nextToken?: string) {
+    user.value = { ...nextUser };
+    if (nextToken) {
+      setAuthToken(nextToken);
+    }
+  }
+
   function logout() {
     setAuthToken('');
     user.value = null;
@@ -152,6 +159,7 @@ export function useSession() {
     login,
     register,
     loginWithCasdoor,
+    updateUser,
     logout,
     syncWorkspaceSelection,
   };

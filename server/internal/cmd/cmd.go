@@ -30,6 +30,7 @@ import (
 	svcApp "github.com/ayflying/fndeck/server/internal/service/app"
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	svcAuth "github.com/ayflying/fndeck/server/internal/service/auth"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/cronsched"
@@ -138,6 +139,19 @@ func RegisterRoutes(s *ghttp.Server) {
 	})
 	// 注册应用云存储公开/签名直链与 /data/v1/files 运行期接口
 	registerFileRoutes(s, middlewareSvc)
+
+	// 用户上传头像公开只读访问入口（挂在 /api/v1 前缀下天然兼容开发代理与反向代理，不经过鉴权中间件）
+	s.BindHandler("GET:/api/v1/auth/avatars/:filename", func(r *ghttp.Request) {
+		raw, contentType, err := svcAuth.ReadAvatar(r.Context(), r.Get("filename").String())
+		if err != nil {
+			r.Response.WriteHeader(http.StatusNotFound)
+			return
+		}
+		r.Response.Header().Set("Content-Type", contentType)
+		r.Response.Header().Set("Cache-Control", "public, max-age=604800")
+		r.Response.Header().Set("X-Content-Type-Options", "nosniff")
+		r.Response.Write(raw)
+	})
 
 	// 平台控制面 REST API
 	s.Group("/api/v1", func(group *ghttp.RouterGroup) {

@@ -39,6 +39,34 @@ export function fetchMeApi() {
   }>('/api/v1/auth/me');
 }
 
+export function updateProfileApi(payload: {
+  username?: string;
+  display_name?: string;
+  email?: string;
+  avatar_url?: string;
+  current_password?: string;
+  new_password?: string;
+}) {
+  return requestApi<{
+    user: UserInfo;
+    access_token?: string;
+    expires_in?: number;
+  }>('/api/v1/auth/me', {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function uploadAvatarApi(imageBase64: string) {
+  return requestApi<{
+    avatar_url: string;
+    user: UserInfo;
+  }>('/api/v1/auth/me/avatar', {
+    method: 'POST',
+    body: { image_base64: imageBase64 },
+  });
+}
+
 export function fetchAuthConfigApi() {
   return requestApi<AuthPublicConfig>('/api/v1/auth/config');
 }
