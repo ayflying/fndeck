@@ -43,24 +43,10 @@ const imageForm = reactive({
 
 function openDeployModal() {
   if (props.app.mode === 'code') {
-    router.push({ name: 'app-release-editor', params: { slug: props.app.slug }, query: { workspace: props.workspace } });
+    router.push({ name: 'app-release-editor', params: { slug: props.app.slug }, query: { workspace: props.workspace, runtime: props.app.runtime || 'node' } });
     return;
   }
-  if (props.app.mode === 'code') {
-    if (props.app.runtime === 'python') {
-      codeForm.entry = 'main.py';
-      codeForm.code = `def handler(event, context):\n    return {"statusCode": 200, "body": {"ok": True}}\n`;
-    } else if (props.app.runtime === 'bun') {
-      codeForm.entry = 'index.ts';
-      codeForm.code = `export default {\n  async fetch(request: Request): Promise<Response> {\n    return Response.json({ ok: true, runtime: 'bun', url: request.url });\n  },\n};\n`;
-    } else {
-      codeForm.entry = 'index.mjs';
-    }
-    codeFiles.value = [{ path: codeForm.entry, content: codeForm.code }];
-    codeForm.note = '';
-  } else {
-    imageForm.note = '';
-  }
+  imageForm.note = '';
   deployOpen.value = true;
 }
 

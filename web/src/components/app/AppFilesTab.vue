@@ -14,7 +14,6 @@ import { useToast } from '@/composables/useToast';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
-import FileWorkbench from '@/components/app/FileWorkbench.vue';
 
 const props = defineProps<{
   workspace: string;
@@ -143,7 +142,6 @@ onMounted(() => void loadFiles());
 
 <template>
   <div class="deck-card p-4 space-y-4">
-    <FileWorkbench :workspace="workspace" :app-slug="appSlug" />
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
         <input
