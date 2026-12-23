@@ -16,6 +16,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 )
 
@@ -107,6 +108,17 @@ func (s *Service) CollectionCreate(ctx context.Context, req *v1.CollectionCreate
 	}
 	if !json.Valid(req.Doc) {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "doc 必须是合法的 JSON 文档")
+	}
+	// 若当前集合尚不存在，则校验云数据库集合数量防刷上限
+	if cnt, cErr := dao.AppCollectionItems.Ctx(ctx).Where(do.AppCollectionItems{
+		AppId:          appID,
+		CollectionName: req.Col,
+	}).Count(); cErr == nil && cnt == 0 {
+		if meta, _ := billing.DefaultMeter().ResolveAppOwnerMeta(ctx, appID); meta != nil {
+			if reason := billing.DefaultMeter().CheckDBObjectLimit(ctx, meta.OwnerUserID, appID, true, false); reason != nil {
+				return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, reason.Message)
+			}
+		}
 	}
 	id, err := dao.AppCollectionItems.Ctx(ctx).Data(do.AppCollectionItems{
 		AppId:          appID,

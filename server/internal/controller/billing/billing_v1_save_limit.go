@@ -14,14 +14,26 @@ func (c *ControllerV1) SaveLimit(ctx context.Context, req *v1.SaveLimitReq) (res
 		return nil, err
 	}
 	item, err := c.svc.SaveLimit(ctx, u.UserId, svcBilling.SaveLimitInput{
-		AppID:               req.AppId,
-		MaxDailyGBs:         req.MaxDailyGbs,
-		MaxDailyInvocations: req.MaxDailyInvocations,
-		MaxDailyEgressMB:    req.MaxDailyEgressMb,
-		MaxDailyRU:          req.MaxDailyRu,
-		MaxDailyWU:          req.MaxDailyWu,
-		MaxStorageMB:        req.MaxStorageMb,
-		Enabled:             req.Enabled,
+		AppID:                        req.AppId,
+		MaxDailyGBs:                  req.MaxDailyGbs,
+		MaxDailyInvocations:          req.MaxDailyInvocations,
+		MaxDailyEgressMB:             req.MaxDailyEgressMb,
+		MaxDailyRU:                   req.MaxDailyRu,
+		MaxDailyWU:                   req.MaxDailyWu,
+		MaxStorageMB:                 req.MaxStorageMb,
+		MaxMonthlyGBs:                req.MaxMonthlyGbs,
+		MaxMonthlyInvocations:        req.MaxMonthlyInvocations,
+		MaxMonthlyFnEgressMB:         req.MaxMonthlyFnEgressMb,
+		MaxDBStorageMB:               req.MaxDbStorageMb,
+		MaxDBCollections:             req.MaxDbCollections,
+		MaxDBIndexes:                 req.MaxDbIndexes,
+		MaxCloudStorageMB:            req.MaxCloudStorageMb,
+		MaxMonthlyStorageDownloadOps: req.MaxMonthlyStorageDownloadOps,
+		MaxMonthlyStorageUploadOps:   req.MaxMonthlyStorageUploadOps,
+		MaxMonthlyStorageEgressMB:    req.MaxMonthlyStorageEgressMb,
+		MaxStaticStorageMB:           req.MaxStaticStorageMb,
+		MaxMonthlyStaticEgressMB:     req.MaxMonthlyStaticEgressMb,
+		Enabled:                      req.Enabled,
 	})
 	if err != nil {
 		return nil, err

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue';
+import { onMounted, ref } from 'vue';
 import { BarChart3, Receipt, RefreshCw, ShieldAlert, Wallet } from 'lucide-vue-next';
 import {
   getBillingAccountApi,
@@ -7,11 +7,13 @@ import {
   listBillingLedgerApi,
   listBillingLimitsApi,
   saveBillingLimitApi,
+  type SaveBillingLimitPayload,
 } from '@/api/billing';
 import { listAppsApi } from '@/api/apps';
 import type { AppItem } from '@/types/api';
 import {
   accountStatusText,
+  emptyResourceLimitValues,
   formatBytes,
   formatMicroYuan,
   ledgerTypeLabel,
@@ -20,14 +22,14 @@ import {
   type BillingLedgerItem,
   type BillingLimitItem,
   type BillingUsageReport,
+  type ResourceLimitValues,
 } from '@/types/billing';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
-import BaseModal from '@/components/ui/BaseModal.vue';
-import FormField from '@/components/ui/FormField.vue';
+import ResourceLimitModal from '@/components/billing/ResourceLimitModal.vue';
 
 const { currentWorkspace } = useSession();
 const toast = useToast();
@@ -46,20 +48,12 @@ const workspaceApps = ref<AppItem[]>([]);
 const granularity = ref<'hour' | 'day' | 'month'>('day');
 const days = ref(30);
 
-// 编辑每日资源上限弹框
+// 资源上限配置弹框（复用通用四大类十四项组件）
 const limitModalOpen = ref(false);
 const savingLimit = ref(false);
-const limitForm = reactive({
-  app_id: 0,
-  app_label: '个人账号全局上限',
-  max_daily_gbs: 0,
-  max_daily_invocations: 0,
-  max_daily_egress_mb: 0,
-  max_daily_ru: 0,
-  max_daily_wu: 0,
-  max_storage_mb: 0,
-  enabled: true,
-});
+const limitInitialAppId = ref(0);
+const limitInitialEnabled = ref(true);
+const limitInitialValues = ref<Partial<ResourceLimitValues>>(emptyResourceLimitValues());
 
 async function loadAll() {
   loading.value = true;
@@ -98,54 +92,45 @@ async function reloadUsage() {
 }
 
 function openEditLimit(item: BillingLimitItem) {
-  limitForm.app_id = item.app_id;
-  limitForm.app_label = item.app_label;
-  limitForm.max_daily_gbs = item.max_daily_gbs;
-  limitForm.max_daily_invocations = item.max_daily_invocations;
-  limitForm.max_daily_egress_mb = item.max_daily_egress_mb;
-  limitForm.max_daily_ru = item.max_daily_ru;
-  limitForm.max_daily_wu = item.max_daily_wu;
-  limitForm.max_storage_mb = item.max_storage_mb;
-  limitForm.enabled = item.enabled;
+  limitInitialAppId.value = item.app_id;
+  limitInitialEnabled.value = item.enabled;
+  limitInitialValues.value = { ...item };
   limitModalOpen.value = true;
 }
 
 function openNewAppLimit() {
   const firstApp = workspaceApps.value[0];
-  limitForm.app_id = firstApp ? firstApp.id : 0;
-  limitForm.app_label = firstApp ? firstApp.slug : '个人账号全局上限';
-  limitForm.max_daily_gbs = 0;
-  limitForm.max_daily_invocations = 0;
-  limitForm.max_daily_egress_mb = 0;
-  limitForm.max_daily_ru = 0;
-  limitForm.max_daily_wu = 0;
-  limitForm.max_storage_mb = 0;
-  limitForm.enabled = true;
+  limitInitialAppId.value = firstApp ? firstApp.id : 0;
+  limitInitialEnabled.value = true;
+  limitInitialValues.value = emptyResourceLimitValues();
   limitModalOpen.value = true;
 }
 
-async function submitLimit() {
+async function submitLimit(payload: SaveBillingLimitPayload) {
   savingLimit.value = true;
   try {
-    await saveBillingLimitApi({
-      app_id: Number(limitForm.app_id) || 0,
-      max_daily_gbs: Number(limitForm.max_daily_gbs) || 0,
-      max_daily_invocations: Number(limitForm.max_daily_invocations) || 0,
-      max_daily_egress_mb: Number(limitForm.max_daily_egress_mb) || 0,
-      max_daily_ru: Number(limitForm.max_daily_ru) || 0,
-      max_daily_wu: Number(limitForm.max_daily_wu) || 0,
-      max_storage_mb: Number(limitForm.max_storage_mb) || 0,
-      enabled: limitForm.enabled,
-    });
+    await saveBillingLimitApi(payload);
     limitModalOpen.value = false;
-    toast.success('每日资源上限已保存并实时生效');
+    toast.success('资源上限已保存并实时生效');
     const res = await listBillingLimitsApi();
     limits.value = res.items || [];
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '保存每日资源上限失败');
+    toast.error(err instanceof Error ? err.message : '保存资源上限失败');
   } finally {
     savingLimit.value = false;
   }
+}
+
+function formatLimitMB(mb?: number): string {
+  if (!mb || mb <= 0) return '不限';
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2).replace(/\.?0+$/, '')} GB`;
+  return `${mb} MB`;
+}
+
+function formatLimitCount(n?: number): string {
+  if (!n || n <= 0) return '不限';
+  if (n >= 10000) return `${(n / 10000).toFixed(2).replace(/\.?0+$/, '')}万`;
+  return n.toLocaleString('zh-CN');
 }
 
 function statusValue(st?: string): string {
@@ -239,12 +224,16 @@ onMounted(() => {
     >
       <span class="font-medium" style="color: var(--text-main)">当前参考单价：</span>
       <span>函数资源 ¥{{ pricing.fn_gbs_price_yuan }}/GBs</span>
-      <span>常驻保活 ¥{{ pricing.fn_idle_gbs_price_yuan }}/GBs</span>
-      <span>调用次数 ¥{{ pricing.fn_invoc_price_per_10k_yuan }}/万次</span>
-      <span>出网流量 ¥{{ pricing.fn_egress_price_per_gb_yuan }}/GB</span>
-      <span>数据容量 ¥{{ pricing.db_storage_price_gb_day }}/GB·天</span>
+      <span>函数调用 ¥{{ pricing.fn_invoc_price_per_10k_yuan }}/万次</span>
+      <span>函数出网 ¥{{ pricing.fn_egress_price_per_gb_yuan }}/GB</span>
+      <span>数据库容量 ¥{{ pricing.db_storage_price_gb_day }}/GB·天</span>
       <span>读操作 ¥{{ pricing.db_ru_price_per_10k_yuan }}/万RU</span>
       <span>写操作 ¥{{ pricing.db_wu_price_per_10k_yuan }}/万WU</span>
+      <span>云存储容量 ¥{{ pricing.storage_price_gb_day }}/GB·天</span>
+      <span>存储上传/下载 ¥{{ pricing.storage_upload_price_per_10k_yuan }}/¥{{ pricing.storage_download_price_per_10k_yuan }}/万次</span>
+      <span>存储出网 ¥{{ pricing.storage_egress_price_per_gb_yuan }}/GB</span>
+      <span>静态托管容量 ¥{{ pricing.static_price_gb_day }}/GB·天</span>
+      <span>托管流量 ¥{{ pricing.static_egress_price_per_gb_yuan }}/GB</span>
     </div>
 
     <!-- Tab 栏 -->
@@ -264,7 +253,7 @@ onMounted(() => {
           :class="{ 'deck-btn-primary': activeTab === 'limits' }"
           @click="activeTab = 'limits'"
         >
-          每日资源上限（防刷）
+          资源上限（防刷）
         </button>
         <button
           type="button"
@@ -380,12 +369,10 @@ onMounted(() => {
             <tr>
               <th>作用范围</th>
               <th>状态</th>
-              <th>今日调用 / 上限</th>
-              <th>今日 GBs / 上限</th>
-              <th>今日流量 / 上限</th>
-              <th>今日 RU / 上限</th>
-              <th>今日 WU / 上限</th>
-              <th>存储 / 上限</th>
+              <th>云函数（本月已用 / 上限）</th>
+              <th>云数据库（今日 RU·WU / 容量 / 对象）</th>
+              <th>云存储（容量 / 本月读写与流量）</th>
+              <th>前端托管（容量 / 本月流量）</th>
               <th class="text-right">操作</th>
             </tr>
           </thead>
@@ -395,17 +382,24 @@ onMounted(() => {
               <td>
                 <StatusBadge :value="item.enabled ? 'enabled' : 'disabled'" :label="item.enabled ? '启用' : '停用'" />
               </td>
-              <td>{{ item.today.fn_invocations }} / {{ item.max_daily_invocations || '不限' }}</td>
-              <td>{{ item.today.fn_gbs.toFixed(2) }} / {{ item.max_daily_gbs || '不限' }}</td>
-              <td>
-                {{ formatBytes(item.today.fn_egress_bytes) }} /
-                {{ item.max_daily_egress_mb ? `${item.max_daily_egress_mb} MB` : '不限' }}
+              <td class="space-y-0.5 font-mono-num">
+                <div>GBs: {{ (item.month?.fn_gbs || 0).toFixed(2) }} / {{ formatLimitCount(item.max_monthly_gbs) }}</div>
+                <div>调用: {{ formatLimitCount(item.month?.fn_invocations || 0) }} / {{ formatLimitCount(item.max_monthly_invocations) }}</div>
+                <div>出网: {{ formatBytes(item.month?.fn_egress_bytes || 0) }} / {{ formatLimitMB(item.max_monthly_fn_egress_mb) }}</div>
               </td>
-              <td>{{ item.today.db_ru }} / {{ item.max_daily_ru || '不限' }}</td>
-              <td>{{ item.today.db_wu }} / {{ item.max_daily_wu || '不限' }}</td>
-              <td>
-                {{ formatBytes(item.today.db_storage_bytes) }} /
-                {{ item.max_storage_mb ? `${item.max_storage_mb} MB` : '不限' }}
+              <td class="space-y-0.5 font-mono-num">
+                <div>容量: {{ formatBytes(item.month?.db_storage_bytes || 0) }} / {{ formatLimitMB(item.max_db_storage_mb || item.max_storage_mb) }}</div>
+                <div>日 RU/WU: {{ item.today.db_ru }}/{{ formatLimitCount(item.max_daily_ru) }} · {{ item.today.db_wu }}/{{ formatLimitCount(item.max_daily_wu) }}</div>
+                <div>集合/索引: {{ item.month?.db_collections || 0 }}/{{ item.max_db_collections || '不限' }} · {{ item.month?.db_indexes || 0 }}/{{ item.max_db_indexes || '不限' }}</div>
+              </td>
+              <td class="space-y-0.5 font-mono-num">
+                <div>容量: {{ formatBytes(item.month?.storage_bytes || 0) }} / {{ formatLimitMB(item.max_cloud_storage_mb) }}</div>
+                <div>上/下: {{ item.month?.storage_upload_ops || 0 }}/{{ formatLimitCount(item.max_monthly_storage_upload_ops) }} · {{ item.month?.storage_download_ops || 0 }}/{{ formatLimitCount(item.max_monthly_storage_download_ops) }}</div>
+                <div>出网: {{ formatBytes(item.month?.storage_egress_bytes || 0) }} / {{ formatLimitMB(item.max_monthly_storage_egress_mb) }}</div>
+              </td>
+              <td class="space-y-0.5 font-mono-num">
+                <div>容量: {{ formatBytes(item.month?.static_bytes || 0) }} / {{ formatLimitMB(item.max_static_storage_mb) }}</div>
+                <div>流量: {{ formatBytes(item.month?.static_egress_bytes || 0) }} / {{ formatLimitMB(item.max_monthly_static_egress_mb) }}</div>
               </td>
               <td class="text-right">
                 <button type="button" class="deck-btn deck-btn-sm" @click="openEditLimit(item)">
@@ -449,55 +443,17 @@ onMounted(() => {
       <EmptyState v-else title="暂无资金变动流水" />
     </div>
 
-    <!-- 编辑每日上限弹框 -->
-    <BaseModal
+    <!-- 编辑资源上限弹框（四大类十四项） -->
+    <ResourceLimitModal
       :open="limitModalOpen"
-      title="配置每日资源上限（0 表示不限）"
+      :saving="savingLimit"
+      :show-scope-selector="true"
+      :apps="workspaceApps"
+      :initial-app-id="limitInitialAppId"
+      :initial-enabled="limitInitialEnabled"
+      :initial-values="limitInitialValues"
       @close="limitModalOpen = false"
-    >
-      <div class="space-y-3">
-        <FormField label="作用对象">
-          <select v-model.number="limitForm.app_id" class="deck-select">
-            <option :value="0">个人账号全局上限</option>
-            <option v-for="app in workspaceApps" :key="app.id" :value="app.id">
-              应用：{{ app.slug }} (#{{ app.id }})
-            </option>
-          </select>
-        </FormField>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <FormField label="每日最大调用次数">
-            <input v-model.number="limitForm.max_daily_invocations" type="number" min="0" class="deck-input" />
-          </FormField>
-          <FormField label="每日最大资源量（GBs）">
-            <input v-model.number="limitForm.max_daily_gbs" type="number" min="0" step="0.1" class="deck-input" />
-          </FormField>
-          <FormField label="每日最大出网流量（MB）">
-            <input v-model.number="limitForm.max_daily_egress_mb" type="number" min="0" class="deck-input" />
-          </FormField>
-          <FormField label="每日最大读操作（RU）">
-            <input v-model.number="limitForm.max_daily_ru" type="number" min="0" class="deck-input" />
-          </FormField>
-          <FormField label="每日最大写操作（WU）">
-            <input v-model.number="limitForm.max_daily_wu" type="number" min="0" class="deck-input" />
-          </FormField>
-          <FormField label="最大累计存储容量（MB）">
-            <input v-model.number="limitForm.max_storage_mb" type="number" min="0" class="deck-input" />
-          </FormField>
-        </div>
-
-        <label class="flex items-center gap-2 text-sm cursor-pointer">
-          <input v-model="limitForm.enabled" type="checkbox" />
-          <span>启用此防刷上限拦截（触及阈值自动返回 HTTP 429）</span>
-        </label>
-      </div>
-
-      <template #footer>
-        <button type="button" class="deck-btn" @click="limitModalOpen = false">取消</button>
-        <button type="button" class="deck-btn deck-btn-primary" :disabled="savingLimit" @click="submitLimit">
-          {{ savingLimit ? '保存中...' : '保存并生效' }}
-        </button>
-      </template>
-    </BaseModal>
+      @submit="submitLimit"
+    />
   </div>
 </template>

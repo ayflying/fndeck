@@ -50,6 +50,12 @@ const cfgForm = reactive<BillingConfig>({
   db_storage_price_gb_day: 0.07,
   db_ru_price_per_10k_yuan: 0.015,
   db_wu_price_per_10k_yuan: 0.05,
+  storage_price_gb_day: 0.0043,
+  storage_download_price_per_10k_yuan: 0.01,
+  storage_upload_price_per_10k_yuan: 0.01,
+  storage_egress_price_per_gb_yuan: 0.18,
+  static_price_gb_day: 0.0043,
+  static_egress_price_per_gb_yuan: 0.18,
   pool_multipliers: {},
 });
 const initialFreeYuan = ref(0);
@@ -388,30 +394,70 @@ onMounted(() => {
         </FormField>
       </div>
 
-      <div class="border-t pt-4 space-y-3" style="border-color: var(--border-line)">
-        <h3 class="text-sm font-semibold">云函数与内置数据层按量单价（填 0 即免费）</h3>
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <FormField label="云函数资源单价（元 / GBs）">
-            <input v-model.number="cfgForm.fn_gbs_price_yuan" type="number" min="0" step="0.000001" class="deck-input" />
-          </FormField>
-          <FormField label="常驻保活单价（元 / GBs）">
-            <input v-model.number="cfgForm.fn_idle_gbs_price_yuan" type="number" min="0" step="0.000001" class="deck-input" />
-          </FormField>
-          <FormField label="云函数调用次数（元 / 万次）">
-            <input v-model.number="cfgForm.fn_invoc_price_per_10k_yuan" type="number" min="0" step="0.0001" class="deck-input" />
-          </FormField>
-          <FormField label="云函数出网流量（元 / GB）">
-            <input v-model.number="cfgForm.fn_egress_price_per_gb_yuan" type="number" min="0" step="0.01" class="deck-input" />
-          </FormField>
-          <FormField label="数据存储容量（元 / GB·天）">
-            <input v-model.number="cfgForm.db_storage_price_gb_day" type="number" min="0" step="0.001" class="deck-input" />
-          </FormField>
-          <FormField label="数据读操作（元 / 万 RU）">
-            <input v-model.number="cfgForm.db_ru_price_per_10k_yuan" type="number" min="0" step="0.001" class="deck-input" />
-          </FormField>
-          <FormField label="数据写操作（元 / 万 WU）">
-            <input v-model.number="cfgForm.db_wu_price_per_10k_yuan" type="number" min="0" step="0.001" class="deck-input" />
-          </FormField>
+      <div class="border-t pt-4 space-y-4" style="border-color: var(--border-line)">
+        <h3 class="text-sm font-semibold">全维度按量单价（填 0 即免费）</h3>
+
+        <div class="space-y-2">
+          <div class="text-xs font-medium" style="color: var(--text-muted)">云函数</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <FormField label="资源使用量（元 / GBs）">
+              <input v-model.number="cfgForm.fn_gbs_price_yuan" type="number" min="0" step="0.000001" class="deck-input" />
+            </FormField>
+            <FormField label="常驻保活（元 / GBs）">
+              <input v-model.number="cfgForm.fn_idle_gbs_price_yuan" type="number" min="0" step="0.000001" class="deck-input" />
+            </FormField>
+            <FormField label="调用次数（元 / 万次）">
+              <input v-model.number="cfgForm.fn_invoc_price_per_10k_yuan" type="number" min="0" step="0.0001" class="deck-input" />
+            </FormField>
+            <FormField label="出网流量（元 / GB）">
+              <input v-model.number="cfgForm.fn_egress_price_per_gb_yuan" type="number" min="0" step="0.01" class="deck-input" />
+            </FormField>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="text-xs font-medium" style="color: var(--text-muted)">云数据库</div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <FormField label="容量（元 / GB·天）">
+              <input v-model.number="cfgForm.db_storage_price_gb_day" type="number" min="0" step="0.001" class="deck-input" />
+            </FormField>
+            <FormField label="读操作使用量（元 / 万 RU）">
+              <input v-model.number="cfgForm.db_ru_price_per_10k_yuan" type="number" min="0" step="0.001" class="deck-input" />
+            </FormField>
+            <FormField label="写操作使用量（元 / 万 WU）">
+              <input v-model.number="cfgForm.db_wu_price_per_10k_yuan" type="number" min="0" step="0.001" class="deck-input" />
+            </FormField>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="text-xs font-medium" style="color: var(--text-muted)">内置云存储</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <FormField label="容量（元 / GB·天）">
+              <input v-model.number="cfgForm.storage_price_gb_day" type="number" min="0" step="0.0001" class="deck-input" />
+            </FormField>
+            <FormField label="下载操作次数（元 / 万次）">
+              <input v-model.number="cfgForm.storage_download_price_per_10k_yuan" type="number" min="0" step="0.001" class="deck-input" />
+            </FormField>
+            <FormField label="上传操作次数（元 / 万次）">
+              <input v-model.number="cfgForm.storage_upload_price_per_10k_yuan" type="number" min="0" step="0.001" class="deck-input" />
+            </FormField>
+            <FormField label="出网流量（元 / GB）">
+              <input v-model.number="cfgForm.storage_egress_price_per_gb_yuan" type="number" min="0" step="0.01" class="deck-input" />
+            </FormField>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="text-xs font-medium" style="color: var(--text-muted)">前端网站托管</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <FormField label="容量（元 / GB·天）">
+              <input v-model.number="cfgForm.static_price_gb_day" type="number" min="0" step="0.0001" class="deck-input" />
+            </FormField>
+            <FormField label="托管流量（元 / GB）">
+              <input v-model.number="cfgForm.static_egress_price_per_gb_yuan" type="number" min="0" step="0.01" class="deck-input" />
+            </FormField>
+          </div>
         </div>
       </div>
 

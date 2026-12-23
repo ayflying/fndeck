@@ -229,7 +229,7 @@
 
 一期按量计费（个人账号结算，暂不含充值）规划新增 4 张核心表：
 - `user_billing_accounts`（用户个人计费账户表：微元余额、体验金、信用额度、欠费状态）
-- `billing_daily_limits`（按量计费每日资源上限表：支持个人全局与单应用级防刷阈值）
+- `billing_daily_limits`（按量计费防刷资源上限表：支持个人全局与单应用级防刷阈值；迁移 `000010` 扩展至四大类十四项细粒度限额：云函数月度 GBs/调用次数/出网流量、云数据库容量/每日 RU·WU/集合数/索引数、云存储容量/月度上传与下载次数/出网流量、前端网页托管容量/月度出网流量，并兼容旧版混合日限字段）
 - `billing_usage_hourly`（小时级用量与账单明细表：记录云函数 4 项、数据层 3 项，以及迁移 `000008` 拆分的云存储 4 项 `storage_bytes / storage_upload_ops / storage_download_ops / storage_egress_bytes` 与前端静态托管 3 项 `static_bytes / static_requests / static_egress_bytes`、节点池倍率及单价快照）
 - `billing_ledger`（不可变资金与调账流水表：记录按量扣费、体验金发放、人工调账及未来充值/套餐交易）
 

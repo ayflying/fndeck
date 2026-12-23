@@ -20,6 +20,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 )
 
@@ -44,6 +45,8 @@ var (
 	}
 	returningClauseRe = regexp.MustCompile(`(?i)\bRETURNING\b`)
 	writeKeywordRe    = regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|LOCK|FOR\s+UPDATE|FOR\s+SHARE|NEXTVAl|SETVAL)\b`)
+	createTableRe     = regexp.MustCompile(`(?i)\bCREATE\s+(?:UNLOGGED\s+|TEMP\s+|TEMPORARY\s+)?TABLE\b`)
+	createIndexRe     = regexp.MustCompile(`(?i)\bCREATE\s+(?:UNIQUE\s+)?INDEX\b`)
 
 	// 按应用 ID 隔离的 SQL 并发信号量，防止单一异常应用耗尽 Hub 共享数据库连接池。
 	appSQLSemMu   sync.Mutex
@@ -112,12 +115,26 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 
 	// 预先校验全部语句，任一条不合规直接拒绝，不占用数据库连接
 	cleanedStmts := make([]string, len(stmts))
+	var addsTable, addsIndex bool
 	for i, st := range stmts {
 		stripped, err := validateSingleSQLStatement(st.Sql)
 		if err != nil {
 			return nil, gerror.Wrapf(err, "第 %d 条 SQL 校验未通过", i+1)
 		}
 		cleanedStmts[i] = stripped
+		if createTableRe.MatchString(stripped) {
+			addsTable = true
+		}
+		if createIndexRe.MatchString(stripped) {
+			addsIndex = true
+		}
+	}
+	if addsTable || addsIndex {
+		if meta, _ := billing.DefaultMeter().ResolveAppOwnerMeta(ctx, appRec.Id); meta != nil {
+			if reason := billing.DefaultMeter().CheckDBObjectLimit(ctx, meta.OwnerUserID, appRec.Id, addsTable, addsIndex); reason != nil {
+				return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, reason.Message)
+			}
+		}
 	}
 
 	release, err := acquireAppSQLSlot(ctx, appRec.Id)

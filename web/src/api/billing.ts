@@ -7,6 +7,7 @@ import type {
   BillingLimitItem,
   BillingSettleResult,
   BillingUsageReport,
+  ResourceLimitValues,
 } from '@/types/billing';
 
 // ==================== 个人计费中心接口 ====================
@@ -35,16 +36,12 @@ export function listBillingLimitsApi() {
   return requestApi<{ items: BillingLimitItem[] }>('/api/v1/billing/limits');
 }
 
-export function saveBillingLimitApi(payload: {
+export type SaveBillingLimitPayload = Partial<ResourceLimitValues> & {
   app_id: number;
-  max_daily_gbs: number;
-  max_daily_invocations: number;
-  max_daily_egress_mb: number;
-  max_daily_ru: number;
-  max_daily_wu: number;
-  max_storage_mb: number;
   enabled: boolean;
-}) {
+};
+
+export function saveBillingLimitApi(payload: SaveBillingLimitPayload) {
   return requestApi<{ limit: BillingLimitItem }>('/api/v1/billing/limits', {
     method: 'PUT',
     body: payload,

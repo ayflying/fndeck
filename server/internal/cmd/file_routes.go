@@ -49,11 +49,11 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			}
 		}
 
-		// 校验按量计费欠费与每日出网流量上限
+		// 校验按量计费欠费与云存储下载次数/出网流量上限
 		meter := billing.DefaultMeter()
 		ownerMeta, _ := meter.ResolveAppOwnerMeta(ctx, appID)
 		if ownerMeta != nil {
-			if reason := meter.CheckAllowed(ctx, ownerMeta.OwnerUserID, appID, billing.CheckKindFunction); reason != nil {
+			if reason := meter.CheckAllowed(ctx, ownerMeta.OwnerUserID, appID, billing.CheckKindStorageDownload); reason != nil {
 				r.Response.WriteHeader(reason.HTTPStatus)
 				r.Response.WriteJson(g.Map{"code": reason.HTTPStatus, "message": reason.Message})
 				return
@@ -120,13 +120,22 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			if strings.HasPrefix(strings.ToLower(ct), "application/octet-stream") {
 				ct = ""
 			}
-			item, err := storageSvc.PutFile(r.Context(), appID, filePath, r.GetBody(), ct, isPublic)
+			body := r.GetBody()
+			meter := billing.DefaultMeter()
+			if ownerMeta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID); ownerMeta != nil {
+				if reason := meter.CheckCapacityIncoming(r.Context(), ownerMeta.OwnerUserID, appID, billing.CheckKindStorageUpload, int64(len(body))); reason != nil {
+					r.Response.WriteHeader(reason.HTTPStatus)
+					r.Response.WriteJson(g.Map{"code": reason.HTTPStatus, "message": reason.Message})
+					return
+				}
+			}
+			item, err := storageSvc.PutFile(r.Context(), appID, filePath, body, ct, isPublic)
 			if err != nil {
 				r.Response.WriteHeader(http.StatusBadRequest)
 				r.Response.WriteJson(g.Map{"code": 400, "message": err.Error()})
 				return
 			}
-			billing.DefaultMeter().RecordStorageUpload(r.Context(), appID, 1)
+			meter.RecordStorageUpload(r.Context(), appID, 1)
 			r.Response.WriteJson(g.Map{"code": 0, "message": "", "data": g.Map{"file": item}})
 		})
 
@@ -138,6 +147,14 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 				r.Response.WriteJson(g.Map{"code": 401, "message": err.Error()})
 				return
 			}
+			meter := billing.DefaultMeter()
+			if ownerMeta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID); ownerMeta != nil {
+				if reason := meter.CheckAllowed(r.Context(), ownerMeta.OwnerUserID, appID, billing.CheckKindStorageDownload); reason != nil {
+					r.Response.WriteHeader(reason.HTTPStatus)
+					r.Response.WriteJson(g.Map{"code": reason.HTTPStatus, "message": reason.Message})
+					return
+				}
+			}
 			meta, data, err := storageSvc.GetFile(r.Context(), appID, r.Get("path").String())
 			if err != nil {
 				r.Response.WriteHeader(http.StatusNotFound)
@@ -147,7 +164,7 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			r.Response.Header().Set("Content-Type", meta.ContentType)
 			r.Response.WriteHeader(http.StatusOK)
 			r.Response.Write(data)
-			billing.DefaultMeter().RecordStorageDownload(r.Context(), appID, 1, int64(len(data)))
+			meter.RecordStorageDownload(r.Context(), appID, 1, int64(len(data)))
 		})
 
 		// 为私有文件签发短期下载链接：POST /data/v1/files/sign

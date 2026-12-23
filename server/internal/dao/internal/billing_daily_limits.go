@@ -21,34 +21,58 @@ type BillingDailyLimitsDao struct {
 
 // BillingDailyLimitsColumns defines and stores column names for the table billing_daily_limits.
 type BillingDailyLimitsColumns struct {
-	Id                  string // 上限配置主键 ID
-	UserId              string // 所属个人用户 ID
-	AppId               string // 目标应用 ID（0 表示个人账号级全局上限）
-	MaxDailyGbs         string // 云函数每日最大资源使用量（GBs，0 表示不限）
-	MaxDailyInvocations string // 云函数每日最大调用次数（0 表示不限）
-	MaxDailyEgressMb    string // 云函数每日最大出网流量（MB，0 表示不限）
-	MaxDailyRu          string // 内置数据层每日最大读操作量（RU，0 表示不限）
-	MaxDailyWu          string // 内置数据层每日最大写操作量（WU，0 表示不限）
-	MaxStorageMb        string // 内置数据层最大累计存储容量（MB，0 表示不限）
-	Enabled             string // 是否启用该上限拦截规则
-	CreatedAt           string // 创建时间
-	UpdatedAt           string // 更新时间
+	Id                           string // 上限配置主键 ID
+	UserId                       string // 所属个人用户 ID
+	AppId                        string // 目标应用 ID（0 表示个人账号级全局上限）
+	MaxDailyGbs                  string // 云函数每日最大资源使用量（GBs，0 表示不限）
+	MaxDailyInvocations          string // 云函数每日最大调用次数（0 表示不限）
+	MaxDailyEgressMb             string // 云函数每日最大出网流量（MB，0 表示不限）
+	MaxDailyRu                   string // 内置数据层每日最大读操作量（RU，0 表示不限）
+	MaxDailyWu                   string // 内置数据层每日最大写操作量（WU，0 表示不限）
+	MaxStorageMb                 string // 内置数据层最大累计存储容量（MB，0 表示不限）
+	Enabled                      string // 是否启用该上限拦截规则
+	CreatedAt                    string // 创建时间
+	UpdatedAt                    string // 更新时间
+	MaxMonthlyGbs                string // 云函数每月最大资源使用量（GBs/月，0 表示不限）
+	MaxMonthlyInvocations        string // 云函数每月最大调用次数（次/月，0 表示不限）
+	MaxMonthlyFnEgressMb         string // 云函数每月最大出网流量（MB/月，0 表示不限）
+	MaxDbStorageMb               string // 云数据库最大容量（MB，0 表示不限）
+	MaxDbCollections             string // 云数据库最大集合或数据表数量（个，0 表示不限）
+	MaxDbIndexes                 string // 云数据库最大索引数量（个，0 表示不限）
+	MaxCloudStorageMb            string // 内置云存储最大容量（MB，0 表示不限）
+	MaxMonthlyStorageDownloadOps string // 内置云存储每月最大下载操作次数（次/月，0 表示不限）
+	MaxMonthlyStorageUploadOps   string // 内置云存储每月最大上传操作次数（次/月，0 表示不限）
+	MaxMonthlyStorageEgressMb    string // 内置云存储每月最大出网流量（MB/月，0 表示不限）
+	MaxStaticStorageMb           string // 前端网页托管最大容量（MB，0 表示不限）
+	MaxMonthlyStaticEgressMb     string // 前端网页托管每月最大出网流量（MB/月，0 表示不限）
 }
 
 // billingDailyLimitsColumns holds the columns for the table billing_daily_limits.
 var billingDailyLimitsColumns = BillingDailyLimitsColumns{
-	Id:                  "id",
-	UserId:              "user_id",
-	AppId:               "app_id",
-	MaxDailyGbs:         "max_daily_gbs",
-	MaxDailyInvocations: "max_daily_invocations",
-	MaxDailyEgressMb:    "max_daily_egress_mb",
-	MaxDailyRu:          "max_daily_ru",
-	MaxDailyWu:          "max_daily_wu",
-	MaxStorageMb:        "max_storage_mb",
-	Enabled:             "enabled",
-	CreatedAt:           "created_at",
-	UpdatedAt:           "updated_at",
+	Id:                           "id",
+	UserId:                       "user_id",
+	AppId:                        "app_id",
+	MaxDailyGbs:                  "max_daily_gbs",
+	MaxDailyInvocations:          "max_daily_invocations",
+	MaxDailyEgressMb:             "max_daily_egress_mb",
+	MaxDailyRu:                   "max_daily_ru",
+	MaxDailyWu:                   "max_daily_wu",
+	MaxStorageMb:                 "max_storage_mb",
+	Enabled:                      "enabled",
+	CreatedAt:                    "created_at",
+	UpdatedAt:                    "updated_at",
+	MaxMonthlyGbs:                "max_monthly_gbs",
+	MaxMonthlyInvocations:        "max_monthly_invocations",
+	MaxMonthlyFnEgressMb:         "max_monthly_fn_egress_mb",
+	MaxDbStorageMb:               "max_db_storage_mb",
+	MaxDbCollections:             "max_db_collections",
+	MaxDbIndexes:                 "max_db_indexes",
+	MaxCloudStorageMb:            "max_cloud_storage_mb",
+	MaxMonthlyStorageDownloadOps: "max_monthly_storage_download_ops",
+	MaxMonthlyStorageUploadOps:   "max_monthly_storage_upload_ops",
+	MaxMonthlyStorageEgressMb:    "max_monthly_storage_egress_mb",
+	MaxStaticStorageMb:           "max_static_storage_mb",
+	MaxMonthlyStaticEgressMb:     "max_monthly_static_egress_mb",
 }
 
 // NewBillingDailyLimitsDao creates and returns a new DAO object for table data access.

@@ -36,33 +36,58 @@ type AccountSummary struct {
 	CurrentMonthSettledCnt int    `json:"current_month_settled_cnt"`
 }
 
-// LimitItemView 表示一条每日资源上限规则及今日实时已用进度。
+// LimitItemView 表示一条资源防刷上限规则及今日/本月实时已用进度。
 type LimitItemView struct {
-	Id                  int64              `json:"id"`
-	UserID              int64              `json:"user_id"`
-	AppID               int64              `json:"app_id"`
-	AppLabel            string             `json:"app_label"`
-	MaxDailyGBs         float64            `json:"max_daily_gbs"`
-	MaxDailyInvocations int64              `json:"max_daily_invocations"`
-	MaxDailyEgressMB    int64              `json:"max_daily_egress_mb"`
-	MaxDailyRU          int64              `json:"max_daily_ru"`
-	MaxDailyWU          int64              `json:"max_daily_wu"`
-	MaxStorageMB        int64              `json:"max_storage_mb"`
-	Enabled             bool               `json:"enabled"`
-	Today               TodayUsageSnapshot `json:"today"`
-	UpdatedAt           string             `json:"updated_at"`
+	Id                           int64              `json:"id"`
+	UserID                       int64              `json:"user_id"`
+	AppID                        int64              `json:"app_id"`
+	AppLabel                     string             `json:"app_label"`
+	MaxDailyGBs                  float64            `json:"max_daily_gbs"`
+	MaxDailyInvocations          int64              `json:"max_daily_invocations"`
+	MaxDailyEgressMB             int64              `json:"max_daily_egress_mb"`
+	MaxDailyRU                   int64              `json:"max_daily_ru"`
+	MaxDailyWU                   int64              `json:"max_daily_wu"`
+	MaxStorageMB                 int64              `json:"max_storage_mb"`
+	MaxMonthlyGBs                float64            `json:"max_monthly_gbs"`
+	MaxMonthlyInvocations        int64              `json:"max_monthly_invocations"`
+	MaxMonthlyFnEgressMB         int64              `json:"max_monthly_fn_egress_mb"`
+	MaxDBStorageMB               int64              `json:"max_db_storage_mb"`
+	MaxDBCollections             int                `json:"max_db_collections"`
+	MaxDBIndexes                 int                `json:"max_db_indexes"`
+	MaxCloudStorageMB            int64              `json:"max_cloud_storage_mb"`
+	MaxMonthlyStorageDownloadOps int64              `json:"max_monthly_storage_download_ops"`
+	MaxMonthlyStorageUploadOps   int64              `json:"max_monthly_storage_upload_ops"`
+	MaxMonthlyStorageEgressMB    int64              `json:"max_monthly_storage_egress_mb"`
+	MaxStaticStorageMB           int64              `json:"max_static_storage_mb"`
+	MaxMonthlyStaticEgressMB     int64              `json:"max_monthly_static_egress_mb"`
+	Enabled                      bool               `json:"enabled"`
+	Today                        TodayUsageSnapshot `json:"today"`
+	Month                        MonthUsageSnapshot `json:"month"`
+	UpdatedAt                    string             `json:"updated_at"`
 }
 
-// SaveLimitInput 表示保存账号级或应用级每日资源上限的参数。
+// SaveLimitInput 表示保存账号级或应用级资源防刷上限的参数。
 type SaveLimitInput struct {
-	AppID               int64
-	MaxDailyGBs         float64
-	MaxDailyInvocations int64
-	MaxDailyEgressMB    int64
-	MaxDailyRU          int64
-	MaxDailyWU          int64
-	MaxStorageMB        int64
-	Enabled             bool
+	AppID                        int64
+	MaxDailyGBs                  float64
+	MaxDailyInvocations          int64
+	MaxDailyEgressMB             int64
+	MaxDailyRU                   int64
+	MaxDailyWU                   int64
+	MaxStorageMB                 int64
+	MaxMonthlyGBs                float64
+	MaxMonthlyInvocations        int64
+	MaxMonthlyFnEgressMB         int64
+	MaxDBStorageMB               int64
+	MaxDBCollections             int
+	MaxDBIndexes                 int
+	MaxCloudStorageMB            int64
+	MaxMonthlyStorageDownloadOps int64
+	MaxMonthlyStorageUploadOps   int64
+	MaxMonthlyStorageEgressMB    int64
+	MaxStaticStorageMB           int64
+	MaxMonthlyStaticEgressMB     int64
+	Enabled                      bool
 }
 
 // LedgerItemView 表示一条面向前端展示的资金流水记录。
@@ -307,29 +332,54 @@ func (s *Service) ListLimits(ctx context.Context, userID int64) ([]LimitItemView
 		if r.UpdatedAt != nil {
 			updated = r.UpdatedAt.Format("Y-m-d H:i:s")
 		}
+		monthSnap := s.meter.GetMonthUsage(ctx, userID, r.AppId)
+		if r.AppId > 0 {
+			var appRec *entity.Apps
+			if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: r.AppId}).Scan(&appRec); err == nil && appRec != nil {
+				monthSnap.DBCollections, monthSnap.DBIndexes = CountAppDBObjects(ctx, appRec)
+			}
+		} else {
+			monthSnap.DBCollections, monthSnap.DBIndexes = CountUserDBObjects(ctx, userID)
+		}
 		out = append(out, LimitItemView{
-			Id:                  r.Id,
-			UserID:              r.UserId,
-			AppID:               r.AppId,
-			AppLabel:            label,
-			MaxDailyGBs:         r.MaxDailyGbs,
-			MaxDailyInvocations: r.MaxDailyInvocations,
-			MaxDailyEgressMB:    r.MaxDailyEgressMb,
-			MaxDailyRU:          r.MaxDailyRu,
-			MaxDailyWU:          r.MaxDailyWu,
-			MaxStorageMB:        r.MaxStorageMb,
-			Enabled:             r.Enabled,
-			Today:               s.meter.GetTodayUsage(ctx, userID, r.AppId),
-			UpdatedAt:           updated,
+			Id:                           r.Id,
+			UserID:                       r.UserId,
+			AppID:                        r.AppId,
+			AppLabel:                     label,
+			MaxDailyGBs:                  r.MaxDailyGbs,
+			MaxDailyInvocations:          r.MaxDailyInvocations,
+			MaxDailyEgressMB:             r.MaxDailyEgressMb,
+			MaxDailyRU:                   r.MaxDailyRu,
+			MaxDailyWU:                   r.MaxDailyWu,
+			MaxStorageMB:                 r.MaxStorageMb,
+			MaxMonthlyGBs:                r.MaxMonthlyGbs,
+			MaxMonthlyInvocations:        r.MaxMonthlyInvocations,
+			MaxMonthlyFnEgressMB:         r.MaxMonthlyFnEgressMb,
+			MaxDBStorageMB:               r.MaxDbStorageMb,
+			MaxDBCollections:             r.MaxDbCollections,
+			MaxDBIndexes:                 r.MaxDbIndexes,
+			MaxCloudStorageMB:            r.MaxCloudStorageMb,
+			MaxMonthlyStorageDownloadOps: r.MaxMonthlyStorageDownloadOps,
+			MaxMonthlyStorageUploadOps:   r.MaxMonthlyStorageUploadOps,
+			MaxMonthlyStorageEgressMB:    r.MaxMonthlyStorageEgressMb,
+			MaxStaticStorageMB:           r.MaxStaticStorageMb,
+			MaxMonthlyStaticEgressMB:     r.MaxMonthlyStaticEgressMb,
+			Enabled:                      r.Enabled,
+			Today:                        s.meter.GetTodayUsage(ctx, userID, r.AppId),
+			Month:                        monthSnap,
+			UpdatedAt:                    updated,
 		})
 	}
 	if !hasGlobal {
+		globalMonth := s.meter.GetMonthUsage(ctx, userID, 0)
+		globalMonth.DBCollections, globalMonth.DBIndexes = CountUserDBObjects(ctx, userID)
 		globalRow := LimitItemView{
 			UserID:   userID,
 			AppID:    0,
 			AppLabel: "个人账号全局上限",
 			Enabled:  true,
 			Today:    s.meter.GetTodayUsage(ctx, userID, 0),
+			Month:    globalMonth,
 		}
 		out = append([]LimitItemView{globalRow}, out...)
 	}
@@ -342,8 +392,12 @@ func (s *Service) SaveLimit(ctx context.Context, userID int64, in SaveLimitInput
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "app_id 必须为非负整数")
 	}
 	if in.MaxDailyGBs < 0 || in.MaxDailyInvocations < 0 || in.MaxDailyEgressMB < 0 ||
-		in.MaxDailyRU < 0 || in.MaxDailyWU < 0 || in.MaxStorageMB < 0 {
-		return nil, gerror.NewCode(gcode.CodeValidationFailed, "每日资源上限值不能为负数")
+		in.MaxDailyRU < 0 || in.MaxDailyWU < 0 || in.MaxStorageMB < 0 ||
+		in.MaxMonthlyGBs < 0 || in.MaxMonthlyInvocations < 0 || in.MaxMonthlyFnEgressMB < 0 ||
+		in.MaxDBStorageMB < 0 || in.MaxDBCollections < 0 || in.MaxDBIndexes < 0 ||
+		in.MaxCloudStorageMB < 0 || in.MaxMonthlyStorageDownloadOps < 0 || in.MaxMonthlyStorageUploadOps < 0 ||
+		in.MaxMonthlyStorageEgressMB < 0 || in.MaxStaticStorageMB < 0 || in.MaxMonthlyStaticEgressMB < 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "资源上限值不能为负数")
 	}
 	// 如果指定了具体应用，校验该应用归属于当前用户所拥有的工作空间
 	if in.AppID > 0 {
@@ -363,13 +417,25 @@ func (s *Service) SaveLimit(ctx context.Context, userID int64, in SaveLimitInput
 	}).Scan(&existing)
 
 	data := do.BillingDailyLimits{
-		MaxDailyGbs:         in.MaxDailyGBs,
-		MaxDailyInvocations: in.MaxDailyInvocations,
-		MaxDailyEgressMb:    in.MaxDailyEgressMB,
-		MaxDailyRu:          in.MaxDailyRU,
-		MaxDailyWu:          in.MaxDailyWU,
-		MaxStorageMb:        in.MaxStorageMB,
-		Enabled:             in.Enabled,
+		MaxDailyGbs:                  in.MaxDailyGBs,
+		MaxDailyInvocations:          in.MaxDailyInvocations,
+		MaxDailyEgressMb:             in.MaxDailyEgressMB,
+		MaxDailyRu:                   in.MaxDailyRU,
+		MaxDailyWu:                   in.MaxDailyWU,
+		MaxStorageMb:                 in.MaxStorageMB,
+		MaxMonthlyGbs:                in.MaxMonthlyGBs,
+		MaxMonthlyInvocations:        in.MaxMonthlyInvocations,
+		MaxMonthlyFnEgressMb:         in.MaxMonthlyFnEgressMB,
+		MaxDbStorageMb:               in.MaxDBStorageMB,
+		MaxDbCollections:             in.MaxDBCollections,
+		MaxDbIndexes:                 in.MaxDBIndexes,
+		MaxCloudStorageMb:            in.MaxCloudStorageMB,
+		MaxMonthlyStorageDownloadOps: in.MaxMonthlyStorageDownloadOps,
+		MaxMonthlyStorageUploadOps:   in.MaxMonthlyStorageUploadOps,
+		MaxMonthlyStorageEgressMb:    in.MaxMonthlyStorageEgressMB,
+		MaxStaticStorageMb:           in.MaxStaticStorageMB,
+		MaxMonthlyStaticEgressMb:     in.MaxMonthlyStaticEgressMB,
+		Enabled:                      in.Enabled,
 	}
 	if existing == nil {
 		data.UserId = userID
@@ -385,13 +451,21 @@ func (s *Service) SaveLimit(ctx context.Context, userID int64, in SaveLimitInput
 
 	s.meter.InvalidateUserCache(userID)
 	audit.Record(ctx, "billing.limit.save", "billing_limit", fmt.Sprintf("u%d/app%d", userID, in.AppID), map[string]any{
-		"max_daily_gbs":         in.MaxDailyGBs,
-		"max_daily_invocations": in.MaxDailyInvocations,
-		"max_daily_egress_mb":   in.MaxDailyEgressMB,
-		"max_daily_ru":          in.MaxDailyRU,
-		"max_daily_wu":          in.MaxDailyWU,
-		"max_storage_mb":        in.MaxStorageMB,
-		"enabled":               in.Enabled,
+		"max_monthly_gbs":                  in.MaxMonthlyGBs,
+		"max_monthly_invocations":          in.MaxMonthlyInvocations,
+		"max_monthly_fn_egress_mb":         in.MaxMonthlyFnEgressMB,
+		"max_db_storage_mb":                in.MaxDBStorageMB,
+		"max_daily_ru":                     in.MaxDailyRU,
+		"max_daily_wu":                     in.MaxDailyWU,
+		"max_db_collections":               in.MaxDBCollections,
+		"max_db_indexes":                   in.MaxDBIndexes,
+		"max_cloud_storage_mb":             in.MaxCloudStorageMB,
+		"max_monthly_storage_download_ops": in.MaxMonthlyStorageDownloadOps,
+		"max_monthly_storage_upload_ops":   in.MaxMonthlyStorageUploadOps,
+		"max_monthly_storage_egress_mb":    in.MaxMonthlyStorageEgressMB,
+		"max_static_storage_mb":            in.MaxStaticStorageMB,
+		"max_monthly_static_egress_mb":     in.MaxMonthlyStaticEgressMB,
+		"enabled":                          in.Enabled,
 	})
 
 	list, err := s.ListLimits(ctx, userID)

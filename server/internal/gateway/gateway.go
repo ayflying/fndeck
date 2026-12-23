@@ -232,12 +232,13 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 	// 2.2 前端静态网页托管优先匹配（未发后端版本时 0 容器直出；已发后端版本时 /api/* 透传云函数，非 /api/* 优先静态且支持 SPA 回退）
 	hasBackend := appRec.ActiveReleaseId > 0
 	if !peerVerified {
-		if reason := billing.DefaultMeter().CheckAllowed(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindFunction); reason != nil {
-			writeGatewayErr(r, reason.HTTPStatus, reason.Message)
-			return
-		}
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !isWebSocketUpgradeRequest(r.Request) {
 			if entry, data, hit := staticsite.New().ResolveForGateway(ctx, appRec.Id, hasBackend, r.URL.Path); hit {
+				// 前端静态托管单独校验静态托管出网流量与欠费状态，避免与云函数调用限额互相误杀
+				if reason := billing.DefaultMeter().CheckAllowed(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindStaticRead); reason != nil {
+					writeGatewayErr(r, reason.HTTPStatus, reason.Message)
+					return
+				}
 				staticStarted := time.Now()
 				r.Response.Header().Set("Content-Type", entry.ContentType)
 				applyStaticSiteCacheHeaders(r.Response.Header(), entry.ContentType)
@@ -262,6 +263,10 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		}
 		if !hasBackend {
 			writeGatewayErr(r, http.StatusNotFound, "应用尚未发布后端版本，且目标静态页面不存在")
+			return
+		}
+		if reason := billing.DefaultMeter().CheckAllowed(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindFunction); reason != nil {
+			writeGatewayErr(r, reason.HTTPStatus, reason.Message)
 			return
 		}
 	}

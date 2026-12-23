@@ -17,14 +17,26 @@ import (
 
 // AppUsageLimits 描述当前应用生效的限额配置（支持应用独立上限或继承账号全局上限）。
 type AppUsageLimits struct {
-	Scope               string  `json:"scope"`                 // app / account / none
-	Enabled             bool    `json:"enabled"`               // 生效规则是否启用
-	MaxDailyGBs         float64 `json:"max_daily_gbs"`         // 每日云函数资源上限（GBs，0 不限）
-	MaxDailyInvocations int64   `json:"max_daily_invocations"` // 每日云函数调用上限（0 不限）
-	MaxDailyEgressMB    int64   `json:"max_daily_egress_mb"`   // 每日出网流量上限（MB，0 不限）
-	MaxDailyRU          int64   `json:"max_daily_ru"`          // 每日数据库读操作上限（RU，0 不限）
-	MaxDailyWU          int64   `json:"max_daily_wu"`          // 每日数据库写操作上限（WU，0 不限）
-	MaxStorageMB        int64   `json:"max_storage_mb"`        // 总存储容量上限（MB，0 不限）
+	Scope                        string  `json:"scope"`                            // app / account / none
+	Enabled                      bool    `json:"enabled"`                          // 生效规则是否启用
+	MaxDailyGBs                  float64 `json:"max_daily_gbs"`                    // [兼容] 每日云函数资源上限（GBs，0 不限）
+	MaxDailyInvocations          int64   `json:"max_daily_invocations"`            // [兼容] 每日云函数调用上限（0 不限）
+	MaxDailyEgressMB             int64   `json:"max_daily_egress_mb"`              // [兼容] 每日合计出网流量上限（MB，0 不限）
+	MaxDailyRU                   int64   `json:"max_daily_ru"`                     // 每日数据库读操作上限（RU，0 不限）
+	MaxDailyWU                   int64   `json:"max_daily_wu"`                     // 每日数据库写操作上限（WU，0 不限）
+	MaxStorageMB                 int64   `json:"max_storage_mb"`                   // [兼容] 总存储容量上限（MB，0 不限）
+	MaxMonthlyGBs                float64 `json:"max_monthly_gbs"`                  // 每月云函数资源上限（GBs/月，0 不限）
+	MaxMonthlyInvocations        int64   `json:"max_monthly_invocations"`          // 每月云函数调用次数上限（次/月，0 不限）
+	MaxMonthlyFnEgressMB         int64   `json:"max_monthly_fn_egress_mb"`         // 每月云函数出网流量上限（MB/月，0 不限）
+	MaxDBStorageMB               int64   `json:"max_db_storage_mb"`                // 云数据库容量上限（MB，0 不限）
+	MaxDBCollections             int     `json:"max_db_collections"`               // 云数据库集合/表数量上限（个，0 不限）
+	MaxDBIndexes                 int     `json:"max_db_indexes"`                   // 云数据库索引数量上限（个，0 不限）
+	MaxCloudStorageMB            int64   `json:"max_cloud_storage_mb"`             // 云存储容量上限（MB，0 不限）
+	MaxMonthlyStorageDownloadOps int64   `json:"max_monthly_storage_download_ops"` // 云存储每月下载操作次数上限（次/月，0 不限）
+	MaxMonthlyStorageUploadOps   int64   `json:"max_monthly_storage_upload_ops"`   // 云存储每月上传操作次数上限（次/月，0 不限）
+	MaxMonthlyStorageEgressMB    int64   `json:"max_monthly_storage_egress_mb"`    // 云存储每月出网流量上限（MB/月，0 不限）
+	MaxStaticStorageMB           int64   `json:"max_static_storage_mb"`            // 前端网页托管容量上限（MB，0 不限）
+	MaxMonthlyStaticEgressMB     int64   `json:"max_monthly_static_egress_mb"`     // 前端网页托管每月出网流量上限（MB/月，0 不限）
 }
 
 // AppUsageOverview 返回单个应用在详情首页展示的“资源概况”四栏实时与月度统计。
@@ -43,12 +55,14 @@ type AppUsageOverview struct {
 	FnTodayInvocations  int64   `json:"fn_today_invocations"`
 	FnTodayEgressBytes  int64   `json:"fn_today_egress_bytes"`
 
-	// 2. 云数据库（实时当前容量 + 每日重置 RU/WU + 本月累计 RU/WU）
-	DBStorageBytes int64 `json:"db_storage_bytes"`
-	DBTodayRU      int64 `json:"db_today_ru"`
-	DBTodayWU      int64 `json:"db_today_wu"`
-	DBMonthRU      int64 `json:"db_month_ru"`
-	DBMonthWU      int64 `json:"db_month_wu"`
+	// 2. 云数据库（实时当前容量 + 集合/表与索引数量 + 每日重置 RU/WU + 本月累计 RU/WU）
+	DBStorageBytes     int64 `json:"db_storage_bytes"`
+	DBCollectionsCount int   `json:"db_collections_count"`
+	DBIndexesCount     int   `json:"db_indexes_count"`
+	DBTodayRU          int64 `json:"db_today_ru"`
+	DBTodayWU          int64 `json:"db_today_wu"`
+	DBMonthRU          int64 `json:"db_month_ru"`
+	DBMonthWU          int64 `json:"db_month_wu"`
 
 	// 3. 内置云存储（实时当前容量与文件数 + 本月上传/下载请求与出网流量）
 	StorageBytes             int64 `json:"storage_bytes"`
@@ -124,6 +138,7 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 	// 2. 合并当前未结算小时的实时增量，保证刚产生的请求刷新立即可见且不与已结算小时重复叠加
 	liveCap, storageFileCnt, staticFileCnt := s.sampleSingleAppCapacityLive(ctx, appRec)
 	res.DBStorageBytes = liveCap.DBBytes
+	res.DBCollectionsCount, res.DBIndexesCount = CountAppDBObjects(ctx, appRec)
 	res.StorageBytes = liveCap.StorageBytes
 	res.StorageFileCount = storageFileCnt
 	res.StaticBytes = liveCap.StaticBytes
@@ -269,18 +284,34 @@ func hasAnyLimitValue(r *entity.BillingDailyLimits) bool {
 		return false
 	}
 	return r.MaxDailyGbs > 0 || r.MaxDailyInvocations > 0 || r.MaxDailyEgressMb > 0 ||
-		r.MaxDailyRu > 0 || r.MaxDailyWu > 0 || r.MaxStorageMb > 0
+		r.MaxDailyRu > 0 || r.MaxDailyWu > 0 || r.MaxStorageMb > 0 ||
+		r.MaxMonthlyGbs > 0 || r.MaxMonthlyInvocations > 0 || r.MaxMonthlyFnEgressMb > 0 ||
+		r.MaxDbStorageMb > 0 || r.MaxDbCollections > 0 || r.MaxDbIndexes > 0 ||
+		r.MaxCloudStorageMb > 0 || r.MaxMonthlyStorageDownloadOps > 0 || r.MaxMonthlyStorageUploadOps > 0 ||
+		r.MaxMonthlyStorageEgressMb > 0 || r.MaxStaticStorageMb > 0 || r.MaxMonthlyStaticEgressMb > 0
 }
 
 func toAppUsageLimits(scope string, r *entity.BillingDailyLimits) AppUsageLimits {
 	return AppUsageLimits{
-		Scope:               scope,
-		Enabled:             r.Enabled,
-		MaxDailyGBs:         r.MaxDailyGbs,
-		MaxDailyInvocations: r.MaxDailyInvocations,
-		MaxDailyEgressMB:    r.MaxDailyEgressMb,
-		MaxDailyRU:          r.MaxDailyRu,
-		MaxDailyWU:          r.MaxDailyWu,
-		MaxStorageMB:        r.MaxStorageMb,
+		Scope:                        scope,
+		Enabled:                      r.Enabled,
+		MaxDailyGBs:                  r.MaxDailyGbs,
+		MaxDailyInvocations:          r.MaxDailyInvocations,
+		MaxDailyEgressMB:             r.MaxDailyEgressMb,
+		MaxDailyRU:                   r.MaxDailyRu,
+		MaxDailyWU:                   r.MaxDailyWu,
+		MaxStorageMB:                 r.MaxStorageMb,
+		MaxMonthlyGBs:                r.MaxMonthlyGbs,
+		MaxMonthlyInvocations:        r.MaxMonthlyInvocations,
+		MaxMonthlyFnEgressMB:         r.MaxMonthlyFnEgressMb,
+		MaxDBStorageMB:               r.MaxDbStorageMb,
+		MaxDBCollections:             r.MaxDbCollections,
+		MaxDBIndexes:                 r.MaxDbIndexes,
+		MaxCloudStorageMB:            r.MaxCloudStorageMb,
+		MaxMonthlyStorageDownloadOps: r.MaxMonthlyStorageDownloadOps,
+		MaxMonthlyStorageUploadOps:   r.MaxMonthlyStorageUploadOps,
+		MaxMonthlyStorageEgressMB:    r.MaxMonthlyStorageEgressMb,
+		MaxStaticStorageMB:           r.MaxStaticStorageMb,
+		MaxMonthlyStaticEgressMB:     r.MaxMonthlyStaticEgressMb,
 	}
 }

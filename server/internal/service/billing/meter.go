@@ -3,7 +3,6 @@ package billing
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,7 +13,6 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
-	"github.com/ayflying/fndeck/server/internal/service/alert"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
@@ -82,12 +80,13 @@ type Meter struct {
 	memDailyA map[string]map[int64]*TodayUsageSnapshot
 
 	// 轻量短期缓存（5 秒 TTL），避免高并发请求反复穿透 PostgreSQL
-	cacheMu       sync.RWMutex
-	appMetaCache  map[int64]*AppOwnerMeta
-	acctCache     map[int64]*cachedAccountState
-	limitCache    map[string]*cachedLimitRule // "<userID>:<appID>"
-	storageCache  map[int64]int64             // appID -> 最近一次采样的总存储字节数
-	capacityCache map[int64]AppCapacitySnapshot
+	cacheMu        sync.RWMutex
+	appMetaCache   map[int64]*AppOwnerMeta
+	acctCache      map[int64]*cachedAccountState
+	limitCache     map[string]*cachedLimitRule // "<userID>:<appID>"
+	monthBaseCache map[string]*cachedMonthBase // "<YYYY-MM>:<userID>:<appID>"
+	storageCache   map[int64]int64             // appID -> 最近一次采样的总存储字节数
+	capacityCache  map[int64]AppCapacitySnapshot
 }
 
 type cachedAccountState struct {
@@ -120,11 +119,12 @@ func NewMeter() *Meter {
 		memHourly:     make(map[string]map[int64]*HourAppUsage),
 		memDailyU:     make(map[string]map[int64]*TodayUsageSnapshot),
 		memDailyA:     make(map[string]map[int64]*TodayUsageSnapshot),
-		appMetaCache:  make(map[int64]*AppOwnerMeta),
-		acctCache:     make(map[int64]*cachedAccountState),
-		limitCache:    make(map[string]*cachedLimitRule),
-		storageCache:  make(map[int64]int64),
-		capacityCache: make(map[int64]AppCapacitySnapshot),
+		appMetaCache:   make(map[int64]*AppOwnerMeta),
+		acctCache:      make(map[int64]*cachedAccountState),
+		limitCache:     make(map[string]*cachedLimitRule),
+		monthBaseCache: make(map[string]*cachedMonthBase),
+		storageCache:   make(map[int64]int64),
+		capacityCache:  make(map[int64]AppCapacitySnapshot),
 	}
 }
 
@@ -136,6 +136,12 @@ func (m *Meter) InvalidateUserCacheLocal(userID int64) {
 	for k := range m.limitCache {
 		if strings.HasPrefix(k, prefix) {
 			delete(m.limitCache, k)
+		}
+	}
+	userSeg := fmt.Sprintf(":%d:", userID)
+	for k := range m.monthBaseCache {
+		if strings.Contains(k, userSeg) {
+			delete(m.monthBaseCache, k)
 		}
 	}
 	m.cacheMu.Unlock()
@@ -633,7 +639,7 @@ func (m *Meter) sumUserStorageBytes(ctx context.Context, userID int64) int64 {
 	return total
 }
 
-// CheckAllowed 在网关或数据层代理入口执行欠费拦截与每日资源上限防刷校验。
+// CheckAllowed 在网关、数据层、云存储或静态托管入口执行欠费拦截与全维度资源上限防刷校验。
 // 返回 nil 表示放行；返回非 nil 时调用方直接按 BlockReason.HTTPStatus 拒绝请求。
 func (m *Meter) CheckAllowed(ctx context.Context, ownerUserID, appID int64, kind string) *BlockReason {
 	cfg := CurrentConfig()
@@ -642,118 +648,35 @@ func (m *Meter) CheckAllowed(ctx context.Context, ownerUserID, appID int64, kind
 	}
 
 	// 1. 强制欠费拦截模式检查（带 5 秒缓存）
-	if cfg.EnforceMode == EnforceModeEnforce {
-		st := m.getCachedAccountState(ctx, ownerUserID)
-		if st != nil {
-			if st.status == AccountStatusFrozen {
-				return &BlockReason{
-					HTTPStatus: http.StatusPaymentRequired,
-					Code:       "ACCOUNT_FROZEN",
-					Message:    "该应用所属计费账户已被冻结，请联系平台管理员处理",
-				}
-			}
-			if st.status == AccountStatusOverdue || st.available <= 0 {
-				return &BlockReason{
-					HTTPStatus: http.StatusPaymentRequired,
-					Code:       "ACCOUNT_OVERDUE",
-					Message:    "该应用所属计费账户余额不足，服务已暂停，请补充额度后恢复",
-				}
-			}
-		}
+	if reason := m.checkAccountEnforce(ctx, cfg, ownerUserID); reason != nil {
+		return reason
 	}
 
-	// 2. 每日资源上限防刷校验（先校验应用级上限，再校验个人账号级全局上限）
+	// 2. 资源上限防刷校验（先校验应用级上限，再校验个人账号级全局上限；同时支持月度、每日 RU/WU 与分域容量）
 	if appID > 0 {
 		if rule := m.getCachedDailyLimit(ctx, ownerUserID, appID); rule != nil && rule.Enabled {
-			usage := m.GetTodayUsage(ctx, ownerUserID, appID)
-			if reason := checkRuleAgainstUsage(rule, usage, kind, "应用"); reason != nil {
-				alert.DispatchAsync(alert.EventPayload{
-					UserID:     ownerUserID,
-					EventType:  alert.EventBillingLimitExceeded,
-					Severity:   alert.SeverityWarning,
-					Title:      fmt.Sprintf("应用 #%d 触发按量计费每日资源上限", appID),
-					Content:    reason.Message,
-					ResourceID: fmt.Sprintf("app:%d:%s", appID, reason.Code),
-				})
+			today := m.GetTodayUsage(ctx, ownerUserID, appID)
+			month := m.GetMonthUsage(ctx, ownerUserID, appID)
+			if reason := checkRuleFull(rule, today, month, kind, "应用", 0); reason != nil {
+				m.dispatchLimitAlert(ownerUserID, appID, reason)
 				return reason
 			}
 		}
 	}
 	if rule := m.getCachedDailyLimit(ctx, ownerUserID, 0); rule != nil && rule.Enabled {
-		usage := m.GetTodayUsage(ctx, ownerUserID, 0)
-		if reason := checkRuleAgainstUsage(rule, usage, kind, "个人账号"); reason != nil {
-			alert.DispatchAsync(alert.EventPayload{
-				UserID:     ownerUserID,
-				EventType:  alert.EventBillingLimitExceeded,
-				Severity:   alert.SeverityWarning,
-				Title:      "个人账号触发按量计费全局每日上限",
-				Content:    reason.Message,
-				ResourceID: fmt.Sprintf("user:%d:%s", ownerUserID, reason.Code),
-			})
+		today := m.GetTodayUsage(ctx, ownerUserID, 0)
+		month := m.GetMonthUsage(ctx, ownerUserID, 0)
+		if reason := checkRuleFull(rule, today, month, kind, "个人账号", 0); reason != nil {
+			m.dispatchLimitAlert(ownerUserID, 0, reason)
 			return reason
 		}
 	}
 	return nil
 }
 
-// CheckDailyRule 純函数版本，便于单元测试直接验证各维度每日资源上限独立停用逻辑。
+// CheckDailyRule 纯函数版本，兼容既有单测直接验证每日上限拦截逻辑。
 func CheckDailyRule(rule *entity.BillingDailyLimits, usage TodayUsageSnapshot, kind string) *BlockReason {
-	return checkRuleAgainstUsage(rule, usage, kind, "测试")
-}
-
-func checkRuleAgainstUsage(rule *entity.BillingDailyLimits, usage TodayUsageSnapshot, kind, scopeLabel string) *BlockReason {
-	if rule == nil || !rule.Enabled {
-		return nil
-	}
-	switch kind {
-	case CheckKindFunction:
-		if rule.MaxDailyInvocations > 0 && usage.FnInvocations >= rule.MaxDailyInvocations {
-			return &BlockReason{
-				HTTPStatus: http.StatusTooManyRequests,
-				Code:       "DAILY_LIMIT_EXCEEDED:fn_invocations",
-				Message:    fmt.Sprintf("已达到%s今日云函数调用次数上限（%d 次），次日零点自动重置", scopeLabel, rule.MaxDailyInvocations),
-			}
-		}
-		if rule.MaxDailyGbs > 0 && usage.FnGBs >= rule.MaxDailyGbs {
-			return &BlockReason{
-				HTTPStatus: http.StatusTooManyRequests,
-				Code:       "DAILY_LIMIT_EXCEEDED:fn_gbs",
-				Message:    fmt.Sprintf("已达到%s今日云函数资源使用量上限（%.2f GBs），次日零点自动重置", scopeLabel, rule.MaxDailyGbs),
-			}
-		}
-		totalEgress := usage.FnEgressBytes + usage.StorageEgressBytes + usage.StaticEgressBytes
-		if rule.MaxDailyEgressMb > 0 && totalEgress >= rule.MaxDailyEgressMb*1024*1024 {
-			return &BlockReason{
-				HTTPStatus: http.StatusTooManyRequests,
-				Code:       "DAILY_LIMIT_EXCEEDED:fn_egress",
-				Message:    fmt.Sprintf("已达到%s今日出网流量上限（%d MB），次日零点自动重置", scopeLabel, rule.MaxDailyEgressMb),
-			}
-		}
-	case CheckKindDataRead:
-		if rule.MaxDailyRu > 0 && usage.DBRU >= rule.MaxDailyRu {
-			return &BlockReason{
-				HTTPStatus: http.StatusTooManyRequests,
-				Code:       "DAILY_LIMIT_EXCEEDED:db_ru",
-				Message:    fmt.Sprintf("已达到%s今日数据层读操作上限（%d RU），次日零点自动重置", scopeLabel, rule.MaxDailyRu),
-			}
-		}
-	case CheckKindDataWrite:
-		if rule.MaxDailyWu > 0 && usage.DBWU >= rule.MaxDailyWu {
-			return &BlockReason{
-				HTTPStatus: http.StatusTooManyRequests,
-				Code:       "DAILY_LIMIT_EXCEEDED:db_wu",
-				Message:    fmt.Sprintf("已达到%s今日数据层写操作上限（%d WU），次日零点自动重置", scopeLabel, rule.MaxDailyWu),
-			}
-		}
-		if rule.MaxStorageMb > 0 && usage.DBStorageBytes >= rule.MaxStorageMb*1024*1024 {
-			return &BlockReason{
-				HTTPStatus: http.StatusTooManyRequests,
-				Code:       "STORAGE_LIMIT_EXCEEDED:db_storage",
-				Message:    fmt.Sprintf("已达到%s数据层累计存储容量上限（%d MB），清理数据释放空间后自动恢复", scopeLabel, rule.MaxStorageMb),
-			}
-		}
-	}
-	return nil
+	return checkRuleFull(rule, usage, MonthUsageSnapshot{}, kind, "测试", 0)
 }
 
 func (m *Meter) getCachedAccountState(ctx context.Context, userID int64) *cachedAccountState {

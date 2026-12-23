@@ -1,17 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
 import type { AppItem } from '@/types/api';
 import {
+  emptyResourceLimitValues,
   formatBytes,
   formatMicroYuan,
   type AppUsageOverview,
+  type ResourceLimitValues,
 } from '@/types/billing';
 import { getAppUsageOverviewApi } from '@/api/apps';
-import { saveBillingLimitApi } from '@/api/billing';
+import { saveBillingLimitApi, type SaveBillingLimitPayload } from '@/api/billing';
 import { useToast } from '@/composables/useToast';
-import BaseModal from '@/components/ui/BaseModal.vue';
-import FormField from '@/components/ui/FormField.vue';
+import ResourceLimitModal from '@/components/billing/ResourceLimitModal.vue';
 import UsageRingGauge from './UsageRingGauge.vue';
 import UsageMetricBar from './UsageMetricBar.vue';
 
@@ -24,18 +25,11 @@ const toast = useToast();
 const loading = ref(false);
 const overview = ref<AppUsageOverview | null>(null);
 
-// 应用级每日上限快速配置弹框
+// 应用级资源上限快速配置弹框（复用通用四大类十四项组件）
 const limitModalOpen = ref(false);
 const savingLimit = ref(false);
-const limitForm = reactive({
-  max_daily_gbs: 0,
-  max_daily_invocations: 0,
-  max_daily_egress_mb: 0,
-  max_daily_ru: 0,
-  max_daily_wu: 0,
-  max_storage_mb: 0,
-  enabled: true,
-});
+const limitInitialEnabled = ref(true);
+const limitInitialValues = ref<Partial<ResourceLimitValues>>(emptyResourceLimitValues());
 
 async function loadOverview() {
   if (!props.workspace || !props.app?.slug) return;
@@ -53,37 +47,21 @@ async function loadOverview() {
 function openLimitModal() {
   const lim = overview.value?.limits;
   if (lim && lim.scope === 'app') {
-    limitForm.max_daily_gbs = lim.max_daily_gbs;
-    limitForm.max_daily_invocations = lim.max_daily_invocations;
-    limitForm.max_daily_egress_mb = lim.max_daily_egress_mb;
-    limitForm.max_daily_ru = lim.max_daily_ru;
-    limitForm.max_daily_wu = lim.max_daily_wu;
-    limitForm.max_storage_mb = lim.max_storage_mb;
-    limitForm.enabled = lim.enabled;
+    limitInitialValues.value = { ...lim };
+    limitInitialEnabled.value = lim.enabled;
   } else {
-    limitForm.max_daily_gbs = 0;
-    limitForm.max_daily_invocations = 0;
-    limitForm.max_daily_egress_mb = 0;
-    limitForm.max_daily_ru = 0;
-    limitForm.max_daily_wu = 0;
-    limitForm.max_storage_mb = 0;
-    limitForm.enabled = true;
+    limitInitialValues.value = emptyResourceLimitValues();
+    limitInitialEnabled.value = true;
   }
   limitModalOpen.value = true;
 }
 
-async function submitLimit() {
+async function submitLimit(payload: SaveBillingLimitPayload) {
   savingLimit.value = true;
   try {
     await saveBillingLimitApi({
+      ...payload,
       app_id: props.app.id,
-      max_daily_gbs: Number(limitForm.max_daily_gbs) || 0,
-      max_daily_invocations: Number(limitForm.max_daily_invocations) || 0,
-      max_daily_egress_mb: Number(limitForm.max_daily_egress_mb) || 0,
-      max_daily_ru: Number(limitForm.max_daily_ru) || 0,
-      max_daily_wu: Number(limitForm.max_daily_wu) || 0,
-      max_storage_mb: Number(limitForm.max_storage_mb) || 0,
-      enabled: limitForm.enabled,
     });
     toast.success('应用资源上限已保存并实时生效');
     limitModalOpen.value = false;
@@ -129,14 +107,18 @@ const limitScopeLabel = computed(() => {
   return l.scope === 'account' ? '账号全局' : '应用';
 });
 
-const totalCapacityBytes = computed(() => {
-  const o = overview.value;
-  if (!o) return 0;
-  return (o.db_storage_bytes || 0) + (o.storage_bytes || 0) + (o.static_bytes || 0);
+const maxDBBytes = computed(() => {
+  const mb = activeLimits.value?.max_db_storage_mb || activeLimits.value?.max_storage_mb || 0;
+  return mb > 0 ? mb * 1024 * 1024 : 0;
 });
 
-const maxStorageBytes = computed(() => {
-  const mb = activeLimits.value?.max_storage_mb || 0;
+const maxCloudStorageBytes = computed(() => {
+  const mb = activeLimits.value?.max_cloud_storage_mb || 0;
+  return mb > 0 ? mb * 1024 * 1024 : 0;
+});
+
+const maxStaticBytes = computed(() => {
+  const mb = activeLimits.value?.max_static_storage_mb || 0;
   return mb > 0 ? mb * 1024 * 1024 : 0;
 });
 
@@ -201,33 +183,51 @@ onMounted(() => void loadOverview());
           caption="本月已用"
           :value-text="formatGBs(overview.fn_month_gbs)"
           :limit-text="
-            activeLimits?.max_daily_gbs
-              ? `日限 ${formatGBs(activeLimits.max_daily_gbs)}`
-              : overview.fn_month_idle_gbs > 0
-                ? `常驻 ${formatGBs(overview.fn_month_idle_gbs)}`
-                : '按量 · 不限额'
+            activeLimits?.max_monthly_gbs
+              ? `总限额 ${formatCount(activeLimits.max_monthly_gbs)} GBs`
+              : activeLimits?.max_daily_gbs
+                ? `日限 ${formatGBs(activeLimits.max_daily_gbs)}`
+                : overview.fn_month_idle_gbs > 0
+                  ? `常驻 ${formatGBs(overview.fn_month_idle_gbs)}`
+                  : '按量 · 不限额'
           "
-          :percent="pct(overview.fn_today_gbs, activeLimits?.max_daily_gbs || 0)"
+          :percent="
+            activeLimits?.max_monthly_gbs
+              ? pct(overview.fn_month_gbs, activeLimits.max_monthly_gbs)
+              : pct(overview.fn_today_gbs, activeLimits?.max_daily_gbs || 0)
+          "
         />
         <div class="flex flex-col gap-3.5 pt-2 border-t" style="border-color: var(--border-line)">
           <UsageMetricBar
             label="调用次数"
             period-tag="本月"
-            :percent="pct(overview.fn_today_invocations, activeLimits?.max_daily_invocations || 0)"
+            :percent="
+              activeLimits?.max_monthly_invocations
+                ? pct(overview.fn_month_invocations, activeLimits.max_monthly_invocations)
+                : pct(overview.fn_today_invocations, activeLimits?.max_daily_invocations || 0)
+            "
             :summary-text="
-              activeLimits?.max_daily_invocations
-                ? `本月 ${formatCount(overview.fn_month_invocations)}次 · 今日 ${formatCount(overview.fn_today_invocations)} / ${formatCount(activeLimits.max_daily_invocations)}次`
-                : `本月已用 ${formatCount(overview.fn_month_invocations)}次，按量不限额`
+              activeLimits?.max_monthly_invocations
+                ? `本月已用 ${formatCount(overview.fn_month_invocations)}次，总限额 ${formatCount(activeLimits.max_monthly_invocations)}次`
+                : activeLimits?.max_daily_invocations
+                  ? `本月 ${formatCount(overview.fn_month_invocations)}次 · 今日 ${formatCount(overview.fn_today_invocations)} / ${formatCount(activeLimits.max_daily_invocations)}次`
+                  : `本月已用 ${formatCount(overview.fn_month_invocations)}次，按量不限额`
             "
           />
           <UsageMetricBar
             label="出网流量"
             period-tag="本月"
-            :percent="pct(overview.fn_today_egress_bytes, (activeLimits?.max_daily_egress_mb || 0) * 1024 * 1024)"
+            :percent="
+              activeLimits?.max_monthly_fn_egress_mb
+                ? pct(overview.fn_month_egress_bytes, activeLimits.max_monthly_fn_egress_mb * 1024 * 1024)
+                : pct(overview.fn_today_egress_bytes, (activeLimits?.max_daily_egress_mb || 0) * 1024 * 1024)
+            "
             :summary-text="
-              activeLimits?.max_daily_egress_mb
-                ? `本月 ${formatBytes(overview.fn_month_egress_bytes)} · 今日合计上限 ${formatMB(activeLimits.max_daily_egress_mb)}`
-                : `本月已用 ${formatBytes(overview.fn_month_egress_bytes)}，按量不限额`
+              activeLimits?.max_monthly_fn_egress_mb
+                ? `本月已用 ${formatBytes(overview.fn_month_egress_bytes)}，总限额 ${formatMB(activeLimits.max_monthly_fn_egress_mb)}`
+                : activeLimits?.max_daily_egress_mb
+                  ? `本月 ${formatBytes(overview.fn_month_egress_bytes)} · 今日上限 ${formatMB(activeLimits.max_daily_egress_mb)}`
+                  : `本月已用 ${formatBytes(overview.fn_month_egress_bytes)}，按量不限额`
             "
           />
         </div>
@@ -240,13 +240,13 @@ onMounted(() => void loadOverview());
           caption="当前容量"
           :value-text="formatBytes(overview.db_storage_bytes)"
           :limit-text="
-            maxStorageBytes > 0
-              ? `上限 ${formatMB(activeLimits!.max_storage_mb)}`
+            maxDBBytes > 0
+              ? `总限额 ${formatMB(activeLimits!.max_db_storage_mb || activeLimits!.max_storage_mb)}`
               : app.enable_postgres
                 ? 'KV + PG · 按量'
                 : 'KV / 集合 · 按量'
           "
-          :percent="pct(totalCapacityBytes, maxStorageBytes)"
+          :percent="pct(overview.db_storage_bytes, maxDBBytes)"
         />
         <div class="flex flex-col gap-3.5 pt-2 border-t" style="border-color: var(--border-line)">
           <UsageMetricBar
@@ -255,7 +255,7 @@ onMounted(() => void loadOverview());
             :percent="pct(overview.db_today_ru, activeLimits?.max_daily_ru || 0)"
             :summary-text="
               activeLimits?.max_daily_ru
-                ? `今日已用 ${formatCount(overview.db_today_ru)} RU，今日上限 ${formatCount(activeLimits.max_daily_ru)} RU`
+                ? `今日已用 ${formatCount(overview.db_today_ru)} RU，今日总限额 ${formatCount(activeLimits.max_daily_ru)} RU`
                 : `今日已用 ${formatCount(overview.db_today_ru)} RU（本月 ${formatCount(overview.db_month_ru)} RU）`
             "
           />
@@ -265,9 +265,22 @@ onMounted(() => void loadOverview());
             :percent="pct(overview.db_today_wu, activeLimits?.max_daily_wu || 0)"
             :summary-text="
               activeLimits?.max_daily_wu
-                ? `今日已用 ${formatCount(overview.db_today_wu)} WU，今日上限 ${formatCount(activeLimits.max_daily_wu)} WU`
+                ? `今日已用 ${formatCount(overview.db_today_wu)} WU，今日总限额 ${formatCount(activeLimits.max_daily_wu)} WU`
                 : `今日已用 ${formatCount(overview.db_today_wu)} WU（本月 ${formatCount(overview.db_month_wu)} WU）`
             "
+          />
+          <UsageMetricBar
+            v-if="activeLimits?.max_db_collections || activeLimits?.max_db_indexes || overview.db_collections_count > 0 || overview.db_indexes_count > 0"
+            label="集合与索引"
+            period-tag="当前"
+            :percent="
+              activeLimits?.max_db_collections
+                ? pct(overview.db_collections_count, activeLimits.max_db_collections)
+                : activeLimits?.max_db_indexes
+                  ? pct(overview.db_indexes_count, activeLimits.max_db_indexes)
+                  : null
+            "
+            :summary-text="`集合/表 ${overview.db_collections_count}${activeLimits?.max_db_collections ? ' / ' + activeLimits.max_db_collections : ''} · 索引 ${overview.db_indexes_count}${activeLimits?.max_db_indexes ? ' / ' + activeLimits.max_db_indexes : ''}`"
           />
         </div>
       </div>
@@ -279,27 +292,44 @@ onMounted(() => void loadOverview());
           caption="当前容量"
           :value-text="formatBytes(overview.storage_bytes)"
           :limit-text="
-            overview.storage_file_count > 0
-              ? `共 ${overview.storage_file_count} 个文件`
-              : '暂无存储文件'
+            maxCloudStorageBytes > 0
+              ? `总限额 ${formatMB(activeLimits!.max_cloud_storage_mb)}`
+              : overview.storage_file_count > 0
+                ? `共 ${overview.storage_file_count} 个文件`
+                : '暂无存储文件'
           "
-          :percent="pct(overview.storage_bytes, maxStorageBytes)"
+          :percent="pct(overview.storage_bytes, maxCloudStorageBytes)"
         />
         <div class="flex flex-col gap-3.5 pt-2 border-t" style="border-color: var(--border-line)">
           <UsageMetricBar
             label="存储上传请求"
             period-tag="本月"
-            :summary-text="`本月已用 ${formatCount(overview.storage_month_upload_ops)}次，按量不限额`"
+            :percent="pct(overview.storage_month_upload_ops, activeLimits?.max_monthly_storage_upload_ops || 0)"
+            :summary-text="
+              activeLimits?.max_monthly_storage_upload_ops
+                ? `本月已用 ${formatCount(overview.storage_month_upload_ops)}次，总限额 ${formatCount(activeLimits.max_monthly_storage_upload_ops)}次`
+                : `本月已用 ${formatCount(overview.storage_month_upload_ops)}次，按量不限额`
+            "
           />
           <UsageMetricBar
             label="存储下载请求"
             period-tag="本月"
-            :summary-text="`本月已用 ${formatCount(overview.storage_month_download_ops)}次，按量不限额`"
+            :percent="pct(overview.storage_month_download_ops, activeLimits?.max_monthly_storage_download_ops || 0)"
+            :summary-text="
+              activeLimits?.max_monthly_storage_download_ops
+                ? `本月已用 ${formatCount(overview.storage_month_download_ops)}次，总限额 ${formatCount(activeLimits.max_monthly_storage_download_ops)}次`
+                : `本月已用 ${formatCount(overview.storage_month_download_ops)}次，按量不限额`
+            "
           />
           <UsageMetricBar
             label="下载出网流量"
             period-tag="本月"
-            :summary-text="`本月已用 ${formatBytes(overview.storage_month_egress_bytes)}，按量不限额`"
+            :percent="pct(overview.storage_month_egress_bytes, (activeLimits?.max_monthly_storage_egress_mb || 0) * 1024 * 1024)"
+            :summary-text="
+              activeLimits?.max_monthly_storage_egress_mb
+                ? `本月已用 ${formatBytes(overview.storage_month_egress_bytes)}，总限额 ${formatMB(activeLimits.max_monthly_storage_egress_mb)}`
+                : `本月已用 ${formatBytes(overview.storage_month_egress_bytes)}，按量不限额`
+            "
           />
         </div>
       </div>
@@ -311,67 +341,47 @@ onMounted(() => void loadOverview());
           caption="当前容量"
           :value-text="formatBytes(overview.static_bytes)"
           :limit-text="
-            overview.static_file_count > 0
-              ? `生效 ${overview.static_file_count} 个文件`
-              : '暂未发布站点'
+            maxStaticBytes > 0
+              ? `总限额 ${formatMB(activeLimits!.max_static_storage_mb)}`
+              : overview.static_file_count > 0
+                ? `生效 ${overview.static_file_count} 个文件`
+                : '暂未发布站点'
           "
-          :percent="pct(overview.static_bytes, maxStorageBytes)"
+          :percent="pct(overview.static_bytes, maxStaticBytes)"
         />
         <div class="flex flex-col gap-3.5 pt-2 border-t" style="border-color: var(--border-line)">
           <UsageMetricBar
             label="托管出网流量"
             period-tag="本月"
-            :summary-text="`本月已用 ${formatBytes(overview.static_month_egress_bytes)}，按量不限额`"
+            :percent="pct(overview.static_month_egress_bytes, (activeLimits?.max_monthly_static_egress_mb || 0) * 1024 * 1024)"
+            :summary-text="
+              activeLimits?.max_monthly_static_egress_mb
+                ? `本月已用 ${formatBytes(overview.static_month_egress_bytes)}，总限额 ${formatMB(activeLimits.max_monthly_static_egress_mb)}`
+                : `本月已用 ${formatBytes(overview.static_month_egress_bytes)}，按量不限额`
+            "
           />
           <UsageMetricBar
             label="静态访问次数"
             period-tag="本月"
-            :summary-text="`本月已用 ${formatCount(overview.static_month_requests)}次，按量不限额`"
-            :hint="limitScopeLabel ? `当前生效防刷规则：${limitScopeLabel}每日上限` : ''"
+            :summary-text="`本月已用 ${formatCount(overview.static_month_requests)}次`"
+            :hint="limitScopeLabel ? `当前生效防刷规则：${limitScopeLabel}资源上限` : ''"
           />
         </div>
       </div>
     </div>
 
-    <!-- 应用级每日资源上限快捷配置弹窗 -->
-    <BaseModal
+    <!-- 应用级资源上限快捷配置弹窗（四大类十四项） -->
+    <ResourceLimitModal
       :open="limitModalOpen"
+      :saving="savingLimit"
       title="配置应用资源上限（防刷护栏）"
-      :subtitle="`应用 ${app.slug} · 填 0 表示不限制，每日零点自动重置`"
-      width="md"
+      :subtitle="`应用 ${app.slug} · 填 0 表示不限制，可一键套用参考档位`"
+      :show-scope-selector="false"
+      :initial-app-id="app.id"
+      :initial-enabled="limitInitialEnabled"
+      :initial-values="limitInitialValues"
       @close="limitModalOpen = false"
-    >
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-        <FormField label="云函数每日资源上限 (GBs)" hint="0 表示不限">
-          <input v-model.number="limitForm.max_daily_gbs" type="number" min="0" step="1" class="deck-input font-mono-num" />
-        </FormField>
-        <FormField label="云函数每日调用上限 (次)" hint="0 表示不限">
-          <input v-model.number="limitForm.max_daily_invocations" type="number" min="0" step="100" class="deck-input font-mono-num" />
-        </FormField>
-        <FormField label="每日总出网流量上限 (MB)" hint="含函数、云存储与静态托管">
-          <input v-model.number="limitForm.max_daily_egress_mb" type="number" min="0" step="10" class="deck-input font-mono-num" />
-        </FormField>
-        <FormField label="总存储容量上限 (MB)" hint="含数据库、云存储与静态站点">
-          <input v-model.number="limitForm.max_storage_mb" type="number" min="0" step="10" class="deck-input font-mono-num" />
-        </FormField>
-        <FormField label="每日读操作上限 (RU)" hint="每日零点重置，0 表示不限">
-          <input v-model.number="limitForm.max_daily_ru" type="number" min="0" step="100" class="deck-input font-mono-num" />
-        </FormField>
-        <FormField label="每日写操作上限 (WU)" hint="每日零点重置，0 表示不限">
-          <input v-model.number="limitForm.max_daily_wu" type="number" min="0" step="100" class="deck-input font-mono-num" />
-        </FormField>
-      </div>
-      <label class="mt-3 flex items-center gap-2 text-xs cursor-pointer">
-        <input v-model="limitForm.enabled" type="checkbox" />
-        <span>启用该应用防刷上限保护</span>
-      </label>
-
-      <template #footer>
-        <button type="button" class="deck-btn" @click="limitModalOpen = false">取消</button>
-        <button type="button" class="deck-btn deck-btn-primary" :disabled="savingLimit" @click="submitLimit">
-          {{ savingLimit ? '保存中...' : '保存上限' }}
-        </button>
-      </template>
-    </BaseModal>
+      @submit="submitLimit"
+    />
   </section>
 </template>

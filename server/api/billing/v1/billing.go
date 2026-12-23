@@ -54,17 +54,29 @@ type ListLimitsRes struct {
 	Items []billing.LimitItemView `json:"items"`
 }
 
-// SaveLimitReq 新增或更新个人账号级（app_id=0）或单应用级每日资源上限。
+// SaveLimitReq 新增或更新个人账号级（app_id=0）或单应用级资源防刷上限（覆盖云函数、云数据库、云存储、前端网页托管四大类）。
 type SaveLimitReq struct {
-	g.Meta              `path:"/billing/limits" method:"put" tags:"计费中心" summary:"保存每日资源上限配置"`
-	AppId               int64   `json:"app_id"                v:"min:0" dc:"目标应用 ID（0 表示个人账号全局上限）"`
-	MaxDailyGbs         float64 `json:"max_daily_gbs"         v:"min:0" dc:"云函数每日最大 GBs（0 不限）"`
-	MaxDailyInvocations int64   `json:"max_daily_invocations" v:"min:0" dc:"云函数每日最大调用次数（0 不限）"`
-	MaxDailyEgressMb    int64   `json:"max_daily_egress_mb"   v:"min:0" dc:"云函数每日最大出网流量 MB（0 不限）"`
-	MaxDailyRu          int64   `json:"max_daily_ru"          v:"min:0" dc:"数据层每日最大读操作 RU（0 不限）"`
-	MaxDailyWu          int64   `json:"max_daily_wu"          v:"min:0" dc:"数据层每日最大写操作 WU（0 不限）"`
-	MaxStorageMb        int64   `json:"max_storage_mb"        v:"min:0" dc:"数据层最大累计存储容量 MB（0 不限）"`
-	Enabled             bool    `json:"enabled"                         dc:"是否启用该上限规则"`
+	g.Meta                       `path:"/billing/limits" method:"put" tags:"计费中心" summary:"保存资源上限配置"`
+	AppId                        int64   `json:"app_id"                           v:"min:0" dc:"目标应用 ID（0 表示个人账号全局上限）"`
+	MaxDailyGbs                  float64 `json:"max_daily_gbs"                    v:"min:0" dc:"[兼容] 云函数每日最大 GBs（0 不限）"`
+	MaxDailyInvocations          int64   `json:"max_daily_invocations"            v:"min:0" dc:"[兼容] 云函数每日最大调用次数（0 不限）"`
+	MaxDailyEgressMb             int64   `json:"max_daily_egress_mb"              v:"min:0" dc:"[兼容] 每日合计出网流量 MB（0 不限）"`
+	MaxDailyRu                   int64   `json:"max_daily_ru"                     v:"min:0" dc:"云数据库每日最大读操作 RU（0 不限）"`
+	MaxDailyWu                   int64   `json:"max_daily_wu"                     v:"min:0" dc:"云数据库每日最大写操作 WU（0 不限）"`
+	MaxStorageMb                 int64   `json:"max_storage_mb"                   v:"min:0" dc:"[兼容] 总累计存储容量 MB（0 不限）"`
+	MaxMonthlyGbs                float64 `json:"max_monthly_gbs"                  v:"min:0" dc:"云函数每月最大资源使用量 GBs/月（0 不限）"`
+	MaxMonthlyInvocations        int64   `json:"max_monthly_invocations"          v:"min:0" dc:"云函数每月最大调用次数 次/月（0 不限）"`
+	MaxMonthlyFnEgressMb         int64   `json:"max_monthly_fn_egress_mb"         v:"min:0" dc:"云函数每月最大出网流量 MB/月（0 不限）"`
+	MaxDbStorageMb               int64   `json:"max_db_storage_mb"                v:"min:0" dc:"云数据库最大容量 MB（0 不限）"`
+	MaxDbCollections             int     `json:"max_db_collections"               v:"min:0" dc:"云数据库最大集合/数据表数量（0 不限）"`
+	MaxDbIndexes                 int     `json:"max_db_indexes"                   v:"min:0" dc:"云数据库最大索引数量（0 不限）"`
+	MaxCloudStorageMb            int64   `json:"max_cloud_storage_mb"             v:"min:0" dc:"云存储最大容量 MB（0 不限）"`
+	MaxMonthlyStorageDownloadOps int64   `json:"max_monthly_storage_download_ops" v:"min:0" dc:"云存储每月最大下载操作次数 次/月（0 不限）"`
+	MaxMonthlyStorageUploadOps   int64   `json:"max_monthly_storage_upload_ops"   v:"min:0" dc:"云存储每月最大上传操作次数 次/月（0 不限）"`
+	MaxMonthlyStorageEgressMb    int64   `json:"max_monthly_storage_egress_mb"    v:"min:0" dc:"云存储每月最大出网流量 MB/月（0 不限）"`
+	MaxStaticStorageMb           int64   `json:"max_static_storage_mb"            v:"min:0" dc:"前端网页托管最大容量 MB（0 不限）"`
+	MaxMonthlyStaticEgressMb     int64   `json:"max_monthly_static_egress_mb"     v:"min:0" dc:"前端网页托管每月最大出网流量 MB/月（0 不限）"`
+	Enabled                      bool    `json:"enabled"                                    dc:"是否启用该上限规则"`
 }
 
 // SaveLimitRes 保存每日资源上限响应。

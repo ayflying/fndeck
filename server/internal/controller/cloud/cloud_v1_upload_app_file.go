@@ -33,6 +33,9 @@ func (c *ControllerV1) UploadAppFile(ctx context.Context, req *v1.UploadAppFileR
 	} else {
 		data = []byte(req.ContentText)
 	}
+	if reason := billing.DefaultMeter().CheckCapacityIncoming(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindStorageUpload, int64(len(data))); reason != nil {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, reason.Message)
+	}
 	item, err := c.storageSvc.PutFile(ctx, appRec.Id, req.FilePath, data, req.ContentType, req.IsPublic)
 	if err != nil {
 		return nil, err

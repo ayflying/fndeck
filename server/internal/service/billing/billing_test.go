@@ -182,3 +182,66 @@ func TestSplitStorageAndStaticMetering(t *testing.T) {
 		t.Fatalf("静态出网超每日上限时应触发限流拦截: %+v", r)
 	}
 }
+
+func TestStorageAndStaticPricingAndFullLimits(t *testing.T) {
+	cfg := DefaultConfig()
+	// 验证云存储与前端网页托管独立单价（与标准单价表精确一致）
+	usage := UsageMetrics{
+		StorageBytes:       24 * 1024 * 1024 * 1024, // 1 GB·天 -> 0.0043 元 = 4300 微元
+		StorageDownloadOps: 10000,                   // 1 万次 -> 0.01 元 = 10000 微元
+		StorageUploadOps:   10000,                   // 1 万次 -> 0.01 元 = 10000 微元
+		StorageEgressBytes: 1024 * 1024 * 1024,      // 1 GB -> 0.18 元 = 180000 微元
+		StaticBytes:        24 * 1024 * 1024 * 1024, // 1 GB·天 -> 0.0043 元 = 4300 微元
+		StaticEgressBytes:  1024 * 1024 * 1024,      // 1 GB -> 0.18 元 = 180000 微元
+	}
+	cost := CalculateHourlyCost(usage, cfg, 1.0)
+	wantDB := int64(4300 + 10000 + 10000 + 180000 + 4300 + 180000) // 388600
+	if cost.CostFnMicro != 0 || cost.CostDBMicro != wantDB || cost.CostTotalMicro != wantDB {
+		t.Fatalf("云存储与前端托管按量计价异常: got=%+v wantDB=%d", cost, wantDB)
+	}
+
+	// 验证基础版全套十四项防刷限额规则
+	basicRule := &entity.BillingDailyLimits{
+		Enabled:                      true,
+		MaxMonthlyGbs:                10000,
+		MaxMonthlyInvocations:        150000,
+		MaxMonthlyFnEgressMb:         1024,
+		MaxDbStorageMb:               2048,
+		MaxDailyRu:                   50000,
+		MaxDailyWu:                   30000,
+		MaxDbCollections:             100,
+		MaxDbIndexes:                 400,
+		MaxCloudStorageMb:            8192,
+		MaxMonthlyStorageDownloadOps: 100000,
+		MaxMonthlyStorageUploadOps:   50000,
+		MaxMonthlyStorageEgressMb:    2048,
+		MaxStaticStorageMb:           8192,
+		MaxMonthlyStaticEgressMb:     2048,
+	}
+	today := TodayUsageSnapshot{DBRU: 100, DBWU: 100}
+	month := MonthUsageSnapshot{
+		FnInvocations:      150000,
+		StorageUploadOps:   50000,
+		StorageDownloadOps: 100000,
+		StaticEgressBytes:  2048 * 1024 * 1024,
+		DBStorageBytes:     2048 * 1024 * 1024,
+	}
+	if r := CheckFullRule(basicRule, today, month, CheckKindFunction); r == nil || r.Code != "MONTHLY_LIMIT_EXCEEDED:fn_invocations" {
+		t.Fatalf("超月度云函数调用次数应拦截: %+v", r)
+	}
+	if r := CheckFullRule(basicRule, today, month, CheckKindDataWrite); r == nil || r.Code != "STORAGE_LIMIT_EXCEEDED:db_storage" {
+		t.Fatalf("超云数据库容量应拦截写操作: %+v", r)
+	}
+	if r := CheckFullRule(basicRule, today, month, CheckKindStorageUpload); r == nil || r.Code != "MONTHLY_LIMIT_EXCEEDED:storage_upload_ops" {
+		t.Fatalf("超月度云存储上传次数应拦截: %+v", r)
+	}
+	if r := CheckFullRule(basicRule, today, month, CheckKindStorageDownload); r == nil || r.Code != "MONTHLY_LIMIT_EXCEEDED:storage_download_ops" {
+		t.Fatalf("超月度云存储下载次数应拦截: %+v", r)
+	}
+	if r := CheckFullRule(basicRule, today, month, CheckKindStaticRead); r == nil || r.Code != "MONTHLY_LIMIT_EXCEEDED:static_egress" {
+		t.Fatalf("超月度前端托管出网流量应拦截: %+v", r)
+	}
+	if r := checkRuleFull(basicRule, today, MonthUsageSnapshot{}, CheckKindStaticWrite, "测试", 9000*1024*1024); r == nil || r.Code != "STORAGE_LIMIT_EXCEEDED:static_storage" {
+		t.Fatalf("单次静态站点体积超 8GB 上限应拦截: %+v", r)
+	}
+}

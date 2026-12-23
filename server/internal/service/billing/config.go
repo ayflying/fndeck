@@ -31,10 +31,14 @@ const (
 	LedgerTypePlanPurchase = "plan_purchase"
 	LedgerTypePlanRefund   = "plan_refund"
 
-	// 每日上限校验资源类型
-	CheckKindFunction  = "fn"
-	CheckKindDataRead  = "db_read"
-	CheckKindDataWrite = "db_write"
+	// 资源上限校验资源类型（覆盖云函数、云数据库、云存储、前端网页托管四大类）
+	CheckKindFunction        = "fn"
+	CheckKindDataRead        = "db_read"
+	CheckKindDataWrite       = "db_write"
+	CheckKindStorageUpload   = "storage_upload"
+	CheckKindStorageDownload = "storage_download"
+	CheckKindStaticRead      = "static_read"
+	CheckKindStaticWrite     = "static_write"
 
 	bytesPerGB = 1024.0 * 1024.0 * 1024.0
 )
@@ -45,14 +49,20 @@ type Config struct {
 	EnforceMode            string             `json:"enforce_mode"`              // record_only / enforce
 	InitialFreeCreditMicro int64              `json:"initial_free_credit_micro"` // 新建个人账户默认赠送体验金（微元）
 	MinHourlyGBs           float64            `json:"min_hourly_gbs"`            // 可选单应用每小时有调用时的最低保底 GBs（默认 0 不收保底）
-	FnGBsPriceYuan         float64            `json:"fn_gbs_price_yuan"`         // 云函数活跃资源单价（元/GBs）
-	FnIdleGBsPriceYuan     float64            `json:"fn_idle_gbs_price_yuan"`    // 云函数常驻保活单价（元/GBs）
-	FnInvocPricePer10kYuan float64            `json:"fn_invoc_price_per_10k_yuan"` // 云函数调用次数单价（元/万次）
-	FnEgressPricePerGBYuan float64            `json:"fn_egress_price_per_gb_yuan"` // 云函数公网出网流量单价（元/GB）
-	DBStoragePriceGBDay    float64            `json:"db_storage_price_gb_day"`   // 内置数据层存储容量单价（元/GB·天）
-	DBRUPricePer10kYuan    float64            `json:"db_ru_price_per_10k_yuan"`  // 内置数据层读操作单价（元/万 RU）
-	DBWUPricePer10kYuan    float64            `json:"db_wu_price_per_10k_yuan"`  // 内置数据层写操作单价（元/万 WU）
-	PoolMultipliers        map[string]float64 `json:"pool_multipliers"`          // 按节点池 ID（字符串键）配置费率倍率，缺省为 1.0，免费池可设 0
+	FnGBsPriceYuan                 float64            `json:"fn_gbs_price_yuan"`                   // 云函数活跃资源单价（元/GBs）
+	FnIdleGBsPriceYuan             float64            `json:"fn_idle_gbs_price_yuan"`              // 云函数常驻保活单价（元/GBs）
+	FnInvocPricePer10kYuan         float64            `json:"fn_invoc_price_per_10k_yuan"`         // 云函数调用次数单价（元/万次）
+	FnEgressPricePerGBYuan         float64            `json:"fn_egress_price_per_gb_yuan"`         // 云函数公网出网流量单价（元/GB）
+	DBStoragePriceGBDay            float64            `json:"db_storage_price_gb_day"`             // 云数据库存储容量单价（元/GB·天）
+	DBRUPricePer10kYuan            float64            `json:"db_ru_price_per_10k_yuan"`            // 云数据库读操作单价（元/万 RU）
+	DBWUPricePer10kYuan            float64            `json:"db_wu_price_per_10k_yuan"`            // 云数据库写操作单价（元/万 WU）
+	StoragePriceGBDay              float64            `json:"storage_price_gb_day"`                // 云存储容量单价（元/GB·天）
+	StorageDownloadPricePer10kYuan float64            `json:"storage_download_price_per_10k_yuan"` // 云存储下载操作单价（元/万次）
+	StorageUploadPricePer10kYuan   float64            `json:"storage_upload_price_per_10k_yuan"`   // 云存储上传操作单价（元/万次）
+	StorageEgressPricePerGBYuan    float64            `json:"storage_egress_price_per_gb_yuan"`    // 云存储出网流量单价（元/GB）
+	StaticPriceGBDay               float64            `json:"static_price_gb_day"`                 // 前端网页托管容量单价（元/GB·天）
+	StaticEgressPricePerGBYuan     float64            `json:"static_egress_price_per_gb_yuan"`     // 前端网页托管流量单价（元/GB）
+	PoolMultipliers                map[string]float64 `json:"pool_multipliers"`                    // 按节点池 ID（字符串键）配置费率倍率，缺省为 1.0，免费池可设 0
 }
 
 // UsageMetrics 表示单个应用在某一时间桶内的完整资源用量（云函数 + 内置数据层 + 云存储 + 前端静态托管）。
@@ -85,21 +95,27 @@ var (
 	currentCfg = DefaultConfig()
 )
 
-// DefaultConfig 返回与 docs/BILLING.md 对齐的默认按量计费配置。
+// DefaultConfig 返回与标准按量单价表对齐的默认按量计费配置。
 func DefaultConfig() Config {
 	return Config{
-		Enabled:                true,
-		EnforceMode:            EnforceModeRecordOnly,
-		InitialFreeCreditMicro: 0,
-		MinHourlyGBs:           0,
-		FnGBsPriceYuan:         0.000110592,
-		FnIdleGBsPriceYuan:     0.000011,
-		FnInvocPricePer10kYuan: 0.0133,
-		FnEgressPricePerGBYuan: 0.80,
-		DBStoragePriceGBDay:    0.07,
-		DBRUPricePer10kYuan:    0.015,
-		DBWUPricePer10kYuan:    0.05,
-		PoolMultipliers:        map[string]float64{},
+		Enabled:                        true,
+		EnforceMode:                    EnforceModeRecordOnly,
+		InitialFreeCreditMicro:         0,
+		MinHourlyGBs:                   0,
+		FnGBsPriceYuan:                 0.000110592,
+		FnIdleGBsPriceYuan:             0.000011,
+		FnInvocPricePer10kYuan:         0.0133,
+		FnEgressPricePerGBYuan:         0.80,
+		DBStoragePriceGBDay:            0.07,
+		DBRUPricePer10kYuan:            0.015,
+		DBWUPricePer10kYuan:            0.05,
+		StoragePriceGBDay:              0.0043,
+		StorageDownloadPricePer10kYuan: 0.01,
+		StorageUploadPricePer10kYuan:   0.01,
+		StorageEgressPricePerGBYuan:    0.18,
+		StaticPriceGBDay:               0.0043,
+		StaticEgressPricePerGBYuan:     0.18,
+		PoolMultipliers:                map[string]float64{},
 	}
 }
 
@@ -128,6 +144,12 @@ func NormalizeConfig(in Config) Config {
 	clampNonNeg(&in.DBStoragePriceGBDay)
 	clampNonNeg(&in.DBRUPricePer10kYuan)
 	clampNonNeg(&in.DBWUPricePer10kYuan)
+	clampNonNeg(&in.StoragePriceGBDay)
+	clampNonNeg(&in.StorageDownloadPricePer10kYuan)
+	clampNonNeg(&in.StorageUploadPricePer10kYuan)
+	clampNonNeg(&in.StorageEgressPricePerGBYuan)
+	clampNonNeg(&in.StaticPriceGBDay)
+	clampNonNeg(&in.StaticEgressPricePerGBYuan)
 
 	cleanMult := make(map[string]float64, len(in.PoolMultipliers))
 	for k, v := range in.PoolMultipliers {
@@ -185,16 +207,22 @@ func CalculateHourlyCost(u UsageMetrics, cfg Config, poolMultiplier float64) Cos
 		billableGBs = cfg.MinHourlyGBs
 	}
 
-	totalEgressBytes := u.FnEgressBytes + u.StorageEgressBytes + u.StaticEgressBytes
+	// 1. 云函数（活跃 GBs、常驻保活、调用次数、云函数出网流量），按节点池倍率折算
 	fnYuan := (billableGBs*cfg.FnGBsPriceYuan +
 		u.FnIdleGBs*cfg.FnIdleGBsPriceYuan +
 		(float64(u.FnInvocations)/10000.0)*cfg.FnInvocPricePer10kYuan +
-		(float64(totalEgressBytes)/bytesPerGB)*cfg.FnEgressPricePerGBYuan) * poolMultiplier
+		(float64(u.FnEgressBytes)/bytesPerGB)*cfg.FnEgressPricePerGBYuan) * poolMultiplier
 
-	storageGB := float64(u.DBStorageBytes+u.StorageBytes+u.StaticBytes) / bytesPerGB
-	dbYuan := (storageGB/24.0)*cfg.DBStoragePriceGBDay +
+	// 2. 数据层 + 云存储 + 前端网页托管（各自独立单价，容量按单小时占 1/24 天折算，归入数据与托管账项）
+	dbYuan := (float64(u.DBStorageBytes)/bytesPerGB/24.0)*cfg.DBStoragePriceGBDay +
 		(float64(u.DBRU)/10000.0)*cfg.DBRUPricePer10kYuan +
-		(float64(u.DBWU)/10000.0)*cfg.DBWUPricePer10kYuan
+		(float64(u.DBWU)/10000.0)*cfg.DBWUPricePer10kYuan +
+		(float64(u.StorageBytes)/bytesPerGB/24.0)*cfg.StoragePriceGBDay +
+		(float64(u.StorageDownloadOps)/10000.0)*cfg.StorageDownloadPricePer10kYuan +
+		(float64(u.StorageUploadOps)/10000.0)*cfg.StorageUploadPricePer10kYuan +
+		(float64(u.StorageEgressBytes)/bytesPerGB)*cfg.StorageEgressPricePerGBYuan +
+		(float64(u.StaticBytes)/bytesPerGB/24.0)*cfg.StaticPriceGBDay +
+		(float64(u.StaticEgressBytes)/bytesPerGB)*cfg.StaticEgressPricePerGBYuan
 
 	fnMicro := yuanToMicro(fnYuan)
 	dbMicro := yuanToMicro(dbYuan)

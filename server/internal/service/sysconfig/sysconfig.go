@@ -342,7 +342,8 @@ func (s *Service) SaveBillingConfig(ctx context.Context, userID int64, incoming 
 }
 
 func (s *Service) loadBilling(ctx context.Context) (billing.Config, bool) {
-	var cfg billing.Config
+	// 以默认配置为基底反序列化，确保历史已持久化 JSON 缺少新增单价字段（云存储/静态托管）时自动补齐标准单价
+	cfg := billing.DefaultConfig()
 	ok := s.loadEncrypted(ctx, KeyBilling, &cfg)
 	return cfg, ok
 }

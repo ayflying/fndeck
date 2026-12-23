@@ -26,6 +26,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/appstorage"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 )
 
@@ -211,6 +212,12 @@ func (s *Service) commitStaticVersion(ctx context.Context, appID, userID int64, 
 	}
 	if totalBytes > MaxStaticTotalBytes {
 		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "静态站点总体积超过上限（最大 %d MB）", MaxStaticTotalBytes/(1024*1024))
+	}
+	// 校验前端网页托管容量防刷上限（覆盖 REST 文件、ZIP 上传与 MCP deploy_static 全部入口）
+	if meta, _ := billing.DefaultMeter().ResolveAppOwnerMeta(ctx, appID); meta != nil {
+		if reason := billing.DefaultMeter().CheckCapacityIncoming(ctx, meta.OwnerUserID, appID, billing.CheckKindStaticWrite, totalBytes); reason != nil {
+			return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, reason.Message)
+		}
 	}
 
 	// 计算递增版本号
