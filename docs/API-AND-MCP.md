@@ -83,6 +83,7 @@
 | `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单触发热加载发版（支持 `files` 内联映射或通过短效直传通道获得的 `upload_id`） | `developer+` |
 | `PUT/POST` | `/internal/deploy-uploads/{uploadId}` | 短效一次性部署归档直传入口（HMAC 签名校验、支持 `.tar.gz` / `.zip`、单包最大 64MB、无需长期 PAT、发布后即焚；支持整包直传或按分片上传：`?part=1..N` 单片上限 8MB、推荐 512KB，支持乱序与重试幂等覆盖，完成后调用 `?complete=1&total_parts=N[&sha256=...]` 服务端校验合并并自动清理分片） | 签名直链 |
 | `POST` | `/apps/{app}/releases/image` | 提交自定义镜像地址与启动参数发版（需开启对应权限） | `developer+` |
+| `GET` | `/apps/{app}/releases/{release}/files` | 按发布版本 ID（非版本号）读取该应用代码归档，返回 `release` 摘要和按路径排序的 `files` 列表。每项含 `path`、原始字节数 `size`、`binary` 和 `content`（文本为 UTF-8，二进制为无前缀 Base64） | `viewer+` |
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |
 | `PUT` | `/apps/{app}/env` | 批量新增/更新/删除加密环境变量（仅返回键名，不回显明文） | `developer+` |
 | `GET` | `/apps/{app}/logs` | 查询最近 N 行运行日志或装包日志（支持 `follow=true` SSE 流） | `viewer+` |

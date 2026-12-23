@@ -184,6 +184,28 @@ type DeployImageReq struct {
 	Note    string   `json:"note"    v:"max-length:255"          dc:"发布备注"`
 }
 
+// ReleaseFilesReq 读取指定发布版本的代码归档。
+type ReleaseFilesReq struct {
+	g.Meta  `path:"/workspaces/{ws}/apps/{app}/releases/{release}/files" method:"get" tags:"应用发版" summary:"读取历史版本代码文件"`
+	Ws      string `in:"path" v:"required" dc:"工作空间 slug"`
+	App     string `in:"path" v:"required" dc:"应用 slug"`
+	Release int64  `in:"path" v:"required|min:1" dc:"发布版本 ID"`
+}
+
+// ReleaseFile 代码归档中的单个文件。
+type ReleaseFile struct {
+	Path    string `json:"path" dc:"归档相对路径"`
+	Content string `json:"content" dc:"UTF-8 文本或二进制文件的 Base64 编码"`
+	Binary  bool   `json:"binary" dc:"内容是否为 Base64 编码"`
+	Size    int    `json:"size" dc:"原始字节数"`
+}
+
+// ReleaseFilesRes 版本摘要与按路径排序的文件列表。
+type ReleaseFilesRes struct {
+	Release ReleaseItem   `json:"release" dc:"发布版本摘要"`
+	Files   []ReleaseFile `json:"files" dc:"代码文件列表"`
+}
+
 // RollbackReq 一键回滚到指定版本或上一个稳定版本。
 type RollbackReq struct {
 	g.Meta    `path:"/workspaces/{ws}/apps/{app}/rollback" method:"post" tags:"应用发版" summary:"回滚应用版本"`
@@ -465,22 +487,22 @@ type RunCronRes struct {
 
 // AppMigrationItem 单次跨节点池迁移任务记录与进度快照。
 type AppMigrationItem struct {
-	Id                int64  `json:"id"`
-	AppId             int64  `json:"app_id"`
-	SourcePoolSlug    string `json:"source_pool_slug"`
-	TargetPoolSlug    string `json:"target_pool_slug"`
-	MigratePg         bool   `json:"migrate_pg"`
-	MigrateRedis      bool   `json:"migrate_redis"`
-	DataFrozen        bool   `json:"data_frozen"`
-	Status            string `json:"status"`
-	Stage             string `json:"stage"`
-	Progress          int    `json:"progress"`
-	RetryCount        int    `json:"retry_count"`
-	MaxRetries        int    `json:"max_retries"`
-	ErrorMessage      string `json:"error_message"`
-	LogsText          string `json:"logs_text"`
-	StartedAt         string `json:"started_at"`
-	FinishedAt        string `json:"finished_at"`
+	Id             int64  `json:"id"`
+	AppId          int64  `json:"app_id"`
+	SourcePoolSlug string `json:"source_pool_slug"`
+	TargetPoolSlug string `json:"target_pool_slug"`
+	MigratePg      bool   `json:"migrate_pg"`
+	MigrateRedis   bool   `json:"migrate_redis"`
+	DataFrozen     bool   `json:"data_frozen"`
+	Status         string `json:"status"`
+	Stage          string `json:"stage"`
+	Progress       int    `json:"progress"`
+	RetryCount     int    `json:"retry_count"`
+	MaxRetries     int    `json:"max_retries"`
+	ErrorMessage   string `json:"error_message"`
+	LogsText       string `json:"logs_text"`
+	StartedAt      string `json:"started_at"`
+	FinishedAt     string `json:"finished_at"`
 }
 
 // MigrateReq 发起应用跨节点池异步迁移请求（自动解析目标 PG/Redis 数据节点，无需人工指定）。

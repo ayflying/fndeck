@@ -16,6 +16,7 @@ import AuditLogsView from '@/views/AuditLogsView.vue';
 import BillingView from '@/views/BillingView.vue';
 import AdminBillingView from '@/views/AdminBillingView.vue';
 import AlertsView from '@/views/AlertsView.vue';
+import AppReleaseEditorView from '@/views/AppReleaseEditorView.vue';
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -34,6 +35,7 @@ const router = createRouter({
         { path: 'dashboard', name: 'dashboard', component: DashboardView },
         { path: 'apps', name: 'apps', component: AppsView },
         { path: 'apps/:slug', name: 'app-detail', component: AppDetailView },
+        { path: 'apps/:slug/releases/editor', name: 'app-release-editor', component: AppReleaseEditorView },
         { path: 'nodes/compute/:id(\\d+)', name: 'compute-node-detail', component: ComputeNodeDetailView },
         { path: 'nodes/:engine(pg|redis)/:id(\\d+)', name: 'data-node-detail', component: DataNodeDetailView },
         { path: 'nodes/:tab(compute|pg|redis)?', name: 'nodes', component: NodesView },

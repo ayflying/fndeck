@@ -19,6 +19,7 @@ type IAppV1 interface {
 	Delete(ctx context.Context, req *v1.DeleteReq) (res *v1.DeleteRes, err error)
 	DeployCode(ctx context.Context, req *v1.DeployCodeReq) (res *v1.DeployCodeRes, err error)
 	DeployImage(ctx context.Context, req *v1.DeployImageReq) (res *v1.DeployImageRes, err error)
+	ReleaseFiles(ctx context.Context, req *v1.ReleaseFilesReq) (res *v1.ReleaseFilesRes, err error)
 	Rollback(ctx context.Context, req *v1.RollbackReq) (res *v1.RollbackRes, err error)
 	SetEnv(ctx context.Context, req *v1.SetEnvReq) (res *v1.SetEnvRes, err error)
 	Logs(ctx context.Context, req *v1.LogsReq) (res *v1.LogsRes, err error)

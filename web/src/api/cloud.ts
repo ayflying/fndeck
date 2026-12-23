@@ -32,6 +32,20 @@ export function uploadAppFileApi(
   );
 }
 
+export function createAppTextFileApi(ws: string, app: string, payload: { file_path: string; content_type?: string; is_public?: boolean }) {
+  return requestApi<{ file: AppFileItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/files/text`,
+    { method: 'POST', body: payload },
+  );
+}
+
+export function renameAppFileApi(ws: string, app: string, filePath: string, newFilePath: string) {
+  return requestApi<{ file: AppFileItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/files/rename`,
+    { method: 'POST', body: { file_path: filePath, new_file_path: newFilePath } },
+  );
+}
+
 export function updateAppFileVisibilityApi(
   ws: string,
   app: string,

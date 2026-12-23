@@ -29,7 +29,7 @@ const { currentWorkspace } = useSession();
 const toast = useToast();
 
 const appSlug = computed(() => String(route.params.slug || ''));
-const activeTab = ref<'overview' | 'releases' | 'static' | 'files' | 'env' | 'domains' | 'crons' | 'logs' | 'kv' | 'sql'>('overview');
+const activeTab = ref<'overview' | 'releases' | 'static' | 'files' | 'env' | 'domains' | 'crons' | 'logs' | 'kv' | 'sql'>((route.query.tab as any) || 'overview');
 const detail = ref<AppDetailRes | null>(null);
 const pools = ref<NodePoolItem[]>([]);
 const otlpExternalUrlTpl = ref('');

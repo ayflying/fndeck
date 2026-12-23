@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue';
+import { useRouter } from 'vue-router';
 import { Rocket, RotateCcw } from 'lucide-vue-next';
 import type { AppItem, ReleaseItem } from '@/types/api';
 import { deployCodeApi, deployImageApi, rollbackAppApi } from '@/api/apps';
@@ -20,6 +21,7 @@ const emit = defineEmits<{
 }>();
 
 const toast = useToast();
+const router = useRouter();
 const deployOpen = ref(false);
 const deploying = ref(false);
 const rollingBackId = ref<number | null>(null);
@@ -40,6 +42,10 @@ const imageForm = reactive({
 });
 
 function openDeployModal() {
+  if (props.app.mode === 'code') {
+    router.push({ name: 'app-release-editor', params: { slug: props.app.slug }, query: { workspace: props.workspace } });
+    return;
+  }
   if (props.app.mode === 'code') {
     if (props.app.runtime === 'python') {
       codeForm.entry = 'main.py';
@@ -170,6 +176,7 @@ async function handleRollback(releaseId: number) {
               {{ rel.created_at ? rel.created_at.slice(0, 19).replace('T', ' ') : '-' }}
             </td>
             <td>
+              <button v-if="rel.mode === 'code'" type="button" class="deck-btn deck-btn-sm" @click="router.push({ name: 'app-release-editor', params: { slug: app.slug }, query: { workspace, releaseId: rel.id } })">编辑并发布</button>
               <button
                 v-if="rel.id !== app.active_release_id && rel.status !== 'failed'"
                 type="button"
