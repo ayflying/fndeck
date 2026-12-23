@@ -13,7 +13,7 @@ func (c *ControllerV1) SubscribeAppPlan(ctx context.Context, req *v1.SubscribeAp
 	if err != nil {
 		return nil, err
 	}
-	sub, err := c.svc.SubscribeAppPlan(ctx, u.UserId, u.IsSuperAdmin(), svcBilling.SubscribeAppPlanInput{
+	result, err := c.svc.SubscribeAppPlan(ctx, u.UserId, u.IsSuperAdmin(), svcBilling.SubscribeAppPlanInput{
 		AppID:       req.AppId,
 		PlanID:      req.PlanId,
 		OveragePayg: req.OveragePayg,
@@ -22,5 +22,9 @@ func (c *ControllerV1) SubscribeAppPlan(ctx context.Context, req *v1.SubscribeAp
 	if err != nil {
 		return nil, err
 	}
-	return &v1.SubscribeAppPlanRes{Subscription: *sub}, nil
+	return &v1.SubscribeAppPlanRes{
+		Subscription: *result.Subscription,
+		ChargedMicro: result.ChargedMicro,
+		RefundMicro:  result.RefundMicro,
+	}, nil
 }

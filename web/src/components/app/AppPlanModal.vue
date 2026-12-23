@@ -84,10 +84,29 @@ async function toggleOverage(checked: boolean) {
   }
 }
 
-async function handleUpgrade(plan: BillingPlanItem) {
+function getPlanActionVerb(plan: BillingPlanItem): 'upgrade' | 'downgrade' | 'switch' {
+  if (plan.price_month_micro > currentPlanPrice.value) return 'upgrade';
+  if (plan.price_month_micro < currentPlanPrice.value) return 'downgrade';
+  return 'switch';
+}
+
+function getPlanActionLabel(plan: BillingPlanItem): string {
+  const verb = getPlanActionVerb(plan);
+  if (verb === 'upgrade') return `升级至${plan.name}`;
+  if (verb === 'downgrade') return `降级至${plan.name}`;
+  return `切换至${plan.name}`;
+}
+
+async function handleChangePlan(plan: BillingPlanItem) {
   if (!subscription.value) return;
-  const actionLabel = plan.price_month_micro > 0 ? `升级至「${plan.name}」` : `切换至「${plan.name}」`;
-  if (!window.confirm(`确定将应用「${props.appSlug}」${actionLabel}吗？付费套餐将优先扣除体验金与余额（升级自动按原套餐剩余天数抵扣差价）。`)) {
+  const verb = getPlanActionVerb(plan);
+  let confirmMsg = `确定将应用「${props.appSlug}」切换至「${plan.name}」吗？`;
+  if (verb === 'upgrade') {
+    confirmMsg = `确定将应用「${props.appSlug}」升级至「${plan.name}」吗？将开启新的 30 天周期，原套餐剩余未到期金额自动按天抵扣差价，不足部分优先扣体验金与余额。`;
+  } else if (verb === 'downgrade') {
+    confirmMsg = `确定将应用「${props.appSlug}」降级至「${plan.name}」吗？将开启新的 30 天周期，原套餐剩余未到期金额自动按天折算，多退（退还至账户余额）少补。`;
+  }
+  if (!window.confirm(confirmMsg)) {
     return;
   }
   submittingPlanId.value = plan.id;
@@ -98,10 +117,17 @@ async function handleUpgrade(plan: BillingPlanItem) {
       auto_renew: plan.price_month_micro === 0 ? true : subscription.value.auto_renew,
     });
     subscription.value = res.subscription;
-    toast.success(`应用「${props.appSlug}」已成功生效套餐「${plan.name}」`);
+    const actionDone = verb === 'upgrade' ? '升级' : verb === 'downgrade' ? '降级' : '切换';
+    let settleHint = '';
+    if (res.refund_micro > 0) {
+      settleHint = `，已退还差额 ${formatMicroYuan(res.refund_micro, 2)} 至账户余额`;
+    } else if (res.charged_micro > 0) {
+      settleHint = `，实付 ${formatMicroYuan(res.charged_micro, 2)}`;
+    }
+    toast.success(`应用「${props.appSlug}」已${actionDone}至「${plan.name}」${settleHint}`);
     emit('changed');
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '切换应用套餐失败');
+    toast.error(err instanceof Error ? err.message : '变更应用套餐失败');
   } finally {
     submittingPlanId.value = null;
   }
@@ -152,8 +178,8 @@ function formatQuotaMB(mb: number): string {
 <template>
   <BaseModal
     :open="open"
-    :title="`应用套餐管理：${appSlug}`"
-    subtitle="套餐独立绑定当前应用；没有纯按量套餐，每个应用默认至少为免费版，可自由开关「超额转按量」"
+    :title="`应用套餐配置：${appSlug}`"
+    subtitle="套餐独立绑定当前应用，支持随时升级（补差价）与降级（剩余天数折算多退少补），并可单独开关「超额转按量」"
     width="lg"
     @close="emit('close')"
   >
@@ -241,18 +267,19 @@ function formatQuotaMB(mb: number): string {
             v-else-if="plan.price_month_micro < currentPlanPrice"
             type="button"
             class="deck-btn deck-btn-sm w-full justify-center"
-            disabled
+            :disabled="submittingPlanId !== null || downgrading"
+            @click="handleChangePlan(plan)"
           >
-            {{ plan.code === 'free' ? '请点上方「退订切回免费版」' : '周期内不支持直接降配' }}
+            {{ submittingPlanId === plan.id ? '处理中...' : getPlanActionLabel(plan) }}
           </button>
           <button
             v-else
             type="button"
             class="deck-btn deck-btn-sm deck-btn-primary w-full justify-center"
-            :disabled="submittingPlanId === plan.id"
-            @click="handleUpgrade(plan)"
+            :disabled="submittingPlanId !== null || downgrading"
+            @click="handleChangePlan(plan)"
           >
-            {{ submittingPlanId === plan.id ? '处理中...' : `升级至${plan.name}` }}
+            {{ submittingPlanId === plan.id ? '处理中...' : getPlanActionLabel(plan) }}
           </button>
         </div>
       </div>

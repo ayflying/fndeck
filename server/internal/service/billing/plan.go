@@ -684,8 +684,71 @@ func (s *Service) resolveOwnedAppForBilling(ctx context.Context, userID, appID i
 	return appRec, ws, nil
 }
 
-// SubscribeAppPlan 为指定应用升级或切换包月套餐（扣减应用所属空间所有者的体验金/余额，按剩余天数抵扣原套餐残值）。
-func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, isSuperAdmin bool, in SubscribeAppPlanInput) (*AppSubscriptionView, error) {
+// CalcPlanChangeSettlement 计算应用套餐变更（升级或降级）时的原套餐剩余残值、本次净扣款与应退差额（微元）。
+// 规则：原套餐按剩余秒数占比线性折算残值，目标套餐重开新 30 天周期，残值多退少补。
+func CalcPlanChangeSettlement(curPaidMicro int64, periodStart, periodEnd, now time.Time, targetPriceMicro int64) (residualMicro, chargedMicro, refundMicro int64) {
+	if curPaidMicro > 0 && !periodStart.IsZero() && !periodEnd.IsZero() {
+		totalDur := periodEnd.Sub(periodStart).Seconds()
+		remDur := periodEnd.Sub(now).Seconds()
+		if totalDur > 0 && remDur > 0 {
+			ratio := remDur / totalDur
+			if ratio > 1 {
+				ratio = 1
+			}
+			residualMicro = int64(math.Floor(float64(curPaidMicro) * ratio))
+		}
+	}
+	delta := targetPriceMicro - residualMicro
+	if delta > 0 {
+		chargedMicro = delta
+	} else if delta < 0 {
+		refundMicro = -delta
+	}
+	return residualMicro, chargedMicro, refundMicro
+}
+
+// refundPlanBalanceTx 在事务内将套餐降级/退订折算差额退还至用户正式余额并记录不可变退费流水。
+func (s *Service) refundPlanBalanceTx(ctx context.Context, tx gdb.TX, ownerUserID, operatorUserID, refundMicro int64, refKey, remark string) error {
+	if refundMicro <= 0 {
+		return nil
+	}
+	var acct *entity.UserBillingAccounts
+	if err := dao.UserBillingAccounts.Ctx(ctx).TX(tx).
+		Where(do.UserBillingAccounts{UserId: ownerUserID}).
+		LockUpdate().
+		Scan(&acct); err != nil || acct == nil {
+		return gerror.New("锁定个人计费账户失败")
+	}
+	newBal := acct.BalanceMicro + refundMicro
+	if _, err := dao.UserBillingAccounts.Ctx(ctx).TX(tx).
+		Where(do.UserBillingAccounts{Id: acct.Id}).
+		Data(do.UserBillingAccounts{BalanceMicro: newBal}).
+		Update(); err != nil {
+		return err
+	}
+	_, err := dao.BillingLedger.Ctx(ctx).TX(tx).Data(do.BillingLedger{
+		UserId:               ownerUserID,
+		EntryType:            LedgerTypePlanRefund,
+		AmountMicro:          refundMicro,
+		FreeCreditDeltaMicro: 0,
+		BalanceAfterMicro:    newBal,
+		FreeCreditAfterMicro: acct.FreeCreditMicro,
+		RefKey:               refKey,
+		OperatorUserId:       operatorUserID,
+		Remark:               remark,
+	}).Insert()
+	return err
+}
+
+// SubscribeAppPlanResult 表示应用套餐升级或降级后的结果摘要（含本次净扣款或差额退还金额）。
+type SubscribeAppPlanResult struct {
+	Subscription *AppSubscriptionView
+	ChargedMicro int64
+	RefundMicro  int64
+}
+
+// SubscribeAppPlan 为指定应用升级或降级包月套餐（支持任意公开启用档位互切：升级按原套餐剩余天数抵扣差价，降级将剩余残值差额退还至余额）。
+func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, isSuperAdmin bool, in SubscribeAppPlanInput) (*SubscribeAppPlanResult, error) {
 	if in.AppID <= 0 || in.PlanID <= 0 {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "请选择有效的应用与目标套餐")
 	}
@@ -701,7 +764,7 @@ func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, is
 		return nil, gerror.NewCode(gcode.CodeNotFound, "目标套餐不存在")
 	}
 	if !plan.IsEnabled || (!isSuperAdmin && !plan.IsPublic) {
-		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该套餐暂未开放自助开通")
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该套餐暂未开放自助选用")
 	}
 	if _, err := s.EnsureAccount(ctx, ownerUserID); err != nil {
 		return nil, err
@@ -721,6 +784,12 @@ func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, is
 		autoRenew = true
 	}
 
+	var (
+		chargedMicro int64
+		refundMicro  int64
+		changeAction = "subscribe"
+	)
+
 	err = dao.AppSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
 		var curSub *entity.AppSubscriptions
 		_ = dao.AppSubscriptions.Ctx(ctx).TX(tx).
@@ -738,23 +807,31 @@ func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, is
 			curSub = nil
 		}
 
-		// 若已在同档生效中则拒绝重复购买；周期内不允许直接降配至更低档付费套餐（降回免费版请走专用退订降级入口）
-		var residualMicro int64
+		// 若已在同档生效中则拒绝重复购买；支持向更高档升级（补差价）及向更低档降级（退差价）
+		var (
+			curPaidMicro   int64
+			curPeriodStart time.Time
+			curPeriodEnd   time.Time
+		)
 		if curSub != nil {
 			if curSub.PlanId == plan.Id {
-				return gerror.NewCode(gcode.CodeBusinessValidationFailed, "该应用当前已处于所选套餐生效期内，无需重复开通")
+				return gerror.NewCode(gcode.CodeBusinessValidationFailed, "该应用当前已处于所选套餐生效期内，无需重复切换")
 			}
 			var curPlan *entity.BillingPlans
 			_ = dao.BillingPlans.Ctx(ctx).TX(tx).Where(do.BillingPlans{Id: curSub.PlanId}).Scan(&curPlan)
-			if curPlan != nil && plan.PriceMonthMicro < curPlan.PriceMonthMicro {
-				return gerror.NewCode(gcode.CodeBusinessValidationFailed, "周期内不支持直接降配至更低档位，如需降低成本请先退订付费套餐切回免费版")
-			}
-			if curSub.PaidMicro > 0 && curSub.PeriodStart != nil && curSub.PeriodEnd != nil {
-				totalDur := curSub.PeriodEnd.Time.Sub(curSub.PeriodStart.Time).Seconds()
-				remDur := curSub.PeriodEnd.Time.Sub(now).Seconds()
-				if totalDur > 0 && remDur > 0 {
-					residualMicro = int64(math.Floor(float64(curSub.PaidMicro) * (remDur / totalDur)))
+			if curPlan != nil {
+				if plan.PriceMonthMicro > curPlan.PriceMonthMicro {
+					changeAction = "upgrade"
+				} else if plan.PriceMonthMicro < curPlan.PriceMonthMicro {
+					changeAction = "downgrade"
 				}
+			}
+			curPaidMicro = curSub.PaidMicro
+			if curSub.PeriodStart != nil {
+				curPeriodStart = curSub.PeriodStart.Time
+			}
+			if curSub.PeriodEnd != nil {
+				curPeriodEnd = curSub.PeriodEnd.Time
 			}
 			if _, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).
 				Where(do.AppSubscriptions{Id: curSub.Id}).
@@ -764,19 +841,31 @@ func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, is
 			}
 		}
 
-		payableMicro := plan.PriceMonthMicro - residualMicro
-		if payableMicro < 0 {
-			payableMicro = 0
-		}
-
-		if payableMicro > 0 {
+		residualMicro, netCharge, netRefund := CalcPlanChangeSettlement(curPaidMicro, curPeriodStart, curPeriodEnd, now, plan.PriceMonthMicro)
+		if netCharge > 0 {
+			chargedMicro = netCharge
 			remark := fmt.Sprintf("应用「%s」开通包月套餐「%s」（30天）", appLabel, plan.Name)
 			if curSub != nil && residualMicro > 0 {
-				remark = fmt.Sprintf("应用「%s」升级套餐「%s → %s」（已抵扣原套餐剩余 ¥%.2f）", appLabel, curSub.PlanName, plan.Name, float64(residualMicro)/1e6)
+				verb := "升级"
+				if changeAction == "downgrade" {
+					verb = "降级"
+				}
+				remark = fmt.Sprintf("应用「%s」%s套餐「%s → %s」（已抵扣原套餐剩余 ¥%.2f）", appLabel, verb, curSub.PlanName, plan.Name, float64(residualMicro)/1e6)
 			} else if curSub != nil {
-				remark = fmt.Sprintf("应用「%s」升级套餐「%s → %s」（30天）", appLabel, curSub.PlanName, plan.Name)
+				remark = fmt.Sprintf("应用「%s」切换套餐「%s → %s」（30天）", appLabel, curSub.PlanName, plan.Name)
 			}
-			if err := s.deductPlanFeeTx(ctx, tx, ownerUserID, operatorUserID, payableMicro, refKey, remark); err != nil {
+			if err := s.deductPlanFeeTx(ctx, tx, ownerUserID, operatorUserID, chargedMicro, refKey, remark); err != nil {
+				return err
+			}
+		} else if netRefund > 0 {
+			refundMicro = netRefund
+			oldName := ""
+			if curSub != nil {
+				oldName = curSub.PlanName
+			}
+			remark := fmt.Sprintf("应用「%s」降级套餐「%s → %s」（差额按剩余天数折算退还余额）", appLabel, oldName, plan.Name)
+			refundRefKey := fmt.Sprintf("plan_downgrade_refund:%s:app%d:%d", plan.Code, appRec.Id, now.UnixNano())
+			if err := s.refundPlanBalanceTx(ctx, tx, ownerUserID, operatorUserID, refundMicro, refundRefKey, remark); err != nil {
 				return err
 			}
 		}
@@ -803,14 +892,24 @@ func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, is
 
 	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
 	s.meter.InvalidateUserCache(ownerUserID)
-	audit.Record(ctx, "billing.app_subscription.subscribe", "app_subscription", fmt.Sprintf("app%d(%s)/%s", appRec.Id, appLabel, plan.Code), map[string]any{
-		"app_id":       appRec.Id,
-		"plan_id":      plan.Id,
-		"plan_code":    plan.Code,
-		"overage_payg": in.OveragePayg,
-		"auto_renew":   autoRenew,
+	audit.Record(ctx, "billing.app_subscription."+changeAction, "app_subscription", fmt.Sprintf("app%d(%s)/%s", appRec.Id, appLabel, plan.Code), map[string]any{
+		"app_id":        appRec.Id,
+		"plan_id":       plan.Id,
+		"plan_code":     plan.Code,
+		"overage_payg":  in.OveragePayg,
+		"auto_renew":    autoRenew,
+		"charged_micro": chargedMicro,
+		"refund_micro":  refundMicro,
 	})
-	return s.GetAppSubscription(ctx, appRec.Id)
+	subView, err := s.GetAppSubscription(ctx, appRec.Id)
+	if err != nil {
+		return nil, err
+	}
+	return &SubscribeAppPlanResult{
+		Subscription: subView,
+		ChargedMicro: chargedMicro,
+		RefundMicro:  refundMicro,
+	}, nil
 }
 
 // UpdateAppSubscriptionSettings 实时更新指定应用当前生效套餐的「超额转按量」与「自动续费」开关。
@@ -869,14 +968,17 @@ func (s *Service) DowngradeAppSubscriptionToFree(ctx context.Context, operatorUs
 	periodEnd := now.AddDate(0, 0, defaultPlanDurationDays)
 	freeQuotaBytes, _ := json.Marshal(planQuotaFromEntity(freePlan))
 
-	var refundMicro int64
-	if sub.PaidMicro > 0 && sub.PeriodStart != nil && sub.PeriodEnd != nil {
-		totalDur := sub.PeriodEnd.Time.Sub(sub.PeriodStart.Time).Seconds()
-		remDur := sub.PeriodEnd.Time.Sub(now).Seconds()
-		if totalDur > 0 && remDur > 0 {
-			refundMicro = int64(math.Floor(float64(sub.PaidMicro) * (remDur / totalDur)))
-		}
+	var (
+		periodStart time.Time
+		periodEndAt time.Time
+	)
+	if sub.PeriodStart != nil {
+		periodStart = sub.PeriodStart.Time
 	}
+	if sub.PeriodEnd != nil {
+		periodEndAt = sub.PeriodEnd.Time
+	}
+	_, _, refundMicro := CalcPlanChangeSettlement(sub.PaidMicro, periodStart, periodEndAt, now, 0)
 
 	err = dao.AppSubscriptions.Transaction(ctx, func(ctx context.Context, tx gdb.TX) error {
 		if _, err := dao.AppSubscriptions.Ctx(ctx).TX(tx).
@@ -889,31 +991,9 @@ func (s *Service) DowngradeAppSubscriptionToFree(ctx context.Context, operatorUs
 			if _, err := s.EnsureAccount(ctx, ownerUserID); err != nil {
 				return err
 			}
-			var acct *entity.UserBillingAccounts
-			if err := dao.UserBillingAccounts.Ctx(ctx).TX(tx).
-				Where(do.UserBillingAccounts{UserId: ownerUserID}).
-				LockUpdate().
-				Scan(&acct); err != nil || acct == nil {
-				return gerror.New("锁定个人计费账户失败")
-			}
-			newBal := acct.BalanceMicro + refundMicro
-			if _, err := dao.UserBillingAccounts.Ctx(ctx).TX(tx).
-				Where(do.UserBillingAccounts{Id: acct.Id}).
-				Data(do.UserBillingAccounts{BalanceMicro: newBal}).
-				Update(); err != nil {
-				return err
-			}
-			if _, err := dao.BillingLedger.Ctx(ctx).TX(tx).Data(do.BillingLedger{
-				UserId:               ownerUserID,
-				EntryType:            LedgerTypePlanRefund,
-				AmountMicro:          refundMicro,
-				FreeCreditDeltaMicro: 0,
-				BalanceAfterMicro:    newBal,
-				FreeCreditAfterMicro: acct.FreeCreditMicro,
-				RefKey:               fmt.Sprintf("plan_refund:appsub%d:%d", sub.Id, now.UnixNano()),
-				OperatorUserId:       operatorUserID,
-				Remark:               fmt.Sprintf("应用「%s」退订套餐「%s」切回免费版，按剩余天数折算退还", appLabel, sub.PlanName),
-			}).Insert(); err != nil {
+			refKey := fmt.Sprintf("plan_refund:appsub%d:%d", sub.Id, now.UnixNano())
+			remark := fmt.Sprintf("应用「%s」退订套餐「%s」切回免费版，按剩余天数折算退还", appLabel, sub.PlanName)
+			if err := s.refundPlanBalanceTx(ctx, tx, ownerUserID, operatorUserID, refundMicro, refKey, remark); err != nil {
 				return err
 			}
 		}

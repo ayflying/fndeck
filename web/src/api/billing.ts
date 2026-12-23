@@ -69,13 +69,14 @@ export function subscribeAppPlanApi(
     auto_renew: boolean;
   },
 ) {
-  return requestApi<{ subscription: AppSubscriptionView }>(
-    `/api/v1/billing/apps/${appId}/subscription`,
-    {
-      method: 'POST',
-      body: payload,
-    },
-  );
+  return requestApi<{
+    subscription: AppSubscriptionView;
+    charged_micro: number;
+    refund_micro: number;
+  }>(`/api/v1/billing/apps/${appId}/subscription`, {
+    method: 'POST',
+    body: payload,
+  });
 }
 
 export function updateAppSubscriptionApi(

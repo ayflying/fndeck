@@ -329,13 +329,15 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 		t.Fatalf("应用资源概况分域数据不符合预期: %+v", ov)
 	}
 
-	// 11. 验证应用级套餐独立生命周期：默认免费版 -> 关闭/开启超额转按量开关 -> 付费升配扣款 -> 退订切回免费版并退费
+	// 11. 验证应用级套餐独立生命周期：默认免费版 -> 关闭/开启超额转按量开关 -> 升配高档 -> 直接降配低档退差额 -> 退订切回免费版
 	var freePlan *entity.BillingPlans
 	var basicPlan *entity.BillingPlans
+	var standardPlan *entity.BillingPlans
 	_ = dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Code: "free"}).Scan(&freePlan)
 	_ = dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Code: "basic"}).Scan(&basicPlan)
-	if freePlan == nil || basicPlan == nil {
-		t.Fatalf("未找到预置 free/basic 套餐模板")
+	_ = dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Code: "standard"}).Scan(&standardPlan)
+	if freePlan == nil || basicPlan == nil || standardPlan == nil {
+		t.Fatalf("未找到预置 free/basic/standard 套餐模板")
 	}
 
 	// 新建第二个应用（选免费版，默认关闭超额转按量）
@@ -384,23 +386,39 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 		t.Fatalf("开启超额转按量开关后应放行请求，实际拦截=%+v", reason)
 	}
 
-	// 超管补款 10 元，升级该应用至基础版（5 元），随后退订切回免费版（验证折算退费且仍保持免费版而非无套餐）
+	// 超管补款 50 元，先升级至标准版，再直接降级至基础版（验证退还差额），最后退订切回免费版
 	_, _ = apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/admin/billing/accounts/%d/adjust", baseURL, userID), adminToken, map[string]any{
-		"entry_type": "admin_adjust", "amount_micro": 10_000_000, "remark": "升级测试补款",
+		"entry_type": "admin_adjust", "amount_micro": 50_000_000, "remark": "升降级测试补款",
 	})
 	code, upRaw := apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/billing/apps/%d/subscription", baseURL, planAppID), userToken, map[string]any{
-		"plan_id": basicPlan.Id, "overage_payg": true, "auto_renew": false,
+		"plan_id": standardPlan.Id, "overage_payg": true, "auto_renew": false,
 	})
 	if code != http.StatusOK {
-		t.Fatalf("升级应用至基础版失败 status=%d body=%s", code, string(upRaw))
+		t.Fatalf("升级应用至标准版失败 status=%d body=%s", code, string(upRaw))
 	}
 	var upEnv struct {
 		Code int `json:"code"`
 		Data billingv1.SubscribeAppPlanRes `json:"data"`
 	}
 	_ = json.Unmarshal(upRaw, &upEnv)
-	if upEnv.Code != 0 || upEnv.Data.Subscription.PlanCode != "basic" {
-		t.Fatalf("升级基础版响应不符: %s", string(upRaw))
+	if upEnv.Code != 0 || upEnv.Data.Subscription.PlanCode != "standard" || upEnv.Data.ChargedMicro <= 0 {
+		t.Fatalf("升级标准版响应不符: %s", string(upRaw))
+	}
+
+	// 直接降级至基础版（标准版剩余残值 > 基础版价格，应差额退还至余额）
+	code, downPlanRaw := apiJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/billing/apps/%d/subscription", baseURL, planAppID), userToken, map[string]any{
+		"plan_id": basicPlan.Id, "overage_payg": true, "auto_renew": false,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("直接降级应用至基础版失败 status=%d body=%s", code, string(downPlanRaw))
+	}
+	var downPlanEnv struct {
+		Code int `json:"code"`
+		Data billingv1.SubscribeAppPlanRes `json:"data"`
+	}
+	_ = json.Unmarshal(downPlanRaw, &downPlanEnv)
+	if downPlanEnv.Code != 0 || downPlanEnv.Data.Subscription.PlanCode != "basic" || downPlanEnv.Data.RefundMicro <= 0 {
+		t.Fatalf("直接降级至基础版应生效并退还差额: %s", string(downPlanRaw))
 	}
 
 	code, dgRaw := apiJSON(t, http.MethodDelete, fmt.Sprintf("%s/api/v1/billing/apps/%d/subscription", baseURL, planAppID), userToken, nil)

@@ -106,9 +106,11 @@ type SubscribeAppPlanReq struct {
 	AutoRenew   bool  `json:"auto_renew"                      dc:"到期后是否自动续订"`
 }
 
-// SubscribeAppPlanRes 升级或切换应用包月套餐响应。
+// SubscribeAppPlanRes 升级或降级应用包月套餐响应（返回新订阅及本次实付扣款/差额退费微元）。
 type SubscribeAppPlanRes struct {
 	Subscription billing.AppSubscriptionView `json:"subscription"`
+	ChargedMicro int64                       `json:"charged_micro"`
+	RefundMicro  int64                       `json:"refund_micro"`
 }
 
 // UpdateAppSubscriptionReq 更新指定应用当前生效套餐的超额转按量或自动续费开关。

@@ -31,12 +31,11 @@ import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import ResourceLimitModal from '@/components/billing/ResourceLimitModal.vue';
-import UserPlanTab from '@/components/billing/UserPlanTab.vue';
 
 const { currentWorkspace } = useSession();
 const toast = useToast();
 
-const activeTab = ref<'plans' | 'usage' | 'limits' | 'ledger'>('plans');
+const activeTab = ref<'usage' | 'limits' | 'ledger'>('usage');
 const loading = ref(false);
 
 const account = ref<BillingAccountSummary | null>(null);
@@ -155,7 +154,7 @@ onMounted(() => {
   <div class="space-y-5">
     <PageHeader
       title="计费与按量账单"
-      subtitle="按个人账号统一结算，每小时自动出账；可自定义每日资源上限防止意外刷费。"
+      subtitle="按个人账号统一结算，每小时自动出账；仅提供消费统计、账单明细、防刷上限与资金流水（应用套餐升降级请在「应用管理」操作）。"
     >
       <template #actions>
         <button type="button" class="deck-btn" :disabled="loading" @click="loadAll">
@@ -251,14 +250,6 @@ onMounted(() => {
         <button
           type="button"
           class="deck-btn deck-btn-sm"
-          :class="{ 'deck-btn-primary': activeTab === 'plans' }"
-          @click="activeTab = 'plans'"
-        >
-          应用套餐
-        </button>
-        <button
-          type="button"
-          class="deck-btn deck-btn-sm"
           :class="{ 'deck-btn-primary': activeTab === 'usage' }"
           @click="activeTab = 'usage'"
         >
@@ -302,11 +293,8 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- Tab 0: 我的包月套餐 -->
-    <UserPlanTab v-if="activeTab === 'plans'" @changed="loadAll" />
-
     <!-- Tab 1: 用量与账单明细 -->
-    <div v-else-if="activeTab === 'usage'" class="space-y-4">
+    <div v-if="activeTab === 'usage'" class="space-y-4">
       <div class="deck-card p-4">
         <div class="flex items-center justify-between mb-3">
           <h3 class="text-sm font-semibold">分应用消费明细</h3>

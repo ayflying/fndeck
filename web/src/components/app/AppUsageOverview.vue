@@ -197,7 +197,7 @@ onMounted(() => void loadOverview());
         </span>
         <button type="button" class="deck-btn deck-btn-sm" @click="planModalOpen = true">
           <Crown class="w-3.5 h-3.5 text-amber-500" />
-          切换套餐
+          修改套餐
         </button>
         <span
           v-if="overview && overview.billing_enabled"

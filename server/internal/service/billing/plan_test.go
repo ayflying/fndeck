@@ -3,6 +3,7 @@ package billing
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 )
@@ -159,5 +160,42 @@ func TestDefaultAntiAbuseLimitMatchesHighestPlan(t *testing.T) {
 		MaxMonthlyInvocations: ceiling.Quota.QuotaMonthlyInvocations + 1,
 	}, ceiling); err == nil {
 		t.Fatalf("超过最高套餐的防刷配置应被拒绝")
+	}
+}
+
+func TestPlanUpgradeAndDowngradeSettlement(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 30) // 30 天周期
+	halfway := start.AddDate(0, 0, 15)
+	late := start.AddDate(0, 0, 25) // 剩余 5 天（1/6 周期）
+
+	// 1. 免费版（0元）升级标准版（19元）：残值 0，实付 19 元，退费 0
+	res, charge, refund := CalcPlanChangeSettlement(0, start, end, halfway, 19_000_000)
+	if res != 0 || charge != 19_000_000 || refund != 0 {
+		t.Fatalf("免费版升级结算不符: residual=%d charge=%d refund=%d", res, charge, refund)
+	}
+
+	// 2. 基础版（6元）用过半周期（残值 3元）升级专业版（39元）：实付 36 元，退费 0
+	res, charge, refund = CalcPlanChangeSettlement(6_000_000, start, end, halfway, 39_000_000)
+	if res != 3_000_000 || charge != 36_000_000 || refund != 0 {
+		t.Fatalf("付费版升级抵扣不符: residual=%d charge=%d refund=%d", res, charge, refund)
+	}
+
+	// 3. 专业版（39元）刚过半周期（残值 19.5元）直接降级基础版（6元）：实付 0，退费 13.5 元
+	res, charge, refund = CalcPlanChangeSettlement(39_000_000, start, end, halfway, 6_000_000)
+	if res != 19_500_000 || charge != 0 || refund != 13_500_000 {
+		t.Fatalf("高档降级退差额不符: residual=%d charge=%d refund=%d", res, charge, refund)
+	}
+
+	// 4. 专业版（30元）仅剩 5 天（残值 5元）降级标准版（19元，开启新30天）：实付 14 元，退费 0
+	res, charge, refund = CalcPlanChangeSettlement(30_000_000, start, end, late, 19_000_000)
+	if res != 5_000_000 || charge != 14_000_000 || refund != 0 {
+		t.Fatalf("临期降级重开周期差额不符: residual=%d charge=%d refund=%d", res, charge, refund)
+	}
+
+	// 5. 付费版（39元）过半周期直接降级免费版（0元）：实付 0，退还全部残值 19.5 元
+	res, charge, refund = CalcPlanChangeSettlement(39_000_000, start, end, halfway, 0)
+	if res != 19_500_000 || charge != 0 || refund != 19_500_000 {
+		t.Fatalf("付费版直接降级免费版结算不符: residual=%d charge=%d refund=%d", res, charge, refund)
 	}
 }
