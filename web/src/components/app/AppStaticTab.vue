@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { FolderArchive, Globe, RotateCcw, Trash2 } from 'lucide-vue-next';
+import { ExternalLink, FolderArchive, Globe, Trash2 } from 'lucide-vue-next';
 import {
   activateStaticVersionApi,
   clearStaticSiteApi,
@@ -14,7 +14,6 @@ import type { StaticSiteVersion } from '@/types/cloud';
 import { formatBytes } from '@/types/billing';
 import { useToast } from '@/composables/useToast';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
-import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import FileExplorer, {
@@ -35,8 +34,7 @@ const emit = defineEmits<{
 
 const toast = useToast();
 const loading = ref(false);
-const versions = ref<StaticSiteVersion[]>([]);
-const activeVersion = computed(() => versions.value.find((v) => v.is_active) || null);
+const activeSite = ref<StaticSiteVersion | null>(null);
 
 // 上传 zip 弹框
 const zipOpen = ref(false);
@@ -45,7 +43,6 @@ const zipForm = reactive({
   zip_base64: '',
   fileName: '',
   spa_fallback: true,
-  note: '',
 });
 
 // 黑底代码编辑 / 图片预览弹框状态
@@ -57,25 +54,26 @@ const editorContent = ref('');
 const editorImageUrl = ref('');
 
 const explorerItems = computed<ExplorerFileItem[]>(() => {
-  const ver = activeVersion.value;
-  if (!ver || !ver.files) return [];
-  return ver.files.map((f) => ({
+  const site = activeSite.value;
+  if (!site || !site.files) return [];
+  return site.files.map((f) => ({
     path: f.path,
     size: f.size_bytes,
-    updatedAt: ver.created_at,
+    updatedAt: site.created_at,
     contentType: f.content_type,
     raw: f,
   }));
 });
 
-async function loadVersions() {
+async function loadSite() {
   if (!props.workspace || !props.app?.slug) return;
   loading.value = true;
   try {
     const res = await listStaticVersionsApi(props.workspace, props.app.slug);
-    versions.value = res.versions || [];
+    const list = res.versions || [];
+    activeSite.value = list.find((v) => v.is_active) || list[0] || null;
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '加载静态托管版本失败');
+    toast.error(err instanceof Error ? err.message : '加载前端网页目录失败');
   } finally {
     loading.value = false;
   }
@@ -103,16 +101,16 @@ async function submitZip() {
     await deployStaticZipApi(props.workspace, props.app.slug, {
       zip_base64: zipForm.zip_base64,
       spa_fallback: zipForm.spa_fallback,
-      note: zipForm.note.trim() || `上传 ${zipForm.fileName}`,
+      note: zipForm.fileName ? `上传 ${zipForm.fileName}` : '上传 dist.zip',
     });
     zipOpen.value = false;
     zipForm.zip_base64 = '';
     zipForm.fileName = '';
-    toast.success('静态站点 zip 包已解压发布并生效');
-    await loadVersions();
+    toast.success('前端构建包已解压覆盖并上线');
+    await loadSite();
     emit('updated');
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '部署静态 zip 失败');
+    toast.error(err instanceof Error ? err.message : '部署前端 zip 失败');
   } finally {
     deploying.value = false;
   }
@@ -158,12 +156,12 @@ async function handleSaveEditor(nextContent: string) {
       upsert: { [editorFilePath.value]: nextContent },
       note: `在线编辑 ${editorFilePath.value}`,
     });
-    toast.success(`已保存并发布静态文件 ${editorFilePath.value}`);
+    toast.success(`已保存并更新网页文件 ${editorFilePath.value}`);
     editorOpen.value = false;
-    await loadVersions();
+    await loadSite();
     emit('updated');
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '保存静态文件失败');
+    toast.error(err instanceof Error ? err.message : '保存网页文件失败');
   } finally {
     editorSaving.value = false;
   }
@@ -172,22 +170,22 @@ async function handleSaveEditor(nextContent: string) {
 async function handleCreateFile(fullPath: string) {
   const defaultHtml =
     fullPath.toLowerCase().endsWith('.html')
-      ? '<!doctype html>\n<html lang="zh-CN">\n<head><meta charset="utf-8"><title>fndeck 静态托管</title></head>\n<body>\n  <h1>Hello fndeck</h1>\n</body>\n</html>\n'
+      ? '<!doctype html>\n<html lang="zh-CN">\n<head><meta charset="utf-8"><title>fndeck 前端网页</title></head>\n<body>\n  <h1>Hello fndeck</h1>\n</body>\n</html>\n'
       : '';
   try {
     await patchStaticFilesApi(props.workspace, props.app.slug, {
       upsert: { [fullPath]: defaultHtml },
-      note: `新建静态文件 ${fullPath}`,
+      note: `新建文件 ${fullPath}`,
     });
-    toast.success(`已新建静态文件 ${fullPath}`);
-    await loadVersions();
+    toast.success(`已新建网页文件 ${fullPath}`);
+    await loadSite();
     emit('updated');
     editorFilePath.value = fullPath;
     editorContent.value = defaultHtml;
     editorImageUrl.value = '';
     editorOpen.value = true;
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '新建静态文件失败');
+    toast.error(err instanceof Error ? err.message : '新建网页文件失败');
   }
 }
 
@@ -221,13 +219,13 @@ async function handleUploadFiles(payload: { dir: string; files: File[] }) {
   try {
     await patchStaticFilesApi(props.workspace, props.app.slug, {
       upsert,
-      note: `上传 ${payload.files.length} 个静态文件`,
+      note: `上传 ${payload.files.length} 个网页文件`,
     });
-    toast.success(`已上传并发布 ${payload.files.length} 个静态文件`);
-    await loadVersions();
+    toast.success(`已上传并更新 ${payload.files.length} 个网页文件`);
+    await loadSite();
     emit('updated');
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '上传静态文件失败');
+    toast.error(err instanceof Error ? err.message : '上传网页文件失败');
   }
 }
 
@@ -237,8 +235,8 @@ async function handleRename(payload: { kind: 'dir' | 'file'; from: string; to: s
       rename: [{ from: payload.from, to: payload.to }],
       note: `重命名 ${payload.from} -> ${payload.to}`,
     });
-    toast.success('已重命名并发布新静态版本');
-    await loadVersions();
+    toast.success('已重命名并更新网页目录');
+    await loadSite();
     emit('updated');
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '重命名失败');
@@ -252,69 +250,92 @@ async function handleDelete(payload: { kind: 'dir' | 'file'; path: string }) {
       note: `删除 ${payload.path}`,
     });
     toast.success(`已删除 ${payload.path}`);
-    await loadVersions();
+    await loadSite();
     emit('updated');
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '删除静态文件失败');
+    toast.error(err instanceof Error ? err.message : '删除网页文件失败');
   }
 }
 
-async function activateVer(v: StaticSiteVersion, spa?: boolean) {
+async function toggleSpaFallback(nextSpa: boolean) {
+  const site = activeSite.value;
+  if (!site) return;
   try {
-    await activateStaticVersionApi(props.workspace, props.app.slug, v.id, spa);
-    toast.success(`已切换生效至静态版本 v${v.version_no}`);
-    await loadVersions();
+    await activateStaticVersionApi(props.workspace, props.app.slug, site.id, nextSpa);
+    toast.success(nextSpa ? '已开启 SPA 路由回退（未命中路由自动返回 index.html）' : '已关闭 SPA 路由回退');
+    await loadSite();
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '切换静态版本失败');
+    toast.error(err instanceof Error ? err.message : '更新 SPA 回退配置失败');
   }
 }
 
 async function handleClear() {
-  if (!window.confirm('确定清空当前应用的全部静态托管版本吗？')) return;
+  if (!window.confirm('确定清空当前应用的全部前端网页文件吗？清空后将释放存储占用。')) return;
   try {
     await clearStaticSiteApi(props.workspace, props.app.slug);
-    toast.success('已清空当前应用的静态托管站点');
-    await loadVersions();
+    toast.success('已清空当前应用的前端网页目录');
+    await loadSite();
     emit('updated');
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '清空静态托管失败');
+    toast.error(err instanceof Error ? err.message : '清空前端网页失败');
   }
 }
 
-watch(() => [props.workspace, props.app.slug], () => void loadVersions());
-onMounted(() => void loadVersions());
+watch(() => [props.workspace, props.app.slug], () => void loadSite());
+onMounted(() => void loadSite());
 </script>
 
 <template>
   <div class="space-y-4">
-    <!-- 顶部模式与配置条 -->
+    <!-- 顶部前端网页定位与快捷操作条 -->
     <div class="deck-card p-4 flex flex-wrap items-center justify-between gap-3">
-      <div class="space-y-1">
+      <div class="space-y-1.5 min-w-0">
         <div class="flex flex-wrap items-center gap-2 text-sm font-semibold">
-          <Globe class="size-4" />
-          <span>前端静态网页托管（{{ app.active_release_id > 0 ? '与云函数同域混合模式' : '纯静态直出模式 · 零容器占用' }}）</span>
-          <template v-if="activeVersion">
-            <StatusBadge value="active" :label="`v${activeVersion.version_no} 生效中`" />
-            <span class="text-xs font-normal" style="color: var(--text-muted)">
-              {{ activeVersion.file_count }} 个文件 · {{ formatBytes(activeVersion.total_bytes) }}
+          <Globe class="size-4 shrink-0" style="color: var(--accent)" />
+          <span>前端网页（静态托管）</span>
+          <span
+            class="px-2 py-0.5 rounded text-[11px] font-medium"
+            style="background: var(--bg-soft); color: var(--text-secondary)"
+          >
+            {{ app.active_release_id > 0 ? '与云函数同域混合' : '纯静态直出 · 零容器' }}
+          </span>
+          <template v-if="activeSite">
+            <StatusBadge value="active" label="已上线" />
+            <span class="text-xs font-normal font-mono-num" style="color: var(--text-muted)">
+              {{ activeSite.file_count }} 个文件 · {{ formatBytes(activeSite.total_bytes) }}
             </span>
           </template>
         </div>
-        <div class="text-xs" style="color: var(--text-muted)">
-          {{
-            app.active_release_id > 0
-              ? '/api/* 路径无缝透传后端云函数；非 /api/* 路径优先直出静态文件，支持多级目录在线管理与黑底代码高亮编辑。'
-              : '所有公网访问由网关零容器直出静态文件，支持上传 dist.zip、多级目录浏览与黑底代码在线编辑。'
-          }}
+        <div class="flex flex-wrap items-center gap-2 text-xs" style="color: var(--text-muted)">
+          <span>
+            {{
+              app.active_release_id > 0
+                ? '存放前端网站产物（index.html / dist.zip），直接通过应用域名打开网页，/api/* 自动透传后端云函数；业务图片与私有附件请放到「云存储 · 文件」。'
+                : '存放前端网站产物（index.html / dist.zip），全部文件公开可访问，直接通过应用域名打开网页；业务图片与私有附件请放到「云存储 · 文件」。'
+            }}
+          </span>
+        </div>
+        <div v-if="app.url" class="flex items-center gap-1.5 text-xs">
+          <span style="color: var(--text-muted)">网站入口：</span>
+          <a
+            :href="app.url"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center gap-1 font-mono hover:underline"
+            style="color: var(--accent)"
+          >
+            {{ app.url }}
+            <ExternalLink class="size-3" />
+          </a>
         </div>
       </div>
 
       <div class="flex flex-wrap items-center gap-3">
-        <label v-if="activeVersion" class="flex items-center gap-1.5 text-xs cursor-pointer">
+        <label v-if="activeSite" class="flex items-center gap-1.5 text-xs cursor-pointer">
           <input
             type="checkbox"
-            :checked="activeVersion.spa_fallback"
-            @change="activateVer(activeVersion, !activeVersion.spa_fallback)"
+            :checked="activeSite.spa_fallback"
+            @change="toggleSpaFallback(!activeSite.spa_fallback)"
           />
           <span>SPA 路由回退</span>
         </label>
@@ -323,31 +344,31 @@ onMounted(() => void loadVersions());
           上传 dist.zip
         </button>
         <button
-          v-if="versions.length > 0"
+          v-if="activeSite"
           type="button"
           class="deck-btn deck-btn-sm deck-btn-danger"
           @click="handleClear"
         >
           <Trash2 class="size-3.5" />
-          清空站点
+          清空网页
         </button>
       </div>
     </div>
 
-    <!-- 统一多级目录静态文件管理器 -->
+    <!-- 统一多级目录前端网页文件管理器（实时单目录，不保留历史版本） -->
     <FileExplorer
-      :root-label="`${app.slug} 静态托管`"
+      :root-label="`${app.slug} / 网站根目录`"
       :items="explorerItems"
       :loading="loading"
       :show-refresh="true"
       extra-column-label="MIME 类型"
-      empty-text="尚未发布静态文件，点击「新建文件」「上传文件」或上方「上传 dist.zip」即可上线"
+      empty-text="网站根目录为空，点击上方「上传 dist.zip」或右上角「上传文件 / 新建文件（如 index.html）」即可上线网页"
       @open-file="handleOpenFile"
       @create-file="handleCreateFile"
       @upload-files="handleUploadFiles"
       @rename-entry="handleRename"
       @delete-entry="handleDelete"
-      @refresh="loadVersions"
+      @refresh="loadSite"
     >
       <template #extra-cell="{ item }">
         <span class="font-mono-num text-[11px]" style="color: var(--text-muted)">
@@ -356,77 +377,21 @@ onMounted(() => void loadVersions());
       </template>
     </FileExplorer>
 
-    <!-- 版本历史与一键回滚 -->
-    <div class="deck-card p-4">
-      <div class="flex items-center justify-between gap-2 mb-3">
-        <h3 class="text-sm font-semibold">静态托管版本历史</h3>
-        <span class="text-xs" style="color: var(--text-muted)">最多保留最近 5 个版本，支持随时一键回滚</span>
-      </div>
-      <div v-if="versions.length > 0" class="overflow-x-auto">
-        <table class="deck-table w-full text-xs">
-          <thead>
-            <tr>
-              <th>版本</th>
-              <th>状态</th>
-              <th>文件数</th>
-              <th>总大小</th>
-              <th>SPA 回退</th>
-              <th>备注</th>
-              <th>发布时间</th>
-              <th class="text-right">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="v in versions" :key="v.id">
-              <td class="font-mono font-semibold">v{{ v.version_no }}</td>
-              <td>
-                <StatusBadge :value="v.is_active ? 'active' : 'superseded'" :label="v.is_active ? '生效中' : '历史版本'" />
-              </td>
-              <td>{{ v.file_count }}</td>
-              <td class="font-mono">{{ formatBytes(v.total_bytes) }}</td>
-              <td>{{ v.spa_fallback ? '开启' : '关闭' }}</td>
-              <td>{{ v.note || '-' }}</td>
-              <td class="font-mono">{{ v.created_at }}</td>
-              <td class="text-right">
-                <button
-                  v-if="!v.is_active"
-                  type="button"
-                  class="deck-btn deck-btn-sm"
-                  @click="activateVer(v)"
-                >
-                  <RotateCcw class="size-3.5" />
-                  回滚至此版本
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <EmptyState
-        v-else
-        title="尚未发布任何前端静态站点"
-        description="上传前端构建产物 zip 包或直接通过上方文件管理器新建/上传文件即可秒级上线。"
-      />
-    </div>
-
     <!-- 上传 zip 弹框 -->
-    <BaseModal :open="zipOpen" title="上传前端静态构建包（zip）" @close="zipOpen = false">
+    <BaseModal :open="zipOpen" title="上传前端网页构建包（dist.zip）" @close="zipOpen = false">
       <div class="space-y-3">
-        <FormField label="选择 zip 压缩包（支持直接打包 dist 目录，自动剥离顶层目录）">
+        <FormField label="选择 zip 压缩包（支持直接打包 dist 目录，自动剥离顶层目录并覆盖当前线上网页）">
           <input type="file" accept=".zip,application/zip" class="deck-input text-xs" @change="handleZipSelect" />
-        </FormField>
-        <FormField label="发布备注">
-          <input v-model="zipForm.note" type="text" class="deck-input" placeholder="例如：v1.0 首版上线" />
         </FormField>
         <label class="flex items-center gap-2 text-xs cursor-pointer">
           <input v-model="zipForm.spa_fallback" type="checkbox" />
-          <span>未命中文件时自动回退至 index.html（单页应用推荐开启）</span>
+          <span>未命中文件时自动回退至 index.html（Vue / React 等单页应用推荐开启）</span>
         </label>
       </div>
       <template #footer>
         <button type="button" class="deck-btn" @click="zipOpen = false">取消</button>
         <button type="button" class="deck-btn deck-btn-primary" :disabled="deploying" @click="submitZip">
-          {{ deploying ? '解压发布中...' : '发布上线' }}
+          {{ deploying ? '解压覆盖中...' : '覆盖上线' }}
         </button>
       </template>
     </BaseModal>
@@ -439,7 +404,7 @@ onMounted(() => void loadVersions());
       :image-url="editorImageUrl"
       :loading="editorLoading"
       :saving="editorSaving"
-      save-label="保存并发布"
+      save-label="保存并上线"
       @close="editorOpen = false"
       @save="handleSaveEditor"
     />

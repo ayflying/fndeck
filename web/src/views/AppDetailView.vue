@@ -71,12 +71,12 @@ const isMigrating = computed(
 const tabs: ReadonlyArray<{ key: AppDetailTabKey; label: string }> = [
   { key: 'overview', label: '总览与配置' },
   { key: 'releases', label: '发版与版本' },
-  { key: 'static', label: '静态托管' },
-  { key: 'files', label: '云存储' },
+  { key: 'static', label: '前端网页' },
   { key: 'env', label: '环境变量' },
   { key: 'domains', label: '自定义域名' },
   { key: 'crons', label: '定时任务' },
   { key: 'logs', label: '日志与指标' },
+  { key: 'files', label: '云存储 · 文件' },
   { key: 'kv', label: '数据 · KV' },
   { key: 'sql', label: '数据 · SQL' },
 ];

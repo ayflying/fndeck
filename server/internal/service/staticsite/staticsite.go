@@ -1,4 +1,4 @@
-// Package staticsite 实现前端静态网页托管（版本化发布、zip 解压、一键回滚、同域与云函数混合路由与 SPA 回退）。
+// Package staticsite 实现前端静态网页托管（单活目录发布、zip 解压、在线文件管理、同域与云函数混合路由与 SPA 回退）。
 package staticsite
 
 import (
@@ -30,10 +30,12 @@ import (
 )
 
 const (
-	// MaxStaticFileCount 单个静态版本允许的最大文件数（防压缩炸弹）。
+	// MaxStaticFileCount 单个静态站点允许的最大文件数（防压缩炸弹）。
 	MaxStaticFileCount = 2000
-	// MaxStaticTotalBytes 单个静态版本解压后允许的最大总字节数（100MB）。
+	// MaxStaticTotalBytes 单个静态站点解压后允许的最大总字节数（100MB）。
 	MaxStaticTotalBytes = 100 * 1024 * 1024
+	// maxRetainedStaticVersions 静态托管不保留历史版本，仅保留当前生效的 1 份目录，更新后立即回收旧对象以节省空间。
+	maxRetainedStaticVersions = 1
 )
 
 // ManifestEntry 描述静态站点清单中单个文件的元信息。
@@ -287,7 +289,7 @@ func (s *Service) commitStaticVersion(ctx context.Context, appID, userID int64, 
 	}
 
 	InvalidateAppCache(appID)
-	// 自动按上限清理旧静态版本记录与底层文件对象，最多保留最近 5 个版本
+	// 静态托管仅保留当前生效单份目录，立即清理历史记录及不再被引用的旧底层对象
 	s.pruneOldStaticVersions(ctx, appID)
 	return s.GetVersionByID(ctx, newID, true)
 }
@@ -343,7 +345,7 @@ func (s *Service) pruneOldStaticVersions(ctx context.Context, appID int64) {
 		Scan(&rows); err != nil {
 		return
 	}
-	toDelete, keptKeys := selectStaticVersionsToPrune(rows, consts.MaxRetainedAppVersions)
+	toDelete, keptKeys := selectStaticVersionsToPrune(rows, maxRetainedStaticVersions)
 	if len(toDelete) == 0 {
 		return
 	}
@@ -363,19 +365,19 @@ func (s *Service) pruneOldStaticVersions(ctx context.Context, appID int64) {
 	_, _ = dao.AppStaticSites.Ctx(ctx).WhereIn(dao.AppStaticSites.Columns().Id, delIDs).Delete()
 }
 
-// ListVersions 返回应用的所有静态版本列表（当前生效版本附带完整文件清单）。
+// ListVersions 返回应用当前生效的静态托管目录（静态托管不保留历史版本，最多返回 1 条生效记录并附带完整文件清单）。
 func (s *Service) ListVersions(ctx context.Context, appID int64) ([]SiteVersionView, error) {
 	var rows []*entity.AppStaticSites
 	if err := dao.AppStaticSites.Ctx(ctx).
-		Where(do.AppStaticSites{AppId: appID}).
+		Where(do.AppStaticSites{AppId: appID, IsActive: true}).
 		OrderDesc(dao.AppStaticSites.Columns().VersionNo).
-		Limit(30).
+		Limit(1).
 		Scan(&rows); err != nil {
-		return nil, gerror.Wrap(err, "查询静态托管版本失败")
+		return nil, gerror.Wrap(err, "查询当前静态托管站点失败")
 	}
 	out := make([]SiteVersionView, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, toVersionView(r, r.IsActive))
+		out = append(out, toVersionView(r, true))
 	}
 	return out, nil
 }

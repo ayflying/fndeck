@@ -104,7 +104,7 @@ const (
 	ReleaseStatusSuperseded   = "superseded"
 	ReleaseStatusFailed       = "failed"
 
-	// MaxRetainedAppVersions 单个应用的代码/镜像发布版本、静态托管版本及节点本地解压目录最多保留的历史版本数。
+	// MaxRetainedAppVersions 单个应用的代码/镜像发布版本及节点本地解压目录最多保留的历史版本数。
 	MaxRetainedAppVersions = 5
 )
 

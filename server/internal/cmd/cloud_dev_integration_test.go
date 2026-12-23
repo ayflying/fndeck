@@ -236,6 +236,33 @@ func TestCloudDevStorageStaticAndAlertsIntegration(t *testing.T) {
 	checkStaticReq("/assets/app.js", "static-js-ok")
 	checkStaticReq("/user/profile/123", "fndeck static ok") // SPA 回退命中 index.html
 
+	// 二次更新静态站点后，验证静态托管仅保留单份当前线上目录（不保留历史版本）
+	code, raw = apiJSON(t, http.MethodPatch, fmt.Sprintf("%s/api/v1/workspaces/%s/apps/my-site/static/files", baseURL, ws), token, map[string]any{
+		"upsert": map[string]string{
+			"about.html": "<html><body>about page</body></html>",
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("增量更新静态文件失败 status=%d body=%s", code, string(raw))
+	}
+	checkStaticReq("/about.html", "about page")
+	code, raw = apiJSON(t, http.MethodGet, fmt.Sprintf("%s/api/v1/workspaces/%s/apps/my-site/static", baseURL, ws), token, nil)
+	if code != http.StatusOK {
+		t.Fatalf("查询静态站点失败 status=%d body=%s", code, string(raw))
+	}
+	var staticListEnv struct {
+		Data struct {
+			Versions []struct {
+				Id       int64 `json:"id"`
+				IsActive bool  `json:"is_active"`
+			} `json:"versions"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(raw, &staticListEnv)
+	if len(staticListEnv.Data.Versions) != 1 || !staticListEnv.Data.Versions[0].IsActive {
+		t.Fatalf("静态托管应仅保留 1 份当前生效目录，实际返回=%s", string(raw))
+	}
+
 	// 不存在的带扩展名静态资源在未发后端版本时应直接返回 404，而非尝试调度节点报 503
 	missReq, _ := http.NewRequest(http.MethodGet, baseURL+"/assets/missing.png", nil)
 	missReq.Host = fmt.Sprintf("my-site.%s.fn.local.test", ws)

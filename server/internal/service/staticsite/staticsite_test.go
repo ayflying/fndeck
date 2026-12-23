@@ -90,28 +90,31 @@ func TestResolveForGatewayUnifiedRouting(t *testing.T) {
 }
 
 func TestSelectStaticVersionsToPrune(t *testing.T) {
-	mk := func(id int64, ver int, active bool, key string) *entity.AppStaticSites {
+	mk := func(id int64, ver int, active bool, manifest string) *entity.AppStaticSites {
 		return &entity.AppStaticSites{
 			Id:           id,
 			VersionNo:    ver,
 			IsActive:     active,
-			ManifestJson: `{"index.html":{"path":"index.html","storage_key":"` + key + `"}}`,
+			ManifestJson: manifest,
 		}
 	}
 	rows := []*entity.AppStaticSites{
-		mk(6, 6, false, "static/app_1/v6/index.html"),
-		mk(5, 5, false, "static/app_1/v5/index.html"),
-		mk(4, 4, false, "static/app_1/v4/index.html"),
-		mk(3, 3, false, "static/app_1/v3/index.html"),
-		mk(2, 2, false, "static/app_1/v2/index.html"),
-		mk(1, 1, true, "static/app_1/v1/index.html"),
+		mk(3, 3, true, `{"index.html":{"path":"index.html","storage_key":"static/app_1/v3/index.html"},"logo.png":{"path":"logo.png","storage_key":"static/app_1/v1/logo.png"}}`),
+		mk(2, 2, false, `{"index.html":{"path":"index.html","storage_key":"static/app_1/v2/index.html"},"logo.png":{"path":"logo.png","storage_key":"static/app_1/v1/logo.png"}}`),
+		mk(1, 1, false, `{"index.html":{"path":"index.html","storage_key":"static/app_1/v1/index.html"},"logo.png":{"path":"logo.png","storage_key":"static/app_1/v1/logo.png"}}`),
 	}
-	// v1 处于活跃状态时必须保留，应清理超出上限的 v2
-	del, kept := selectStaticVersionsToPrune(rows, 5)
-	if len(del) != 1 || del[0].VersionNo != 2 {
-		t.Fatalf("期望清理 v2 并保护活跃 v1，实际待删=%+v", del)
+	// 单活模式（maxKeep=1）：仅保留当前生效的 v3，清理 v2 和 v1；同时保护被 v3 复用的 v1/logo.png
+	del, kept := selectStaticVersionsToPrune(rows, maxRetainedStaticVersions)
+	if len(del) != 2 || del[0].VersionNo != 2 || del[1].VersionNo != 1 {
+		t.Fatalf("期望清理全部历史版本 v2/v1 并仅保留生效 v3，实际待删=%+v", del)
 	}
-	if _, ok := kept["static/app_1/v1/index.html"]; !ok {
-		t.Fatalf("活跃版本 v1 的存储键应在 kept 中受保护")
+	if _, ok := kept["static/app_1/v3/index.html"]; !ok {
+		t.Fatalf("生效版本 v3 的 index.html 应在 kept 中受保护")
+	}
+	if _, ok := kept["static/app_1/v1/logo.png"]; !ok {
+		t.Fatalf("被生效版本复用的存储键 static/app_1/v1/logo.png 应在 kept 中受保护")
+	}
+	if _, ok := kept["static/app_1/v2/index.html"]; ok {
+		t.Fatalf("已淘汰的 v2/index.html 不应保留在 kept 中")
 	}
 }

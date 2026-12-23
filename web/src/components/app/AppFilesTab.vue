@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import { Download, Globe, Link2, Lock } from 'lucide-vue-next';
+import { Download, Globe, HardDrive, Link2, Lock } from 'lucide-vue-next';
 import {
   createAppTextFileApi,
   deleteAppFileApi,
@@ -276,22 +276,30 @@ onMounted(() => void loadFiles());
 </script>
 
 <template>
-  <div class="space-y-3">
-    <div class="flex flex-wrap items-center justify-between gap-2 text-xs" style="color: var(--text-muted)">
-      <span>
-        应用内置云存储 · 共 <strong class="font-mono-num" style="color: var(--text-primary)">{{ files.length }}</strong> 个文件，已占
-        <strong class="font-mono-num" style="color: var(--text-primary)">{{ formatBytes(totalBytes) }}</strong>
-      </span>
-      <span>支持按多级目录上传、新建文本、黑底代码高亮在线编辑及图片预览</span>
+  <div class="space-y-4">
+    <!-- 顶部云存储定位与统计条 -->
+    <div class="deck-card p-4 flex flex-wrap items-center justify-between gap-3">
+      <div class="space-y-1.5 min-w-0">
+        <div class="flex flex-wrap items-center gap-2 text-sm font-semibold">
+          <HardDrive class="size-4 shrink-0" style="color: var(--accent)" />
+          <span>云存储 · 文件（对象存储）</span>
+          <span class="text-xs font-normal font-mono-num" style="color: var(--text-muted)">
+            共 {{ files.length }} 个文件 · 已占 {{ formatBytes(totalBytes) }}
+          </span>
+        </div>
+        <div class="text-xs" style="color: var(--text-muted)">
+          用于存放业务图片、附件、素材和运行期动态读写文件（支持私有签名直链、单文件公开直链及代码 <code class="font-mono">/data/v1/files</code> 接口读写）；如需部署域名直开的网站页面，请使用「前端网页」。
+        </div>
+      </div>
     </div>
 
     <FileExplorer
-      :root-label="`${appSlug} 云存储`"
+      :root-label="`${appSlug} / 云存储根目录`"
       :items="explorerItems"
       :loading="loading"
       :show-refresh="true"
       extra-column-label="访问权限"
-      empty-text="当前目录为空，可点击右上角「上传文件」或「新建文件」添加内容"
+      empty-text="当前云存储目录为空，可点击右上角「上传文件」或「新建文件」添加业务文件"
       @open-file="handleOpenFile"
       @create-file="handleCreateFile"
       @upload-files="handleUploadFiles"
