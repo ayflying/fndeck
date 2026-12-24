@@ -15,12 +15,14 @@ func (c *ControllerV1) SaveLimit(ctx context.Context, req *v1.SaveLimitReq) (res
 	}
 	item, err := c.svc.SaveLimit(ctx, u.UserId, svcBilling.SaveLimitInput{
 		AppID:                        req.AppId,
+		MaxDailyVCPUSec:              req.MaxDailyVcpuSec,
 		MaxDailyGBs:                  req.MaxDailyGbs,
 		MaxDailyInvocations:          req.MaxDailyInvocations,
 		MaxDailyEgressMB:             req.MaxDailyEgressMb,
 		MaxDailyRU:                   req.MaxDailyRu,
 		MaxDailyWU:                   req.MaxDailyWu,
 		MaxStorageMB:                 req.MaxStorageMb,
+		MaxMonthlyVCPUSec:            req.MaxMonthlyVcpuSec,
 		MaxMonthlyGBs:                req.MaxMonthlyGbs,
 		MaxMonthlyInvocations:        req.MaxMonthlyInvocations,
 		MaxMonthlyFnEgressMB:         req.MaxMonthlyFnEgressMb,

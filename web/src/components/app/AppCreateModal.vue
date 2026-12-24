@@ -222,7 +222,7 @@ async function handleCreate() {
               </span>
             </div>
             <div class="text-[11px] leading-relaxed font-mono-num" style="color: var(--text-muted)">
-              <div>函数 {{ formatQuotaCount(p.quota_monthly_gbs) }} GBs / {{ formatQuotaCount(p.quota_monthly_invocations) }}次</div>
+              <div>函数 {{ formatQuotaCount(p.quota_monthly_vcpu_sec) }} vCPUs · {{ formatQuotaCount(p.quota_monthly_gbs) }} GBs / {{ formatQuotaCount(p.quota_monthly_invocations) }}次</div>
               <div>数据 {{ formatQuotaMB(p.quota_db_storage_mb) }} · 日 {{ formatQuotaCount(p.quota_daily_ru) }}RU/{{ formatQuotaCount(p.quota_daily_wu) }}WU</div>
               <div>存储 {{ formatQuotaMB(p.quota_cloud_storage_mb) }} · 托管 {{ formatQuotaMB(p.quota_static_storage_mb) }}</div>
             </div>

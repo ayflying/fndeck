@@ -30,6 +30,7 @@ type AppOwnerMeta struct {
 	WorkspaceID int64
 	OwnerUserID int64
 	PoolID      int64
+	CPUCores    float64
 	MemoryMB    int
 	MinScale    int
 	CachedAt    time.Time
@@ -59,6 +60,7 @@ func (c AppCapacitySnapshot) TotalBytes() int64 {
 // TodayUsageSnapshot 返回今日累计用量（用于每日上限校验与控制台进度展示）。
 type TodayUsageSnapshot struct {
 	FnInvocations      int64   `json:"fn_invocations"`
+	FnVCPUSec          float64 `json:"fn_vcpu_sec"`
 	FnGBs              float64 `json:"fn_gbs"`
 	FnEgressBytes      int64   `json:"fn_egress_bytes"`
 	DBRU               int64   `json:"db_ru"`
@@ -264,12 +266,13 @@ func (m *Meter) ResolveAppOwnerMeta(ctx context.Context, appID int64) (*AppOwner
 	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws); err != nil || ws == nil {
 		return nil, err
 	}
-	memMB, minScale := ParseAppMemoryAndMinScale(appRec.ScaleConfigJson)
+	cpuCores, memMB, minScale := ParseAppResources(appRec.ScaleConfigJson)
 	meta := &AppOwnerMeta{
 		AppID:       appRec.Id,
 		WorkspaceID: ws.Id,
 		OwnerUserID: ws.OwnerUserId,
 		PoolID:      appRec.PoolId,
+		CPUCores:    cpuCores,
 		MemoryMB:    memMB,
 		MinScale:    minScale,
 		CachedAt:    now,
@@ -280,9 +283,14 @@ func (m *Meter) ResolveAppOwnerMeta(ctx context.Context, appID int64) (*AppOwner
 	return meta, nil
 }
 
-// RecordFunctionUsage 记录一次云函数调用的活跃用量（或常驻保活量）。
-// 计费或防刷任一开关开启即记录实时桶，确保关闭计费时防刷保护依然有效。
+// RecordFunctionUsage 兼容入口：仅上报调用次数、内存 GBs、常驻内存 GBs 与出网流量（CPU 维度置 0）。
 func (m *Meter) RecordFunctionUsage(ctx context.Context, meta *AppOwnerMeta, invocations int64, gbs, idleGBs float64, egressBytes int64) {
+	m.RecordFunctionComputeUsage(ctx, meta, invocations, 0, 0, gbs, idleGBs, egressBytes)
+}
+
+// RecordFunctionComputeUsage 记录一次云函数调用的完整双维度算力（CPU vCPU·秒 + 内存 GB·秒，含常驻保活）与出网流量。
+// 计费或防刷任一开关开启即记录实时桶，确保关闭计费时防刷保护依然有效。
+func (m *Meter) RecordFunctionComputeUsage(ctx context.Context, meta *AppOwnerMeta, invocations int64, vcpuSec, idleVCPUSec, gbs, idleGBs float64, egressBytes int64) {
 	if meta == nil || meta.AppID <= 0 || meta.OwnerUserID <= 0 {
 		return
 	}
@@ -291,6 +299,8 @@ func (m *Meter) RecordFunctionUsage(ctx context.Context, meta *AppOwnerMeta, inv
 	}
 	m.recordDelta(ctx, time.Now(), meta, UsageMetrics{
 		FnInvocations: invocations,
+		FnVCPUSec:     vcpuSec,
+		FnIdleVCPUSec: idleVCPUSec,
 		FnGBs:         gbs,
 		FnIdleGBs:     idleGBs,
 		FnEgressBytes: egressBytes,
@@ -401,6 +411,8 @@ func (m *Meter) recordDeltaMemory(hourKey, dayKey string, meta *AppOwnerMeta, de
 	item.WorkspaceID = meta.WorkspaceID
 	item.PoolID = meta.PoolID
 	item.FnInvocations += delta.FnInvocations
+	item.FnVCPUSec += delta.FnVCPUSec
+	item.FnIdleVCPUSec += delta.FnIdleVCPUSec
 	item.FnGBs += delta.FnGBs
 	item.FnIdleGBs += delta.FnIdleGBs
 	item.FnEgressBytes += delta.FnEgressBytes
@@ -424,6 +436,7 @@ func (m *Meter) recordDeltaMemory(hourKey, dayKey string, meta *AppOwnerMeta, de
 			dMap[id] = cur
 		}
 		cur.FnInvocations += delta.FnInvocations
+		cur.FnVCPUSec += delta.FnVCPUSec
 		cur.FnGBs += delta.FnGBs
 		cur.FnEgressBytes += delta.FnEgressBytes
 		cur.DBRU += delta.DBRU
@@ -445,6 +458,7 @@ func (m *Meter) recordDeltaMemory(hourKey, dayKey string, meta *AppOwnerMeta, de
 		m.memDailyGlobal[dayKey] = gCur
 	}
 	gCur.FnInvocations += delta.FnInvocations
+	gCur.FnVCPUSec += delta.FnVCPUSec
 	gCur.FnGBs += delta.FnGBs
 	gCur.FnEgressBytes += delta.FnEgressBytes
 	gCur.DBRU += delta.DBRU
@@ -506,6 +520,15 @@ func (m *Meter) recordDeltaRedis(ctx context.Context, rdb redis.UniversalClient,
 		pipe.HIncrBy(ctx, dGlobalKey, "fn_invocations", delta.FnInvocations)
 		pipe.HIncrBy(ctx, dUserKey, "fn_invocations", delta.FnInvocations)
 		pipe.HIncrBy(ctx, dAppKey, "fn_invocations", delta.FnInvocations)
+	}
+	if delta.FnVCPUSec != 0 {
+		pipe.HIncrByFloat(ctx, hAppKey, "fn_vcpu_sec", delta.FnVCPUSec)
+		pipe.HIncrByFloat(ctx, dGlobalKey, "fn_vcpu_sec", delta.FnVCPUSec)
+		pipe.HIncrByFloat(ctx, dUserKey, "fn_vcpu_sec", delta.FnVCPUSec)
+		pipe.HIncrByFloat(ctx, dAppKey, "fn_vcpu_sec", delta.FnVCPUSec)
+	}
+	if delta.FnIdleVCPUSec != 0 {
+		pipe.HIncrByFloat(ctx, hAppKey, "fn_idle_vcpu_sec", delta.FnIdleVCPUSec)
 	}
 	if delta.FnGBs != 0 {
 		pipe.HIncrByFloat(ctx, hAppKey, "fn_gbs", delta.FnGBs)
@@ -618,6 +641,8 @@ func (m *Meter) snapshotHourRedis(ctx context.Context, rdb redis.UniversalClient
 			PoolID:      parseInt64(vals["pool_id"]),
 			UsageMetrics: UsageMetrics{
 				FnInvocations:      parseInt64(vals["fn_invocations"]),
+				FnVCPUSec:          parseFloat64(vals["fn_vcpu_sec"]),
+				FnIdleVCPUSec:      parseFloat64(vals["fn_idle_vcpu_sec"]),
 				FnGBs:              parseFloat64(vals["fn_gbs"]),
 				FnIdleGBs:          parseFloat64(vals["fn_idle_gbs"]),
 				FnEgressBytes:      parseInt64(vals["fn_egress_bytes"]),
@@ -646,6 +671,7 @@ func (m *Meter) GetGlobalTodayUsage(ctx context.Context) TodayUsageSnapshot {
 		key := fmt.Sprintf("fnd:bill:d:%s:global", dayKey)
 		if vals, err := rdb.HGetAll(ctx, key).Result(); err == nil && len(vals) > 0 {
 			snap.FnInvocations = parseInt64(vals["fn_invocations"])
+			snap.FnVCPUSec = parseFloat64(vals["fn_vcpu_sec"])
 			snap.FnGBs = parseFloat64(vals["fn_gbs"])
 			snap.FnEgressBytes = parseInt64(vals["fn_egress_bytes"])
 			snap.DBRU = parseInt64(vals["db_ru"])
@@ -677,6 +703,7 @@ func (m *Meter) GetUserTodayCounters(ctx context.Context, userID int64) TodayUsa
 		key := fmt.Sprintf("fnd:bill:d:%s:u:%d", dayKey, userID)
 		if vals, err := rdb.HGetAll(ctx, key).Result(); err == nil && len(vals) > 0 {
 			snap.FnInvocations = parseInt64(vals["fn_invocations"])
+			snap.FnVCPUSec = parseFloat64(vals["fn_vcpu_sec"])
 			snap.FnGBs = parseFloat64(vals["fn_gbs"])
 			snap.FnEgressBytes = parseInt64(vals["fn_egress_bytes"])
 			snap.DBRU = parseInt64(vals["db_ru"])
@@ -711,6 +738,7 @@ func (m *Meter) GetTodayUsage(ctx context.Context, userID, appID int64) TodayUsa
 		}
 		if vals, err := rdb.HGetAll(ctx, key).Result(); err == nil && len(vals) > 0 {
 			snap.FnInvocations = parseInt64(vals["fn_invocations"])
+			snap.FnVCPUSec = parseFloat64(vals["fn_vcpu_sec"])
 			snap.FnGBs = parseFloat64(vals["fn_gbs"])
 			snap.FnEgressBytes = parseInt64(vals["fn_egress_bytes"])
 			snap.DBRU = parseInt64(vals["db_ru"])

@@ -5,6 +5,8 @@ export interface BillingConfig {
   enforce_mode: 'record_only' | 'enforce';
   initial_free_credit_micro: number;
   min_hourly_gbs: number;
+  fn_vcpu_sec_price_yuan: number;
+  fn_idle_vcpu_sec_price_yuan: number;
   fn_gbs_price_yuan: number;
   fn_idle_gbs_price_yuan: number;
   fn_invoc_price_per_10k_yuan: number;
@@ -53,6 +55,7 @@ export interface BillingAccountSummary {
 
 export interface TodayUsageSnapshot {
   fn_invocations: number;
+  fn_vcpu_sec?: number;
   fn_gbs: number;
   fn_egress_bytes: number;
   db_ru: number;
@@ -67,6 +70,7 @@ export interface TodayUsageSnapshot {
 
 export interface MonthUsageSnapshot {
   fn_invocations: number;
+  fn_vcpu_sec?: number;
   fn_gbs: number;
   fn_egress_bytes: number;
   storage_upload_ops: number;
@@ -82,12 +86,14 @@ export interface MonthUsageSnapshot {
 }
 
 export interface ResourceLimitValues {
+  max_daily_vcpu_sec?: number;
   max_daily_gbs: number;
   max_daily_invocations: number;
   max_daily_egress_mb: number;
   max_daily_ru: number;
   max_daily_wu: number;
   max_storage_mb: number;
+  max_monthly_vcpu_sec?: number;
   max_monthly_gbs: number;
   max_monthly_invocations: number;
   max_monthly_fn_egress_mb: number;
@@ -114,6 +120,7 @@ export interface BillingLimitItem extends ResourceLimitValues {
 }
 
 export interface PlanQuota {
+  quota_monthly_vcpu_sec: number;
   quota_monthly_gbs: number;
   quota_monthly_invocations: number;
   quota_monthly_fn_egress_mb: number;
@@ -168,12 +175,14 @@ export interface AppSubscriptionView {
 
 export function emptyResourceLimitValues(): ResourceLimitValues {
   return {
+    max_daily_vcpu_sec: 0,
     max_daily_gbs: 0,
     max_daily_invocations: 0,
     max_daily_egress_mb: 0,
     max_daily_ru: 0,
     max_daily_wu: 0,
     max_storage_mb: 0,
+    max_monthly_vcpu_sec: 0,
     max_monthly_gbs: 0,
     max_monthly_invocations: 0,
     max_monthly_fn_egress_mb: 0,
@@ -192,6 +201,8 @@ export function emptyResourceLimitValues(): ResourceLimitValues {
 export interface BillingUsageSeriesPoint {
   bucket: string;
   fn_invocations: number;
+  fn_vcpu_sec: number;
+  fn_idle_vcpu_sec: number;
   fn_gbs: number;
   fn_idle_gbs: number;
   fn_egress_bytes: number;
@@ -207,6 +218,8 @@ export interface BillingUsageAppBreakdown {
   app_id: number;
   app_label: string;
   fn_invocations: number;
+  fn_vcpu_sec: number;
+  fn_idle_vcpu_sec: number;
   fn_gbs: number;
   fn_idle_gbs: number;
   fn_egress_bytes: number;
@@ -226,6 +239,8 @@ export interface BillingUsageReport {
   cost_fn_micro: number;
   cost_db_micro: number;
   total_invocations: number;
+  total_vcpu_sec: number;
+  total_idle_vcpu_sec: number;
   total_gbs: number;
   total_idle_gbs: number;
   total_egress_bytes: number;
@@ -296,10 +311,13 @@ export interface AppUsageOverview {
   period_start: string;
   period_end: string;
   today_date: string;
+  fn_month_vcpu_sec: number;
+  fn_month_idle_vcpu_sec: number;
   fn_month_gbs: number;
   fn_month_idle_gbs: number;
   fn_month_invocations: number;
   fn_month_egress_bytes: number;
+  fn_today_vcpu_sec: number;
   fn_today_gbs: number;
   fn_today_invocations: number;
   fn_today_egress_bytes: number;

@@ -243,9 +243,10 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 		WorkspaceID: userWS.Id,
 		OwnerUserID: userID,
 		PoolID:      poolID,
+		CPUCores:    1.0,
 		MemoryMB:    512,
 	}
-	meter.RecordFunctionUsage(ctx, meta, 6, 1.5, 0, 1024*1024)
+	meter.RecordFunctionComputeUsage(ctx, meta, 6, 3.0, 0, 1.5, 0, 1024*1024)
 	meter.RecordDataUsage(ctx, appID, 20, 10)
 	meter.RecordStorageUpload(ctx, appID, 2)
 	meter.RecordStorageDownload(ctx, appID, 3, 512*1024)
@@ -362,7 +363,7 @@ func TestBillingEndToEndMeterSettleLimitAndEnforce(t *testing.T) {
 		t.Fatalf("解析应用资源概况响应失败: %v body=%s", err, string(ovRaw))
 	}
 	ov := ovEnv.Data.Overview
-	if ov.FnMonthInvocations != 6 || ov.DBTodayRU != 20 || ov.DBTodayWU != 10 ||
+	if ov.FnMonthInvocations != 6 || ov.FnMonthVCPUSec < 2.99 || ov.FnMonthGBs < 1.49 || ov.DBTodayRU != 20 || ov.DBTodayWU != 10 ||
 		ov.StorageMonthUploadOps != 2 || ov.StorageMonthDownloadOps != 3 || ov.StorageMonthEgressBytes != 512*1024 ||
 		ov.StaticMonthRequests != 4 || ov.StaticMonthEgressBytes != 256*1024 ||
 		ov.Limits.Scope != "plan" || ov.Limits.CeilingPlanName != "集成测试零配额档" ||

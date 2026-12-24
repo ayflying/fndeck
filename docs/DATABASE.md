@@ -229,12 +229,12 @@
 
 一期按量计费（个人账号结算，暂不含充值）规划新增 4 张核心表：
 - `user_billing_accounts`（用户个人计费账户表：微元余额、体验金、信用额度、欠费状态）
-- `billing_daily_limits`（按量计费防刷资源上限表：支持个人全局与单应用级防刷阈值；迁移 `000010` 扩展至四大类十四项细粒度限额：云函数月度 GBs/调用次数/出网流量、云数据库容量/每日 RU·WU/集合数/索引数、云存储容量/月度上传与下载次数/出网流量、前端网页托管容量/月度出网流量，并兼容旧版混合日限字段）
-- `billing_usage_hourly`（小时级用量与账单明细表：记录云函数 4 项、数据层 3 项，以及迁移 `000008` 拆分的云存储 4 项 `storage_bytes / storage_upload_ops / storage_download_ops / storage_egress_bytes` 与前端静态托管 3 项 `static_bytes / static_requests / static_egress_bytes`、节点池倍率及单价快照）
+- `billing_daily_limits`（按量计费防刷资源上限表：支持个人全局与单应用级防刷阈值；迁移 `000010` / `000013` 扩展至四大类十五项细粒度限额：云函数月度 vCPUs/GBs/调用次数/出网流量、云数据库容量/每日 RU·WU/集合数/索引数、云存储容量/月度上传与下载次数/出网流量、前端网页托管容量/月度出网流量，并兼容旧版混合日限字段）
+- `billing_usage_hourly`（小时级用量与账单明细表：记录云函数双维度算力 `fn_vcpu_sec / fn_idle_vcpu_sec / fn_gbs / fn_idle_gbs` 与调用/出网共 6 项、数据层 3 项，以及迁移 `000008` 拆分的云存储 4 项 `storage_bytes / storage_upload_ops / storage_download_ops / storage_egress_bytes` 与前端静态托管 3 项 `static_bytes / static_requests / static_egress_bytes`、节点池倍率及单价快照）
 - `billing_ledger`（不可变资金与调账流水表：记录按量扣费、体验金发放、人工调账及未来充值/套餐交易）
 
-二期应用级包月套餐（迁移 `000011` / `000012` 已落地）：
-- `billing_plans`（包月套餐模板表：预置免费版/基础版/标准版/专业版/企业版/旗舰版 6 档，支持超管后台热改售价与四大类十四项配额）
+二期应用级包月套餐（迁移 `000011` / `000012` / `000013` 已落地）：
+- `billing_plans`（包月套餐模板表：预置免费版/基础版/标准版/专业版/企业版/旗舰版 6 档，支持超管后台热改售价与四大类十五项配额，含云函数月度 `quota_monthly_vcpu_sec` 与 `quota_monthly_gbs` 双维度配额）
 - `app_subscriptions`（应用级包月套餐订阅表：通过部分唯一索引 `uk_app_subscriptions_active` 保证每个应用同时有且仅有 1 个生效套餐，存量未选应用默认归属「免费版」；记录周期、配额快照、`overage_payg` 超额转按量开关与自动续费标记；原 `user_subscriptions` 已在 `000012` 移除）
 - 远期在线支付预留表 `billing_orders`，详见 [计费与商业化设计](BILLING.md)。
 

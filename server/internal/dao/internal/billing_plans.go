@@ -46,6 +46,7 @@ type BillingPlansColumns struct {
 	CreatedAt                      string // 创建时间
 	UpdatedAt                      string // 更新时间
 	DeletedAt                      string // 软删除时间
+	QuotaMonthlyVcpuSec            string // 套餐包含云函数月度 CPU 使用量（vCPU·秒/月）
 }
 
 // billingPlansColumns holds the columns for the table billing_plans.
@@ -75,6 +76,7 @@ var billingPlansColumns = BillingPlansColumns{
 	CreatedAt:                      "created_at",
 	UpdatedAt:                      "updated_at",
 	DeletedAt:                      "deleted_at",
+	QuotaMonthlyVcpuSec:            "quota_monthly_vcpu_sec",
 }
 
 // NewBillingPlansDao creates and returns a new DAO object for table data access.

@@ -26,9 +26,10 @@ type cachedHighestPlan struct {
 	expiresAt time.Time
 }
 
-// DefaultHighestPlanQuota 返回内置旗舰版（flagship）默认十四项配额，用于在无库单测或空模板表时作为兜底基线。
+// DefaultHighestPlanQuota 返回内置旗舰版（flagship）默认十五项配额，用于在无库单测或空模板表时作为兜底基线。
 func DefaultHighestPlanQuota() PlanQuota {
 	return PlanQuota{
+		QuotaMonthlyVCPUSec:            8000000,
 		QuotaMonthlyGBs:                4000000,
 		QuotaMonthlyInvocations:        60000000,
 		QuotaMonthlyFnEgressMB:         512000,
@@ -108,10 +109,11 @@ func (s *Service) GetHighestPlanCeiling(ctx context.Context) HighestPlanCeiling 
 	return s.meter.GetHighestPlanCeiling(ctx)
 }
 
-// LimitRuleFromPlanQuota 将最高套餐的十四项配额转换为标准防刷上限规则对象。
+// LimitRuleFromPlanQuota 将最高套餐的十五项配额转换为标准防刷上限规则对象。
 func LimitRuleFromPlanQuota(q PlanQuota) *entity.BillingDailyLimits {
 	return &entity.BillingDailyLimits{
 		Enabled:                      true,
+		MaxMonthlyVcpuSec:            q.QuotaMonthlyVCPUSec,
 		MaxMonthlyGbs:                q.QuotaMonthlyGBs,
 		MaxMonthlyInvocations:        q.QuotaMonthlyInvocations,
 		MaxMonthlyFnEgressMb:         q.QuotaMonthlyFnEgressMB,
@@ -167,11 +169,13 @@ func MergeLimitRuleWithCeiling(custom *entity.BillingDailyLimits, ceiling PlanQu
 	}
 
 	// 兼容保留旧版每日防刷字段（若用户显式设置了更严格每日拦截）
+	out.MaxDailyVcpuSec = custom.MaxDailyVcpuSec
 	out.MaxDailyGbs = custom.MaxDailyGbs
 	out.MaxDailyInvocations = custom.MaxDailyInvocations
 	out.MaxDailyEgressMb = custom.MaxDailyEgressMb
 	out.MaxStorageMb = custom.MaxStorageMb
 
+	out.MaxMonthlyVcpuSec = clampF(custom.MaxMonthlyVcpuSec, ceiling.QuotaMonthlyVCPUSec)
 	out.MaxMonthlyGbs = clampF(custom.MaxMonthlyGbs, ceiling.QuotaMonthlyGBs)
 	out.MaxMonthlyInvocations = clampI64(custom.MaxMonthlyInvocations, ceiling.QuotaMonthlyInvocations)
 	out.MaxMonthlyFnEgressMb = clampI64(custom.MaxMonthlyFnEgressMb, ceiling.QuotaMonthlyFnEgressMB)
@@ -202,8 +206,11 @@ func ValidateLimitInputAgainstCeiling(in SaveLimitInput, ceiling HighestPlanCeil
 		}
 		return nil
 	}
+	if q.QuotaMonthlyVCPUSec > 0 && in.MaxMonthlyVCPUSec > q.QuotaMonthlyVCPUSec {
+		return gerror.NewCodef(gcode.CodeValidationFailed, "云函数月度 CPU 使用量上限不能超过平台最高套餐「%s」上限（%.0f vCPUs）", name, q.QuotaMonthlyVCPUSec)
+	}
 	if q.QuotaMonthlyGBs > 0 && in.MaxMonthlyGBs > q.QuotaMonthlyGBs {
-		return gerror.NewCodef(gcode.CodeValidationFailed, "云函数月度资源使用量上限不能超过平台最高套餐「%s」上限（%.0f GBs）", name, q.QuotaMonthlyGBs)
+		return gerror.NewCodef(gcode.CodeValidationFailed, "云函数月度内存使用量上限不能超过平台最高套餐「%s」上限（%.0f GBs）", name, q.QuotaMonthlyGBs)
 	}
 	checks := []error{
 		checkI64("云函数月度调用次数上限", in.MaxMonthlyInvocations, q.QuotaMonthlyInvocations, "次"),

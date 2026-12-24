@@ -238,15 +238,16 @@ function formatQuotaMB(mb: number): string {
       <!-- 计量单位快捷说明 -->
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]" style="color: var(--text-muted)">
         <span class="inline-flex items-center gap-1">
-          <span>云函数 GBs</span>
+          <span>云函数 vCPUs / GBs</span>
           <HelpTip
-            title="云函数使用量（GBs）"
+            title="云函数双维度算力（vCPUs + GBs）"
             :lines="[
-              '公式：有效活跃副本数 × 配置内存（GB）× 容器活跃时长（秒）。',
+              'CPU 公式：有效活跃副本数 × 实例配置 CPU 核数（vCPU）× 容器活跃时长（秒）。',
+              '内存公式：有效活跃副本数 × 实例配置内存（GB）× 容器活跃时长（秒）。',
               '同应用多条 HTTP / WebSocket 并发连接共享容器时只计 1 份，不按连接数叠加，且不计冷启动唤醒等待。',
             ]"
-            example="例：256 MB 应用连续活跃 1 小时 = 0.25 × 3600 = 900 GBs。"
-            aria-label="查看 GBs 说明"
+            example="例：0.5 核 / 256 MB 应用连续活跃 1 小时 = 1800 vCPUs + 900 GBs。"
+            aria-label="查看 vCPUs 与 GBs 说明"
           />
         </span>
         <span class="inline-flex items-center gap-1">
@@ -295,7 +296,7 @@ function formatQuotaMB(mb: number): string {
               </div>
             </div>
             <div class="border-t pt-2 space-y-1 text-[11px] font-mono-num" style="border-color: var(--border-line); color: var(--text-muted)">
-              <div>云函数：{{ formatQuotaCount(plan.quota_monthly_gbs) }} GBs · {{ formatQuotaCount(plan.quota_monthly_invocations) }}次 · {{ formatQuotaMB(plan.quota_monthly_fn_egress_mb) }}</div>
+              <div>云函数：{{ formatQuotaCount(plan.quota_monthly_vcpu_sec) }} vCPUs · {{ formatQuotaCount(plan.quota_monthly_gbs) }} GBs · {{ formatQuotaCount(plan.quota_monthly_invocations) }}次 · {{ formatQuotaMB(plan.quota_monthly_fn_egress_mb) }}</div>
               <div>数据库：{{ formatQuotaMB(plan.quota_db_storage_mb) }} · 日 {{ formatQuotaCount(plan.quota_daily_ru) }}RU / {{ formatQuotaCount(plan.quota_daily_wu) }}WU</div>
               <div>云存储：{{ formatQuotaMB(plan.quota_cloud_storage_mb) }} · 流量 {{ formatQuotaMB(plan.quota_monthly_storage_egress_mb) }}</div>
               <div>静态托管：{{ formatQuotaMB(plan.quota_static_storage_mb) }} · 流量 {{ formatQuotaMB(plan.quota_monthly_static_egress_mb) }}</div>

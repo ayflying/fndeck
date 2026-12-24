@@ -24,6 +24,7 @@ func TestActiveTrackerConcurrentDeduplicationAndHourlySplit(t *testing.T) {
 		WorkspaceID: 10,
 		OwnerUserID: 7,
 		PoolID:      1,
+		CPUCores:    1.0, // 1.0 vCPU
 		MemoryMB:    512, // 0.5 GB
 	}
 
@@ -42,20 +43,20 @@ func TestActiveTrackerConcurrentDeduplicationAndHourlySplit(t *testing.T) {
 	h18 := time.Date(2026, 12, 23, 18, 0, 0, 0, time.Local)
 	h19 := time.Date(2026, 12, 23, 19, 0, 0, 0, time.Local)
 
-	findGBs := func(bucket time.Time) float64 {
+	findCompute := func(bucket time.Time) (vcpu, gbs float64) {
 		for _, item := range m.SnapshotHourUsages(ctx, bucket) {
 			if item.AppID == meta.AppID {
-				return item.FnGBs
+				return item.FnVCPUSec, item.FnGBs
 			}
 		}
-		return 0
+		return 0, 0
 	}
 
-	if got := findGBs(h18); !almostEqual(got, 10.0, 1e-6) {
-		t.Fatalf("18点小时桶应为 20s * 0.5GB = 10.0 GBs，实际得到 %.6f", got)
+	if gotVCPU, gotGBs := findCompute(h18); !almostEqual(gotVCPU, 20.0, 1e-6) || !almostEqual(gotGBs, 10.0, 1e-6) {
+		t.Fatalf("18点小时桶应为 20.0 vCPUs / 10.0 GBs，实际得到 %.6f / %.6f", gotVCPU, gotGBs)
 	}
-	if got := findGBs(h19); !almostEqual(got, 5.0, 1e-6) {
-		t.Fatalf("19点小时桶首次刷盘应为 10s * 0.5GB = 5.0 GBs，实际得到 %.6f", got)
+	if gotVCPU, gotGBs := findCompute(h19); !almostEqual(gotVCPU, 10.0, 1e-6) || !almostEqual(gotGBs, 5.0, 1e-6) {
+		t.Fatalf("19点小时桶首次刷盘应为 10.0 vCPUs / 5.0 GBs，实际得到 %.6f / %.6f", gotVCPU, gotGBs)
 	}
 
 	// 陆续断开前 3 条连接，容器仍然处于活跃状态
@@ -71,11 +72,11 @@ func TestActiveTrackerConcurrentDeduplicationAndHourlySplit(t *testing.T) {
 	// 幂等重复调用不应重复入账
 	end4(ctx)
 
-	if got := findGBs(h18); !almostEqual(got, 10.0, 1e-6) {
-		t.Fatalf("最终 18 点小时桶应保持 10.0 GBs，实际得到 %.6f", got)
+	if gotVCPU, gotGBs := findCompute(h18); !almostEqual(gotVCPU, 20.0, 1e-6) || !almostEqual(gotGBs, 10.0, 1e-6) {
+		t.Fatalf("最终 18 点小时桶应保持 20.0 vCPUs / 10.0 GBs，实际得到 %.6f / %.6f", gotVCPU, gotGBs)
 	}
-	if got := findGBs(h19); !almostEqual(got, 20.0, 1e-6) {
-		t.Fatalf("最终 19 点小时桶应为 40s * 0.5GB = 20.0 GBs，实际得到 %.6f", got)
+	if gotVCPU, gotGBs := findCompute(h19); !almostEqual(gotVCPU, 40.0, 1e-6) || !almostEqual(gotGBs, 20.0, 1e-6) {
+		t.Fatalf("最终 19 点小时桶应为 40.0 vCPUs / 20.0 GBs，实际得到 %.6f / %.6f", gotVCPU, gotGBs)
 	}
 }
 

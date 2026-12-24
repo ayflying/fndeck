@@ -19,6 +19,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     sort_order: 10,
     is_public: true,
     is_enabled: true,
+    quota_monthly_vcpu_sec: 2000,
     quota_monthly_gbs: 1000,
     quota_monthly_invocations: 15000,
     quota_monthly_fn_egress_mb: 1024,
@@ -44,6 +45,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     sort_order: 20,
     is_public: true,
     is_enabled: true,
+    quota_monthly_vcpu_sec: 20000,
     quota_monthly_gbs: 10000,
     quota_monthly_invocations: 150000,
     quota_monthly_fn_egress_mb: 1024,
@@ -69,6 +71,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     sort_order: 30,
     is_public: true,
     is_enabled: true,
+    quota_monthly_vcpu_sec: 400000,
     quota_monthly_gbs: 200000,
     quota_monthly_invocations: 3000000,
     quota_monthly_fn_egress_mb: 20480,
@@ -94,6 +97,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     sort_order: 40,
     is_public: true,
     is_enabled: true,
+    quota_monthly_vcpu_sec: 800000,
     quota_monthly_gbs: 400000,
     quota_monthly_invocations: 6000000,
     quota_monthly_fn_egress_mb: 40960,
@@ -119,6 +123,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     sort_order: 50,
     is_public: true,
     is_enabled: true,
+    quota_monthly_vcpu_sec: 3000000,
     quota_monthly_gbs: 1500000,
     quota_monthly_invocations: 24000000,
     quota_monthly_fn_egress_mb: 163840,
@@ -144,6 +149,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     sort_order: 60,
     is_public: true,
     is_enabled: true,
+    quota_monthly_vcpu_sec: 8000000,
     quota_monthly_gbs: 4000000,
     quota_monthly_invocations: 60000000,
     quota_monthly_fn_egress_mb: 512000,
@@ -228,8 +234,8 @@ function formatMB(mb: number): string {
 
           <dl class="plan-specs">
             <div class="spec-row">
-              <dt>云函数算力</dt>
-              <dd>{{ formatCount(plan.quota_monthly_gbs) }} GBs / 月</dd>
+              <dt>云函数算力（CPU / 内存）</dt>
+              <dd>{{ formatCount(plan.quota_monthly_vcpu_sec) }} vCPUs · {{ formatCount(plan.quota_monthly_gbs) }} GBs</dd>
             </div>
             <div class="spec-row">
               <dt>云函数调用</dt>

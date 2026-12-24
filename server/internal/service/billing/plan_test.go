@@ -11,6 +11,7 @@ import (
 func TestSubscriptionQuotaDeductionWithinAndOverQuota(t *testing.T) {
 	const mb = int64(1024 * 1024)
 	basicQuota := PlanQuota{
+		QuotaMonthlyVCPUSec:            20000,
 		QuotaMonthlyGBs:                10000,
 		QuotaMonthlyInvocations:        150000,
 		QuotaMonthlyFnEgressMB:         1024,
@@ -27,8 +28,9 @@ func TestSubscriptionQuotaDeductionWithinAndOverQuota(t *testing.T) {
 		QuotaMonthlyStaticEgressMB:     2048,
 	}
 
-	// 1. 此前已用 9000 GBs、140000 次调用、45000 RU，本小时产生 2000 GBs、20000 次调用、8000 RU
+	// 1. 此前已用 18000 vCPUs、9000 GBs、140000 次调用、45000 RU
 	rem := BuildRemainingAllowance(basicQuota, UsageMetrics{
+		FnVCPUSec:          18000,
 		FnGBs:              9000,
 		FnInvocations:      140000,
 		FnEgressBytes:      500 * mb,
@@ -40,6 +42,7 @@ func TestSubscriptionQuotaDeductionWithinAndOverQuota(t *testing.T) {
 
 	// 应用 A 消耗在剩余额度内 -> 应付费用必须为 0
 	billA := ConsumeRemainingAllowance(&rem, UsageMetrics{
+		FnVCPUSec:          1600,
 		FnGBs:              800,
 		FnInvocations:      5000,
 		FnEgressBytes:      200 * mb,
@@ -57,19 +60,20 @@ func TestSubscriptionQuotaDeductionWithinAndOverQuota(t *testing.T) {
 		t.Fatalf("套餐剩余额度内应免费抵扣（0微元），实际=%+v billable=%+v", costA, billA)
 	}
 
-	// 应用 B 触发部分超额：剩余 GBs=200，调用=5000，RU=1000，上传=0 -> 仅超额部分计费
+	// 应用 B 触发部分超额：剩余 vCPUs=400，GBs=200，调用=5000，RU=1000，上传=0 -> 仅超额部分计费
 	billB := ConsumeRemainingAllowance(&rem, UsageMetrics{
-		FnGBs:            1200, // 超 1000 GBs
+		FnVCPUSec:        2400,  // 超 2000 vCPUs
+		FnGBs:            1200,  // 超 1000 GBs
 		FnInvocations:    15000, // 超 10000 次
 		DBRU:             11000, // 超 10000 RU
 		StorageUploadOps: 10000, // 超 10000 次
 	})
-	if billB.FnGBs != 1000 || billB.FnInvocations != 10000 || billB.DBRU != 10000 || billB.StorageUploadOps != 10000 {
+	if billB.FnVCPUSec != 2000 || billB.FnGBs != 1000 || billB.FnInvocations != 10000 || billB.DBRU != 10000 || billB.StorageUploadOps != 10000 {
 		t.Fatalf("超额部分计算不准确: %+v", billB)
 	}
 	costB := CalculateHourlyCost(billB, DefaultConfig(), 1.0)
-	// 1000 GBs (110592) + 1万次 (13300) = 123892; 1万RU (15000) + 1万上传 (10000) = 25000
-	if costB.CostFnMicro != 123892 || costB.CostDBMicro != 25000 {
+	// 2000 vCPUs (96000) + 1000 GBs (16000) + 1万次 (13300) = 125300; 1万RU (15000) + 1万上传 (10000) = 25000
+	if costB.CostFnMicro != 125300 || costB.CostDBMicro != 25000 {
 		t.Fatalf("超额按量计费结果不符: %+v", costB)
 	}
 }
@@ -99,6 +103,11 @@ func TestSubscriptionOveragePaygSwitch(t *testing.T) {
 	// 关闭超额转按量 -> 各项超额均准确返回 429
 	if r := CheckSubscriptionOverageRule("免费版", false, quota, today, period, CheckKindFunction, 0); r == nil || r.HTTPStatus != http.StatusTooManyRequests || r.Code != "PLAN_QUOTA_EXCEEDED:fn_invocations" {
 		t.Fatalf("关闭超额转按量时超函数调用应 429: %+v", r)
+	}
+	// 单独验证 CPU vCPUs 超额拦截（即便调用次数和内存 GBs 均未超）
+	vcpuQuota := PlanQuota{QuotaMonthlyVCPUSec: 2000, QuotaMonthlyGBs: 1000}
+	if r := CheckSubscriptionOverageRule("免费版", false, vcpuQuota, today, MonthUsageSnapshot{FnVCPUSec: 2000, FnGBs: 100}, CheckKindFunction, 0); r == nil || r.Code != "PLAN_QUOTA_EXCEEDED:fn_vcpu_sec" {
+		t.Fatalf("关闭超额转按量时超 CPU 算力应返回 PLAN_QUOTA_EXCEEDED:fn_vcpu_sec: %+v", r)
 	}
 	if r := CheckSubscriptionOverageRule("免费版", false, quota, today, period, CheckKindDataRead, 0); r == nil || r.Code != "PLAN_QUOTA_EXCEEDED:db_ru" {
 		t.Fatalf("关闭超额转按量时超每日 RU 应 429: %+v", r)

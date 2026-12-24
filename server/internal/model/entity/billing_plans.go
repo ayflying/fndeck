@@ -35,4 +35,5 @@ type BillingPlans struct {
 	CreatedAt                      *gtime.Time `json:"created_at"                         orm:"created_at"                         description:"创建时间"`                                                // 创建时间
 	UpdatedAt                      *gtime.Time `json:"updated_at"                         orm:"updated_at"                         description:"更新时间"`                                                // 更新时间
 	DeletedAt                      *gtime.Time `json:"deleted_at"                         orm:"deleted_at"                         description:"软删除时间"`                                               // 软删除时间
+	QuotaMonthlyVcpuSec            float64     `json:"quota_monthly_vcpu_sec"             orm:"quota_monthly_vcpu_sec"             description:"套餐包含云函数月度 CPU 使用量（vCPU·秒/月）"`                         // 套餐包含云函数月度 CPU 使用量（vCPU·秒/月）
 }

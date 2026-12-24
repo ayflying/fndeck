@@ -49,6 +49,8 @@ type BillingUsageHourlyColumns struct {
 	StaticBytes         string // 本小时采样的前端静态托管生效容量（字节）
 	StaticRequests      string // 本小时前端静态托管访问次数
 	StaticEgressBytes   string // 本小时前端静态托管出网流量（字节）
+	FnVcpuSec           string // 本小时云函数活跃 CPU 使用量（vCPU·秒）
+	FnIdleVcpuSec       string // 本小时云函数常驻保活 CPU 使用量（vCPU·秒）
 }
 
 // billingUsageHourlyColumns holds the columns for the table billing_usage_hourly.
@@ -81,6 +83,8 @@ var billingUsageHourlyColumns = BillingUsageHourlyColumns{
 	StaticBytes:         "static_bytes",
 	StaticRequests:      "static_requests",
 	StaticEgressBytes:   "static_egress_bytes",
+	FnVcpuSec:           "fn_vcpu_sec",
+	FnIdleVcpuSec:       "fn_idle_vcpu_sec",
 }
 
 // NewBillingUsageHourlyDao creates and returns a new DAO object for table data access.

@@ -42,12 +42,14 @@ type LimitItemView struct {
 	UserID                       int64              `json:"user_id"`
 	AppID                        int64              `json:"app_id"`
 	AppLabel                     string             `json:"app_label"`
+	MaxDailyVCPUSec              float64            `json:"max_daily_vcpu_sec"`
 	MaxDailyGBs                  float64            `json:"max_daily_gbs"`
 	MaxDailyInvocations          int64              `json:"max_daily_invocations"`
 	MaxDailyEgressMB             int64              `json:"max_daily_egress_mb"`
 	MaxDailyRU                   int64              `json:"max_daily_ru"`
 	MaxDailyWU                   int64              `json:"max_daily_wu"`
 	MaxStorageMB                 int64              `json:"max_storage_mb"`
+	MaxMonthlyVCPUSec            float64            `json:"max_monthly_vcpu_sec"`
 	MaxMonthlyGBs                float64            `json:"max_monthly_gbs"`
 	MaxMonthlyInvocations        int64              `json:"max_monthly_invocations"`
 	MaxMonthlyFnEgressMB         int64              `json:"max_monthly_fn_egress_mb"`
@@ -69,12 +71,14 @@ type LimitItemView struct {
 // SaveLimitInput 表示保存账号级或应用级资源防刷上限的参数。
 type SaveLimitInput struct {
 	AppID                        int64
+	MaxDailyVCPUSec              float64
 	MaxDailyGBs                  float64
 	MaxDailyInvocations          int64
 	MaxDailyEgressMB             int64
 	MaxDailyRU                   int64
 	MaxDailyWU                   int64
 	MaxStorageMB                 int64
+	MaxMonthlyVCPUSec            float64
 	MaxMonthlyGBs                float64
 	MaxMonthlyInvocations        int64
 	MaxMonthlyFnEgressMB         int64
@@ -350,12 +354,14 @@ func (s *Service) ListLimits(ctx context.Context, userID int64) ([]LimitItemView
 			UserID:                       r.UserId,
 			AppID:                        r.AppId,
 			AppLabel:                     label,
+			MaxDailyVCPUSec:              r.MaxDailyVcpuSec,
 			MaxDailyGBs:                  r.MaxDailyGbs,
 			MaxDailyInvocations:          r.MaxDailyInvocations,
 			MaxDailyEgressMB:             r.MaxDailyEgressMb,
 			MaxDailyRU:                   r.MaxDailyRu,
 			MaxDailyWU:                   r.MaxDailyWu,
 			MaxStorageMB:                 r.MaxStorageMb,
+			MaxMonthlyVCPUSec:            r.MaxMonthlyVcpuSec,
 			MaxMonthlyGBs:                r.MaxMonthlyGbs,
 			MaxMonthlyInvocations:        r.MaxMonthlyInvocations,
 			MaxMonthlyFnEgressMB:         r.MaxMonthlyFnEgressMb,
@@ -395,9 +401,9 @@ func (s *Service) SaveLimit(ctx context.Context, userID int64, in SaveLimitInput
 	if in.AppID < 0 {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "app_id 必须为非负整数")
 	}
-	if in.MaxDailyGBs < 0 || in.MaxDailyInvocations < 0 || in.MaxDailyEgressMB < 0 ||
+	if in.MaxDailyVCPUSec < 0 || in.MaxDailyGBs < 0 || in.MaxDailyInvocations < 0 || in.MaxDailyEgressMB < 0 ||
 		in.MaxDailyRU < 0 || in.MaxDailyWU < 0 || in.MaxStorageMB < 0 ||
-		in.MaxMonthlyGBs < 0 || in.MaxMonthlyInvocations < 0 || in.MaxMonthlyFnEgressMB < 0 ||
+		in.MaxMonthlyVCPUSec < 0 || in.MaxMonthlyGBs < 0 || in.MaxMonthlyInvocations < 0 || in.MaxMonthlyFnEgressMB < 0 ||
 		in.MaxDBStorageMB < 0 || in.MaxDBCollections < 0 || in.MaxDBIndexes < 0 ||
 		in.MaxCloudStorageMB < 0 || in.MaxMonthlyStorageDownloadOps < 0 || in.MaxMonthlyStorageUploadOps < 0 ||
 		in.MaxMonthlyStorageEgressMB < 0 || in.MaxStaticStorageMB < 0 || in.MaxMonthlyStaticEgressMB < 0 {
@@ -425,12 +431,14 @@ func (s *Service) SaveLimit(ctx context.Context, userID int64, in SaveLimitInput
 	}).Scan(&existing)
 
 	data := do.BillingDailyLimits{
+		MaxDailyVcpuSec:              in.MaxDailyVCPUSec,
 		MaxDailyGbs:                  in.MaxDailyGBs,
 		MaxDailyInvocations:          in.MaxDailyInvocations,
 		MaxDailyEgressMb:             in.MaxDailyEgressMB,
 		MaxDailyRu:                   in.MaxDailyRU,
 		MaxDailyWu:                   in.MaxDailyWU,
 		MaxStorageMb:                 in.MaxStorageMB,
+		MaxMonthlyVcpuSec:            in.MaxMonthlyVCPUSec,
 		MaxMonthlyGbs:                in.MaxMonthlyGBs,
 		MaxMonthlyInvocations:        in.MaxMonthlyInvocations,
 		MaxMonthlyFnEgressMb:         in.MaxMonthlyFnEgressMB,

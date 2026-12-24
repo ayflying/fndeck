@@ -59,13 +59,15 @@ type ListLimitsRes struct {
 type SaveLimitReq struct {
 	g.Meta                       `path:"/billing/limits" method:"put" tags:"计费中心" summary:"保存资源上限配置"`
 	AppId                        int64   `json:"app_id"                           v:"min:0" dc:"目标应用 ID（0 表示个人账号全局上限）"`
+	MaxDailyVcpuSec              float64 `json:"max_daily_vcpu_sec"               v:"min:0" dc:"[兼容] 云函数每日最大 vCPUs（0 不限）"`
 	MaxDailyGbs                  float64 `json:"max_daily_gbs"                    v:"min:0" dc:"[兼容] 云函数每日最大 GBs（0 不限）"`
 	MaxDailyInvocations          int64   `json:"max_daily_invocations"            v:"min:0" dc:"[兼容] 云函数每日最大调用次数（0 不限）"`
 	MaxDailyEgressMb             int64   `json:"max_daily_egress_mb"              v:"min:0" dc:"[兼容] 每日合计出网流量 MB（0 不限）"`
 	MaxDailyRu                   int64   `json:"max_daily_ru"                     v:"min:0" dc:"云数据库每日最大读操作 RU（0 不限）"`
 	MaxDailyWu                   int64   `json:"max_daily_wu"                     v:"min:0" dc:"云数据库每日最大写操作 WU（0 不限）"`
 	MaxStorageMb                 int64   `json:"max_storage_mb"                   v:"min:0" dc:"[兼容] 总累计存储容量 MB（0 不限）"`
-	MaxMonthlyGbs                float64 `json:"max_monthly_gbs"                  v:"min:0" dc:"云函数每月最大资源使用量 GBs/月（0 不限）"`
+	MaxMonthlyVcpuSec            float64 `json:"max_monthly_vcpu_sec"             v:"min:0" dc:"云函数每月最大 CPU 使用量 vCPUs/月（0 不限）"`
+	MaxMonthlyGbs                float64 `json:"max_monthly_gbs"                  v:"min:0" dc:"云函数每月最大内存使用量 GBs/月（0 不限）"`
 	MaxMonthlyInvocations        int64   `json:"max_monthly_invocations"          v:"min:0" dc:"云函数每月最大调用次数 次/月（0 不限）"`
 	MaxMonthlyFnEgressMb         int64   `json:"max_monthly_fn_egress_mb"         v:"min:0" dc:"云函数每月最大出网流量 MB/月（0 不限）"`
 	MaxDbStorageMb               int64   `json:"max_db_storage_mb"                v:"min:0" dc:"云数据库最大容量 MB（0 不限）"`
@@ -230,7 +232,8 @@ type AdminSavePlanReq struct {
 	SortOrder                      int     `json:"sort_order"                                                   dc:"排序权重"`
 	IsPublic                       bool    `json:"is_public"                                                    dc:"是否公开展示"`
 	IsEnabled                      bool    `json:"is_enabled"                                                   dc:"是否启用"`
-	QuotaMonthlyGbs                float64 `json:"quota_monthly_gbs"                  v:"min:0"                 dc:"云函数月度 GBs"`
+	QuotaMonthlyVcpuSec            float64 `json:"quota_monthly_vcpu_sec"             v:"min:0"                 dc:"云函数月度 CPU 配额（vCPU·秒）"`
+	QuotaMonthlyGbs                float64 `json:"quota_monthly_gbs"                  v:"min:0"                 dc:"云函数月度内存配额（GB·秒）"`
 	QuotaMonthlyInvocations        int64   `json:"quota_monthly_invocations"          v:"min:0"                 dc:"云函数月度调用次数"`
 	QuotaMonthlyFnEgressMb         int64   `json:"quota_monthly_fn_egress_mb"         v:"min:0"                 dc:"云函数月度出网 MB"`
 	QuotaDbStorageMb               int64   `json:"quota_db_storage_mb"                v:"min:0"                 dc:"云数据库容量 MB"`

@@ -65,6 +65,12 @@ function formatGBs(v: number): string {
   return `${n.toFixed(2)} GBs`;
 }
 
+function formatVCPUs(v: number): string {
+  const n = v || 0;
+  if (n >= 1000) return `${n.toFixed(1)} vCPUs`;
+  return `${n.toFixed(2)} vCPUs`;
+}
+
 function formatCount(n: number): string {
   const v = n || 0;
   if (v >= 10000) return `${(v / 10000).toFixed(2).replace(/\.?0+$/, '')}万`;
@@ -193,16 +199,16 @@ onMounted(() => void loadOverview());
       <!-- 第 1 栏：云函数 -->
       <div class="flex flex-col gap-4 min-w-0">
         <UsageRingGauge
-          title="云函数使用量"
+          title="云函数内存使用量"
           caption="本月已用"
           :value-text="formatGBs(overview.fn_month_gbs)"
-          tip-title="云函数使用量（GBs）如何计算？"
+          tip-title="云函数内存使用量（GBs）如何计算？"
           :tip-lines="[
-            '公式：有效活跃副本数 × 实例配置内存（GB）× 容器实际活跃时长（秒）。',
-            '同应用并发去重：同一容器同时承载多条 HTTP / WebSocket / SSE 并发连接时，只按容器活跃并集计 1 份，不按连接数叠加。',
-            '剔除冷启动等待：休眠容器唤醒耗时不计费；前端静态网页直出也不消耗本项额度。',
+            '云函数算力采用标准 Serverless 容器双维度计费：CPU（vCPUs）与内存（GBs）分别按配置规格独立计量。',
+            '内存公式：有效活跃副本数 × 实例配置内存（GB）× 容器实际活跃时长（秒）。',
+            '同应用并发去重：同一容器同时承载多条 HTTP / WebSocket / SSE 并发连接时，只按容器活跃并集计 1 份，不按连接数叠加，且剔除冷启动等待。',
           ]"
-          tip-example="例：256 MB（0.25 GB）应用 10 人同时在线 10 分钟 = 0.25 × 600 = 150 GBs。"
+          tip-example="例：0.5 核 / 256 MB 应用 10 人同时在线 10 分钟 = 内存 0.25×600 = 150 GBs，CPU 0.5×600 = 300 vCPUs。"
           :limit-text="
             activeLimits?.max_monthly_gbs
               ? `总限额 ${formatCount(activeLimits.max_monthly_gbs)} GBs`
@@ -219,6 +225,28 @@ onMounted(() => void loadOverview());
           "
         />
         <div class="flex flex-col gap-3.5 pt-2 border-t" style="border-color: var(--border-line)">
+          <UsageMetricBar
+            label="CPU 使用量"
+            period-tag="本月"
+            tip-title="云函数 CPU 使用量（vCPUs）如何计算？"
+            :tip-lines="[
+              '公式：有效活跃副本数 × 实例配置 CPU 核数（vCPU）× 容器实际活跃时长（秒）。',
+              '与内存 GBs 共享同应用并发去重与冷启动剔除机制，前端静态网页直出不消耗本项额度。',
+            ]"
+            tip-example="例：0.5 核应用活跃 10 分钟 = 0.5 × 600 = 300 vCPUs；若调高至 2 核则为 1200 vCPUs。"
+            :percent="
+              activeLimits?.max_monthly_vcpu_sec
+                ? pct(overview.fn_month_vcpu_sec, activeLimits.max_monthly_vcpu_sec)
+                : pct(overview.fn_today_vcpu_sec, activeLimits?.max_daily_vcpu_sec || 0)
+            "
+            :summary-text="
+              activeLimits?.max_monthly_vcpu_sec
+                ? `本月已用 ${formatVCPUs(overview.fn_month_vcpu_sec)}，总限额 ${formatCount(activeLimits.max_monthly_vcpu_sec)} vCPUs`
+                : activeLimits?.max_daily_vcpu_sec
+                  ? `本月 ${formatVCPUs(overview.fn_month_vcpu_sec)} · 日限 ${formatVCPUs(activeLimits.max_daily_vcpu_sec)}`
+                  : `本月已用 ${formatVCPUs(overview.fn_month_vcpu_sec)}，按量不限额`
+            "
+          />
           <UsageMetricBar
             label="调用次数"
             period-tag="本月"

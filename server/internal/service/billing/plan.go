@@ -31,9 +31,10 @@ const (
 	defaultPlanDurationDays = 30
 )
 
-// PlanQuota 描述包月套餐包含的完整四大类十四项资源额度（与防刷上限相互独立）。
+// PlanQuota 描述包月套餐包含的完整四大类十五项资源额度（云函数拆分为 CPU vCPUs + 内存 GBs 双维度，与防刷上限相互独立）。
 type PlanQuota struct {
-	QuotaMonthlyGBs                float64 `json:"quota_monthly_gbs"`                  // 云函数月度资源使用量（GBs/月）
+	QuotaMonthlyVCPUSec            float64 `json:"quota_monthly_vcpu_sec"`             // 云函数月度 CPU 使用量（vCPU·秒/月）
+	QuotaMonthlyGBs                float64 `json:"quota_monthly_gbs"`                  // 云函数月度内存使用量（GB·秒/月）
 	QuotaMonthlyInvocations        int64   `json:"quota_monthly_invocations"`          // 云函数月度调用次数（次/月）
 	QuotaMonthlyFnEgressMB         int64   `json:"quota_monthly_fn_egress_mb"`         // 云函数月度出网流量（MB/月）
 	QuotaDBStorageMB               int64   `json:"quota_db_storage_mb"`                // 云数据库容量（MB）
@@ -134,7 +135,13 @@ func planQuotaFromEntity(p *entity.BillingPlans) PlanQuota {
 	if p == nil {
 		return PlanQuota{}
 	}
+	vcpuQuota := p.QuotaMonthlyVcpuSec
+	if vcpuQuota <= 0 && p.QuotaMonthlyGbs > 0 {
+		// 兼容兜底：按 0.5 核 / 256 MB 基准比例（2 vCPUs : 1 GBs）推算默认 CPU 配额
+		vcpuQuota = p.QuotaMonthlyGbs * 2
+	}
 	return PlanQuota{
+		QuotaMonthlyVCPUSec:            vcpuQuota,
 		QuotaMonthlyGBs:                p.QuotaMonthlyGbs,
 		QuotaMonthlyInvocations:        p.QuotaMonthlyInvocations,
 		QuotaMonthlyFnEgressMB:         p.QuotaMonthlyFnEgressMb,
@@ -156,6 +163,9 @@ func parseQuotaSnapshot(raw string) PlanQuota {
 	var q PlanQuota
 	if strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &q)
+		if q.QuotaMonthlyVCPUSec <= 0 && q.QuotaMonthlyGBs > 0 {
+			q.QuotaMonthlyVCPUSec = q.QuotaMonthlyGBs * 2
+		}
 	}
 	return q
 }
@@ -1050,7 +1060,7 @@ func (s *Service) AdminSavePlan(ctx context.Context, operatorUserID int64, in Sa
 	if in.PriceMonthMicro < 0 {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "套餐月价不能为负数")
 	}
-	if in.QuotaMonthlyGBs < 0 || in.QuotaMonthlyInvocations < 0 || in.QuotaMonthlyFnEgressMB < 0 ||
+	if in.QuotaMonthlyVCPUSec < 0 || in.QuotaMonthlyGBs < 0 || in.QuotaMonthlyInvocations < 0 || in.QuotaMonthlyFnEgressMB < 0 ||
 		in.QuotaDBStorageMB < 0 || in.QuotaDailyRU < 0 || in.QuotaDailyWU < 0 ||
 		in.QuotaDBCollections < 0 || in.QuotaDBIndexes < 0 ||
 		in.QuotaCloudStorageMB < 0 || in.QuotaMonthlyStorageDownloadOps < 0 || in.QuotaMonthlyStorageUploadOps < 0 ||
@@ -1066,6 +1076,7 @@ func (s *Service) AdminSavePlan(ctx context.Context, operatorUserID int64, in Sa
 		SortOrder:                      in.SortOrder,
 		IsPublic:                       in.IsPublic,
 		IsEnabled:                      in.IsEnabled,
+		QuotaMonthlyVcpuSec:            in.QuotaMonthlyVCPUSec,
 		QuotaMonthlyGbs:                in.QuotaMonthlyGBs,
 		QuotaMonthlyInvocations:        in.QuotaMonthlyInvocations,
 		QuotaMonthlyFnEgressMb:         in.QuotaMonthlyFnEgressMB,

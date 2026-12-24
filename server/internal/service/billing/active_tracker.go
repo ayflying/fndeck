@@ -164,10 +164,12 @@ func (m *Meter) FlushActiveApps(ctx context.Context) {
 type activeSpan struct {
 	meta     *AppOwnerMeta
 	bucketAt time.Time
+	vcpuSec  float64
 	gbs      float64
 }
 
 // splitSpanByHour 将跨越整点小时边界的活跃区间按整点切片，确保每小时账单精确归属对应 hour_bucket。
+// 同时按“有效活跃副本数 × CPU 核数 × 活跃秒数”与“有效活跃副本数 × 内存 GB × 活跃秒数”输出双维度算力。
 func splitSpanByHour(meta *AppOwnerMeta, from, to time.Time, replicas int) []activeSpan {
 	if meta == nil || replicas <= 0 || !to.After(from) {
 		return nil
@@ -175,6 +177,10 @@ func splitSpanByHour(meta *AppOwnerMeta, from, to time.Time, replicas int) []act
 	memGB := float64(meta.MemoryMB) / 1024.0
 	if memGB <= 0 {
 		memGB = 256.0 / 1024.0
+	}
+	cpuCores := meta.CPUCores
+	if cpuCores <= 0 {
+		cpuCores = 0.5
 	}
 	var out []activeSpan
 	cur := from
@@ -189,6 +195,7 @@ func splitSpanByHour(meta *AppOwnerMeta, from, to time.Time, replicas int) []act
 			out = append(out, activeSpan{
 				meta:     meta,
 				bucketAt: cur,
+				vcpuSec:  float64(replicas) * cpuCores * durSec,
 				gbs:      float64(replicas) * memGB * durSec,
 			})
 		}
@@ -208,11 +215,12 @@ func (m *Meter) commitActiveSpans(ctx context.Context, spans []activeSpan) {
 		ctx = context.Background()
 	}
 	for _, sp := range spans {
-		if sp.gbs <= 0 || sp.meta == nil {
+		if (sp.gbs <= 0 && sp.vcpuSec <= 0) || sp.meta == nil {
 			continue
 		}
 		m.recordDelta(ctx, sp.bucketAt, sp.meta, UsageMetrics{
-			FnGBs: sp.gbs,
+			FnVCPUSec: sp.vcpuSec,
+			FnGBs:     sp.gbs,
 		})
 	}
 }

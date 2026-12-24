@@ -52,8 +52,10 @@ const cfgForm = reactive<BillingConfig>({
   enforce_mode: 'record_only',
   initial_free_credit_micro: 0,
   min_hourly_gbs: 0,
-  fn_gbs_price_yuan: 0.000110592,
-  fn_idle_gbs_price_yuan: 0.000011,
+  fn_vcpu_sec_price_yuan: 0.000048,
+  fn_idle_vcpu_sec_price_yuan: 0.000005,
+  fn_gbs_price_yuan: 0.000016,
+  fn_idle_gbs_price_yuan: 0.000002,
   fn_invoc_price_per_10k_yuan: 0.0133,
   fn_egress_price_per_gb_yuan: 0.8,
   db_storage_price_gb_day: 0.07,
@@ -382,6 +384,7 @@ onMounted(() => {
               <tr>
                 <th>应用</th>
                 <th class="text-right">调用次数</th>
+                <th class="text-right">活跃 vCPUs</th>
                 <th class="text-right">活跃 GBs</th>
                 <th class="text-right">总消费</th>
               </tr>
@@ -390,6 +393,7 @@ onMounted(() => {
               <tr v-for="a in overview.top_apps" :key="a.app_id">
                 <td class="font-medium">{{ a.app_label }}</td>
                 <td class="text-right">{{ a.fn_invocations }}</td>
+                <td class="text-right">{{ (a.fn_vcpu_sec || 0).toFixed(3) }}</td>
                 <td class="text-right">{{ a.fn_gbs.toFixed(3) }}</td>
                 <td class="text-right font-semibold">{{ formatMicroYuan(a.cost_total_micro, 4) }}</td>
               </tr>
@@ -535,12 +539,18 @@ onMounted(() => {
         <h3 class="text-sm font-semibold">全维度按量单价（填 0 即免费）</h3>
 
         <div class="space-y-2">
-          <div class="text-xs font-medium" style="color: var(--text-muted)">云函数</div>
-          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <FormField label="资源使用量（元 / GBs）">
+          <div class="text-xs font-medium" style="color: var(--text-muted)">云函数（vCPU·秒 + 内存 GB·秒 双维度算力）</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <FormField label="活跃 CPU（元 / vCPUs）">
+              <input v-model.number="cfgForm.fn_vcpu_sec_price_yuan" type="number" min="0" step="0.000001" class="deck-input" />
+            </FormField>
+            <FormField label="常驻保活 CPU（元 / vCPUs）">
+              <input v-model.number="cfgForm.fn_idle_vcpu_sec_price_yuan" type="number" min="0" step="0.000001" class="deck-input" />
+            </FormField>
+            <FormField label="活跃内存（元 / GBs）">
               <input v-model.number="cfgForm.fn_gbs_price_yuan" type="number" min="0" step="0.000001" class="deck-input" />
             </FormField>
-            <FormField label="常驻保活（元 / GBs）">
+            <FormField label="常驻保活内存（元 / GBs）">
               <input v-model.number="cfgForm.fn_idle_gbs_price_yuan" type="number" min="0" step="0.000001" class="deck-input" />
             </FormField>
             <FormField label="调用次数（元 / 万次）">

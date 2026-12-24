@@ -293,19 +293,20 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 			ResourceID: fmt.Sprintf("cron:%d", cronRec.Id),
 		})
 	}
-	memMB, minScale := billing.ParseAppMemoryAndMinScale(appRec.ScaleConfigJson)
+	cpuCores, memMB, minScale := billing.ParseAppResources(appRec.ScaleConfigJson)
 	durSec := time.Since(started).Seconds()
 	if durSec < 0.001 {
 		durSec = 0.001
 	}
-	billing.DefaultMeter().RecordFunctionUsage(ctx, &billing.AppOwnerMeta{
+	billing.DefaultMeter().RecordFunctionComputeUsage(ctx, &billing.AppOwnerMeta{
 		AppID:       appRec.Id,
 		WorkspaceID: ws.Id,
 		OwnerUserID: ws.OwnerUserId,
 		PoolID:      appRec.PoolId,
+		CPUCores:    cpuCores,
 		MemoryMB:    memMB,
 		MinScale:    minScale,
-	}, 1, (float64(memMB)/1024.0)*durSec, 0, respTotalBytes)
+	}, 1, cpuCores*durSec, 0, (float64(memMB)/1024.0)*durSec, 0, respTotalBytes)
 	telemetry.Default().RecordGatewayRequest(ws.Slug, appRec.Slug, method, targetPath, resp.StatusCode, float64(res.DurationMs))
 	persistCronResult(ctx, cronRec.Id, res)
 	return res

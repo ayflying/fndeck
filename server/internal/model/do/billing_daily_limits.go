@@ -36,4 +36,6 @@ type BillingDailyLimits struct {
 	MaxMonthlyStorageEgressMb    any         // 内置云存储每月最大出网流量（MB/月，0 表示不限）
 	MaxStaticStorageMb           any         // 前端网页托管最大容量（MB，0 表示不限）
 	MaxMonthlyStaticEgressMb     any         // 前端网页托管每月最大出网流量（MB/月，0 表示不限）
+	MaxDailyVcpuSec              any         // 云函数每日最大 CPU 使用量（vCPU·秒，0 表示不限）
+	MaxMonthlyVcpuSec            any         // 云函数每月最大 CPU 使用量（vCPU·秒/月，0 表示不限）
 }

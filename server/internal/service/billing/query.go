@@ -18,6 +18,8 @@ import (
 type UsageSeriesPoint struct {
 	Bucket         string  `json:"bucket"`
 	FnInvocations  int64   `json:"fn_invocations"`
+	FnVCPUSec      float64 `json:"fn_vcpu_sec"`
+	FnIdleVCPUSec  float64 `json:"fn_idle_vcpu_sec"`
 	FnGBs          float64 `json:"fn_gbs"`
 	FnIdleGBs      float64 `json:"fn_idle_gbs"`
 	FnEgressBytes  int64   `json:"fn_egress_bytes"`
@@ -34,6 +36,8 @@ type UsageAppBreakdown struct {
 	AppID          int64   `json:"app_id"`
 	AppLabel       string  `json:"app_label"`
 	FnInvocations  int64   `json:"fn_invocations"`
+	FnVCPUSec      float64 `json:"fn_vcpu_sec"`
+	FnIdleVCPUSec  float64 `json:"fn_idle_vcpu_sec"`
 	FnGBs          float64 `json:"fn_gbs"`
 	FnIdleGBs      float64 `json:"fn_idle_gbs"`
 	FnEgressBytes  int64   `json:"fn_egress_bytes"`
@@ -47,15 +51,17 @@ type UsageAppBreakdown struct {
 
 // UsageReport 表示账单趋势与按应用明细的完整响应结构。
 type UsageReport struct {
-	Granularity    string              `json:"granularity"`
-	StartDate      string              `json:"start_date"`
-	EndDate        string              `json:"end_date"`
-	TotalCostMicro int64               `json:"total_cost_micro"`
-	CostFnMicro    int64               `json:"cost_fn_micro"`
-	CostDBMicro    int64               `json:"cost_db_micro"`
-	TotalInvoc     int64               `json:"total_invocations"`
-	TotalGBs       float64             `json:"total_gbs"`
-	TotalIdleGBs   float64             `json:"total_idle_gbs"`
+	Granularity      string              `json:"granularity"`
+	StartDate        string              `json:"start_date"`
+	EndDate          string              `json:"end_date"`
+	TotalCostMicro   int64               `json:"total_cost_micro"`
+	CostFnMicro      int64               `json:"cost_fn_micro"`
+	CostDBMicro      int64               `json:"cost_db_micro"`
+	TotalInvoc       int64               `json:"total_invocations"`
+	TotalVCPUSec     float64             `json:"total_vcpu_sec"`
+	TotalIdleVCPUSec float64             `json:"total_idle_vcpu_sec"`
+	TotalGBs         float64             `json:"total_gbs"`
+	TotalIdleGBs     float64             `json:"total_idle_gbs"`
 	TotalEgress    int64               `json:"total_egress_bytes"`
 	TotalRU        int64               `json:"total_ru"`
 	TotalWU        int64               `json:"total_wu"`
@@ -219,6 +225,8 @@ func aggregateUsageRows(rows []*entity.BillingUsageHourly, gran string, start, e
 		report.CostFnMicro += r.CostFnMicro
 		report.CostDBMicro += r.CostDbMicro
 		report.TotalInvoc += r.FnInvocations
+		report.TotalVCPUSec += r.FnVcpuSec
+		report.TotalIdleVCPUSec += r.FnIdleVcpuSec
 		report.TotalGBs += r.FnGbs
 		report.TotalIdleGBs += r.FnIdleGbs
 		report.TotalEgress += rowEgress
@@ -232,6 +240,8 @@ func aggregateUsageRows(rows []*entity.BillingUsageHourly, gran string, start, e
 			seriesMap[bKey] = sp
 		}
 		sp.FnInvocations += r.FnInvocations
+		sp.FnVCPUSec += r.FnVcpuSec
+		sp.FnIdleVCPUSec += r.FnIdleVcpuSec
 		sp.FnGBs += r.FnGbs
 		sp.FnIdleGBs += r.FnIdleGbs
 		sp.FnEgressBytes += rowEgress
@@ -254,6 +264,8 @@ func aggregateUsageRows(rows []*entity.BillingUsageHourly, gran string, start, e
 			appMap[r.AppId] = ab
 		}
 		ab.FnInvocations += r.FnInvocations
+		ab.FnVCPUSec += r.FnVcpuSec
+		ab.FnIdleVCPUSec += r.FnIdleVcpuSec
 		ab.FnGBs += r.FnGbs
 		ab.FnIdleGBs += r.FnIdleGbs
 		ab.FnEgressBytes += rowEgress

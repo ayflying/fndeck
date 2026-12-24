@@ -45,12 +45,14 @@ const (
 
 // Config 定义可通过系统管理热更新的全局按量计费配置。
 type Config struct {
-	Enabled                bool               `json:"enabled"`                   // 计费总开关（关闭时仅停止出账与拦截）
-	EnforceMode            string             `json:"enforce_mode"`              // record_only / enforce
-	InitialFreeCreditMicro int64              `json:"initial_free_credit_micro"` // 新建个人账户默认赠送体验金（微元）
-	MinHourlyGBs           float64            `json:"min_hourly_gbs"`            // 可选单应用每小时有调用时的最低保底 GBs（默认 0 不收保底）
-	FnGBsPriceYuan                 float64            `json:"fn_gbs_price_yuan"`                   // 云函数活跃资源单价（元/GBs）
-	FnIdleGBsPriceYuan             float64            `json:"fn_idle_gbs_price_yuan"`              // 云函数常驻保活单价（元/GBs）
+	Enabled                        bool               `json:"enabled"`                             // 计费总开关（关闭时仅停止出账与拦截）
+	EnforceMode                    string             `json:"enforce_mode"`                        // record_only / enforce
+	InitialFreeCreditMicro         int64              `json:"initial_free_credit_micro"`           // 新建个人账户默认赠送体验金（微元）
+	MinHourlyGBs                   float64            `json:"min_hourly_gbs"`                      // 可选单应用每小时有调用时的最低保底内存 GBs（默认 0 不收保底）
+	FnVCPUSecPriceYuan             float64            `json:"fn_vcpu_sec_price_yuan"`              // 云函数活跃 CPU 算力单价（元/vCPU·秒）
+	FnIdleVCPUSecPriceYuan         float64            `json:"fn_idle_vcpu_sec_price_yuan"`         // 云函数常驻保活 CPU 单价（元/vCPU·秒）
+	FnGBsPriceYuan                 float64            `json:"fn_gbs_price_yuan"`                   // 云函数活跃内存单价（元/GB·秒）
+	FnIdleGBsPriceYuan             float64            `json:"fn_idle_gbs_price_yuan"`              // 云函数常驻保活内存单价（元/GB·秒）
 	FnInvocPricePer10kYuan         float64            `json:"fn_invoc_price_per_10k_yuan"`         // 云函数调用次数单价（元/万次）
 	FnEgressPricePerGBYuan         float64            `json:"fn_egress_price_per_gb_yuan"`         // 云函数公网出网流量单价（元/GB）
 	DBStoragePriceGBDay            float64            `json:"db_storage_price_gb_day"`             // 云数据库存储容量单价（元/GB·天）
@@ -65,9 +67,11 @@ type Config struct {
 	PoolMultipliers                map[string]float64 `json:"pool_multipliers"`                    // 按节点池 ID（字符串键）配置费率倍率，缺省为 1.0，免费池可设 0
 }
 
-// UsageMetrics 表示单个应用在某一时间桶内的完整资源用量（云函数 + 内置数据层 + 云存储 + 前端静态托管）。
+// UsageMetrics 表示单个应用在某一时间桶内的完整资源用量（云函数双维度算力 + 内置数据层 + 云存储 + 前端静态托管）。
 type UsageMetrics struct {
 	FnInvocations      int64   `json:"fn_invocations"`
+	FnVCPUSec          float64 `json:"fn_vcpu_sec"`
+	FnIdleVCPUSec      float64 `json:"fn_idle_vcpu_sec"`
 	FnGBs              float64 `json:"fn_gbs"`
 	FnIdleGBs          float64 `json:"fn_idle_gbs"`
 	FnEgressBytes      int64   `json:"fn_egress_bytes"`
@@ -95,15 +99,21 @@ var (
 	currentCfg = DefaultConfig()
 )
 
-// DefaultConfig 返回与标准按量单价表对齐的默认按量计费配置。
+// DefaultConfig 返回与标准 Serverless 容器云双维度（vCPU·秒 + 内存 GB·秒）对齐的默认按量计费配置。
+// 在默认单实例 0.5 vCPU + 256 MB (0.25 GB) 规格下：
+//   - 活跃算力 = 0.5 × 0.000048 + 0.25 × 0.000016 = 0.000028 元/秒（与旧单维度 0.000027648 元/秒基本持平）；
+//   - 常驻保活 = 0.5 × 0.000005 + 0.25 × 0.000002 = 0.000003 元/秒（与旧单维度 0.00000275 元/秒基本持平）；
+//   - 高配 CPU（如 4 vCPU + 256 MB）按真实 vCPU 核数线性计费，杜绝“低内存高 CPU”套利。
 func DefaultConfig() Config {
 	return Config{
 		Enabled:                        true,
 		EnforceMode:                    EnforceModeRecordOnly,
 		InitialFreeCreditMicro:         0,
 		MinHourlyGBs:                   0,
-		FnGBsPriceYuan:                 0.000110592,
-		FnIdleGBsPriceYuan:             0.000011,
+		FnVCPUSecPriceYuan:             0.000048,
+		FnIdleVCPUSecPriceYuan:         0.000005,
+		FnGBsPriceYuan:                 0.000016,
+		FnIdleGBsPriceYuan:             0.000002,
 		FnInvocPricePer10kYuan:         0.0133,
 		FnEgressPricePerGBYuan:         0.80,
 		DBStoragePriceGBDay:            0.07,
@@ -117,6 +127,30 @@ func DefaultConfig() Config {
 		StaticEgressPricePerGBYuan:     0.18,
 		PoolMultipliers:                map[string]float64{},
 	}
+}
+
+// UnmarshalConfigWithMigration 反序列化持久化的计费配置 JSON；
+// 若命中升级前的旧单维度配置（不含 fn_vcpu_sec_price_yuan 字段），平滑将历史默认内存合并价拆分到双维度默认单价，
+// 避免存量环境升级后出现“旧合并内存价 + 新 CPU 价”的双重计费。
+func UnmarshalConfigWithMigration(raw []byte) (Config, error) {
+	cfg := DefaultConfig()
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return cfg, err
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err == nil {
+		if _, hasVCPU := rawMap["fn_vcpu_sec_price_yuan"]; !hasVCPU {
+			def := DefaultConfig()
+			// 旧版默认综合单价 0.000110592 元/GBs（活跃）与 0.000011 元/GBs（常驻）平滑切换为新版纯内存单价
+			if math.Abs(cfg.FnGBsPriceYuan-0.000110592) < 1e-9 {
+				cfg.FnGBsPriceYuan = def.FnGBsPriceYuan
+			}
+			if math.Abs(cfg.FnIdleGBsPriceYuan-0.000011) < 1e-9 {
+				cfg.FnIdleGBsPriceYuan = def.FnIdleGBsPriceYuan
+			}
+		}
+	}
+	return NormalizeConfig(cfg), nil
 }
 
 // NormalizeConfig 兜底规范化配置参数，避免负数单价或非法模式污染账单。
@@ -137,6 +171,8 @@ func NormalizeConfig(in Config) Config {
 			*v = 0
 		}
 	}
+	clampNonNeg(&in.FnVCPUSecPriceYuan)
+	clampNonNeg(&in.FnIdleVCPUSecPriceYuan)
 	clampNonNeg(&in.FnGBsPriceYuan)
 	clampNonNeg(&in.FnIdleGBsPriceYuan)
 	clampNonNeg(&in.FnInvocPricePer10kYuan)
@@ -207,8 +243,10 @@ func CalculateHourlyCost(u UsageMetrics, cfg Config, poolMultiplier float64) Cos
 		billableGBs = cfg.MinHourlyGBs
 	}
 
-	// 1. 云函数（活跃 GBs、常驻保活、调用次数、云函数出网流量），按节点池倍率折算
-	fnYuan := (billableGBs*cfg.FnGBsPriceYuan +
+	// 1. 云函数（活跃 CPU、常驻保活 CPU、活跃内存 GBs、常驻保活内存、调用次数、云函数出网流量），按节点池倍率折算
+	fnYuan := (u.FnVCPUSec*cfg.FnVCPUSecPriceYuan +
+		u.FnIdleVCPUSec*cfg.FnIdleVCPUSecPriceYuan +
+		billableGBs*cfg.FnGBsPriceYuan +
 		u.FnIdleGBs*cfg.FnIdleGBsPriceYuan +
 		(float64(u.FnInvocations)/10000.0)*cfg.FnInvocPricePer10kYuan +
 		(float64(u.FnEgressBytes)/bytesPerGB)*cfg.FnEgressPricePerGBYuan) * poolMultiplier
@@ -297,19 +335,24 @@ func IsReadOnlySQL(rawBody []byte) bool {
 		strings.HasPrefix(upper, "WITH ")
 }
 
-// ParseAppMemoryAndMinScale 从 apps.scale_config_json 中提取单实例内存（MB）与最小常驻副本数。
-func ParseAppMemoryAndMinScale(scaleConfigJSON string) (memoryMB int, minScale int) {
+// ParseAppResources 从 apps.scale_config_json 中提取单实例 CPU 核数、内存（MB）与最小常驻副本数。
+func ParseAppResources(scaleConfigJSON string) (cpuCores float64, memoryMB int, minScale int) {
+	cpuCores = 0.5
 	memoryMB = 256
 	minScale = 0
 	if strings.TrimSpace(scaleConfigJSON) == "" {
-		return memoryMB, minScale
+		return cpuCores, memoryMB, minScale
 	}
 	var parsed struct {
-		MemoryMB int `json:"memory_mb"`
-		MinScale int `json:"min_scale"`
+		CPUCores float64 `json:"cpu_cores"`
+		MemoryMB int     `json:"memory_mb"`
+		MinScale int     `json:"min_scale"`
 	}
 	if err := json.Unmarshal([]byte(scaleConfigJSON), &parsed); err != nil {
-		return memoryMB, minScale
+		return cpuCores, memoryMB, minScale
+	}
+	if parsed.CPUCores > 0 && !math.IsNaN(parsed.CPUCores) && !math.IsInf(parsed.CPUCores, 0) {
+		cpuCores = parsed.CPUCores
 	}
 	if parsed.MemoryMB >= 64 {
 		memoryMB = parsed.MemoryMB
@@ -317,5 +360,11 @@ func ParseAppMemoryAndMinScale(scaleConfigJSON string) (memoryMB int, minScale i
 	if parsed.MinScale > 0 {
 		minScale = parsed.MinScale
 	}
+	return cpuCores, memoryMB, minScale
+}
+
+// ParseAppMemoryAndMinScale 兼容旧调用方：从 apps.scale_config_json 中提取单实例内存（MB）与最小常驻副本数。
+func ParseAppMemoryAndMinScale(scaleConfigJSON string) (memoryMB int, minScale int) {
+	_, memoryMB, minScale = ParseAppResources(scaleConfigJSON)
 	return memoryMB, minScale
 }

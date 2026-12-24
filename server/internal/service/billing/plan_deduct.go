@@ -20,6 +20,7 @@ type cachedActiveSub struct {
 
 // SubscriptionAllowance 记录单个应用在当前结算小时前仍剩余的可免费抵扣套餐额度。
 type SubscriptionAllowance struct {
+	RemMonthlyVCPUSec            float64
 	RemMonthlyGBs                float64
 	RemMonthlyInvocations        int64
 	RemMonthlyFnEgressBytes      int64
@@ -50,6 +51,7 @@ func BuildRemainingAllowance(quota PlanQuota, priorPeriod UsageMetrics, priorTod
 		return v
 	}
 	return SubscriptionAllowance{
+		RemMonthlyVCPUSec:            clampF(quota.QuotaMonthlyVCPUSec - priorPeriod.FnVCPUSec),
 		RemMonthlyGBs:                clampF(quota.QuotaMonthlyGBs - priorPeriod.FnGBs),
 		RemMonthlyInvocations:        clampI(quota.QuotaMonthlyInvocations - priorPeriod.FnInvocations),
 		RemMonthlyFnEgressBytes:      clampI(quota.QuotaMonthlyFnEgressMB*mb - priorPeriod.FnEgressBytes),
@@ -96,6 +98,7 @@ func ConsumeRemainingAllowance(rem *SubscriptionAllowance, u UsageMetrics) Usage
 	}
 
 	out := u
+	out.FnVCPUSec = deductF(&rem.RemMonthlyVCPUSec, u.FnVCPUSec)
 	out.FnGBs = deductF(&rem.RemMonthlyGBs, u.FnGBs)
 	out.FnInvocations = deductI(&rem.RemMonthlyInvocations, u.FnInvocations)
 	out.FnEgressBytes = deductI(&rem.RemMonthlyFnEgressBytes, u.FnEgressBytes)
@@ -138,6 +141,7 @@ func (s *Service) loadAppAllowanceForHour(ctx context.Context, appID int64, targ
 		priorTodayWU int64
 	)
 	for _, r := range periodRows {
+		priorPeriod.FnVCPUSec += r.FnVcpuSec
 		priorPeriod.FnGBs += r.FnGbs
 		priorPeriod.FnInvocations += r.FnInvocations
 		priorPeriod.FnEgressBytes += r.FnEgressBytes
@@ -184,6 +188,7 @@ func (m *Meter) GetPeriodUsageForApp(ctx context.Context, appID int64, periodSta
 		}
 		for _, r := range rows {
 			snap.FnInvocations += r.FnInvocations
+			snap.FnVCPUSec += r.FnVcpuSec
 			snap.FnGBs += r.FnGbs
 			snap.FnEgressBytes += r.FnEgressBytes
 			snap.StorageUploadOps += r.StorageUploadOps
@@ -204,6 +209,7 @@ func (m *Meter) GetPeriodUsageForApp(ctx context.Context, appID int64, periodSta
 				continue
 			}
 			snap.FnInvocations += item.FnInvocations
+			snap.FnVCPUSec += item.FnVCPUSec
 			snap.FnGBs += item.FnGBs
 			snap.FnEgressBytes += item.FnEgressBytes
 			snap.StorageUploadOps += item.StorageUploadOps
@@ -268,8 +274,11 @@ func CheckSubscriptionOverageRule(planName string, overagePayg bool, quota PlanQ
 		if quota.QuotaMonthlyInvocations > 0 && period.FnInvocations >= quota.QuotaMonthlyInvocations {
 			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_invocations", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云函数调用次数额度（%d 次）%s", planName, quota.QuotaMonthlyInvocations, tip)}
 		}
+		if quota.QuotaMonthlyVCPUSec > 0 && period.FnVCPUSec >= quota.QuotaMonthlyVCPUSec {
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_vcpu_sec", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云函数 CPU 算力额度（%.2f vCPUs）%s", planName, quota.QuotaMonthlyVCPUSec, tip)}
+		}
 		if quota.QuotaMonthlyGBs > 0 && period.FnGBs >= quota.QuotaMonthlyGBs {
-			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_gbs", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云函数资源额度（%.2f GBs）%s", planName, quota.QuotaMonthlyGBs, tip)}
+			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_gbs", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云函数内存算力额度（%.2f GBs）%s", planName, quota.QuotaMonthlyGBs, tip)}
 		}
 		if quota.QuotaMonthlyFnEgressMB > 0 && period.FnEgressBytes >= quota.QuotaMonthlyFnEgressMB*mb {
 			return &BlockReason{HTTPStatus: http.StatusTooManyRequests, Code: "PLAN_QUOTA_EXCEEDED:fn_egress", Message: fmt.Sprintf("该应用已用完当前套餐「%s」本周期云函数出网流量额度（%d MB）%s", planName, quota.QuotaMonthlyFnEgressMB, tip)}

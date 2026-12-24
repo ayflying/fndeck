@@ -488,10 +488,21 @@ func (s *Service) SaveBillingConfig(ctx context.Context, userID int64, incoming 
 }
 
 func (s *Service) loadBilling(ctx context.Context) (billing.Config, bool) {
-	// 以默认配置为基底反序列化，确保历史已持久化 JSON 缺少新增单价字段（云存储/静态托管）时自动补齐标准单价
-	cfg := billing.DefaultConfig()
-	ok := s.loadEncrypted(ctx, KeyBilling, &cfg)
-	return cfg, ok
+	// 读取密文原始 JSON 并执行兼容迁移：旧单维度配置（缺 fn_vcpu_sec_price_yuan）自动平滑拆分为双维度默认单价
+	var rec *entity.SystemSettings
+	err := dao.SystemSettings.Ctx(ctx).Where(do.SystemSettings{SettingKey: KeyBilling}).Scan(&rec)
+	if err != nil || rec == nil || strings.TrimSpace(rec.ValueCipher) == "" {
+		return billing.DefaultConfig(), false
+	}
+	plain, err := crypto.DecryptSecret(rec.ValueCipher)
+	if err != nil {
+		return billing.DefaultConfig(), false
+	}
+	cfg, err := billing.UnmarshalConfigWithMigration([]byte(plain))
+	if err != nil {
+		return billing.DefaultConfig(), false
+	}
+	return cfg, true
 }
 
 func (s *Service) mergeOTLPSecrets(ctx context.Context, incoming telemetry.OTLPConfig) telemetry.OTLPConfig {

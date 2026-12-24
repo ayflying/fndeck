@@ -154,7 +154,8 @@ onMounted(() => {
       style="color: var(--text-muted)"
     >
       <span class="font-medium" style="color: var(--text-main)">当前参考单价：</span>
-      <span>函数资源 ¥{{ pricing.fn_gbs_price_yuan }}/GBs</span>
+      <span>函数 CPU ¥{{ pricing.fn_vcpu_sec_price_yuan }}/vCPUs</span>
+      <span>函数内存 ¥{{ pricing.fn_gbs_price_yuan }}/GBs</span>
       <span>函数调用 ¥{{ pricing.fn_invoc_price_per_10k_yuan }}/万次</span>
       <span>函数出网 ¥{{ pricing.fn_egress_price_per_gb_yuan }}/GB</span>
       <span>数据库容量 ¥{{ pricing.db_storage_price_gb_day }}/GB·天</span>
@@ -220,8 +221,9 @@ onMounted(() => {
               <tr>
                 <th>应用</th>
                 <th class="text-right">调用次数</th>
+                <th class="text-right">活跃 vCPUs</th>
                 <th class="text-right">活跃 GBs</th>
-                <th class="text-right">常驻 GBs</th>
+                <th class="text-right">常驻 vCPUs / GBs</th>
                 <th class="text-right">出网流量</th>
                 <th class="text-right">存储峰值</th>
                 <th class="text-right">RU / WU</th>
@@ -232,8 +234,9 @@ onMounted(() => {
               <tr v-for="row in usageReport.apps" :key="row.app_id">
                 <td class="font-medium">{{ row.app_label }}</td>
                 <td class="text-right">{{ row.fn_invocations }}</td>
+                <td class="text-right">{{ (row.fn_vcpu_sec || 0).toFixed(3) }}</td>
                 <td class="text-right">{{ row.fn_gbs.toFixed(3) }}</td>
-                <td class="text-right">{{ row.fn_idle_gbs.toFixed(2) }}</td>
+                <td class="text-right">{{ (row.fn_idle_vcpu_sec || 0).toFixed(2) }} / {{ row.fn_idle_gbs.toFixed(2) }}</td>
                 <td class="text-right">{{ formatBytes(row.fn_egress_bytes) }}</td>
                 <td class="text-right">{{ formatBytes(row.db_storage_bytes) }}</td>
                 <td class="text-right">{{ row.db_ru }} / {{ row.db_wu }}</td>
@@ -253,6 +256,7 @@ onMounted(() => {
               <tr>
                 <th>时间段</th>
                 <th class="text-right">调用次数</th>
+                <th class="text-right">活跃 vCPUs</th>
                 <th class="text-right">活跃 GBs</th>
                 <th class="text-right">出网流量</th>
                 <th class="text-right">RU / WU</th>
@@ -265,6 +269,7 @@ onMounted(() => {
               <tr v-for="pt in usageReport.series" :key="pt.bucket">
                 <td class="font-mono">{{ pt.bucket }}</td>
                 <td class="text-right">{{ pt.fn_invocations }}</td>
+                <td class="text-right">{{ (pt.fn_vcpu_sec || 0).toFixed(3) }}</td>
                 <td class="text-right">{{ pt.fn_gbs.toFixed(3) }}</td>
                 <td class="text-right">{{ formatBytes(pt.fn_egress_bytes) }}</td>
                 <td class="text-right">{{ pt.db_ru }} / {{ pt.db_wu }}</td>

@@ -20,13 +20,15 @@ type AppUsageLimits struct {
 	Scope                        string  `json:"scope"`                            // app / account / default_plan
 	CeilingPlanName              string  `json:"ceiling_plan_name,omitempty"`      // 默认防刷基线所对齐的最高套餐名称
 	Enabled                      bool    `json:"enabled"`                          // 生效规则是否启用
-	MaxDailyGBs                  float64 `json:"max_daily_gbs"`                    // [兼容] 每日云函数资源上限（GBs，0 不限）
+	MaxDailyVCPUSec              float64 `json:"max_daily_vcpu_sec"`               // [兼容] 每日云函数 CPU 上限（vCPUs，0 不限）
+	MaxDailyGBs                  float64 `json:"max_daily_gbs"`                    // [兼容] 每日云函数内存上限（GBs，0 不限）
 	MaxDailyInvocations          int64   `json:"max_daily_invocations"`            // [兼容] 每日云函数调用上限（0 不限）
 	MaxDailyEgressMB             int64   `json:"max_daily_egress_mb"`              // [兼容] 每日合计出网流量上限（MB，0 不限）
 	MaxDailyRU                   int64   `json:"max_daily_ru"`                     // 每日数据库读操作上限（RU，0 不限）
 	MaxDailyWU                   int64   `json:"max_daily_wu"`                     // 每日数据库写操作上限（WU，0 不限）
 	MaxStorageMB                 int64   `json:"max_storage_mb"`                   // [兼容] 总存储容量上限（MB，0 不限）
-	MaxMonthlyGBs                float64 `json:"max_monthly_gbs"`                  // 每月云函数资源上限（GBs/月，0 不限）
+	MaxMonthlyVCPUSec            float64 `json:"max_monthly_vcpu_sec"`             // 每月云函数 CPU 算力上限（vCPUs/月，0 不限）
+	MaxMonthlyGBs                float64 `json:"max_monthly_gbs"`                  // 每月云函数内存算力上限（GBs/月，0 不限）
 	MaxMonthlyInvocations        int64   `json:"max_monthly_invocations"`          // 每月云函数调用次数上限（次/月，0 不限）
 	MaxMonthlyFnEgressMB         int64   `json:"max_monthly_fn_egress_mb"`         // 每月云函数出网流量上限（MB/月，0 不限）
 	MaxDBStorageMB               int64   `json:"max_db_storage_mb"`                // 云数据库容量上限（MB，0 不限）
@@ -47,11 +49,14 @@ type AppUsageOverview struct {
 	PeriodEnd   string `json:"period_end"`   // 下月起点：YYYY-MM-01 00:00:00
 	TodayDate   string `json:"today_date"`   // 今日日期：YYYY-MM-DD
 
-	// 1. 云函数（本月累计 + 今日累计）
+	// 1. 云函数（本月累计 + 今日累计，CPU vCPUs 与内存 GBs 双维度）
+	FnMonthVCPUSec      float64 `json:"fn_month_vcpu_sec"`
+	FnMonthIdleVCPUSec  float64 `json:"fn_month_idle_vcpu_sec"`
 	FnMonthGBs          float64 `json:"fn_month_gbs"`
 	FnMonthIdleGBs      float64 `json:"fn_month_idle_gbs"`
 	FnMonthInvocations  int64   `json:"fn_month_invocations"`
 	FnMonthEgressBytes  int64   `json:"fn_month_egress_bytes"`
+	FnTodayVCPUSec      float64 `json:"fn_today_vcpu_sec"`
 	FnTodayGBs          float64 `json:"fn_today_gbs"`
 	FnTodayInvocations  int64   `json:"fn_today_invocations"`
 	FnTodayEgressBytes  int64   `json:"fn_today_egress_bytes"`
@@ -120,6 +125,8 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 
 	currentHourSettled := false
 	for _, r := range rows {
+		res.FnMonthVCPUSec += r.FnVcpuSec
+		res.FnMonthIdleVCPUSec += r.FnIdleVcpuSec
 		res.FnMonthGBs += r.FnGbs
 		res.FnMonthIdleGBs += r.FnIdleGbs
 		res.FnMonthInvocations += r.FnInvocations
@@ -153,6 +160,8 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 			if item.AppID != appRec.Id {
 				continue
 			}
+			res.FnMonthVCPUSec += item.FnVCPUSec
+			res.FnMonthIdleVCPUSec += item.FnIdleVCPUSec
 			res.FnMonthGBs += item.FnGBs
 			res.FnMonthIdleGBs += item.FnIdleGBs
 			res.FnMonthInvocations += item.FnInvocations
@@ -181,6 +190,7 @@ func (s *Service) GetAppUsageOverview(ctx context.Context, appRec *entity.Apps, 
 
 	// 3. 读取今日实时用量（每日零点自动重置：RU / WU 以及今日函数/出网进度）
 	today := s.meter.GetTodayUsage(ctx, ownerUserID, appRec.Id)
+	res.FnTodayVCPUSec = today.FnVCPUSec
 	res.FnTodayGBs = today.FnGBs
 	res.FnTodayInvocations = today.FnInvocations
 	res.FnTodayEgressBytes = today.FnEgressBytes + today.StorageEgressBytes + today.StaticEgressBytes
@@ -273,9 +283,9 @@ func hasAnyLimitValue(r *entity.BillingDailyLimits) bool {
 	if r == nil {
 		return false
 	}
-	return r.MaxDailyGbs > 0 || r.MaxDailyInvocations > 0 || r.MaxDailyEgressMb > 0 ||
+	return r.MaxDailyVcpuSec > 0 || r.MaxDailyGbs > 0 || r.MaxDailyInvocations > 0 || r.MaxDailyEgressMb > 0 ||
 		r.MaxDailyRu > 0 || r.MaxDailyWu > 0 || r.MaxStorageMb > 0 ||
-		r.MaxMonthlyGbs > 0 || r.MaxMonthlyInvocations > 0 || r.MaxMonthlyFnEgressMb > 0 ||
+		r.MaxMonthlyVcpuSec > 0 || r.MaxMonthlyGbs > 0 || r.MaxMonthlyInvocations > 0 || r.MaxMonthlyFnEgressMb > 0 ||
 		r.MaxDbStorageMb > 0 || r.MaxDbCollections > 0 || r.MaxDbIndexes > 0 ||
 		r.MaxCloudStorageMb > 0 || r.MaxMonthlyStorageDownloadOps > 0 || r.MaxMonthlyStorageUploadOps > 0 ||
 		r.MaxMonthlyStorageEgressMb > 0 || r.MaxStaticStorageMb > 0 || r.MaxMonthlyStaticEgressMb > 0
@@ -285,12 +295,14 @@ func toAppUsageLimits(scope string, r *entity.BillingDailyLimits) AppUsageLimits
 	return AppUsageLimits{
 		Scope:                        scope,
 		Enabled:                      r.Enabled,
+		MaxDailyVCPUSec:              r.MaxDailyVcpuSec,
 		MaxDailyGBs:                  r.MaxDailyGbs,
 		MaxDailyInvocations:          r.MaxDailyInvocations,
 		MaxDailyEgressMB:             r.MaxDailyEgressMb,
 		MaxDailyRU:                   r.MaxDailyRu,
 		MaxDailyWU:                   r.MaxDailyWu,
 		MaxStorageMB:                 r.MaxStorageMb,
+		MaxMonthlyVCPUSec:            r.MaxMonthlyVcpuSec,
 		MaxMonthlyGBs:                r.MaxMonthlyGbs,
 		MaxMonthlyInvocations:        r.MaxMonthlyInvocations,
 		MaxMonthlyFnEgressMB:         r.MaxMonthlyFnEgressMb,

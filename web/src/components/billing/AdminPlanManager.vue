@@ -29,6 +29,7 @@ const form = reactive({
   sort_order: 10,
   is_public: true,
   is_enabled: true,
+  quota_monthly_vcpu_sec: 0,
   quota_monthly_gbs: 0,
   quota_monthly_invocations: 0,
   quota_monthly_fn_egress_mb: 0,
@@ -66,6 +67,7 @@ function openCreate() {
     sort_order: (plans.value.length + 1) * 10,
     is_public: true,
     is_enabled: true,
+    quota_monthly_vcpu_sec: 20000,
     quota_monthly_gbs: 10000,
     quota_monthly_invocations: 150000,
     quota_monthly_fn_egress_mb: 1024,
@@ -94,6 +96,7 @@ function openEdit(p: BillingPlanItem) {
     sort_order: p.sort_order,
     is_public: p.is_public,
     is_enabled: p.is_enabled,
+    quota_monthly_vcpu_sec: p.quota_monthly_vcpu_sec,
     quota_monthly_gbs: p.quota_monthly_gbs,
     quota_monthly_invocations: p.quota_monthly_invocations,
     quota_monthly_fn_egress_mb: p.quota_monthly_fn_egress_mb,
@@ -195,7 +198,7 @@ defineExpose({ reload: loadPlans, plans });
               <StatusBadge :value="p.is_enabled ? 'enabled' : 'disabled'" :label="p.is_enabled ? (p.is_public ? '公开上架' : '仅后台分配') : '已停用'" />
             </td>
             <td class="font-mono-num">
-              {{ fmtCount(p.quota_monthly_gbs) }} GBs / {{ fmtCount(p.quota_monthly_invocations) }}次 / {{ fmtMB(p.quota_monthly_fn_egress_mb) }}
+              {{ fmtCount(p.quota_monthly_vcpu_sec) }} vCPUs / {{ fmtCount(p.quota_monthly_gbs) }} GBs / {{ fmtCount(p.quota_monthly_invocations) }}次 / {{ fmtMB(p.quota_monthly_fn_egress_mb) }}
             </td>
             <td class="font-mono-num">
               {{ fmtMB(p.quota_db_storage_mb) }} · 日{{ fmtCount(p.quota_daily_ru) }}RU/{{ fmtCount(p.quota_daily_wu) }}WU · {{ p.quota_db_collections }}表/{{ p.quota_db_indexes }}索引
@@ -250,7 +253,8 @@ defineExpose({ reload: loadPlans, plans });
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t" style="border-color: var(--border-line)">
-          <FormField label="云函数资源（GBs/月）"><input v-model.number="form.quota_monthly_gbs" type="number" min="0" class="deck-input font-mono-num" /></FormField>
+          <FormField label="云函数 CPU（vCPUs/月）"><input v-model.number="form.quota_monthly_vcpu_sec" type="number" min="0" class="deck-input font-mono-num" /></FormField>
+          <FormField label="云函数内存（GBs/月）"><input v-model.number="form.quota_monthly_gbs" type="number" min="0" class="deck-input font-mono-num" /></FormField>
           <FormField label="云函数调用（次/月）"><input v-model.number="form.quota_monthly_invocations" type="number" min="0" class="deck-input font-mono-num" /></FormField>
           <FormField label="云函数出网（MB/月）"><input v-model.number="form.quota_monthly_fn_egress_mb" type="number" min="0" class="deck-input font-mono-num" /></FormField>
 

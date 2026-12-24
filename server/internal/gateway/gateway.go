@@ -323,12 +323,13 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 			}
 			defer releaseSlot()
 		}
-		memMB, minScale := billing.ParseAppMemoryAndMinScale(appRec.ScaleConfigJson)
+		cpuCores, memMB, minScale := billing.ParseAppResources(appRec.ScaleConfigJson)
 		billMeta = &billing.AppOwnerMeta{
 			AppID:       appRec.Id,
 			WorkspaceID: ws.Id,
 			OwnerUserID: ws.OwnerUserId,
 			PoolID:      appRec.PoolId,
+			CPUCores:    cpuCores,
 			MemoryMB:    memMB,
 			MinScale:    minScale,
 		}

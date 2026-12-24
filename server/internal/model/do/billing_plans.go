@@ -37,4 +37,5 @@ type BillingPlans struct {
 	CreatedAt                      *gtime.Time // 创建时间
 	UpdatedAt                      *gtime.Time // 更新时间
 	DeletedAt                      *gtime.Time // 软删除时间
+	QuotaMonthlyVcpuSec            any         // 套餐包含云函数月度 CPU 使用量（vCPU·秒/月）
 }

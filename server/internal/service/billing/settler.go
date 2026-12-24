@@ -109,7 +109,7 @@ func runBackgroundLoop(ctx context.Context) {
 	}
 }
 
-// RecordIdleInstancesMinute 巡检所有启用了常驻保活（min_scale >= 1）的未休眠应用，记录 1 分钟保活 GBs。
+// RecordIdleInstancesMinute 巡检所有启用了常驻保活（min_scale >= 1）的未休眠应用，记录 1 分钟保活 CPU（vCPUs）与内存（GBs）。
 func (s *Service) RecordIdleInstancesMinute(ctx context.Context) {
 	var apps []*entity.Apps
 	if err := dao.Apps.Ctx(ctx).Scan(&apps); err != nil || len(apps) == 0 {
@@ -120,7 +120,7 @@ func (s *Service) RecordIdleInstancesMinute(ctx context.Context) {
 		if a.Status == consts.AppStatusSleeping || a.Status == consts.AppStatusCreated {
 			continue
 		}
-		memMB, minScale := ParseAppMemoryAndMinScale(a.ScaleConfigJson)
+		cpuCores, memMB, minScale := ParseAppResources(a.ScaleConfigJson)
 		if minScale <= 0 {
 			continue
 		}
@@ -128,16 +128,18 @@ func (s *Service) RecordIdleInstancesMinute(ctx context.Context) {
 		if ownerID <= 0 {
 			continue
 		}
+		idleVCPUSec := float64(minScale) * cpuCores * 60.0
 		idleGBs := float64(minScale) * (float64(memMB) / 1024.0) * 60.0
 		meta := &AppOwnerMeta{
 			AppID:       a.Id,
 			WorkspaceID: a.WorkspaceId,
 			OwnerUserID: ownerID,
 			PoolID:      a.PoolId,
+			CPUCores:    cpuCores,
 			MemoryMB:    memMB,
 			MinScale:    minScale,
 		}
-		s.meter.RecordFunctionUsage(ctx, meta, 0, 0, idleGBs, 0)
+		s.meter.RecordFunctionComputeUsage(ctx, meta, 0, 0, idleVCPUSec, 0, idleGBs, 0)
 	}
 }
 
@@ -394,7 +396,7 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 		cost := CalculateHourlyCost(billable, cfg, mult)
 
 		// 即使费用为 0，只要存在真实用量也记录明细，便于用户核对用量报表
-		hasUsage := item.FnInvocations > 0 || item.FnGBs > 0 || item.FnIdleGBs > 0 ||
+		hasUsage := item.FnInvocations > 0 || item.FnVCPUSec > 0 || item.FnIdleVCPUSec > 0 || item.FnGBs > 0 || item.FnIdleGBs > 0 ||
 			item.FnEgressBytes > 0 || item.DBStorageBytes > 0 || item.DBRU > 0 || item.DBWU > 0 ||
 			item.StorageBytes > 0 || item.StorageUploadOps > 0 || item.StorageDownloadOps > 0 ||
 			item.StorageEgressBytes > 0 || item.StaticBytes > 0 || item.StaticRequests > 0 || item.StaticEgressBytes > 0
@@ -410,6 +412,8 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 			PoolId:              item.PoolID,
 			PoolMultiplier:      mult,
 			FnInvocations:       item.FnInvocations,
+			FnVcpuSec:           item.FnVCPUSec,
+			FnIdleVcpuSec:       item.FnIdleVCPUSec,
 			FnGbs:               item.FnGBs,
 			FnIdleGbs:           item.FnIdleGBs,
 			FnEgressBytes:       item.FnEgressBytes,

@@ -19,6 +19,7 @@ import (
 // MonthUsageSnapshot 返回当前自然月累计用量及分域实时容量（用于月度限额校验与管理台展示）。
 type MonthUsageSnapshot struct {
 	FnInvocations      int64   `json:"fn_invocations"`
+	FnVCPUSec          float64 `json:"fn_vcpu_sec"`
 	FnGBs              float64 `json:"fn_gbs"`
 	FnEgressBytes      int64   `json:"fn_egress_bytes"`
 	StorageUploadOps   int64   `json:"storage_upload_ops"`
@@ -60,6 +61,7 @@ func (m *Meter) GetMonthUsage(ctx context.Context, userID, appID int64) MonthUsa
 				continue
 			}
 			base.FnInvocations += item.FnInvocations
+			base.FnVCPUSec += item.FnVCPUSec
 			base.FnGBs += item.FnGBs
 			base.FnEgressBytes += item.FnEgressBytes
 			base.StorageUploadOps += item.StorageUploadOps
@@ -121,6 +123,7 @@ func (m *Meter) getCachedSettledMonthBase(ctx context.Context, userID, appID int
 		}
 		for _, r := range rows {
 			snap.FnInvocations += r.FnInvocations
+			snap.FnVCPUSec += r.FnVcpuSec
 			snap.FnGBs += r.FnGbs
 			snap.FnEgressBytes += r.FnEgressBytes
 			snap.StorageUploadOps += r.StorageUploadOps
@@ -361,11 +364,18 @@ func checkRuleFull(rule *entity.BillingDailyLimits, today TodayUsageSnapshot, mo
 				Message:    fmt.Sprintf("已达到%s本月云函数调用次数上限（%d 次），下月 1 日零点自动重置", scopeLabel, rule.MaxMonthlyInvocations),
 			}
 		}
+		if rule.MaxMonthlyVcpuSec > 0 && month.FnVCPUSec >= rule.MaxMonthlyVcpuSec {
+			return &BlockReason{
+				HTTPStatus: http.StatusTooManyRequests,
+				Code:       "MONTHLY_LIMIT_EXCEEDED:fn_vcpu_sec",
+				Message:    fmt.Sprintf("已达到%s本月云函数 CPU 算力上限（%.2f vCPUs），下月 1 日零点自动重置", scopeLabel, rule.MaxMonthlyVcpuSec),
+			}
+		}
 		if rule.MaxMonthlyGbs > 0 && month.FnGBs >= rule.MaxMonthlyGbs {
 			return &BlockReason{
 				HTTPStatus: http.StatusTooManyRequests,
 				Code:       "MONTHLY_LIMIT_EXCEEDED:fn_gbs",
-				Message:    fmt.Sprintf("已达到%s本月云函数资源使用量上限（%.2f GBs），下月 1 日零点自动重置", scopeLabel, rule.MaxMonthlyGbs),
+				Message:    fmt.Sprintf("已达到%s本月云函数内存算力上限（%.2f GBs），下月 1 日零点自动重置", scopeLabel, rule.MaxMonthlyGbs),
 			}
 		}
 		if rule.MaxMonthlyFnEgressMb > 0 && month.FnEgressBytes >= rule.MaxMonthlyFnEgressMb*mb {
@@ -383,11 +393,18 @@ func checkRuleFull(rule *entity.BillingDailyLimits, today TodayUsageSnapshot, mo
 				Message:    fmt.Sprintf("已达到%s今日云函数调用次数上限（%d 次），次日零点自动重置", scopeLabel, rule.MaxDailyInvocations),
 			}
 		}
+		if rule.MaxDailyVcpuSec > 0 && today.FnVCPUSec >= rule.MaxDailyVcpuSec {
+			return &BlockReason{
+				HTTPStatus: http.StatusTooManyRequests,
+				Code:       "DAILY_LIMIT_EXCEEDED:fn_vcpu_sec",
+				Message:    fmt.Sprintf("已达到%s今日云函数 CPU 算力上限（%.2f vCPUs），次日零点自动重置", scopeLabel, rule.MaxDailyVcpuSec),
+			}
+		}
 		if rule.MaxDailyGbs > 0 && today.FnGBs >= rule.MaxDailyGbs {
 			return &BlockReason{
 				HTTPStatus: http.StatusTooManyRequests,
 				Code:       "DAILY_LIMIT_EXCEEDED:fn_gbs",
-				Message:    fmt.Sprintf("已达到%s今日云函数资源使用量上限（%.2f GBs），次日零点自动重置", scopeLabel, rule.MaxDailyGbs),
+				Message:    fmt.Sprintf("已达到%s今日云函数内存算力上限（%.2f GBs），次日零点自动重置", scopeLabel, rule.MaxDailyGbs),
 			}
 		}
 		totalTodayEgress := today.FnEgressBytes + today.StorageEgressBytes + today.StaticEgressBytes

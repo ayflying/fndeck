@@ -22,6 +22,7 @@ func (c *ControllerV1) AdminSavePlan(ctx context.Context, req *v1.AdminSavePlanR
 		IsPublic:        req.IsPublic,
 		IsEnabled:       req.IsEnabled,
 		PlanQuota: svcBilling.PlanQuota{
+			QuotaMonthlyVCPUSec:            req.QuotaMonthlyVcpuSec,
 			QuotaMonthlyGBs:                req.QuotaMonthlyGbs,
 			QuotaMonthlyInvocations:        req.QuotaMonthlyInvocations,
 			QuotaMonthlyFnEgressMB:         req.QuotaMonthlyFnEgressMb,

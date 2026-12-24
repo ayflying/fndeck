@@ -12,18 +12,20 @@ import (
 func TestCalculateHourlyCostPrecisionAndMultiplier(t *testing.T) {
 	cfg := DefaultConfig()
 	usage := UsageMetrics{
-		FnInvocations:  10000,               // 1 万次 -> 0.0133 元 = 13300 微元
-		FnGBs:          1000,                // 1000 GBs -> 0.110592 元 = 110592 微元
-		FnIdleGBs:      100,                 // 100 GBs -> 0.0011 元 = 1100 微元
-		FnEgressBytes:  1024 * 1024 * 1024,  // 1 GB -> 0.80 元 = 800000 微元
+		FnInvocations:  10000,                   // 1 万次 -> 0.0133 元 = 13300 微元
+		FnVCPUSec:      2000,                    // 2000 vCPUs -> 0.0960 元 = 96000 微元
+		FnIdleVCPUSec:  200,                     // 200 vCPUs -> 0.0010 元 = 1000 微元
+		FnGBs:          1000,                    // 1000 GBs -> 0.0160 元 = 16000 微元
+		FnIdleGBs:      100,                     // 100 GBs -> 0.0002 元 = 200 微元
+		FnEgressBytes:  1024 * 1024 * 1024,      // 1 GB -> 0.80 元 = 800000 微元
 		DBStorageBytes: 24 * 1024 * 1024 * 1024, // 24 GB * 1小时 = 1 GB·天 -> 0.07 元 = 70000 微元
-		DBRU:           10000,               // 1 万 RU -> 0.015 元 = 15000 微元
-		DBWU:           10000,               // 1 万 WU -> 0.05 元 = 50000 微元
+		DBRU:           10000,                   // 1 万 RU -> 0.015 元 = 15000 微元
+		DBWU:           10000,                   // 1 万 WU -> 0.05 元 = 50000 微元
 	}
 
 	cost := CalculateHourlyCost(usage, cfg, 1.0)
-	wantFn := int64(13300 + 110592 + 1100 + 800000) // 924992
-	wantDB := int64(70000 + 15000 + 50000)          // 135000
+	wantFn := int64(13300 + 96000 + 1000 + 16000 + 200 + 800000) // 926500
+	wantDB := int64(70000 + 15000 + 50000)                       // 135000
 	if cost.CostFnMicro != wantFn {
 		t.Fatalf("云函数微元费用不符: got=%d want=%d", cost.CostFnMicro, wantFn)
 	}
@@ -42,10 +44,37 @@ func TestCalculateHourlyCostPrecisionAndMultiplier(t *testing.T) {
 
 	// 可选每小时最低保底 GBs（默认 0 不生效，开启 90 后低用量按 90 GBs 计收）
 	cfg.MinHourlyGBs = 90
-	tinyUsage := UsageMetrics{FnInvocations: 1, FnGBs: 0.25}
+	tinyUsage := UsageMetrics{FnInvocations: 1, FnVCPUSec: 0.5, FnGBs: 0.25}
 	minCost := CalculateHourlyCost(tinyUsage, cfg, 1.0)
-	if minCost.CostFnMicro < 9950 {
-		t.Fatalf("开启 min_hourly_gbs=90 后费用应接近 0.01 元（~9954微元），got=%d", minCost.CostFnMicro)
+	// 0.5*48(24) + 90*16(1440) + 1/10000*13300(1.33) = 1465 微元
+	if minCost.CostFnMicro < 1460 {
+		t.Fatalf("开启 min_hourly_gbs=90 后费用应不低于 1460 微元，got=%d", minCost.CostFnMicro)
+	}
+}
+
+func TestUnmarshalConfigWithLegacyMigration(t *testing.T) {
+	// 1. 升级前的旧单维度配置（无 fn_vcpu_sec_price_yuan 字段，且内存单价为旧综合价 0.000110592）
+	legacyJSON := `{"enabled":true,"enforce_mode":"enforce","fn_gbs_price_yuan":0.000110592,"fn_idle_gbs_price_yuan":0.000011,"fn_invoc_price_per_10k_yuan":0.02}`
+	cfg, err := UnmarshalConfigWithMigration([]byte(legacyJSON))
+	if err != nil {
+		t.Fatalf("迁移反序列化失败: %v", err)
+	}
+	def := DefaultConfig()
+	if cfg.FnVCPUSecPriceYuan != def.FnVCPUSecPriceYuan || cfg.FnGBsPriceYuan != def.FnGBsPriceYuan || cfg.FnIdleGBsPriceYuan != def.FnIdleGBsPriceYuan {
+		t.Fatalf("旧默认合并单价应平滑切换为双维度默认单价: got=%+v", cfg)
+	}
+	if cfg.EnforceMode != EnforceModeEnforce || cfg.FnInvocPricePer10kYuan != 0.02 {
+		t.Fatalf("用户自定义的其它字段不应被覆盖: got=%+v", cfg)
+	}
+
+	// 2. 新版配置显式保存（即使设为 0 免费）必须完全保留
+	v2JSON := `{"enabled":true,"fn_vcpu_sec_price_yuan":0,"fn_gbs_price_yuan":0.000110592}`
+	cfgV2, err := UnmarshalConfigWithMigration([]byte(v2JSON))
+	if err != nil {
+		t.Fatalf("新版配置反序列化失败: %v", err)
+	}
+	if cfgV2.FnVCPUSecPriceYuan != 0 || cfgV2.FnGBsPriceYuan != 0.000110592 {
+		t.Fatalf("新版显式保存的单价不应被迁移改写: got=%+v", cfgV2)
 	}
 }
 

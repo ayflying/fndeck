@@ -40,4 +40,6 @@ type BillingUsageHourly struct {
 	StaticBytes         any         // 本小时采样的前端静态托管生效容量（字节）
 	StaticRequests      any         // 本小时前端静态托管访问次数
 	StaticEgressBytes   any         // 本小时前端静态托管出网流量（字节）
+	FnVcpuSec           any         // 本小时云函数活跃 CPU 使用量（vCPU·秒）
+	FnIdleVcpuSec       any         // 本小时云函数常驻保活 CPU 使用量（vCPU·秒）
 }
