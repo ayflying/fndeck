@@ -276,10 +276,12 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 						AppID:       appRec.Id,
 						Workspace:   ws.Slug,
 						App:         appRec.Slug,
+						Category:    telemetry.CategoryStatic,
 						Method:      r.Method,
 						Path:        r.URL.Path,
 						Status:      http.StatusOK,
 						LatencyMs:   float64(time.Since(staticStarted).Microseconds()) / 1000.0,
+						EgressBytes: written,
 					},
 				)
 				billing.DefaultMeter().RecordStaticUsage(ctx, &billing.AppOwnerMeta{
@@ -448,6 +450,7 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		ResponseHeaderTimeout: 30 * time.Second,
 		DisableKeepAlives:     true, // 单代理流对应单次请求/WebSocket 会话，避免复用流错配目标应用
 	}
+	proxyStatus := http.StatusOK
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
 			req.URL.Scheme = "http"
@@ -459,40 +462,16 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		FlushInterval: -1, // 立即刷新，原生支持大模型 SSE 流式输出
 		ModifyResponse: func(resp *http.Response) error {
 			beginActive()
+			proxyStatus = resp.StatusCode
 			sanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
 			// 上游成功响应（含 HTTP 200 与 WebSocket 101 升级）即表明实例已唤醒运行，立即刷新副本数提示供 list_apps 实时反映 running 状态
 			if resp.StatusCode < http.StatusInternalServerError {
 				g.hub.SetAppReplicasHint(appRec.Id, 1)
 			}
-			telemetry.Default().RecordGatewayRequest(
-				telemetry.GatewayRequestRecord{
-					UserID:      ws.OwnerUserId,
-					WorkspaceID: ws.Id,
-					AppID:       appRec.Id,
-					Workspace:   ws.Slug,
-					App:         appRec.Slug,
-					Method:      r.Method,
-					Path:        r.URL.Path,
-					Status:      resp.StatusCode,
-					LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
-				},
-			)
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
-			telemetry.Default().RecordGatewayRequest(
-				telemetry.GatewayRequestRecord{
-					UserID:      ws.OwnerUserId,
-					WorkspaceID: ws.Id,
-					AppID:       appRec.Id,
-					Workspace:   ws.Slug,
-					App:         appRec.Slug,
-					Method:      r.Method,
-					Path:        r.URL.Path,
-					Status:      http.StatusBadGateway,
-					LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
-				},
-			)
+			proxyStatus = http.StatusBadGateway
 			rw.Header().Set("Content-Type", "application/json; charset=utf-8")
 			rw.WriteHeader(http.StatusBadGateway)
 			_, _ = rw.Write([]byte(`{"code":502,"message":"上游应用实例唤醒或响应失败"}`))
@@ -502,16 +481,33 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		beginActive()
 	}
 	proxy.ServeHTTP(cw, r.Request)
+	// 在响应体完整写完后记录访问日志，确保出网字节数与总耗时准确用于费用归因。
+	telemetry.Default().RecordGatewayRequest(
+		telemetry.GatewayRequestRecord{
+			UserID:      ws.OwnerUserId,
+			WorkspaceID: ws.Id,
+			AppID:       appRec.Id,
+			Workspace:   ws.Slug,
+			App:         appRec.Slug,
+			Category:    telemetry.CategoryFn,
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			Status:      proxyStatus,
+			LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
+			EgressBytes: cw.bytesWritten,
+		},
+	)
 	recordBilling()
 }
 
-func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw http.ResponseWriter, ingressURL string, ws *entity.Workspaces, appRec *entity.Apps, startedAt time.Time, onFirstResponse func()) {
+func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw *countingResponseWriter, ingressURL string, ws *entity.Workspaces, appRec *entity.Apps, startedAt time.Time, onFirstResponse func()) {
 	parsed, err := url.Parse(ingressURL)
 	if err != nil {
 		writeGatewayErr(r, http.StatusBadGateway, "节点直连入口配置不合法")
 		return
 	}
 	wsSlug, appSlug := ws.Slug, appRec.Slug
+	proxyStatus := http.StatusOK
 	proxy := httputil.NewSingleHostReverseProxy(parsed)
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
@@ -523,23 +519,32 @@ func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw http.ResponseWriter, i
 		if onFirstResponse != nil {
 			onFirstResponse()
 		}
+		proxyStatus = resp.StatusCode
 		sanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
-		telemetry.Default().RecordGatewayRequest(
-			telemetry.GatewayRequestRecord{
-				UserID:      ws.OwnerUserId,
-				WorkspaceID: ws.Id,
-				AppID:       appRec.Id,
-				Workspace:   wsSlug,
-				App:         appSlug,
-				Method:      r.Method,
-				Path:        r.URL.Path,
-				Status:      resp.StatusCode,
-				LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
-			},
-		)
 		return nil
 	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, proxyErr error) {
+		proxyStatus = http.StatusBadGateway
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"code":502,"message":"直连入口响应失败"}`))
+	}
 	proxy.ServeHTTP(rw, r.Request)
+	telemetry.Default().RecordGatewayRequest(
+		telemetry.GatewayRequestRecord{
+			UserID:      ws.OwnerUserId,
+			WorkspaceID: ws.Id,
+			AppID:       appRec.Id,
+			Workspace:   wsSlug,
+			App:         appSlug,
+			Category:    telemetry.CategoryFn,
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			Status:      proxyStatus,
+			LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
+			EgressBytes: rw.bytesWritten,
+		},
+	)
 }
 
 func (g *Gateway) proxyToPeerHub(r *ghttp.Request, rw http.ResponseWriter, peerURL, nodeUID string, onFirstResponse func()) {

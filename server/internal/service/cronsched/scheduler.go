@@ -277,6 +277,7 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 			AppID:       appRec.Id,
 			Workspace:   ws.Slug,
 			App:         appRec.Slug,
+			Category:    telemetry.CategoryCron,
 			Method:      method,
 			Path:        targetPath,
 			Status:      http.StatusBadGateway,
@@ -323,10 +324,12 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 		AppID:       appRec.Id,
 		Workspace:   ws.Slug,
 		App:         appRec.Slug,
+		Category:    telemetry.CategoryCron,
 		Method:      method,
 		Path:        targetPath,
 		Status:      resp.StatusCode,
 		LatencyMs:   float64(res.DurationMs),
+		EgressBytes: respTotalBytes,
 	})
 	persistCronResult(ctx, cronRec.Id, res)
 	return res

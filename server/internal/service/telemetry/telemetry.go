@@ -3,6 +3,7 @@ package telemetry
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,19 @@ import (
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/frame/g"
+)
+
+// 扣费与访问日志分类常量，与计费核心维度一一对应。
+const (
+	CategoryFn      = "fn"      // 云函数泛域名调用
+	CategoryCron    = "cron"    // 定时任务触发云函数
+	CategoryStatic  = "static"  // 前端静态网页托管
+	CategoryData    = "data"    // 内置数据库 SQL / KV / 集合读写
+	CategoryStorage = "storage" // 内置云存储上传 / 下载
+
+	maxPendingLogQueue = 2000 // 单批 15 秒窗口最大缓存条数，防止极端流量打爆内存或下游 OTLP
+	gzipMinBodyBytes   = 1024 // 超过 1KB 自动启用 gzip 压缩，降低 OTLP 出口带宽与下游解析压力
 )
 
 // OTLPConfig 定义系统管理中可动态热更新的 OTLP 可观测性配置。
@@ -50,19 +64,6 @@ type AppTrafficStat struct {
 	AvgMs     float64 `json:"avg_ms"`
 }
 
-// AppAccessSnapshot 是单个应用的访问与性能统计，数据窗口最多保留 90 分钟。
-type AppAccessSnapshot struct {
-	Workspace   string           `json:"workspace"`
-	App         string           `json:"app"`
-	Requests    int64            `json:"requests"`
-	Errors      int64            `json:"errors"`
-	ErrorRate   float64          `json:"error_rate"`
-	AvgMs       float64          `json:"avg_ms"`
-	P95Ms       float64          `json:"p95_ms"`
-	Series      []SeriesPoint    `json:"series"`
-	StatusCodes map[string]int64 `json:"status_codes"`
-}
-
 // DashboardSnapshot 返回仪表盘所需的实时指标汇总与趋势曲线。
 type DashboardSnapshot struct {
 	TotalRequests int64            `json:"total_requests"`
@@ -81,10 +82,31 @@ type GatewayRequestRecord struct {
 	AppID       int64   // 应用 ID
 	Workspace   string  // 工作空间 slug
 	App         string  // 应用 slug
+	Category    string  // 计费分类：fn / static / cron（留空默认 fn）
 	Method      string  // HTTP 方法
 	Path        string  // 请求路径
 	Status      int     // 响应状态码
 	LatencyMs   float64 // 耗时（毫秒）
+	EgressBytes int64   // 响应出网字节数
+}
+
+// UsageEventRecord 描述非网关请求产生的资源消耗事件（数据层 SQL/KV 读写、云存储上传/下载）。
+type UsageEventRecord struct {
+	UserID      int64   // 平台用户 uid
+	WorkspaceID int64   // 工作空间 ID
+	AppID       int64   // 应用 ID
+	Workspace   string  // 工作空间 slug
+	App         string  // 应用 slug
+	Category    string  // 计费分类：data / storage
+	Operation   string  // 操作类型：kv_read / kv_write / sql_read / sql_write / storage_upload / storage_download
+	Target      string  // 归因目标（KV 键名 / 脱敏 SQL 摘要 / 文件路径，自动截断）
+	Method      string  // HTTP 方法（可选）
+	Path        string  // 请求路径（可选）
+	Status      int     // 状态码（默认 200）
+	LatencyMs   float64 // 耗时（毫秒）
+	EgressBytes int64   // 出网字节数（云存储下载等）
+	DBRU        int64   // 数据库读单元
+	DBWU        int64   // 数据库写单元
 }
 
 type minuteBucket struct {
@@ -101,8 +123,6 @@ type appBucket struct {
 	requests  int64
 	errors    int64
 	sumMs     float64
-	latencies []float64
-	statuses  map[string]int64
 }
 
 type pendingLog struct {
@@ -114,10 +134,16 @@ type pendingLog struct {
 	appID       int64
 	workspace   string
 	app         string
+	category    string
+	operation   string
+	target      string
 	method      string
 	path        string
 	status      int
 	latencyMs   float64
+	egressBytes int64
+	dbRU        int64
+	dbWU        int64
 }
 
 // Manager 维护实时滑动窗口、异步 OTLP 导出队列与热配置状态。
@@ -126,6 +152,7 @@ type Manager struct {
 	cfg          OTLPConfig
 	buckets      [60]*minuteBucket
 	logQueue     []pendingLog
+	droppedLogs  int64
 	lastFlushReq int64
 	lastFlushErr int64
 	totalReq     int64
@@ -239,40 +266,92 @@ func (m *Manager) RecordGatewayRequest(rec GatewayRequestRecord) {
 		ab.errors++
 	}
 	ab.sumMs += rec.LatencyMs
-	if len(ab.latencies) < 200 {
-		ab.latencies = append(ab.latencies, rec.LatencyMs)
-	}
-	if ab.statuses == nil {
-		ab.statuses = make(map[string]int64)
-	}
-	ab.statuses[strconv.Itoa(rec.Status)]++
 
-	if m.cfg.Enabled && m.cfg.EnableLogs && len(m.logQueue) < 1000 {
-		sev := "INFO"
-		if rec.Status >= 500 {
-			sev = "ERROR"
-		} else if rec.Status >= 400 {
-			sev = "WARN"
+	category := normalizeCategory(rec.Category, CategoryFn)
+	if m.cfg.Enabled && m.cfg.EnableLogs {
+		if len(m.logQueue) < maxPendingLogQueue {
+			sev := severityFromStatus(rec.Status)
+			target := truncateLogField(rec.Path, 180)
+			m.logQueue = append(m.logQueue, pendingLog{
+				tsNano:      now.UnixNano(),
+				severity:    sev,
+				body:        truncateLogField(fmt.Sprintf("%s %s -> %d (%.1fms, %dB)", rec.Method, target, rec.Status, rec.LatencyMs, rec.EgressBytes), 256),
+				userID:      rec.UserID,
+				workspaceID: rec.WorkspaceID,
+				appID:       rec.AppID,
+				workspace:   rec.Workspace,
+				app:         rec.App,
+				category:    category,
+				operation:   strings.ToUpper(strings.TrimSpace(rec.Method)),
+				target:      target,
+				method:      rec.Method,
+				path:        target,
+				status:      rec.Status,
+				latencyMs:   round1(rec.LatencyMs),
+				egressBytes: maxInt64Zero(rec.EgressBytes),
+			})
+		} else {
+			m.droppedLogs++
 		}
-		m.logQueue = append(m.logQueue, pendingLog{
-			tsNano:      now.UnixNano(),
-			severity:    sev,
-			body:        fmt.Sprintf("%s %s -> %d (%.1fms)", rec.Method, rec.Path, rec.Status, rec.LatencyMs),
-			userID:      rec.UserID,
-			workspaceID: rec.WorkspaceID,
-			appID:       rec.AppID,
-			workspace:   rec.Workspace,
-			app:         rec.App,
-			method:      rec.Method,
-			path:        rec.Path,
-			status:      rec.Status,
-			latencyMs:   rec.LatencyMs,
-		})
 	}
 	m.mu.Unlock()
 
 	// 同步写入共享 Redis 分钟桶（支持多副本 Hub 仪表盘全局指标一致，不持有进程锁）
 	recordGatewayRequestRedis(minUnix, rec.Workspace, rec.App, rec.Status, rec.LatencyMs)
+}
+
+// RecordUsageEvent 记录一次非网关扣费事件（内置 SQL/KV 读写或云存储上传/下载），仅异步推往 OTLP，不做自研聚合。
+func (m *Manager) RecordUsageEvent(rec UsageEventRecord) {
+	if rec.AppID <= 0 {
+		return
+	}
+	now := time.Now()
+	category := normalizeCategory(rec.Category, CategoryData)
+	op := strings.TrimSpace(rec.Operation)
+	target := truncateLogField(rec.Target, 180)
+	status := rec.Status
+	if status <= 0 {
+		status = http.StatusOK
+	}
+
+	var body string
+	switch category {
+	case CategoryData:
+		body = fmt.Sprintf("%s %s (RU=%d WU=%d %.1fms)", op, target, rec.DBRU, rec.DBWU, rec.LatencyMs)
+	case CategoryStorage:
+		body = fmt.Sprintf("%s %s (%dB %.1fms)", op, target, rec.EgressBytes, rec.LatencyMs)
+	default:
+		body = fmt.Sprintf("%s %s (%.1fms)", op, target, rec.LatencyMs)
+	}
+
+	m.mu.Lock()
+	if m.cfg.Enabled && m.cfg.EnableLogs {
+		if len(m.logQueue) < maxPendingLogQueue {
+			m.logQueue = append(m.logQueue, pendingLog{
+				tsNano:      now.UnixNano(),
+				severity:    severityFromStatus(status),
+				body:        truncateLogField(body, 256),
+				userID:      rec.UserID,
+				workspaceID: rec.WorkspaceID,
+				appID:       rec.AppID,
+				workspace:   rec.Workspace,
+				app:         rec.App,
+				category:    category,
+				operation:   op,
+				target:      target,
+				method:      rec.Method,
+				path:        truncateLogField(rec.Path, 180),
+				status:      status,
+				latencyMs:   round1(rec.LatencyMs),
+				egressBytes: maxInt64Zero(rec.EgressBytes),
+				dbRU:        maxInt64Zero(rec.DBRU),
+				dbWU:        maxInt64Zero(rec.DBWU),
+			})
+		} else {
+			m.droppedLogs++
+		}
+	}
+	m.mu.Unlock()
 }
 
 // Snapshot 汇总最近 minutes 分钟（1~60）的实时流量趋势与活跃应用排行。
@@ -363,46 +442,6 @@ func (m *Manager) Snapshot(minutes int) DashboardSnapshot {
 	}
 }
 
-// AppSnapshot 返回指定应用近 90 分钟内的访问与性能统计。
-func (m *Manager) AppSnapshot(workspace, app string, minutes int) AppAccessSnapshot {
-	if minutes <= 0 || minutes > 90 {
-		minutes = 60
-	}
-	if snapshot, ok := appSnapshotFromRedis(workspace, app, minutes); ok {
-		return snapshot
-	}
-	nowMin := time.Now().Truncate(time.Minute)
-	startMin := nowMin.Add(-time.Duration(minutes-1) * time.Minute)
-	out := AppAccessSnapshot{Workspace: workspace, App: app, Series: make([]SeriesPoint, 0, minutes), StatusCodes: map[string]int64{}}
-	var allLat []float64
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for i := 0; i < minutes; i++ {
-		t := startMin.Add(time.Duration(i) * time.Minute)
-		pt := SeriesPoint{Time: t.Format("15:04")}
-		if b := m.buckets[int((t.Unix()/60)%60)]; b != nil && b.minuteUnix == t.Unix() {
-			if ab := b.perApp[workspace+"/"+app]; ab != nil {
-				pt.Requests, pt.Errors = ab.requests, ab.errors
-				out.Requests += ab.requests
-				out.Errors += ab.errors
-				out.AvgMs += ab.sumMs
-				for code, count := range ab.statuses {
-					out.StatusCodes[code] += count
-				}
-				pt.P95Ms = calcP95(ab.latencies)
-				allLat = append(allLat, ab.latencies...)
-			}
-		}
-		out.Series = append(out.Series, pt)
-	}
-	if out.Requests > 0 {
-		out.ErrorRate = round1(float64(out.Errors) * 100 / float64(out.Requests))
-		out.AvgMs = round1(out.AvgMs / float64(out.Requests))
-	}
-	out.P95Ms = round1(calcP95(allLat))
-	return out
-}
-
 // SendTestProbe 向指定 OTLP 配置发送真实测试日志与测试指标，返回各目标响应结果用于前端连通性自检。
 func (m *Manager) SendTestProbe(ctx context.Context, cfg OTLPConfig) (map[string]any, error) {
 	if strings.TrimSpace(cfg.ServiceName) == "" {
@@ -461,11 +500,14 @@ func (m *Manager) flushOnce() {
 	cfg := m.cfg
 	if !cfg.Enabled {
 		m.logQueue = nil
+		m.droppedLogs = 0
 		m.mu.Unlock()
 		return
 	}
 	logsBatch := m.logQueue
 	m.logQueue = nil
+	dropped := m.droppedLogs
+	m.droppedLogs = 0
 	deltaReq := m.totalReq - m.lastFlushReq
 	deltaErr := m.totalErr - m.lastFlushErr
 	m.lastFlushReq = m.totalReq
@@ -476,11 +518,18 @@ func (m *Manager) flushOnce() {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
+	if dropped > 0 {
+		g.Log().Warningf(ctx, "OTLP 日志队列达到单批上限（%d），本周期丢弃 %d 条事件以保护主业务", maxPendingLogQueue, dropped)
+	}
 	if cfg.EnableLogs && logsURL != "" && len(logsBatch) > 0 {
-		_, _ = m.pushOTLPLogs(ctx, cfg, logsURL, logsBatch)
+		if _, err := m.pushOTLPLogs(ctx, cfg, logsURL, logsBatch); err != nil {
+			g.Log().Warningf(ctx, "OTLP 日志批量上报失败（count=%d, url=%s）: %v", len(logsBatch), logsURL, err)
+		}
 	}
 	if cfg.EnableMetrics && metricsURL != "" && (deltaReq > 0 || deltaErr > 0) {
-		_, _ = m.pushOTLPMetrics(ctx, cfg, metricsURL, deltaReq, deltaErr)
+		if _, err := m.pushOTLPMetrics(ctx, cfg, metricsURL, deltaReq, deltaErr); err != nil {
+			g.Log().Warningf(ctx, "OTLP 指标批量上报失败（url=%s）: %v", metricsURL, err)
+		}
 	}
 }
 
@@ -505,6 +554,19 @@ func resolveOTLPEndpoints(cfg OTLPConfig) (logsURL, metricsURL string) {
 	return logsURL, metricsURL
 }
 
+// resolveLogStreamName 统一解析 OTLP 日志目标流名：优先独立 StreamName，其次回落历史 Headers 中的 stream-name。
+func resolveLogStreamName(cfg OTLPConfig) string {
+	if stream := strings.TrimSpace(cfg.StreamName); stream != "" {
+		return stream
+	}
+	for k, v := range cfg.Headers {
+		if strings.EqualFold(strings.TrimSpace(k), "stream-name") && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 func (m *Manager) pushOTLPLogs(ctx context.Context, cfg OTLPConfig, targetURL string, batch []pendingLog) (int, error) {
 	// 日志流名优先于自定义 Headers 中的 stream-name，避免历史配置与新字段冲突；未配置时不覆盖，沿用接收端默认流。
 	headers := cloneHeaders(cfg.Headers)
@@ -513,7 +575,16 @@ func (m *Manager) pushOTLPLogs(ctx context.Context, cfg OTLPConfig, targetURL st
 	}
 	records := make([]map[string]any, 0, len(batch))
 	for _, item := range batch {
-		attrs := []map[string]any{}
+		// 统一写入标准化属性（含 0 值数值列），确保 OpenObserve 首次入库即建立完整一致 Schema，避免聚合 SQL 缺列报错。
+		attrs := []map[string]any{
+			otlpKV("fndeck.category", normalizeCategory(item.category, CategoryFn)),
+			otlpKV("fndeck.operation", item.operation),
+			otlpKV("fndeck.target", item.target),
+			otlpIntKV("fndeck.egress_bytes", maxInt64Zero(item.egressBytes)),
+			otlpIntKV("fndeck.db_ru", maxInt64Zero(item.dbRU)),
+			otlpIntKV("fndeck.db_wu", maxInt64Zero(item.dbWU)),
+			otlpFloatKV("fndeck.latency_ms", item.latencyMs),
+		}
 		if item.userID > 0 {
 			attrs = append(attrs, otlpIntKV("fndeck.user_id", item.userID))
 		}
@@ -537,9 +608,6 @@ func (m *Manager) pushOTLPLogs(ctx context.Context, cfg OTLPConfig, targetURL st
 		}
 		if item.path != "" {
 			attrs = append(attrs, otlpKV("url.path", item.path))
-		}
-		if item.latencyMs > 0 {
-			attrs = append(attrs, otlpFloatKV("fndeck.latency_ms", item.latencyMs))
 		}
 		records = append(records, map[string]any{
 			"timeUnixNano": strconv.FormatInt(item.tsNano, 10),
@@ -612,11 +680,25 @@ func (m *Manager) postOTLPJSON(ctx context.Context, targetURL string, headers ma
 	if err != nil {
 		return 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(raw))
+	bodyBytes := raw
+	useGzip := false
+	// 批量上报载荷达到 1KB 自动 gzip 压缩（OpenObserve 原生支持），大幅降低出口流量与网络开销
+	if len(raw) >= gzipMinBodyBytes {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		if _, wErr := gz.Write(raw); wErr == nil && gz.Close() == nil && buf.Len() < len(raw) {
+			bodyBytes = buf.Bytes()
+			useGzip = true
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if useGzip {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 	for k, v := range headers {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
 			req.Header.Set(strings.TrimSpace(k), strings.TrimSpace(v))
@@ -632,6 +714,40 @@ func (m *Manager) postOTLPJSON(ctx context.Context, targetURL string, headers ma
 		return resp.StatusCode, gerror.Newf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return resp.StatusCode, nil
+}
+
+func normalizeCategory(cat, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(cat)) {
+	case CategoryFn, CategoryCron, CategoryStatic, CategoryData, CategoryStorage:
+		return strings.ToLower(strings.TrimSpace(cat))
+	default:
+		return fallback
+	}
+}
+
+func severityFromStatus(status int) string {
+	if status >= 500 {
+		return "ERROR"
+	}
+	if status >= 400 {
+		return "WARN"
+	}
+	return "INFO"
+}
+
+func truncateLogField(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}
+
+func maxInt64Zero(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
 }
 
 func cloneHeaders(src map[string]string) map[string]string {

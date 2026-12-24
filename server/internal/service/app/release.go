@@ -222,38 +222,54 @@ func (s *Service) Logs(ctx context.Context, req *v1.LogsReq) (*v1.LogsRes, error
 	}, nil
 }
 
-// AccessStats 查询已授权应用的网关访问统计；数据仅按当前 workspace/app 读取。
+// AccessStats 查询已授权应用的费用去向与访问分析（直接由 OpenObserve SQL 聚合返回，服务端强制隔离租户）。
 func (s *Service) AccessStats(ctx context.Context, req *v1.AccessStatsReq) (*v1.AccessStatsRes, error) {
 	ws, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleViewer, consts.ScopeLogsRead)
 	if err != nil {
 		return nil, err
 	}
-	minutes := req.Minutes
-	if minutes <= 0 {
-		minutes = 60
+	analysis, err := telemetry.Default().QueryAppAnalysis(ctx, ws.Slug, appRec.Slug, ws.OwnerUserId, appRec.Id, req.Range, req.Minutes)
+	if err != nil {
+		return nil, err
 	}
-	return &v1.AccessStatsRes{Stats: telemetry.Default().AppSnapshot(ws.Slug, appRec.Slug, minutes)}, nil
+	return &v1.AccessStatsRes{Stats: analysis}, nil
 }
 
-// AccessLogs 查询已授权应用的历史访问明细，查询条件由服务端强制绑定应用身份。
+// AccessLogs 查询已授权应用的历史扣费与访问明细，查询条件由服务端强制绑定应用身份。
 func (s *Service) AccessLogs(ctx context.Context, req *v1.AccessLogsReq) (*v1.AccessLogsRes, error) {
 	ws, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleViewer, consts.ScopeLogsRead)
 	if err != nil {
 		return nil, err
 	}
-	to := time.Now()
+	_, from, to, _ := telemetry.ResolveTimeRange(req.Range, 0)
 	if strings.TrimSpace(req.To) != "" {
 		if parsed, parseErr := time.Parse(time.RFC3339, req.To); parseErr == nil {
 			to = parsed
 		}
 	}
-	from := to.Add(-time.Hour)
 	if strings.TrimSpace(req.From) != "" {
 		if parsed, parseErr := time.Parse(time.RFC3339, req.From); parseErr == nil {
 			from = parsed
 		}
 	}
-	items, err := telemetry.Default().QueryAccessLogs(ctx, ws.Slug, appRec.Slug, ws.OwnerUserId, appRec.Id, from, to, req.Limit, req.Keyword)
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	items, err := telemetry.Default().QueryAccessLogs(ctx, telemetry.AccessLogQuery{
+		UserID:      ws.OwnerUserId,
+		WorkspaceID: ws.Id,
+		AppID:       appRec.Id,
+		Workspace:   ws.Slug,
+		App:         appRec.Slug,
+		Category:    req.Category,
+		StatusGroup: req.StatusGroup,
+		Keyword:     req.Keyword,
+		From:        from,
+		To:          to,
+		Limit:       limit,
+		Offset:      req.Offset,
+	})
 	if err != nil {
 		return nil, err
 	}

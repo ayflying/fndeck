@@ -362,17 +362,56 @@ export interface SeriesPoint {
   p95_ms: number;
 }
 
-export interface AppAccessStats {
-  workspace: string;
-  app: string;
-  requests: number;
+export interface CategorySummary {
+  category: string;
+  count: number;
   errors: number;
-  error_rate: number;
+  egress_bytes: number;
+  db_ru: number;
+  db_wu: number;
   avg_ms: number;
-  p95_ms: number;
-  series: SeriesPoint[];
-  status_codes: Record<string, number>;
 }
+
+export interface AnalysisBucket {
+  time: string;
+  count: number;
+  errors: number;
+  egress_bytes: number;
+  data_units: number;
+}
+
+export interface CostRankItem {
+  category: string;
+  operation?: string;
+  target: string;
+  count: number;
+  errors?: number;
+  egress_bytes?: number;
+  total_ms?: number;
+  avg_ms?: number;
+  db_ru?: number;
+  db_wu?: number;
+}
+
+export interface AppCostAnalysis {
+  enabled: boolean;
+  range: string;
+  total_events: number;
+  total_errors: number;
+  error_rate: number;
+  total_egress_bytes: number;
+  total_db_ru: number;
+  total_db_wu: number;
+  avg_latency_ms: number;
+  categories: CategorySummary[];
+  series: AnalysisBucket[];
+  top_egress: CostRankItem[];
+  top_latency: CostRankItem[];
+  top_data_ops: CostRankItem[];
+  warning?: string;
+}
+
+export type AppAccessStats = AppCostAnalysis;
 
 export interface AppTrafficStat {
   workspace: string;

@@ -1,8 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
-import { ExternalLink, RefreshCw } from 'lucide-vue-next';
-import { getAppAccessLogsApi, getAppAccessStatsApi, getAppLogsApi } from '@/api/apps';
-import type { AppAccessStats } from '@/types/api';
+import { computed, onMounted, ref, shallowRef, watch } from 'vue';
+import { ExternalLink, RefreshCw, Search } from 'lucide-vue-next';
+import {
+  getAppAccessLogsApi,
+  getAppAccessStatsApi,
+  getAppLogsApi,
+  type LogCategoryFilter,
+  type LogStatusFilter,
+  type LogTimeRange,
+} from '@/api/apps';
+import type { AppCostAnalysis, CategorySummary } from '@/types/api';
+import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 
 const props = defineProps<{
@@ -11,148 +19,262 @@ const props = defineProps<{
   otlpExternalUrlTpl?: string;
 }>();
 
+const { isSuperAdmin } = useSession();
 const toast = useToast();
-const logType = ref<'runtime' | 'build'>('runtime');
-const lines = ref<string[]>([]);
-const loading = ref(false);
-const keyword = ref('');
-const stats = ref<AppAccessStats | null>(null);
-const statsLoading = ref(false);
-const accessLogs = ref<Array<Record<string, unknown>>>([]);
-const accessLogsLoading = ref(false);
 
-const filteredLines = computed(() => {
-  const kw = keyword.value.trim().toLowerCase();
-  if (!kw) return lines.value;
-  return lines.value.filter((l) => l.toLowerCase().includes(kw));
+const activePanel = ref<'analysis' | 'console'>('analysis');
+
+// 费用去向与访问日志（全部直连 Hub 代理的 OpenObserve SQL，无前端自动轮询）
+const timeRange = ref<LogTimeRange>('1h');
+const categoryFilter = ref<LogCategoryFilter>('all');
+const statusFilter = ref<LogStatusFilter>('all');
+const accessKeyword = ref('');
+const rankTab = ref<'egress' | 'latency' | 'data'>('egress');
+const analysis = shallowRef<AppCostAnalysis | null>(null);
+const analysisLoading = ref(false);
+const accessLogs = shallowRef<Array<Record<string, unknown>>>([]);
+const accessLogsLoading = ref(false);
+const loadingMore = ref(false);
+const hasMore = ref(false);
+const expandedRow = ref<number | null>(null);
+const pageSize = 50;
+
+// 实时运行 / 构建日志
+const logType = ref<'runtime' | 'build'>('runtime');
+const consoleLines = shallowRef<string[]>([]);
+const consoleLoading = ref(false);
+const consoleKeyword = ref('');
+
+const rangeOptions: ReadonlyArray<{ key: LogTimeRange; label: string }> = [
+  { key: '15m', label: '15 分钟' },
+  { key: '1h', label: '1 小时' },
+  { key: '6h', label: '6 小时' },
+  { key: '24h', label: '24 小时' },
+  { key: '7d', label: '7 天' },
+];
+
+const categoryOptions: ReadonlyArray<{ key: LogCategoryFilter; label: string }> = [
+  { key: 'all', label: '全部分类' },
+  { key: 'fn', label: '云函数' },
+  { key: 'cron', label: '定时任务' },
+  { key: 'static', label: '静态托管' },
+  { key: 'data', label: '数据读写' },
+  { key: 'storage', label: '云存储' },
+];
+
+const statusOptions: ReadonlyArray<{ key: LogStatusFilter; label: string }> = [
+  { key: 'all', label: '全部状态' },
+  { key: 'error', label: '异常 4xx/5xx' },
+  { key: '5xx', label: '仅 5xx' },
+];
+
+const categoryMeta: Record<string, { label: string; color: string }> = {
+  fn: { label: '云函数', color: '#2563eb' },
+  cron: { label: '定时任务', color: '#7c3aed' },
+  static: { label: '静态托管', color: '#0d9488' },
+  data: { label: '数据读写', color: '#d97706' },
+  storage: { label: '云存储', color: '#0284c7' },
+};
+
+const filteredConsoleLines = computed(() => {
+  const kw = consoleKeyword.value.trim().toLowerCase();
+  if (!kw) return consoleLines.value;
+  return consoleLines.value.filter((l) => l.toLowerCase().includes(kw));
 });
 
+// 外部观测台直链仅对超级管理员展示，普通租户只在控制台内按应用隔离查看
 const externalObserveUrl = computed(() => {
-  if (!props.otlpExternalUrlTpl) return '';
+  if (!isSuperAdmin.value || !props.otlpExternalUrlTpl) return '';
   return props.otlpExternalUrlTpl
     .replace('{app}', encodeURIComponent(props.appSlug))
     .replace('{workspace}', encodeURIComponent(props.workspace));
 });
 
-async function loadLogs() {
-  loading.value = true;
+const categoryMap = computed(() => {
+  const map: Record<string, CategorySummary> = {};
+  for (const item of analysis.value?.categories || []) {
+    map[item.category] = item;
+  }
+  return map;
+});
+
+const fnTotal = computed(() => {
+  const fn = categoryMap.value.fn;
+  const cron = categoryMap.value.cron;
+  const count = (fn?.count || 0) + (cron?.count || 0);
+  const errors = (fn?.errors || 0) + (cron?.errors || 0);
+  const egress = (fn?.egress_bytes || 0) + (cron?.egress_bytes || 0);
+  const avgMs =
+    count > 0
+      ? Math.round((((fn?.avg_ms || 0) * (fn?.count || 0) + (cron?.avg_ms || 0) * (cron?.count || 0)) / count) * 10) /
+        10
+      : 0;
+  return { count, errors, egress, avgMs };
+});
+
+const maxBucketCount = computed(() => {
+  const list = analysis.value?.series || [];
+  let max = 1;
+  for (const pt of list) {
+    if (pt.count > max) max = pt.count;
+  }
+  return max;
+});
+
+function formatBytes(bytes: unknown): string {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(2)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+function formatMs(ms: unknown): string {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  if (n >= 1000) return `${(n / 1000).toFixed(2)} s`;
+  return `${n.toFixed(1)} ms`;
+}
+
+function formatLogTime(raw: unknown): string {
+  if (raw == null || raw === '') return '-';
+  const num = Number(raw);
+  let date: Date;
+  if (Number.isFinite(num) && num > 1e11) {
+    // OpenObserve _timestamp 为微秒（16 位），也兼容毫秒（13 位）与纳秒（19 位）
+    let ms = num;
+    if (num > 1e17) ms = Math.floor(num / 1e6);
+    else if (num > 1e14) ms = Math.floor(num / 1e3);
+    date = new Date(ms);
+  } else {
+    date = new Date(String(raw));
+  }
+  if (Number.isNaN(date.getTime())) return String(raw);
+  const pad = (v: number) => String(v).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function statusClass(code: unknown): string {
+  const n = Number(code || 0);
+  if (n >= 500) return 'text-red-500 font-semibold';
+  if (n >= 400) return 'text-amber-500 font-semibold';
+  if (n >= 200) return 'text-emerald-600 dark:text-emerald-400';
+  return '';
+}
+
+function categoryBadge(cat: unknown): { label: string; color: string } {
+  const key = String(cat || 'fn').toLowerCase();
+  return categoryMeta[key] || { label: key || '访问', color: '#64748b' };
+}
+
+async function loadAnalysis() {
+  analysisLoading.value = true;
   try {
-    const res = await getAppLogsApi(props.workspace, props.appSlug, logType.value, 200);
-    lines.value = res.lines || [];
+    analysis.value = (await getAppAccessStatsApi(props.workspace, props.appSlug, timeRange.value)).stats;
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '拉取日志失败');
+    toast.error(err instanceof Error ? err.message : '加载费用与访问分析失败');
   } finally {
-    loading.value = false;
+    analysisLoading.value = false;
   }
 }
 
-async function loadStats() {
-  statsLoading.value = true;
-  try {
-    stats.value = (await getAppAccessStatsApi(props.workspace, props.appSlug, 60)).stats;
-  } catch (err) {
-    toast.error(err instanceof Error ? err.message : '拉取访问统计失败');
-  } finally {
-    statsLoading.value = false;
+async function loadAccessLogs(append = false) {
+  if (append) {
+    loadingMore.value = true;
+  } else {
+    accessLogsLoading.value = true;
+    expandedRow.value = null;
   }
-}
-
-async function loadAccessLogs() {
-  accessLogsLoading.value = true;
   try {
-    accessLogs.value = (await getAppAccessLogsApi(props.workspace, props.appSlug, keyword.value)).items || [];
+    const offset = append ? accessLogs.value.length : 0;
+    const res = await getAppAccessLogsApi(props.workspace, props.appSlug, {
+      range: timeRange.value,
+      category: categoryFilter.value,
+      statusGroup: statusFilter.value,
+      keyword: accessKeyword.value,
+      limit: pageSize,
+      offset,
+    });
+    const batch = res.items || [];
+    accessLogs.value = append ? [...accessLogs.value, ...batch] : batch;
+    hasMore.value = batch.length >= pageSize;
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '查询历史访问日志失败');
+    toast.error(err instanceof Error ? err.message : '查询历史日志明细失败');
   } finally {
     accessLogsLoading.value = false;
+    loadingMore.value = false;
   }
 }
 
-watch(logType, () => void loadLogs());
-onMounted(() => { void loadLogs(); void loadStats(); void loadAccessLogs(); });
+async function refreshAnalysisView() {
+  await Promise.all([loadAnalysis(), loadAccessLogs(false)]);
+}
+
+async function loadConsoleLogs() {
+  consoleLoading.value = true;
+  try {
+    const res = await getAppLogsApi(props.workspace, props.appSlug, logType.value, 200);
+    consoleLines.value = res.lines || [];
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '拉取容器日志失败');
+  } finally {
+    consoleLoading.value = false;
+  }
+}
+
+watch(timeRange, () => {
+  void refreshAnalysisView();
+});
+watch([categoryFilter, statusFilter], () => {
+  void loadAccessLogs(false);
+});
+watch(logType, () => {
+  void loadConsoleLogs();
+});
+watch(activePanel, (tab) => {
+  if (tab === 'console' && consoleLines.value.length === 0) {
+    void loadConsoleLogs();
+  }
+});
+
+onMounted(() => {
+  void refreshAnalysisView();
+});
 </script>
 
 <template>
   <div class="w-full deck-panel overflow-hidden flex flex-col">
-    <section class="p-4 border-b" style="border-color: var(--border-line)">
-      <div class="flex items-center justify-between mb-3">
-        <div>
-          <h3 class="font-semibold">访问与性能</h3>
-          <p class="text-xs" style="color: var(--text-secondary)">当前应用近 60 分钟的网关访问统计</p>
-        </div>
-        <button type="button" class="deck-btn deck-btn-sm" :disabled="statsLoading" @click="loadStats">
-          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': statsLoading }" />刷新统计
-        </button>
-      </div>
-      <div v-if="stats" class="grid grid-cols-2 md:grid-cols-5 gap-2 text-sm">
-        <div class="rounded-md p-3" style="background: var(--bg-surface)"><span class="block text-xs">请求数</span><strong>{{ stats.requests }}</strong></div>
-        <div class="rounded-md p-3" style="background: var(--bg-surface)"><span class="block text-xs">错误数</span><strong>{{ stats.errors }}</strong></div>
-        <div class="rounded-md p-3" style="background: var(--bg-surface)"><span class="block text-xs">错误率</span><strong>{{ stats.error_rate }}%</strong></div>
-        <div class="rounded-md p-3" style="background: var(--bg-surface)"><span class="block text-xs">平均耗时</span><strong>{{ stats.avg_ms }} ms</strong></div>
-        <div class="rounded-md p-3" style="background: var(--bg-surface)"><span class="block text-xs">P95 耗时</span><strong>{{ stats.p95_ms }} ms</strong></div>
-      </div>
-      <div v-if="stats" class="mt-3 flex flex-wrap gap-2 text-xs">
-        <span v-for="(count, code) in stats.status_codes" :key="code" class="px-2 py-1 rounded" style="background: var(--bg-surface)">{{ code }}：{{ count }}</span>
-      </div>
-      <div v-if="stats && !stats.requests" class="text-xs" style="color: var(--text-secondary)">当前窗口暂无访问记录</div>
-    </section>
-    <section class="p-4 border-b" style="border-color: var(--border-line)">
-      <div class="flex items-center justify-between gap-3 mb-3">
-        <div>
-          <h3 class="font-semibold">历史访问明细</h3>
-          <p class="text-xs" style="color: var(--text-secondary)">仅查询当前应用，服务端会强制校验工作空间权限</p>
-        </div>
-        <button type="button" class="deck-btn deck-btn-sm" :disabled="accessLogsLoading" @click="loadAccessLogs">
-          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': accessLogsLoading }" />查询
-        </button>
-      </div>
-      <div v-if="accessLogs.length" class="overflow-auto max-h-72">
-        <table class="deck-table text-xs">
-          <thead><tr><th>时间</th><th>请求</th><th>状态</th><th>耗时</th></tr></thead>
-          <tbody>
-            <tr v-for="(item, idx) in accessLogs" :key="idx">
-              <td>{{ String(item._timestamp || item.timestamp || '-') }}</td>
-              <td class="font-mono">{{ String(item.body || '-') }}</td>
-              <td>{{ String(item.http_response_status_code || item.status || '-') }}</td>
-              <td>{{ String(item.fndeck_latency_ms || item.duration_ms || '-') }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div v-else-if="!accessLogsLoading" class="text-xs" style="color: var(--text-secondary)">暂无历史访问明细，或尚未配置日志观测查询。</div>
-    </section>
+    <!-- 顶部主视图切换 -->
     <div
       class="px-4 py-3 border-b flex flex-wrap items-center justify-between gap-3"
       style="border-color: var(--border-line)"
     >
-      <div class="flex items-center gap-2">
-        <div class="inline-flex rounded-md border overflow-hidden text-xs" style="border-color: var(--border-strong)">
-          <button
-            type="button"
-            class="px-3 py-1.5 cursor-pointer"
-            :style="
-              logType === 'runtime'
-                ? { background: 'var(--accent)', color: '#fff' }
-                : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
-            "
-            @click="logType = 'runtime'"
-          >
-            运行日志
-          </button>
-          <button
-            type="button"
-            class="px-3 py-1.5 cursor-pointer"
-            :style="
-              logType === 'build'
-                ? { background: 'var(--accent)', color: '#fff' }
-                : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
-            "
-            @click="logType = 'build'"
-          >
-            构建装包日志
-          </button>
-        </div>
-        <input v-model="keyword" class="deck-input !w-56 !py-1.5" placeholder="关键词过滤日志..." />
+      <div class="inline-flex rounded-md border overflow-hidden text-xs" style="border-color: var(--border-strong)">
+        <button
+          type="button"
+          class="px-3.5 py-1.5 cursor-pointer font-medium"
+          :style="
+            activePanel === 'analysis'
+              ? { background: 'var(--accent)', color: '#fff' }
+              : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+          "
+          @click="activePanel = 'analysis'"
+        >
+          费用去向与访问日志
+        </button>
+        <button
+          type="button"
+          class="px-3.5 py-1.5 cursor-pointer font-medium"
+          :style="
+            activePanel === 'console'
+              ? { background: 'var(--accent)', color: '#fff' }
+              : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+          "
+          @click="activePanel = 'console'"
+        >
+          实时运行 / 构建日志
+        </button>
       </div>
 
       <div class="flex items-center gap-2">
@@ -164,25 +286,437 @@ onMounted(() => { void loadLogs(); void loadStats(); void loadAccessLogs(); });
           class="deck-btn deck-btn-sm"
         >
           <ExternalLink class="w-3.5 h-3.5" />
-          在 OTLP 观测台查看历史日志与指标
+          打开 OTLP 观测台
         </a>
-        <button type="button" class="deck-btn deck-btn-sm" :disabled="loading" @click="loadLogs">
-          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
+        <button
+          v-if="activePanel === 'analysis'"
+          type="button"
+          class="deck-btn deck-btn-sm"
+          :disabled="analysisLoading || accessLogsLoading"
+          @click="refreshAnalysisView"
+        >
+          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': analysisLoading || accessLogsLoading }" />
+          刷新分析
+        </button>
+        <button
+          v-else
+          type="button"
+          class="deck-btn deck-btn-sm"
+          :disabled="consoleLoading"
+          @click="loadConsoleLogs"
+        >
+          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': consoleLoading }" />
           刷新日志
         </button>
       </div>
     </div>
 
-    <div
-      class="p-4 font-mono-num text-xs leading-relaxed overflow-auto min-h-[380px] max-h-[65vh]"
-      style="background: #0b1221; color: #e2e8f0"
-    >
-      <div v-if="filteredLines.length === 0" class="text-slate-400">
-        {{ loading ? '正在拉取日志...' : '暂无匹配日志（所有敏感环境变量已自动脱敏）' }}
+    <!-- 面板 1：基于 OpenObserve 的费用归因与历史明细 -->
+    <template v-if="activePanel === 'analysis'">
+      <!-- 时间窗切换 -->
+      <div
+        class="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs"
+        style="border-color: var(--border-line); background: var(--bg-surface)"
+      >
+        <div class="flex items-center gap-1.5 flex-wrap">
+          <span style="color: var(--text-secondary)">统计范围：</span>
+          <button
+            v-for="opt in rangeOptions"
+            :key="opt.key"
+            type="button"
+            class="px-2.5 py-1 rounded cursor-pointer border transition-colors"
+            :style="
+              timeRange === opt.key
+                ? { background: 'var(--accent)', color: '#fff', borderColor: 'var(--accent)' }
+                : { background: 'var(--bg-panel)', color: 'var(--text-secondary)', borderColor: 'var(--border-line)' }
+            "
+            @click="timeRange = opt.key"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+        <span style="color: var(--text-muted)">数据由日志观测引擎实时聚合，仅展示当前应用</span>
       </div>
-      <div v-for="(line, idx) in filteredLines" :key="idx" class="whitespace-pre-wrap break-all py-0.5">
-        <span class="text-slate-500 select-none mr-3">{{ String(idx + 1).padStart(3, ' ') }}</span>{{ line }}
+
+      <!-- 未开启 OTLP 引导 -->
+      <div v-if="analysis && !analysis.enabled" class="p-8 text-center text-sm" style="color: var(--text-secondary)">
+        平台管理员尚未开启 OTLP 日志观测，开启后即可在此查看云函数、静态托管、数据库读写与云存储的消耗去向与明细。
       </div>
-    </div>
+
+      <template v-else>
+        <div
+          v-if="analysis?.warning"
+          class="mx-4 mt-3 px-3 py-2 rounded text-xs border"
+          style="border-color: var(--border-line); background: var(--bg-surface); color: var(--text-secondary)"
+        >
+          {{ analysis.warning }}
+        </div>
+
+        <!-- 四大计费维度消耗总览卡 -->
+        <section class="p-4 border-b" style="border-color: var(--border-line)">
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 text-sm">
+            <div class="rounded-lg p-3 border" style="background: var(--bg-surface); border-color: var(--border-line)">
+              <div class="flex items-center justify-between text-xs mb-1" style="color: var(--text-secondary)">
+                <span>云函数（含定时）</span>
+                <span v-if="fnTotal.errors > 0" class="text-red-500">异常 {{ fnTotal.errors }}</span>
+              </div>
+              <div class="text-lg font-semibold font-mono-num">{{ fnTotal.count }} 次</div>
+              <div class="text-xs mt-1 font-mono-num" style="color: var(--text-muted)">
+                均耗时 {{ formatMs(fnTotal.avgMs) }} · 出网 {{ formatBytes(fnTotal.egress) }}
+              </div>
+            </div>
+
+            <div class="rounded-lg p-3 border" style="background: var(--bg-surface); border-color: var(--border-line)">
+              <div class="text-xs mb-1" style="color: var(--text-secondary)">前端静态托管</div>
+              <div class="text-lg font-semibold font-mono-num">{{ categoryMap.static?.count || 0 }} 次</div>
+              <div class="text-xs mt-1 font-mono-num" style="color: var(--text-muted)">
+                静态出网 {{ formatBytes(categoryMap.static?.egress_bytes || 0) }}
+              </div>
+            </div>
+
+            <div class="rounded-lg p-3 border" style="background: var(--bg-surface); border-color: var(--border-line)">
+              <div class="text-xs mb-1" style="color: var(--text-secondary)">数据库 & KV 读写</div>
+              <div class="text-lg font-semibold font-mono-num">
+                {{ analysis?.total_db_ru || 0 }} RU / {{ analysis?.total_db_wu || 0 }} WU
+              </div>
+              <div class="text-xs mt-1 font-mono-num" style="color: var(--text-muted)">
+                读写操作 {{ categoryMap.data?.count || 0 }} 次
+              </div>
+            </div>
+
+            <div class="rounded-lg p-3 border" style="background: var(--bg-surface); border-color: var(--border-line)">
+              <div class="text-xs mb-1" style="color: var(--text-secondary)">云存储与总出网</div>
+              <div class="text-lg font-semibold font-mono-num">{{ formatBytes(analysis?.total_egress_bytes || 0) }}</div>
+              <div class="text-xs mt-1 font-mono-num" style="color: var(--text-muted)">
+                文件操作 {{ categoryMap.storage?.count || 0 }} 次 · 文件出网
+                {{ formatBytes(categoryMap.storage?.egress_bytes || 0) }}
+              </div>
+            </div>
+          </div>
+
+          <!-- 轻量消耗趋势图（直接渲染 OpenObserve histogram 分桶） -->
+          <div v-if="(analysis?.series?.length || 0) > 0" class="mt-4">
+            <div class="flex items-center justify-between text-xs mb-1.5" style="color: var(--text-secondary)">
+              <span>事件趋势（总计 {{ analysis?.total_events || 0 }} 条，错误率 {{ analysis?.error_rate || 0 }}%）</span>
+              <span class="font-mono-num">
+                {{ analysis?.series[0]?.time }} ~ {{ analysis?.series[analysis.series.length - 1]?.time }}
+              </span>
+            </div>
+            <div
+              class="h-20 px-2 pt-2 pb-1 rounded-md border flex items-end gap-1 overflow-hidden"
+              style="background: var(--bg-surface); border-color: var(--border-line)"
+            >
+              <div
+                v-for="(pt, idx) in analysis?.series || []"
+                :key="idx"
+                class="flex-1 min-w-[4px] h-full flex flex-col justify-end group relative"
+                :title="`${pt.time}\n事件: ${pt.count}（异常 ${pt.errors}）\n出网: ${formatBytes(pt.egress_bytes)}\n读写单元: ${pt.data_units}`"
+              >
+                <div
+                  class="w-full rounded-t-sm transition-all"
+                  :style="{
+                    height: `${Math.max(4, Math.round((pt.count / maxBucketCount) * 100))}%`,
+                    background: pt.errors > 0 ? '#f59e0b' : 'var(--accent)',
+                    opacity: pt.count > 0 ? 0.85 : 0.2,
+                  }"
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 钱花在哪：Top 10 消耗排行 -->
+        <section class="p-4 border-b" style="border-color: var(--border-line)">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h3 class="text-sm font-semibold">消耗去向 Top 10</h3>
+              <p class="text-xs" style="color: var(--text-secondary)">快速定位最耗流量、最耗算力与最耗读写的来源</p>
+            </div>
+            <div class="inline-flex rounded-md border overflow-hidden text-xs" style="border-color: var(--border-strong)">
+              <button
+                type="button"
+                class="px-3 py-1 cursor-pointer"
+                :style="
+                  rankTab === 'egress'
+                    ? { background: 'var(--accent)', color: '#fff' }
+                    : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+                "
+                @click="rankTab = 'egress'"
+              >
+                流量消耗 Top 10
+              </button>
+              <button
+                type="button"
+                class="px-3 py-1 cursor-pointer"
+                :style="
+                  rankTab === 'latency'
+                    ? { background: 'var(--accent)', color: '#fff' }
+                    : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+                "
+                @click="rankTab = 'latency'"
+              >
+                算力耗时 Top 10
+              </button>
+              <button
+                type="button"
+                class="px-3 py-1 cursor-pointer"
+                :style="
+                  rankTab === 'data'
+                    ? { background: 'var(--accent)', color: '#fff' }
+                    : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+                "
+                @click="rankTab = 'data'"
+              >
+                数据读写 Top 10
+              </button>
+            </div>
+          </div>
+
+          <div v-if="rankTab === 'egress'" class="overflow-auto">
+            <table v-if="(analysis?.top_egress?.length || 0) > 0" class="deck-table text-xs">
+              <thead>
+                <tr>
+                  <th>分类</th>
+                  <th>路径 / 文件</th>
+                  <th class="text-right">次数</th>
+                  <th class="text-right">累计出网</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(item, idx) in analysis?.top_egress || []" :key="idx">
+                  <td>
+                    <span
+                      class="px-1.5 py-0.5 rounded text-[11px] text-white"
+                      :style="{ background: categoryBadge(item.category).color }"
+                    >
+                      {{ categoryBadge(item.category).label }}
+                    </span>
+                  </td>
+                  <td class="font-mono break-all">{{ item.target }}</td>
+                  <td class="text-right font-mono-num">{{ item.count }}</td>
+                  <td class="text-right font-mono-num font-semibold">{{ formatBytes(item.egress_bytes) }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="text-xs py-3" style="color: var(--text-muted)">当前时间窗暂无出网流量消耗记录</div>
+          </div>
+
+          <div v-else-if="rankTab === 'latency'" class="overflow-auto">
+            <table v-if="(analysis?.top_latency?.length || 0) > 0" class="deck-table text-xs">
+              <thead>
+                <tr>
+                  <th>分类</th>
+                  <th>接口路径</th>
+                  <th class="text-right">调用次数</th>
+                  <th class="text-right">异常</th>
+                  <th class="text-right">平均耗时</th>
+                  <th class="text-right">累计耗时</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(item, idx) in analysis?.top_latency || []" :key="idx">
+                  <td>
+                    <span
+                      class="px-1.5 py-0.5 rounded text-[11px] text-white"
+                      :style="{ background: categoryBadge(item.category).color }"
+                    >
+                      {{ categoryBadge(item.category).label }}
+                    </span>
+                  </td>
+                  <td class="font-mono break-all">{{ item.target }}</td>
+                  <td class="text-right font-mono-num">{{ item.count }}</td>
+                  <td class="text-right font-mono-num" :class="(item.errors || 0) > 0 ? 'text-red-500' : ''">
+                    {{ item.errors || 0 }}
+                  </td>
+                  <td class="text-right font-mono-num">{{ formatMs(item.avg_ms) }}</td>
+                  <td class="text-right font-mono-num font-semibold">{{ formatMs(item.total_ms) }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="text-xs py-3" style="color: var(--text-muted)">当前时间窗暂无云函数耗时记录</div>
+          </div>
+
+          <div v-else class="overflow-auto">
+            <table v-if="(analysis?.top_data_ops?.length || 0) > 0" class="deck-table text-xs">
+              <thead>
+                <tr>
+                  <th>操作</th>
+                  <th>目标（SQL 摘要 / KV 键）</th>
+                  <th class="text-right">次数</th>
+                  <th class="text-right">读单元 RU</th>
+                  <th class="text-right">写单元 WU</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(item, idx) in analysis?.top_data_ops || []" :key="idx">
+                  <td class="font-mono">{{ item.operation || 'data' }}</td>
+                  <td class="font-mono break-all max-w-md">{{ item.target }}</td>
+                  <td class="text-right font-mono-num">{{ item.count }}</td>
+                  <td class="text-right font-mono-num font-semibold">{{ item.db_ru || 0 }}</td>
+                  <td class="text-right font-mono-num font-semibold">{{ item.db_wu || 0 }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="text-xs py-3" style="color: var(--text-muted)">当前时间窗暂无数据库或 KV 读写记录</div>
+          </div>
+        </section>
+
+        <!-- 历史扣费与访问明细 -->
+        <section class="p-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <select v-model="categoryFilter" class="deck-input !w-auto !py-1.5">
+                <option v-for="opt in categoryOptions" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
+              </select>
+              <select v-model="statusFilter" class="deck-input !w-auto !py-1.5">
+                <option v-for="opt in statusOptions" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
+              </select>
+              <div class="flex items-center gap-1">
+                <input
+                  v-model="accessKeyword"
+                  class="deck-input !w-56 !py-1.5"
+                  placeholder="搜索路径、SQL 摘要、KV 键..."
+                  @keyup.enter="loadAccessLogs(false)"
+                />
+                <button
+                  type="button"
+                  class="deck-btn deck-btn-sm"
+                  :disabled="accessLogsLoading"
+                  @click="loadAccessLogs(false)"
+                >
+                  <Search class="w-3.5 h-3.5" />
+                  筛选
+                </button>
+              </div>
+            </div>
+            <span class="text-xs font-mono-num" style="color: var(--text-muted)">
+              已加载 {{ accessLogs.length }} 条
+            </span>
+          </div>
+
+          <div v-if="accessLogs.length > 0" class="overflow-auto max-h-[520px]">
+            <table class="deck-table text-xs">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>分类</th>
+                  <th>操作 / 目标</th>
+                  <th>状态</th>
+                  <th class="text-right">耗时</th>
+                  <th class="text-right">出网</th>
+                  <th class="text-right">RU / WU</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template v-for="(item, idx) in accessLogs" :key="idx">
+                  <tr class="cursor-pointer" @click="expandedRow = expandedRow === idx ? null : idx">
+                    <td class="whitespace-nowrap font-mono-num">
+                      {{ formatLogTime(item._timestamp || item.timestamp) }}
+                    </td>
+                    <td class="whitespace-nowrap">
+                      <span
+                        class="px-1.5 py-0.5 rounded text-[11px] text-white"
+                        :style="{ background: categoryBadge(item.fndeck_category).color }"
+                      >
+                        {{ categoryBadge(item.fndeck_category).label }}
+                      </span>
+                    </td>
+                    <td class="font-mono break-all max-w-md">
+                      <span v-if="item.fndeck_operation" class="mr-1.5 opacity-75">{{ item.fndeck_operation }}</span>
+                      <span>{{ String(item.fndeck_target || item.url_path || item.body || '-') }}</span>
+                    </td>
+                    <td class="font-mono-num" :class="statusClass(item.http_response_status_code || item.status)">
+                      {{ String(item.http_response_status_code || item.status || '-') }}
+                    </td>
+                    <td class="text-right font-mono-num whitespace-nowrap">
+                      {{ formatMs(item.fndeck_latency_ms || item.duration_ms) }}
+                    </td>
+                    <td class="text-right font-mono-num whitespace-nowrap">
+                      {{ Number(item.fndeck_egress_bytes || 0) > 0 ? formatBytes(item.fndeck_egress_bytes) : '-' }}
+                    </td>
+                    <td class="text-right font-mono-num whitespace-nowrap">
+                      <template v-if="Number(item.fndeck_db_ru || 0) > 0 || Number(item.fndeck_db_wu || 0) > 0">
+                        {{ Number(item.fndeck_db_ru || 0) }} / {{ Number(item.fndeck_db_wu || 0) }}
+                      </template>
+                      <template v-else>-</template>
+                    </td>
+                  </tr>
+                  <tr v-if="expandedRow === idx">
+                    <td colspan="7" class="p-3" style="background: var(--bg-surface)">
+                      <pre class="text-[11px] font-mono whitespace-pre-wrap break-all m-0">{{ JSON.stringify(item, null, 2) }}</pre>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+          <div v-else-if="!accessLogsLoading" class="text-xs py-6 text-center" style="color: var(--text-muted)">
+            当前筛选条件下暂无日志记录
+          </div>
+
+          <div v-if="hasMore" class="mt-3 text-center">
+            <button
+              type="button"
+              class="deck-btn deck-btn-sm"
+              :disabled="loadingMore"
+              @click="loadAccessLogs(true)"
+            >
+              {{ loadingMore ? '加载中...' : '加载更多' }}
+            </button>
+          </div>
+        </section>
+      </template>
+    </template>
+
+    <!-- 面板 2：容器实时运行 / 构建日志 -->
+    <template v-else>
+      <div
+        class="px-4 py-3 border-b flex flex-wrap items-center justify-between gap-3"
+        style="border-color: var(--border-line)"
+      >
+        <div class="flex items-center gap-2">
+          <div class="inline-flex rounded-md border overflow-hidden text-xs" style="border-color: var(--border-strong)">
+            <button
+              type="button"
+              class="px-3 py-1.5 cursor-pointer"
+              :style="
+                logType === 'runtime'
+                  ? { background: 'var(--accent)', color: '#fff' }
+                  : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+              "
+              @click="logType = 'runtime'"
+            >
+              运行日志
+            </button>
+            <button
+              type="button"
+              class="px-3 py-1.5 cursor-pointer"
+              :style="
+                logType === 'build'
+                  ? { background: 'var(--accent)', color: '#fff' }
+                  : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+              "
+              @click="logType = 'build'"
+            >
+              构建装包日志
+            </button>
+          </div>
+          <input v-model="consoleKeyword" class="deck-input !w-56 !py-1.5" placeholder="关键词过滤日志..." />
+        </div>
+        <span class="text-xs" style="color: var(--text-muted)">实时拉取容器最近 200 行（敏感环境变量已脱敏）</span>
+      </div>
+
+      <div
+        class="p-4 font-mono-num text-xs leading-relaxed overflow-auto min-h-[380px] max-h-[65vh]"
+        style="background: #0b1221; color: #e2e8f0"
+      >
+        <div v-if="filteredConsoleLines.length === 0" class="text-slate-400">
+          {{ consoleLoading ? '正在拉取日志...' : '暂无匹配日志（所有敏感环境变量已自动脱敏）' }}
+        </div>
+        <div v-for="(line, idx) in filteredConsoleLines" :key="idx" class="whitespace-pre-wrap break-all py-0.5">
+          <span class="text-slate-500 select-none mr-3">{{ String(idx + 1).padStart(3, ' ') }}</span>{{ line }}
+        </div>
+      </div>
+    </template>
   </div>
 </template>

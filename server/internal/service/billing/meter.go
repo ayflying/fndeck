@@ -26,14 +26,16 @@ type BlockReason struct {
 
 // AppOwnerMeta 缓存应用的归属结算元数据，避免高频请求每次反复查表。
 type AppOwnerMeta struct {
-	AppID       int64
-	WorkspaceID int64
-	OwnerUserID int64
-	PoolID      int64
-	CPUCores    float64
-	MemoryMB    int
-	MinScale    int
-	CachedAt    time.Time
+	AppID         int64
+	WorkspaceID   int64
+	OwnerUserID   int64
+	WorkspaceSlug string
+	AppSlug       string
+	PoolID        int64
+	CPUCores      float64
+	MemoryMB      int
+	MinScale      int
+	CachedAt      time.Time
 }
 
 // HourAppUsage 表示某个小时桶内单个应用的实时聚合用量（含归属上下文）。
@@ -268,14 +270,16 @@ func (m *Meter) ResolveAppOwnerMeta(ctx context.Context, appID int64) (*AppOwner
 	}
 	cpuCores, memMB, minScale := ParseAppResources(appRec.ScaleConfigJson)
 	meta := &AppOwnerMeta{
-		AppID:       appRec.Id,
-		WorkspaceID: ws.Id,
-		OwnerUserID: ws.OwnerUserId,
-		PoolID:      appRec.PoolId,
-		CPUCores:    cpuCores,
-		MemoryMB:    memMB,
-		MinScale:    minScale,
-		CachedAt:    now,
+		AppID:         appRec.Id,
+		WorkspaceID:   ws.Id,
+		OwnerUserID:   ws.OwnerUserId,
+		WorkspaceSlug: ws.Slug,
+		AppSlug:       appRec.Slug,
+		PoolID:        appRec.PoolId,
+		CPUCores:      cpuCores,
+		MemoryMB:      memMB,
+		MinScale:      minScale,
+		CachedAt:      now,
 	}
 	m.cacheMu.Lock()
 	m.appMetaCache[appID] = meta

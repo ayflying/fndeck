@@ -264,28 +264,33 @@ type LogsRes struct {
 	Lines []string `json:"lines" dc:"按时间排序的脱敏日志行"`
 }
 
-// AccessStatsReq 查询应用访问与性能统计。
+// AccessStatsReq 查询应用费用去向与访问分析（直接由 OpenObserve SQL 聚合返回）。
 type AccessStatsReq struct {
-	g.Meta  `path:"/workspaces/{ws}/apps/{app}/access-stats" method:"get" tags:"应用观测" summary:"查看应用访问与性能统计"`
+	g.Meta  `path:"/workspaces/{ws}/apps/{app}/access-stats" method:"get" tags:"应用观测" summary:"查看应用费用去向与访问分析"`
 	Ws      string `in:"path"  v:"required" dc:"工作空间 slug"`
 	App     string `in:"path"  v:"required" dc:"应用 slug"`
-	Minutes int    `in:"query" v:"min:1|max:90" dc:"统计分钟数（默认 60，最多 90）"`
+	Range   string `in:"query" v:"in:15m,1h,6h,24h,7d," dc:"分析时间窗（15m / 1h / 6h / 24h / 7d，默认 1h）"`
+	Minutes int    `in:"query" v:"min:0|max:90" dc:"兼容旧参数的统计分钟数"`
 }
 
-// AccessStatsRes 应用访问与性能统计响应。
+// AccessStatsRes 应用费用去向与访问分析响应。
 type AccessStatsRes struct {
-	Stats any `json:"stats" dc:"访问与性能统计"`
+	Stats any `json:"stats" dc:"费用去向与访问分析"`
 }
 
-// AccessLogsReq 查询应用历史访问明细。
+// AccessLogsReq 查询应用历史扣费与访问明细。
 type AccessLogsReq struct {
-	g.Meta  `path:"/workspaces/{ws}/apps/{app}/access-logs" method:"get" tags:"应用观测" summary:"查询应用历史访问日志"`
-	Ws      string `in:"path"  v:"required" dc:"工作空间 slug"`
-	App     string `in:"path"  v:"required" dc:"应用 slug"`
-	From    string `in:"query" dc:"开始时间，RFC3339；默认最近 1 小时"`
-	To      string `in:"query" dc:"结束时间，RFC3339；默认当前时间"`
-	Limit   int    `in:"query" v:"min:1|max:200" dc:"返回条数"`
-	Keyword string `in:"query" dc:"请求路径或日志关键词"`
+	g.Meta      `path:"/workspaces/{ws}/apps/{app}/access-logs" method:"get" tags:"应用观测" summary:"查询应用历史扣费与访问日志"`
+	Ws          string `in:"path"  v:"required" dc:"工作空间 slug"`
+	App         string `in:"path"  v:"required" dc:"应用 slug"`
+	Range       string `in:"query" v:"in:15m,1h,6h,24h,7d," dc:"预设时间窗（与 from/to 二选一，默认 1h）"`
+	From        string `in:"query" dc:"开始时间，RFC3339"`
+	To          string `in:"query" dc:"结束时间，RFC3339"`
+	Category    string `in:"query" v:"in:all,fn,cron,static,data,storage," dc:"计费分类过滤"`
+	StatusGroup string `in:"query" v:"in:all,error,5xx," dc:"状态码过滤：all / error(4xx+5xx) / 5xx"`
+	Limit       int    `in:"query" v:"min:0|max:200" dc:"返回条数（默认 50，最大 200）"`
+	Offset      int    `in:"query" v:"min:0|max:2000" dc:"分页偏移量"`
+	Keyword     string `in:"query" dc:"请求路径、SQL/KV 摘要或日志关键词"`
 }
 
 // AccessLogsRes 历史访问明细响应。

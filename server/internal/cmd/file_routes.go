@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/net/ghttp"
@@ -15,6 +16,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/appstorage"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
+	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 )
 
 // registerFileRoutes 注册应用云存储的公开/签名直链入口以及面向运行期代码的 /data/v1/files 接口。
@@ -62,6 +64,7 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			}
 		}
 
+		startedAt := time.Now()
 		_, data, err := storageSvc.GetFile(ctx, appID, meta.FilePath)
 		if err != nil {
 			r.Response.WriteHeader(http.StatusNotFound)
@@ -82,6 +85,21 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 
 		if ownerMeta != nil {
 			meter.RecordStorageDownload(ctx, appID, 1, int64(len(data)))
+			telemetry.Default().RecordUsageEvent(telemetry.UsageEventRecord{
+				UserID:      ownerMeta.OwnerUserID,
+				WorkspaceID: ownerMeta.WorkspaceID,
+				AppID:       appID,
+				Workspace:   ownerMeta.WorkspaceSlug,
+				App:         ownerMeta.AppSlug,
+				Category:    telemetry.CategoryStorage,
+				Operation:   "storage_download",
+				Target:      meta.FilePath,
+				Method:      r.Method,
+				Path:        r.URL.Path,
+				Status:      http.StatusOK,
+				LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
+				EgressBytes: int64(len(data)),
+			})
 		}
 	})
 
@@ -122,9 +140,11 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			if strings.HasPrefix(strings.ToLower(ct), "application/octet-stream") {
 				ct = ""
 			}
+			startedAt := time.Now()
 			body := r.GetBody()
 			meter := billing.DefaultMeter()
-			if ownerMeta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID); ownerMeta != nil {
+			ownerMeta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID)
+			if ownerMeta != nil {
 				if reason := meter.CheckCapacityIncoming(r.Context(), ownerMeta.OwnerUserID, appID, billing.CheckKindStorageUpload, int64(len(body))); reason != nil {
 					r.Response.WriteHeader(reason.HTTPStatus)
 					r.Response.WriteJson(g.Map{"code": reason.HTTPStatus, "message": reason.Message})
@@ -138,6 +158,22 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 				return
 			}
 			meter.RecordStorageUpload(r.Context(), appID, 1)
+			if ownerMeta != nil {
+				telemetry.Default().RecordUsageEvent(telemetry.UsageEventRecord{
+					UserID:      ownerMeta.OwnerUserID,
+					WorkspaceID: ownerMeta.WorkspaceID,
+					AppID:       appID,
+					Workspace:   ownerMeta.WorkspaceSlug,
+					App:         ownerMeta.AppSlug,
+					Category:    telemetry.CategoryStorage,
+					Operation:   "storage_upload",
+					Target:      item.FilePath,
+					Method:      r.Method,
+					Path:        r.URL.Path,
+					Status:      http.StatusOK,
+					LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
+				})
+			}
 			r.Response.WriteJson(g.Map{"code": 0, "message": "", "data": g.Map{"file": item}})
 		})
 
@@ -149,8 +185,10 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 				r.Response.WriteJson(g.Map{"code": 401, "message": err.Error()})
 				return
 			}
+			startedAt := time.Now()
 			meter := billing.DefaultMeter()
-			if ownerMeta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID); ownerMeta != nil {
+			ownerMeta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID)
+			if ownerMeta != nil {
 				if reason := meter.CheckAllowed(r.Context(), ownerMeta.OwnerUserID, appID, billing.CheckKindStorageDownload); reason != nil {
 					r.Response.WriteHeader(reason.HTTPStatus)
 					r.Response.WriteJson(g.Map{"code": reason.HTTPStatus, "message": reason.Message})
@@ -168,6 +206,23 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			r.Response.WriteHeader(http.StatusOK)
 			r.Response.Write(data)
 			meter.RecordStorageDownload(r.Context(), appID, 1, int64(len(data)))
+			if ownerMeta != nil {
+				telemetry.Default().RecordUsageEvent(telemetry.UsageEventRecord{
+					UserID:      ownerMeta.OwnerUserID,
+					WorkspaceID: ownerMeta.WorkspaceID,
+					AppID:       appID,
+					Workspace:   ownerMeta.WorkspaceSlug,
+					App:         ownerMeta.AppSlug,
+					Category:    telemetry.CategoryStorage,
+					Operation:   "storage_download",
+					Target:      meta.FilePath,
+					Method:      r.Method,
+					Path:        r.URL.Path,
+					Status:      http.StatusOK,
+					LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
+					EgressBytes: int64(len(data)),
+				})
+			}
 		})
 
 		// 为私有文件签发短期下载链接：POST /data/v1/files/sign

@@ -34,15 +34,37 @@ export function getAppUsageOverviewApi(ws: string, app: string) {
   );
 }
 
-export function getAppAccessStatsApi(ws: string, app: string, minutes = 60) {
+export type LogTimeRange = '15m' | '1h' | '6h' | '24h' | '7d';
+export type LogCategoryFilter = 'all' | 'fn' | 'cron' | 'static' | 'data' | 'storage';
+export type LogStatusFilter = 'all' | 'error' | '5xx';
+
+export function getAppAccessStatsApi(ws: string, app: string, range: LogTimeRange = '1h') {
+  const query = new URLSearchParams({ range });
   return requestApi<{ stats: AppAccessStats }>(
-    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/access-stats?minutes=${minutes}`,
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/access-stats?${query.toString()}`,
   );
 }
 
-export function getAppAccessLogsApi(ws: string, app: string, keyword = '') {
-  const query = new URLSearchParams({ limit: '100' });
-  if (keyword.trim()) query.set('keyword', keyword.trim());
+export function getAppAccessLogsApi(
+  ws: string,
+  app: string,
+  opts: {
+    range?: LogTimeRange;
+    category?: LogCategoryFilter;
+    statusGroup?: LogStatusFilter;
+    keyword?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
+) {
+  const query = new URLSearchParams({
+    range: opts.range || '1h',
+    limit: String(opts.limit ?? 50),
+    offset: String(opts.offset ?? 0),
+  });
+  if (opts.category && opts.category !== 'all') query.set('category', opts.category);
+  if (opts.statusGroup && opts.statusGroup !== 'all') query.set('status_group', opts.statusGroup);
+  if (opts.keyword?.trim()) query.set('keyword', opts.keyword.trim());
   return requestApi<{ items: Array<Record<string, unknown>> }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/access-logs?${query.toString()}`,
   );
