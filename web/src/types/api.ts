@@ -488,6 +488,7 @@ export interface OTLPConfig {
   logs_endpoint: string;
   metrics_endpoint: string;
   service_name: string;
+  stream_name: string;
   metrics_interval_sec: number;
   headers: Record<string, string>;
   external_url_tpl: string;

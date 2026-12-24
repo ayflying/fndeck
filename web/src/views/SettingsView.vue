@@ -49,6 +49,7 @@ const otlpForm = reactive({
   logs_endpoint: '',
   metrics_endpoint: '',
   service_name: 'fndeck',
+  stream_name: '',
   metrics_interval_sec: 15,
   external_url_tpl: '',
 });
@@ -491,6 +492,12 @@ onMounted(() => void loadSettings());
             <FormField label="Service Name">
               <input v-model="otlpForm.service_name" class="deck-input font-mono-num" placeholder="fndeck" />
             </FormField>
+            <FormField
+              label="日志 Stream Name"
+              hint="对应 OpenObserve 的 stream-name 请求头，仅作用于日志上报；留空则使用接收端默认流"
+            >
+              <input v-model="otlpForm.stream_name" class="deck-input font-mono-num" placeholder="如 fndeck_access_logs" />
+            </FormField>
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -520,7 +527,7 @@ onMounted(() => void loadSettings());
             </div>
           </div>
 
-          <!-- 自定义 Headers（如 Authorization / organization / stream-name） -->
+          <!-- 自定义 Headers（如 Authorization / organization） -->
           <div>
             <div class="flex items-center justify-between mb-2">
               <span class="text-xs font-medium" style="color: var(--text-secondary)">
@@ -537,7 +544,7 @@ onMounted(() => void loadSettings());
             </div>
             <div class="flex flex-col gap-2">
               <div v-for="(row, idx) in otlpHeaders" :key="idx" class="grid grid-cols-12 gap-2 items-center">
-                <input v-model="row.key" class="deck-input font-mono-num col-span-4" placeholder="Authorization / stream-name" />
+                <input v-model="row.key" class="deck-input font-mono-num col-span-4" placeholder="Authorization / organization" />
                 <input v-model="row.value" class="deck-input font-mono-num col-span-7" placeholder="Basic ... 或自定义值（********表示保留原密文）" />
                 <button
                   type="button"

@@ -27,8 +27,9 @@ type OTLPConfig struct {
 	LogsEndpoint       string            `json:"logs_endpoint"`        // 可选独立日志上报完整 URL
 	MetricsEndpoint    string            `json:"metrics_endpoint"`     // 可选独立指标上报完整 URL
 	ServiceName        string            `json:"service_name"`         // 默认 fndeck
+	StreamName         string            `json:"stream_name"`          // 可选独立日志流名，对应 OpenObserve 的 stream-name 请求头
 	MetricsIntervalSec int               `json:"metrics_interval_sec"` // 默认 15 秒
-	Headers            map[string]string `json:"headers"`              // 含 Authorization、organization、stream-name 等（密文落盘）
+	Headers            map[string]string `json:"headers"`              // 含 Authorization、organization 等（密文落盘）
 	ExternalURLTpl     string            `json:"external_url_tpl"`     // 可选外部可观测平台跳转模板，如 https://o2.example.com/web/logs?app={app}
 }
 
@@ -59,6 +60,20 @@ type DashboardSnapshot struct {
 	TopApps       []AppTrafficStat `json:"top_apps"`
 }
 
+// GatewayRequestRecord 描述一次网关请求及其归属的平台用户、工作空间与应用。
+// 应用名在不同空间可重复，因此除 slug 外必须携带数字 ID 与平台用户 uid 供日志精确归属过滤。
+type GatewayRequestRecord struct {
+	UserID      int64   // 平台用户 uid（工作空间所有者）
+	WorkspaceID int64   // 工作空间 ID
+	AppID       int64   // 应用 ID
+	Workspace   string  // 工作空间 slug
+	App         string  // 应用 slug
+	Method      string  // HTTP 方法
+	Path        string  // 请求路径
+	Status      int     // 响应状态码
+	LatencyMs   float64 // 耗时（毫秒）
+}
+
 type minuteBucket struct {
 	minuteUnix int64
 	requests   int64
@@ -76,13 +91,16 @@ type appBucket struct {
 }
 
 type pendingLog struct {
-	tsNano    int64
-	severity  string
-	body      string
-	workspace string
-	app       string
-	status    int
-	latencyMs float64
+	tsNano      int64
+	severity    string
+	body        string
+	userID      int64
+	workspaceID int64
+	appID       int64
+	workspace   string
+	app         string
+	status      int
+	latencyMs   float64
 }
 
 // Manager 维护实时滑动窗口、异步 OTLP 导出队列与热配置状态。
@@ -164,7 +182,8 @@ func (m *Manager) Enabled() bool {
 }
 
 // RecordGatewayRequest 记录一次应用泛域名网关请求（同时更新仪表盘滑动窗口与 OTLP 异步日志队列）。
-func (m *Manager) RecordGatewayRequest(wsSlug, appSlug, method, path string, status int, latencyMs float64) {
+// 归属身份字段（uid / 空间 ID / 应用 ID）随日志一并上报，便于按平台用户精确检索与隔离。
+func (m *Manager) RecordGatewayRequest(rec GatewayRequestRecord) {
 	now := time.Now()
 	minUnix := now.Truncate(time.Minute).Unix()
 	slot := int((minUnix / 60) % 60)
@@ -184,47 +203,50 @@ func (m *Manager) RecordGatewayRequest(wsSlug, appSlug, method, path string, sta
 	}
 	b.requests++
 	m.totalReq++
-	if status >= 400 {
+	if rec.Status >= 400 {
 		b.errors++
 		m.totalErr++
 	}
 	// 每分钟最多保留 200 个延迟样本，控制内存上界
 	if len(b.latencies) < 200 {
-		b.latencies = append(b.latencies, latencyMs)
+		b.latencies = append(b.latencies, rec.LatencyMs)
 	}
-	appKey := wsSlug + "/" + appSlug
+	appKey := rec.Workspace + "/" + rec.App
 	ab, ok := b.perApp[appKey]
 	if !ok {
-		ab = &appBucket{workspace: wsSlug, app: appSlug}
+		ab = &appBucket{workspace: rec.Workspace, app: rec.App}
 		b.perApp[appKey] = ab
 	}
 	ab.requests++
-	if status >= 400 {
+	if rec.Status >= 400 {
 		ab.errors++
 	}
-	ab.sumMs += latencyMs
+	ab.sumMs += rec.LatencyMs
 
 	if m.cfg.Enabled && m.cfg.EnableLogs && len(m.logQueue) < 1000 {
 		sev := "INFO"
-		if status >= 500 {
+		if rec.Status >= 500 {
 			sev = "ERROR"
-		} else if status >= 400 {
+		} else if rec.Status >= 400 {
 			sev = "WARN"
 		}
 		m.logQueue = append(m.logQueue, pendingLog{
-			tsNano:    now.UnixNano(),
-			severity:  sev,
-			body:      fmt.Sprintf("%s %s -> %d (%.1fms)", method, path, status, latencyMs),
-			workspace: wsSlug,
-			app:       appSlug,
-			status:    status,
-			latencyMs: latencyMs,
+			tsNano:      now.UnixNano(),
+			severity:    sev,
+			body:        fmt.Sprintf("%s %s -> %d (%.1fms)", rec.Method, rec.Path, rec.Status, rec.LatencyMs),
+			userID:      rec.UserID,
+			workspaceID: rec.WorkspaceID,
+			appID:       rec.AppID,
+			workspace:   rec.Workspace,
+			app:         rec.App,
+			status:      rec.Status,
+			latencyMs:   rec.LatencyMs,
 		})
 	}
 	m.mu.Unlock()
 
 	// 同步写入共享 Redis 分钟桶（支持多副本 Hub 仪表盘全局指标一致，不持有进程锁）
-	recordGatewayRequestRedis(minUnix, wsSlug, appSlug, status, latencyMs)
+	recordGatewayRequestRedis(minUnix, rec.Workspace, rec.App, rec.Status, rec.LatencyMs)
 }
 
 // Snapshot 汇总最近 minutes 分钟（1~60）的实时流量趋势与活跃应用排行。
@@ -418,9 +440,23 @@ func resolveOTLPEndpoints(cfg OTLPConfig) (logsURL, metricsURL string) {
 }
 
 func (m *Manager) pushOTLPLogs(ctx context.Context, cfg OTLPConfig, targetURL string, batch []pendingLog) (int, error) {
+	// 日志流名优先于自定义 Headers 中的 stream-name，避免历史配置与新字段冲突；未配置时不覆盖，沿用接收端默认流。
+	headers := cloneHeaders(cfg.Headers)
+	if stream := strings.TrimSpace(cfg.StreamName); stream != "" {
+		headers["stream-name"] = stream
+	}
 	records := make([]map[string]any, 0, len(batch))
 	for _, item := range batch {
 		attrs := []map[string]any{}
+		if item.userID > 0 {
+			attrs = append(attrs, otlpIntKV("fndeck.user_id", item.userID))
+		}
+		if item.workspaceID > 0 {
+			attrs = append(attrs, otlpIntKV("fndeck.workspace_id", item.workspaceID))
+		}
+		if item.appID > 0 {
+			attrs = append(attrs, otlpIntKV("fndeck.app_id", item.appID))
+		}
 		if item.workspace != "" {
 			attrs = append(attrs, otlpKV("fndeck.workspace", item.workspace))
 		}
@@ -428,7 +464,7 @@ func (m *Manager) pushOTLPLogs(ctx context.Context, cfg OTLPConfig, targetURL st
 			attrs = append(attrs, otlpKV("fndeck.app", item.app))
 		}
 		if item.status > 0 {
-			attrs = append(attrs, map[string]any{"key": "http.response.status_code", "value": map[string]any{"intValue": strconv.Itoa(item.status)}})
+			attrs = append(attrs, otlpIntKV("http.response.status_code", int64(item.status)))
 		}
 		records = append(records, map[string]any{
 			"timeUnixNano": strconv.FormatInt(item.tsNano, 10),
@@ -452,7 +488,7 @@ func (m *Manager) pushOTLPLogs(ctx context.Context, cfg OTLPConfig, targetURL st
 			},
 		},
 	}
-	return m.postOTLPJSON(ctx, targetURL, cfg.Headers, payload)
+	return m.postOTLPJSON(ctx, targetURL, headers, payload)
 }
 
 func (m *Manager) pushOTLPMetrics(ctx context.Context, cfg OTLPConfig, targetURL string, reqDelta, errDelta int64) (int, error) {
@@ -523,10 +559,25 @@ func (m *Manager) postOTLPJSON(ctx context.Context, targetURL string, headers ma
 	return resp.StatusCode, nil
 }
 
+func cloneHeaders(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src)+1)
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
 func otlpKV(k, v string) map[string]any {
 	return map[string]any{
 		"key":   k,
 		"value": map[string]any{"stringValue": v},
+	}
+}
+
+func otlpIntKV(k string, v int64) map[string]any {
+	return map[string]any{
+		"key":   k,
+		"value": map[string]any{"intValue": strconv.FormatInt(v, 10)},
 	}
 }
 

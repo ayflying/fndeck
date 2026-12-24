@@ -273,6 +273,7 @@ type SaveOTLPReq struct {
 	LogsEndpoint       string            `json:"logs_endpoint"`
 	MetricsEndpoint    string            `json:"metrics_endpoint"`
 	ServiceName        string            `json:"service_name"`
+	StreamName         string            `json:"stream_name"`
 	MetricsIntervalSec int               `json:"metrics_interval_sec"`
 	Headers            map[string]string `json:"headers"`
 	ExternalURLTpl     string            `json:"external_url_tpl"`
@@ -293,6 +294,7 @@ type TestOTLPReq struct {
 	LogsEndpoint       string            `json:"logs_endpoint"`
 	MetricsEndpoint    string            `json:"metrics_endpoint"`
 	ServiceName        string            `json:"service_name"`
+	StreamName         string            `json:"stream_name"`
 	MetricsIntervalSec int               `json:"metrics_interval_sec"`
 	Headers            map[string]string `json:"headers"`
 }
@@ -496,6 +498,7 @@ func (r *SaveOTLPReq) ToOTLPConfig() telemetry.OTLPConfig {
 		LogsEndpoint:       r.LogsEndpoint,
 		MetricsEndpoint:    r.MetricsEndpoint,
 		ServiceName:        r.ServiceName,
+		StreamName:         r.StreamName,
 		MetricsIntervalSec: r.MetricsIntervalSec,
 		Headers:            r.Headers,
 		ExternalURLTpl:     r.ExternalURLTpl,
@@ -513,6 +516,7 @@ func (r *TestOTLPReq) ToOTLPConfig() telemetry.OTLPConfig {
 		LogsEndpoint:       r.LogsEndpoint,
 		MetricsEndpoint:    r.MetricsEndpoint,
 		ServiceName:        r.ServiceName,
+		StreamName:         r.StreamName,
 		MetricsIntervalSec: r.MetricsIntervalSec,
 		Headers:            r.Headers,
 	}

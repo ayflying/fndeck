@@ -270,8 +270,17 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 					written = int64(len(data))
 				}
 				telemetry.Default().RecordGatewayRequest(
-					ws.Slug, appRec.Slug, r.Method, r.URL.Path,
-					http.StatusOK, float64(time.Since(staticStarted).Microseconds())/1000.0,
+					telemetry.GatewayRequestRecord{
+						UserID:      ws.OwnerUserId,
+						WorkspaceID: ws.Id,
+						AppID:       appRec.Id,
+						Workspace:   ws.Slug,
+						App:         appRec.Slug,
+						Method:      r.Method,
+						Path:        r.URL.Path,
+						Status:      http.StatusOK,
+						LatencyMs:   float64(time.Since(staticStarted).Microseconds()) / 1000.0,
+					},
 				)
 				billing.DefaultMeter().RecordStaticUsage(ctx, &billing.AppOwnerMeta{
 					AppID:       appRec.Id,
@@ -375,7 +384,7 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		if !wasColdStart {
 			beginActive()
 		}
-		g.proxyDirectIngress(r, cw, targetNode.DirectIngressUrl, ws.Slug, appRec.Slug, startedAt, beginActive)
+		g.proxyDirectIngress(r, cw, targetNode.DirectIngressUrl, ws, appRec, startedAt, beginActive)
 		recordBilling()
 		return
 	}
@@ -396,7 +405,7 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 					if !wasColdStart {
 						beginActive()
 					}
-					g.proxyDirectIngress(r, cw, targetNode.DirectIngressUrl, ws.Slug, appRec.Slug, startedAt, beginActive)
+					g.proxyDirectIngress(r, cw, targetNode.DirectIngressUrl, ws, appRec, startedAt, beginActive)
 					recordBilling()
 					return
 				}
@@ -456,15 +465,33 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 				g.hub.SetAppReplicasHint(appRec.Id, 1)
 			}
 			telemetry.Default().RecordGatewayRequest(
-				ws.Slug, appRec.Slug, r.Method, r.URL.Path,
-				resp.StatusCode, float64(time.Since(startedAt).Microseconds())/1000.0,
+				telemetry.GatewayRequestRecord{
+					UserID:      ws.OwnerUserId,
+					WorkspaceID: ws.Id,
+					AppID:       appRec.Id,
+					Workspace:   ws.Slug,
+					App:         appRec.Slug,
+					Method:      r.Method,
+					Path:        r.URL.Path,
+					Status:      resp.StatusCode,
+					LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
+				},
 			)
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
 			telemetry.Default().RecordGatewayRequest(
-				ws.Slug, appRec.Slug, r.Method, r.URL.Path,
-				http.StatusBadGateway, float64(time.Since(startedAt).Microseconds())/1000.0,
+				telemetry.GatewayRequestRecord{
+					UserID:      ws.OwnerUserId,
+					WorkspaceID: ws.Id,
+					AppID:       appRec.Id,
+					Workspace:   ws.Slug,
+					App:         appRec.Slug,
+					Method:      r.Method,
+					Path:        r.URL.Path,
+					Status:      http.StatusBadGateway,
+					LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
+				},
 			)
 			rw.Header().Set("Content-Type", "application/json; charset=utf-8")
 			rw.WriteHeader(http.StatusBadGateway)
@@ -478,12 +505,13 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 	recordBilling()
 }
 
-func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw http.ResponseWriter, ingressURL, wsSlug, appSlug string, startedAt time.Time, onFirstResponse func()) {
+func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw http.ResponseWriter, ingressURL string, ws *entity.Workspaces, appRec *entity.Apps, startedAt time.Time, onFirstResponse func()) {
 	parsed, err := url.Parse(ingressURL)
 	if err != nil {
 		writeGatewayErr(r, http.StatusBadGateway, "节点直连入口配置不合法")
 		return
 	}
+	wsSlug, appSlug := ws.Slug, appRec.Slug
 	proxy := httputil.NewSingleHostReverseProxy(parsed)
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
@@ -497,8 +525,17 @@ func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw http.ResponseWriter, i
 		}
 		sanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
 		telemetry.Default().RecordGatewayRequest(
-			wsSlug, appSlug, r.Method, r.URL.Path,
-			resp.StatusCode, float64(time.Since(startedAt).Microseconds())/1000.0,
+			telemetry.GatewayRequestRecord{
+				UserID:      ws.OwnerUserId,
+				WorkspaceID: ws.Id,
+				AppID:       appRec.Id,
+				Workspace:   wsSlug,
+				App:         appSlug,
+				Method:      r.Method,
+				Path:        r.URL.Path,
+				Status:      resp.StatusCode,
+				LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
+			},
 		)
 		return nil
 	}

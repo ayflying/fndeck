@@ -271,7 +271,17 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 	res.DurationMs = int(time.Since(started).Milliseconds())
 	if doErr != nil {
 		res.Error = doErr.Error()
-		telemetry.Default().RecordGatewayRequest(ws.Slug, appRec.Slug, method, targetPath, http.StatusBadGateway, float64(res.DurationMs))
+		telemetry.Default().RecordGatewayRequest(telemetry.GatewayRequestRecord{
+			UserID:      ws.OwnerUserId,
+			WorkspaceID: ws.Id,
+			AppID:       appRec.Id,
+			Workspace:   ws.Slug,
+			App:         appRec.Slug,
+			Method:      method,
+			Path:        targetPath,
+			Status:      http.StatusBadGateway,
+			LatencyMs:   float64(res.DurationMs),
+		})
 		persistCronResult(ctx, cronRec.Id, res)
 		return res
 	}
@@ -307,7 +317,17 @@ func TriggerCron(ctx context.Context, cronRec *entity.AppCrons, manual bool) Tri
 		MemoryMB:    memMB,
 		MinScale:    minScale,
 	}, 1, cpuCores*durSec, 0, (float64(memMB)/1024.0)*durSec, 0, respTotalBytes)
-	telemetry.Default().RecordGatewayRequest(ws.Slug, appRec.Slug, method, targetPath, resp.StatusCode, float64(res.DurationMs))
+	telemetry.Default().RecordGatewayRequest(telemetry.GatewayRequestRecord{
+		UserID:      ws.OwnerUserId,
+		WorkspaceID: ws.Id,
+		AppID:       appRec.Id,
+		Workspace:   ws.Slug,
+		App:         appRec.Slug,
+		Method:      method,
+		Path:        targetPath,
+		Status:      resp.StatusCode,
+		LatencyMs:   float64(res.DurationMs),
+	})
 	persistCronResult(ctx, cronRec.Id, res)
 	return res
 }

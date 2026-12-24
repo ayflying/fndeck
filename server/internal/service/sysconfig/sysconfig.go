@@ -561,6 +561,14 @@ func (s *Service) loadCasdoor(ctx context.Context) (casdoor.Config, bool) {
 func (s *Service) loadOTLP(ctx context.Context) (telemetry.OTLPConfig, bool) {
 	var cfg telemetry.OTLPConfig
 	ok := s.loadEncrypted(ctx, KeyOTLP, &cfg)
+	// 兼容存量配置：已从自定义 Headers 迁移到独立字段的 stream-name，避免重复出现两处配置入口。
+	const streamHeader = "stream-name"
+	if strings.TrimSpace(cfg.StreamName) == "" {
+		if stream, exists := cfg.Headers[streamHeader]; exists && strings.TrimSpace(stream) != "" {
+			cfg.StreamName = strings.TrimSpace(stream)
+		}
+	}
+	delete(cfg.Headers, "Stream-Name")
 	return cfg, ok
 }
 
