@@ -550,10 +550,10 @@ func clampQueryWindow(from, to time.Time) (time.Time, time.Time) {
 	return from, to
 }
 
-func buildTenantWhere(userID, appID int64, workspace, app string) string {
+func buildTenantWhere(userID, appID int64, _, app string) string {
 	return fmt.Sprintf(
-		"fndeck_user_id = %d AND fndeck_app_id = %d AND fndeck_workspace = '%s' AND fndeck_app = '%s'",
-		userID, appID, sqlQuote(workspace), sqlQuote(app),
+		"fndeck_user_id = %d AND fndeck_app_id = %d AND fndeck_app = '%s'",
+		userID, appID, sqlQuote(app),
 	)
 }
 

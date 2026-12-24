@@ -162,7 +162,6 @@ func TestTelemetrySnapshotAndOTLPProbe(t *testing.T) {
 		"fndeck.user_id":      "1001",
 		"fndeck.workspace_id": "42",
 		"fndeck.app_id":       "9009",
-		"fndeck.workspace":    "admin",
 		"fndeck.app":          "demo-app",
 		"fndeck.category":     "fn",
 		"fndeck.egress_bytes": "4096",
@@ -171,6 +170,9 @@ func TestTelemetrySnapshotAndOTLPProbe(t *testing.T) {
 		if fnAttrs[key] != want {
 			t.Fatalf("云函数日志缺少属性 %s: want=%q seen=%q", key, want, fnAttrs[key])
 		}
+	}
+	if _, exists := fnAttrs["fndeck.workspace"]; exists {
+		t.Fatalf("已有用户 ID 与空间 ID，不应再上报冗余属性 fndeck.workspace: %+v", fnAttrs)
 	}
 
 	dataAttrs := extractAttrs(gotRecords[2]["attributes"].([]any))
@@ -248,6 +250,7 @@ func TestOpenObserveQueryAndAnalysisProxy(t *testing.T) {
 		}
 		if strings.Contains(req.Query.SQL, "fndeck_user_id = 7") &&
 			strings.Contains(req.Query.SQL, "fndeck_app_id = 9") &&
+			!strings.Contains(req.Query.SQL, "fndeck_workspace") &&
 			strings.Contains(req.Query.SQL, `FROM "fndeck_custom"`) {
 			seenTenantIsolation = true
 		}

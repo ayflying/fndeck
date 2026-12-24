@@ -132,7 +132,6 @@ type pendingLog struct {
 	userID      int64
 	workspaceID int64
 	appID       int64
-	workspace   string
 	app         string
 	category    string
 	operation   string
@@ -279,7 +278,6 @@ func (m *Manager) RecordGatewayRequest(rec GatewayRequestRecord) {
 				userID:      rec.UserID,
 				workspaceID: rec.WorkspaceID,
 				appID:       rec.AppID,
-				workspace:   rec.Workspace,
 				app:         rec.App,
 				category:    category,
 				operation:   strings.ToUpper(strings.TrimSpace(rec.Method)),
@@ -334,7 +332,6 @@ func (m *Manager) RecordUsageEvent(rec UsageEventRecord) {
 				userID:      rec.UserID,
 				workspaceID: rec.WorkspaceID,
 				appID:       rec.AppID,
-				workspace:   rec.Workspace,
 				app:         rec.App,
 				category:    category,
 				operation:   op,
@@ -593,9 +590,6 @@ func (m *Manager) pushOTLPLogs(ctx context.Context, cfg OTLPConfig, targetURL st
 		}
 		if item.appID > 0 {
 			attrs = append(attrs, otlpIntKV("fndeck.app_id", item.appID))
-		}
-		if item.workspace != "" {
-			attrs = append(attrs, otlpKV("fndeck.workspace", item.workspace))
 		}
 		if item.app != "" {
 			attrs = append(attrs, otlpKV("fndeck.app", item.app))
