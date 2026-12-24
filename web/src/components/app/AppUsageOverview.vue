@@ -5,6 +5,8 @@ import type { AppItem } from '@/types/api';
 import {
   formatBytes,
   formatMicroYuan,
+  formatQuotaCount,
+  formatQuotaMB,
   type AppUsageOverview,
 } from '@/types/billing';
 import { getAppUsageOverviewApi } from '@/api/apps';
@@ -71,16 +73,8 @@ function formatVCPUs(v: number): string {
   return `${n.toFixed(2)} vCPUs`;
 }
 
-function formatCount(n: number): string {
-  const v = n || 0;
-  if (v >= 10000) return `${(v / 10000).toFixed(2).replace(/\.?0+$/, '')}万`;
-  return v.toLocaleString('zh-CN');
-}
-
-function formatMB(mb: number): string {
-  if (mb >= 1024) return `${(mb / 1024).toFixed(2).replace(/\.?0+$/, '')} GB`;
-  return `${mb} MB`;
-}
+const formatCount = (n: number) => formatQuotaCount(n, '0');
+const formatMB = (mb: number) => formatQuotaMB(mb, '0 MB');
 
 function pct(used: number, max: number): number | null {
   if (!max || max <= 0) return null;

@@ -2,7 +2,12 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { Check, Crown } from 'lucide-vue-next';
 import type { AppItem, NodePoolItem } from '@/types/api';
-import { MICRO_PER_YUAN, type BillingPlanItem } from '@/types/billing';
+import {
+  MICRO_PER_YUAN,
+  formatQuotaCount,
+  formatQuotaMB,
+  type BillingPlanItem,
+} from '@/types/billing';
 import { createAppApi } from '@/api/apps';
 import { getBillingPlansApi } from '@/api/billing';
 import { useToast } from '@/composables/useToast';
@@ -110,18 +115,6 @@ function formatPriceYuan(micro: number): string {
   if (!micro || micro <= 0) return '免费';
   const y = micro / MICRO_PER_YUAN;
   return Number.isInteger(y) ? `¥${y}/月` : `¥${y.toFixed(2)}/月`;
-}
-
-function formatQuotaCount(n: number): string {
-  if (!n || n <= 0) return '不限';
-  if (n >= 10000) return `${(n / 10000).toFixed(2).replace(/\.?0+$/, '')}万`;
-  return n.toLocaleString('zh-CN');
-}
-
-function formatQuotaMB(mb: number): string {
-  if (!mb || mb <= 0) return '不限';
-  if (mb >= 1024) return `${(mb / 1024).toFixed(2).replace(/\.?0+$/, '')}GB`;
-  return `${mb}MB`;
 }
 
 async function handleCreate() {

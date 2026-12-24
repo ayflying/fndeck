@@ -26,24 +26,24 @@ type cachedHighestPlan struct {
 	expiresAt time.Time
 }
 
-// DefaultHighestPlanQuota 返回内置旗舰版（flagship）默认十五项配额，用于在无库单测或空模板表时作为兜底基线。
+// DefaultHighestPlanQuota 返回内置最高档（enterprise_ultimate 企业至尊版）默认十五项配额，用于在无库单测或空模板表时作为兜底基线。
 func DefaultHighestPlanQuota() PlanQuota {
 	return PlanQuota{
-		QuotaMonthlyVCPUSec:            8000000,
-		QuotaMonthlyGBs:                4000000,
-		QuotaMonthlyInvocations:        60000000,
-		QuotaMonthlyFnEgressMB:         512000,
-		QuotaDBStorageMB:               10240,
-		QuotaDailyRU:                   5000000,
-		QuotaDailyWU:                   3000000,
-		QuotaDBCollections:             100,
-		QuotaDBIndexes:                 400,
-		QuotaCloudStorageMB:            512000,
-		QuotaMonthlyStorageDownloadOps: 37500000,
-		QuotaMonthlyStorageUploadOps:   15000000,
-		QuotaMonthlyStorageEgressMB:    512000,
-		QuotaStaticStorageMB:           512000,
-		QuotaMonthlyStaticEgressMB:     512000,
+		QuotaMonthlyVCPUSec:            120000000,
+		QuotaMonthlyGBs:                60000000,
+		QuotaMonthlyInvocations:        1000000000,
+		QuotaMonthlyFnEgressMB:         4096000,
+		QuotaDBStorageMB:               307200,
+		QuotaDailyRU:                   100000000,
+		QuotaDailyWU:                   60000000,
+		QuotaDBCollections:             300,
+		QuotaDBIndexes:                 1200,
+		QuotaCloudStorageMB:            8192000,
+		QuotaMonthlyStorageDownloadOps: 600000000,
+		QuotaMonthlyStorageUploadOps:   250000000,
+		QuotaMonthlyStorageEgressMB:    10240000,
+		QuotaStaticStorageMB:           4096000,
+		QuotaMonthlyStaticEgressMB:     10240000,
 	}
 }
 
@@ -60,8 +60,8 @@ func (m *Meter) GetHighestPlanCeiling(ctx context.Context) HighestPlanCeiling {
 	m.cacheMu.RUnlock()
 
 	ceiling := HighestPlanCeiling{
-		PlanCode: "flagship",
-		PlanName: "旗舰版",
+		PlanCode: "enterprise_ultimate",
+		PlanName: "企业至尊版",
 		Quota:    DefaultHighestPlanQuota(),
 	}
 

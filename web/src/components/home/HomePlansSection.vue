@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { ArrowRight, Check } from 'lucide-vue-next';
-import { MICRO_PER_YUAN, type BillingPlanItem } from '@/types/billing';
+import {
+  MICRO_PER_YUAN,
+  formatQuotaCount,
+  formatQuotaMB,
+  type BillingPlanItem,
+} from '@/types/billing';
 
 const props = defineProps<{
   plans: BillingPlanItem[];
@@ -166,6 +171,110 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_static_egress_mb: 512000,
     updated_at: '',
   },
+  {
+    id: 7,
+    code: 'enterprise_plus',
+    name: '企业增强版',
+    description: '适合中大型商业集群、高并发实时联机与 TB 级存储流量业务',
+    price_month_micro: 4999000000,
+    sort_order: 70,
+    is_public: true,
+    is_enabled: true,
+    quota_monthly_vcpu_sec: 30000000,
+    quota_monthly_gbs: 15000000,
+    quota_monthly_invocations: 200000000,
+    quota_monthly_fn_egress_mb: 1024000,
+    quota_db_storage_mb: 51200,
+    quota_daily_ru: 15000000,
+    quota_daily_wu: 9000000,
+    quota_db_collections: 300,
+    quota_db_indexes: 1200,
+    quota_cloud_storage_mb: 2048000,
+    quota_monthly_storage_download_ops: 100000000,
+    quota_monthly_storage_upload_ops: 40000000,
+    quota_monthly_storage_egress_mb: 4096000,
+    quota_static_storage_mb: 1024000,
+    quota_monthly_static_egress_mb: 4096000,
+    updated_at: '',
+  },
+  {
+    id: 8,
+    code: 'team_advanced',
+    name: '团队进阶版',
+    description: '适合多业务线并行、千万级日活与大规模数据读写场景',
+    price_month_micro: 9999000000,
+    sort_order: 80,
+    is_public: true,
+    is_enabled: true,
+    quota_monthly_vcpu_sec: 40000000,
+    quota_monthly_gbs: 20000000,
+    quota_monthly_invocations: 400000000,
+    quota_monthly_fn_egress_mb: 1536000,
+    quota_db_storage_mb: 102400,
+    quota_daily_ru: 30000000,
+    quota_daily_wu: 18000000,
+    quota_db_collections: 300,
+    quota_db_indexes: 1200,
+    quota_cloud_storage_mb: 3072000,
+    quota_monthly_storage_download_ops: 200000000,
+    quota_monthly_storage_upload_ops: 80000000,
+    quota_monthly_storage_egress_mb: 5120000,
+    quota_static_storage_mb: 1536000,
+    quota_monthly_static_egress_mb: 5120000,
+    updated_at: '',
+  },
+  {
+    id: 9,
+    code: 'team_flagship',
+    name: '团队旗舰版',
+    description: '适合超大型商业平台、亿级月调用与高频多媒体分发业务',
+    price_month_micro: 19999000000,
+    sort_order: 90,
+    is_public: true,
+    is_enabled: true,
+    quota_monthly_vcpu_sec: 80000000,
+    quota_monthly_gbs: 40000000,
+    quota_monthly_invocations: 800000000,
+    quota_monthly_fn_egress_mb: 2560000,
+    quota_db_storage_mb: 204800,
+    quota_daily_ru: 60000000,
+    quota_daily_wu: 36000000,
+    quota_db_collections: 300,
+    quota_db_indexes: 1200,
+    quota_cloud_storage_mb: 5120000,
+    quota_monthly_storage_download_ops: 400000000,
+    quota_monthly_storage_upload_ops: 160000000,
+    quota_monthly_storage_egress_mb: 8192000,
+    quota_static_storage_mb: 2560000,
+    quota_monthly_static_egress_mb: 8192000,
+    updated_at: '',
+  },
+  {
+    id: 10,
+    code: 'enterprise_ultimate',
+    name: '企业至尊版',
+    description: '适合集团级峰值算力、十亿级调用与 10TB 级分发流量旗舰场景',
+    price_month_micro: 29999000000,
+    sort_order: 100,
+    is_public: true,
+    is_enabled: true,
+    quota_monthly_vcpu_sec: 120000000,
+    quota_monthly_gbs: 60000000,
+    quota_monthly_invocations: 1000000000,
+    quota_monthly_fn_egress_mb: 4096000,
+    quota_db_storage_mb: 307200,
+    quota_daily_ru: 100000000,
+    quota_daily_wu: 60000000,
+    quota_db_collections: 300,
+    quota_db_indexes: 1200,
+    quota_cloud_storage_mb: 8192000,
+    quota_monthly_storage_download_ops: 600000000,
+    quota_monthly_storage_upload_ops: 250000000,
+    quota_monthly_storage_egress_mb: 10240000,
+    quota_static_storage_mb: 4096000,
+    quota_monthly_static_egress_mb: 10240000,
+    updated_at: '',
+  },
 ];
 
 // 完整展示全部公开启用的套餐（按 sort_order 升序，不做截断）
@@ -187,17 +296,8 @@ function formatPriceNumber(micro: number): string {
   return Number.isInteger(y) ? String(y) : y.toFixed(2);
 }
 
-function formatCount(n: number): string {
-  if (!n || n <= 0) return '不限';
-  if (n >= 10000) return `${(n / 10000).toFixed(2).replace(/\.?0+$/, '')} 万`;
-  return n.toLocaleString('zh-CN');
-}
-
-function formatMB(mb: number): string {
-  if (!mb || mb <= 0) return '不限';
-  if (mb >= 1024) return `${(mb / 1024).toFixed(2).replace(/\.?0+$/, '')} GB`;
-  return `${mb} MB`;
-}
+const formatCount = (n: number) => formatQuotaCount(n);
+const formatMB = (mb: number) => formatQuotaMB(mb);
 </script>
 
 <template>

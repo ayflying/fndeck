@@ -7,6 +7,8 @@ import {
 } from '@/api/billing';
 import {
   MICRO_PER_YUAN,
+  formatQuotaCount,
+  formatQuotaMB,
   type BillingPlanItem,
 } from '@/types/billing';
 import { useToast } from '@/composables/useToast';
@@ -138,15 +140,8 @@ function fmtPrice(micro: number): string {
   return `¥${(micro / MICRO_PER_YUAN).toFixed(2).replace(/\.00$/, '')}/月`;
 }
 
-function fmtCount(n: number): string {
-  if (n >= 10000) return `${(n / 10000).toFixed(2).replace(/\.?0+$/, '')}万`;
-  return String(n);
-}
-
-function fmtMB(mb: number): string {
-  if (mb >= 1024) return `${(mb / 1024).toFixed(2).replace(/\.?0+$/, '')}GB`;
-  return `${mb}MB`;
-}
+const fmtCount = (n: number) => formatQuotaCount(n, '0');
+const fmtMB = (mb: number) => formatQuotaMB(mb, '0 MB');
 
 onMounted(() => void loadPlans());
 defineExpose({ reload: loadPlans, plans });

@@ -358,6 +358,21 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(3)} GB`;
 }
 
+/** 统一格式化套餐/配额数量（亿 / 万自适应，0 或负数按不限展示） */
+export function formatQuotaCount(n: number, zeroLabel = '不限'): string {
+  if (!n || n <= 0) return zeroLabel;
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(2).replace(/\.?0+$/, '')}亿`;
+  if (n >= 10_000) return `${(n / 10_000).toFixed(2).replace(/\.?0+$/, '')}万`;
+  return n.toLocaleString('zh-CN');
+}
+
+/** 统一格式化套餐容量/流量（MB 转 GB，0 或负数按不限展示） */
+export function formatQuotaMB(mb: number, zeroLabel = '不限'): string {
+  if (!mb || mb <= 0) return zeroLabel;
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2).replace(/\.?0+$/, '')} GB`;
+  return `${mb} MB`;
+}
+
 export function ledgerTypeLabel(t: string): string {
   switch (t) {
     case 'usage_charge':
