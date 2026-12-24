@@ -22,22 +22,22 @@ type ScaleConfig struct {
 
 // AppItem 应用摘要信息。
 type AppItem struct {
-	Id              int64       `json:"id"                dc:"应用主键 ID"`
-	WorkspaceSlug   string      `json:"workspace_slug"    dc:"所属工作空间标识"`
-	PoolSlug        string      `json:"pool_slug"         dc:"所属节点池标识"`
-	DriverType      string      `json:"driver_type"       dc:"底层驱动类型"`
-	Slug            string      `json:"slug"              dc:"应用短名"`
-	Url             string      `json:"url"               dc:"公网泛域名访问地址"`
-	Mode            string      `json:"mode"              dc:"运行轨道（code / image）"`
-	Runtime         string      `json:"runtime"           dc:"代码运行时（node / python）"`
-	AuthMode        string      `json:"auth_mode"         dc:"访问模式（public / token）"`
-	EnablePostgres  bool        `json:"enable_postgres"   dc:"是否开启独立 PG Schema"`
-	PgSchemaName    string      `json:"pg_schema_name"    dc:"独立 PG Schema 名称"`
-	PgNodeId        int64       `json:"pg_node_id"        dc:"绑定的 PG 数据节点 ID（0 为平台主库）"`
-	RedisNodeId     int64       `json:"redis_node_id"     dc:"绑定的 Redis 数据节点 ID（0 为平台默认/系统 Redis）"`
-	ActiveReleaseId int64       `json:"active_release_id" dc:"当前生效发布版本 ID"`
-	Status          string      `json:"status"            dc:"运行状态"`
-	Replicas        int         `json:"replicas"          dc:"当前活跃副本数"`
+	Id              int64                    `json:"id"                dc:"应用主键 ID"`
+	WorkspaceSlug   string                   `json:"workspace_slug"    dc:"所属工作空间标识"`
+	PoolSlug        string                   `json:"pool_slug"         dc:"所属节点池标识"`
+	DriverType      string                   `json:"driver_type"       dc:"底层驱动类型"`
+	Slug            string                   `json:"slug"              dc:"应用短名"`
+	Url             string                   `json:"url"               dc:"公网泛域名访问地址"`
+	Mode            string                   `json:"mode"              dc:"运行轨道（code / image）"`
+	Runtime         string                   `json:"runtime"           dc:"代码运行时（node / python）"`
+	AuthMode        string                   `json:"auth_mode"         dc:"访问模式（public / token）"`
+	EnablePostgres  bool                     `json:"enable_postgres"   dc:"是否开启独立 PG Schema"`
+	PgSchemaName    string                   `json:"pg_schema_name"    dc:"独立 PG Schema 名称"`
+	PgNodeId        int64                    `json:"pg_node_id"        dc:"绑定的 PG 数据节点 ID（0 为平台主库）"`
+	RedisNodeId     int64                    `json:"redis_node_id"     dc:"绑定的 Redis 数据节点 ID（0 为平台默认/系统 Redis）"`
+	ActiveReleaseId int64                    `json:"active_release_id" dc:"当前生效发布版本 ID"`
+	Status          string                   `json:"status"            dc:"运行状态"`
+	Replicas        int                      `json:"replicas"          dc:"当前活跃副本数"`
 	RateLimitQps    int                      `json:"rate_limit_qps"    dc:"网关 QPS 限流阈值"`
 	ScaleConfig     ScaleConfig              `json:"scale_config"      dc:"扩缩容与资源上限配置"`
 	ActivePlan      *billing.ActivePlanBrief `json:"active_plan,omitempty" dc:"当前生效的应用包月套餐摘要"`
@@ -262,6 +262,35 @@ type LogsReq struct {
 type LogsRes struct {
 	Type  string   `json:"type"  dc:"日志类型"`
 	Lines []string `json:"lines" dc:"按时间排序的脱敏日志行"`
+}
+
+// AccessStatsReq 查询应用访问与性能统计。
+type AccessStatsReq struct {
+	g.Meta  `path:"/workspaces/{ws}/apps/{app}/access-stats" method:"get" tags:"应用观测" summary:"查看应用访问与性能统计"`
+	Ws      string `in:"path"  v:"required" dc:"工作空间 slug"`
+	App     string `in:"path"  v:"required" dc:"应用 slug"`
+	Minutes int    `in:"query" v:"min:1|max:90" dc:"统计分钟数（默认 60，最多 90）"`
+}
+
+// AccessStatsRes 应用访问与性能统计响应。
+type AccessStatsRes struct {
+	Stats any `json:"stats" dc:"访问与性能统计"`
+}
+
+// AccessLogsReq 查询应用历史访问明细。
+type AccessLogsReq struct {
+	g.Meta  `path:"/workspaces/{ws}/apps/{app}/access-logs" method:"get" tags:"应用观测" summary:"查询应用历史访问日志"`
+	Ws      string `in:"path"  v:"required" dc:"工作空间 slug"`
+	App     string `in:"path"  v:"required" dc:"应用 slug"`
+	From    string `in:"query" dc:"开始时间，RFC3339；默认最近 1 小时"`
+	To      string `in:"query" dc:"结束时间，RFC3339；默认当前时间"`
+	Limit   int    `in:"query" v:"min:1|max:200" dc:"返回条数"`
+	Keyword string `in:"query" dc:"请求路径或日志关键词"`
+}
+
+// AccessLogsRes 历史访问明细响应。
+type AccessLogsRes struct {
+	Items []map[string]any `json:"items" dc:"访问日志明细"`
 }
 
 // AppKVListReq 管理台按前缀查看应用内置 KV 列表。

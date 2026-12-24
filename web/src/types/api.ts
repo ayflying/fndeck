@@ -362,6 +362,18 @@ export interface SeriesPoint {
   p95_ms: number;
 }
 
+export interface AppAccessStats {
+  workspace: string;
+  app: string;
+  requests: number;
+  errors: number;
+  error_rate: number;
+  avg_ms: number;
+  p95_ms: number;
+  series: SeriesPoint[];
+  status_codes: Record<string, number>;
+}
+
 export interface AppTrafficStat {
   workspace: string;
   app: string;

@@ -19,6 +19,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
@@ -219,6 +220,48 @@ func (s *Service) Logs(ctx context.Context, req *v1.LogsReq) (*v1.LogsRes, error
 		Type:  logType,
 		Lines: sanitized,
 	}, nil
+}
+
+// AccessStats 查询已授权应用的网关访问统计；数据仅按当前 workspace/app 读取。
+func (s *Service) AccessStats(ctx context.Context, req *v1.AccessStatsReq) (*v1.AccessStatsRes, error) {
+	ws, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleViewer, consts.ScopeLogsRead)
+	if err != nil {
+		return nil, err
+	}
+	minutes := req.Minutes
+	if minutes <= 0 {
+		minutes = 60
+	}
+	return &v1.AccessStatsRes{Stats: telemetry.Default().AppSnapshot(ws.Slug, appRec.Slug, minutes)}, nil
+}
+
+// AccessLogs 查询已授权应用的历史访问明细，查询条件由服务端强制绑定应用身份。
+func (s *Service) AccessLogs(ctx context.Context, req *v1.AccessLogsReq) (*v1.AccessLogsRes, error) {
+	ws, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleViewer, consts.ScopeLogsRead)
+	if err != nil {
+		return nil, err
+	}
+	to := time.Now()
+	if strings.TrimSpace(req.To) != "" {
+		if parsed, parseErr := time.Parse(time.RFC3339, req.To); parseErr == nil {
+			to = parsed
+		}
+	}
+	from := to.Add(-time.Hour)
+	if strings.TrimSpace(req.From) != "" {
+		if parsed, parseErr := time.Parse(time.RFC3339, req.From); parseErr == nil {
+			from = parsed
+		}
+	}
+	items, err := telemetry.Default().QueryAccessLogs(ctx, ws.Slug, appRec.Slug, ws.OwnerUserId, appRec.Id, from, to, req.Limit, req.Keyword)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		out = append(out, map[string]any(item))
+	}
+	return &v1.AccessLogsRes{Items: out}, nil
 }
 
 func (s *Service) activateRelease(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, releaseID int64, command []string) (*v1.DeployRes, error) {

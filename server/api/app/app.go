@@ -24,6 +24,8 @@ type IAppV1 interface {
 	Rollback(ctx context.Context, req *v1.RollbackReq) (res *v1.RollbackRes, err error)
 	SetEnv(ctx context.Context, req *v1.SetEnvReq) (res *v1.SetEnvRes, err error)
 	Logs(ctx context.Context, req *v1.LogsReq) (res *v1.LogsRes, err error)
+	AccessStats(ctx context.Context, req *v1.AccessStatsReq) (res *v1.AccessStatsRes, err error)
+	AccessLogs(ctx context.Context, req *v1.AccessLogsReq) (res *v1.AccessLogsRes, err error)
 	AppKVList(ctx context.Context, req *v1.AppKVListReq) (res *v1.AppKVListRes, err error)
 	AppKVPut(ctx context.Context, req *v1.AppKVPutReq) (res *v1.AppKVPutRes, err error)
 	AppKVDelete(ctx context.Context, req *v1.AppKVDeleteReq) (res *v1.AppKVDeleteRes, err error)

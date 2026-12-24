@@ -4,6 +4,7 @@ import type {
   AppDomainItem,
   AppItem,
   AppMigrationItem,
+  AppAccessStats,
   KVItem,
   ReleaseItem,
   RunCronRes,
@@ -30,6 +31,20 @@ export function getAppDetailByIdApi(id: number | string) {
 export function getAppUsageOverviewApi(ws: string, app: string) {
   return requestApi<{ overview: AppUsageOverview }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/usage-overview`,
+  );
+}
+
+export function getAppAccessStatsApi(ws: string, app: string, minutes = 60) {
+  return requestApi<{ stats: AppAccessStats }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/access-stats?minutes=${minutes}`,
+  );
+}
+
+export function getAppAccessLogsApi(ws: string, app: string, keyword = '') {
+  const query = new URLSearchParams({ limit: '100' });
+  if (keyword.trim()) query.set('keyword', keyword.trim());
+  return requestApi<{ items: Array<Record<string, unknown>> }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/access-logs?${query.toString()}`,
   );
 }
 

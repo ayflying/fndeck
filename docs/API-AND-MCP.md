@@ -51,6 +51,8 @@
 | `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、归属节点池、CPU 架构、直连入口地址；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
 | `GET` | `/api/v1/admin/settings` | 读取系统动态配置快照（平台基础策略 / 防刷保护 / OTLP / S3 / Casdoor，敏感密钥脱敏，附平台今日防刷消耗汇总） | `super_admin` |
 | `PUT` | `/api/v1/admin/settings/otlp` | 保存并热生效 OTLP 日志与指标上报配置（独立 `stream_name` 字段指定日志流名，对应 OpenObserve 的 `stream-name` 请求头，兼容旧版自定义 Headers 中的同名项；网关访问日志附带 `fndeck.user_id`、`fndeck.workspace_id`、`fndeck.app_id` 归属属性） | `super_admin` |
+| `GET` | `/api/v1/workspaces/{ws}/apps/{app}/access-stats` | 查询当前应用近 90 分钟网关访问与性能统计（请求数、错误率、平均耗时、P95、状态码分布与分钟趋势） | `viewer` + `logs:read` |
+| `GET` | `/api/v1/workspaces/{ws}/apps/{app}/access-logs` | 通过 Hub 服务端代理查询当前应用历史访问明细，服务端强制注入应用与用户归属过滤，不向浏览器暴露观测台凭据 | `viewer` + `logs:read` |
 | `PUT` | `/api/v1/admin/settings/anti-abuse` | 保存并热生效平台防刷保护配置（独立于计费开关，支持配置平台全局总上限与单用户统一上限 5 项高频指标并广播多副本） | `super_admin` |
 | `PUT` | `/api/v1/admin/settings/casdoor` | 保存并热生效 Casdoor 单点登录配置（AES-256-GCM 加密存库并广播多副本） | `super_admin` |
 | `POST` | `/api/v1/admin/settings/casdoor/test` | 探测 Casdoor OIDC 发现端点连通性与证书格式 | `super_admin` |

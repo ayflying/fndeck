@@ -35,10 +35,10 @@ type OTLPConfig struct {
 
 // SeriesPoint 表示仪表盘时间序列中的单分钟统计点。
 type SeriesPoint struct {
-	Time      string  `json:"time"`
-	Requests  int64   `json:"requests"`
-	Errors    int64   `json:"errors"`
-	P95Ms     float64 `json:"p95_ms"`
+	Time     string  `json:"time"`
+	Requests int64   `json:"requests"`
+	Errors   int64   `json:"errors"`
+	P95Ms    float64 `json:"p95_ms"`
 }
 
 // AppTrafficStat 表示单个应用在近 1 小时内的流量汇总。
@@ -48,6 +48,19 @@ type AppTrafficStat struct {
 	Requests  int64   `json:"requests"`
 	Errors    int64   `json:"errors"`
 	AvgMs     float64 `json:"avg_ms"`
+}
+
+// AppAccessSnapshot 是单个应用的访问与性能统计，数据窗口最多保留 90 分钟。
+type AppAccessSnapshot struct {
+	Workspace   string           `json:"workspace"`
+	App         string           `json:"app"`
+	Requests    int64            `json:"requests"`
+	Errors      int64            `json:"errors"`
+	ErrorRate   float64          `json:"error_rate"`
+	AvgMs       float64          `json:"avg_ms"`
+	P95Ms       float64          `json:"p95_ms"`
+	Series      []SeriesPoint    `json:"series"`
+	StatusCodes map[string]int64 `json:"status_codes"`
 }
 
 // DashboardSnapshot 返回仪表盘所需的实时指标汇总与趋势曲线。
@@ -88,6 +101,8 @@ type appBucket struct {
 	requests  int64
 	errors    int64
 	sumMs     float64
+	latencies []float64
+	statuses  map[string]int64
 }
 
 type pendingLog struct {
@@ -99,6 +114,8 @@ type pendingLog struct {
 	appID       int64
 	workspace   string
 	app         string
+	method      string
+	path        string
 	status      int
 	latencyMs   float64
 }
@@ -222,6 +239,13 @@ func (m *Manager) RecordGatewayRequest(rec GatewayRequestRecord) {
 		ab.errors++
 	}
 	ab.sumMs += rec.LatencyMs
+	if len(ab.latencies) < 200 {
+		ab.latencies = append(ab.latencies, rec.LatencyMs)
+	}
+	if ab.statuses == nil {
+		ab.statuses = make(map[string]int64)
+	}
+	ab.statuses[strconv.Itoa(rec.Status)]++
 
 	if m.cfg.Enabled && m.cfg.EnableLogs && len(m.logQueue) < 1000 {
 		sev := "INFO"
@@ -239,6 +263,8 @@ func (m *Manager) RecordGatewayRequest(rec GatewayRequestRecord) {
 			appID:       rec.AppID,
 			workspace:   rec.Workspace,
 			app:         rec.App,
+			method:      rec.Method,
+			path:        rec.Path,
 			status:      rec.Status,
 			latencyMs:   rec.LatencyMs,
 		})
@@ -335,6 +361,46 @@ func (m *Manager) Snapshot(minutes int) DashboardSnapshot {
 		Series:        series,
 		TopApps:       topApps,
 	}
+}
+
+// AppSnapshot 返回指定应用近 90 分钟内的访问与性能统计。
+func (m *Manager) AppSnapshot(workspace, app string, minutes int) AppAccessSnapshot {
+	if minutes <= 0 || minutes > 90 {
+		minutes = 60
+	}
+	if snapshot, ok := appSnapshotFromRedis(workspace, app, minutes); ok {
+		return snapshot
+	}
+	nowMin := time.Now().Truncate(time.Minute)
+	startMin := nowMin.Add(-time.Duration(minutes-1) * time.Minute)
+	out := AppAccessSnapshot{Workspace: workspace, App: app, Series: make([]SeriesPoint, 0, minutes), StatusCodes: map[string]int64{}}
+	var allLat []float64
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for i := 0; i < minutes; i++ {
+		t := startMin.Add(time.Duration(i) * time.Minute)
+		pt := SeriesPoint{Time: t.Format("15:04")}
+		if b := m.buckets[int((t.Unix()/60)%60)]; b != nil && b.minuteUnix == t.Unix() {
+			if ab := b.perApp[workspace+"/"+app]; ab != nil {
+				pt.Requests, pt.Errors = ab.requests, ab.errors
+				out.Requests += ab.requests
+				out.Errors += ab.errors
+				out.AvgMs += ab.sumMs
+				for code, count := range ab.statuses {
+					out.StatusCodes[code] += count
+				}
+				pt.P95Ms = calcP95(ab.latencies)
+				allLat = append(allLat, ab.latencies...)
+			}
+		}
+		out.Series = append(out.Series, pt)
+	}
+	if out.Requests > 0 {
+		out.ErrorRate = round1(float64(out.Errors) * 100 / float64(out.Requests))
+		out.AvgMs = round1(out.AvgMs / float64(out.Requests))
+	}
+	out.P95Ms = round1(calcP95(allLat))
+	return out
 }
 
 // SendTestProbe 向指定 OTLP 配置发送真实测试日志与测试指标，返回各目标响应结果用于前端连通性自检。
@@ -466,6 +532,15 @@ func (m *Manager) pushOTLPLogs(ctx context.Context, cfg OTLPConfig, targetURL st
 		if item.status > 0 {
 			attrs = append(attrs, otlpIntKV("http.response.status_code", int64(item.status)))
 		}
+		if item.method != "" {
+			attrs = append(attrs, otlpKV("http.request.method", item.method))
+		}
+		if item.path != "" {
+			attrs = append(attrs, otlpKV("url.path", item.path))
+		}
+		if item.latencyMs > 0 {
+			attrs = append(attrs, otlpFloatKV("fndeck.latency_ms", item.latencyMs))
+		}
 		records = append(records, map[string]any{
 			"timeUnixNano": strconv.FormatInt(item.tsNano, 10),
 			"severityText": item.severity,
@@ -578,6 +653,13 @@ func otlpIntKV(k string, v int64) map[string]any {
 	return map[string]any{
 		"key":   k,
 		"value": map[string]any{"intValue": strconv.FormatInt(v, 10)},
+	}
+}
+
+func otlpFloatKV(k string, v float64) map[string]any {
+	return map[string]any{
+		"key":   k,
+		"value": map[string]any{"doubleValue": v},
 	}
 }
 
