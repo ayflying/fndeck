@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from 'vue';
+import type { EChartsCoreOption } from 'echarts/core';
 import { ExternalLink, RefreshCw, Search } from 'lucide-vue-next';
 import {
   getAppAccessLogsApi,
@@ -10,6 +11,7 @@ import {
   type LogTimeRange,
 } from '@/api/apps';
 import type { AppCostAnalysis, CategorySummary } from '@/types/api';
+import MonitorChart from '@/components/monitor/MonitorChart.vue';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 
@@ -29,6 +31,7 @@ const timeRange = ref<LogTimeRange>('1h');
 const categoryFilter = ref<LogCategoryFilter>('all');
 const statusFilter = ref<LogStatusFilter>('all');
 const accessKeyword = ref('');
+const chartMetric = ref<'events' | 'egress' | 'data'>('events');
 const rankTab = ref<'egress' | 'latency' | 'data'>('egress');
 const analysis = shallowRef<AppCostAnalysis | null>(null);
 const analysisLoading = ref(false);
@@ -112,13 +115,122 @@ const fnTotal = computed(() => {
   return { count, errors, egress, avgMs };
 });
 
-const maxBucketCount = computed(() => {
+const trendChartOption = computed<EChartsCoreOption>(() => {
   const list = analysis.value?.series || [];
-  let max = 1;
-  for (const pt of list) {
-    if (pt.count > max) max = pt.count;
+  const labels = list.map((pt) => pt.time);
+
+  const tooltip = {
+    trigger: 'axis',
+    axisPointer: { type: 'shadow' },
+    backgroundColor: 'var(--bg-surface)',
+    borderColor: 'var(--border-line)',
+    textStyle: { color: 'var(--text-primary)', fontSize: 12 },
+    formatter: (params: unknown) => {
+      const items = Array.isArray(params) ? params : [params];
+      const idx = (items[0] as { dataIndex?: number })?.dataIndex ?? -1;
+      const pt = list[idx];
+      if (!pt) return '';
+      const okCount = Math.max(0, pt.count - pt.errors);
+      return [
+        `<div style="font-weight:600;margin-bottom:4px">${pt.time}</div>`,
+        `<div>总事件：<b>${pt.count}</b>（正常 ${okCount} · 异常 <span style="color:${pt.errors > 0 ? '#dc2626' : 'inherit'}">${pt.errors}</span>）</div>`,
+        `<div>出网流量：<b>${formatBytes(pt.egress_bytes)}</b></div>`,
+        `<div>读写单元：<b>${pt.data_units}</b>（RU+WU）</div>`,
+      ].join('');
+    },
+  };
+
+  const baseAxis = {
+    grid: { left: 50, right: 16, top: 30, bottom: 26 },
+    xAxis: {
+      type: 'category',
+      data: labels,
+      axisLine: { lineStyle: { color: 'var(--border-line)' } },
+      axisTick: { show: false },
+      axisLabel: { color: 'var(--text-muted)', fontSize: 11, hideOverlap: true },
+    },
+  };
+
+  if (chartMetric.value === 'egress') {
+    const maxBytes = Math.max(0, ...list.map((p) => p.egress_bytes));
+    const useMB = maxBytes >= 1024 * 1024;
+    const useKB = !useMB && maxBytes >= 1024;
+    const divisor = useMB ? 1024 * 1024 : useKB ? 1024 : 1;
+    const unit = useMB ? 'MB' : useKB ? 'KB' : 'B';
+    return {
+      ...baseAxis,
+      tooltip,
+      legend: { top: 0, right: 8, textStyle: { color: 'var(--text-secondary)', fontSize: 11 } },
+      yAxis: {
+        type: 'value',
+        minInterval: 1,
+        splitLine: { lineStyle: { color: 'var(--border-line)', type: 'dashed' } },
+        axisLabel: { color: 'var(--text-muted)', fontSize: 11, formatter: (v: number) => `${v} ${unit}` },
+      },
+      series: [
+        {
+          name: `出网流量 (${unit})`,
+          type: 'bar',
+          barMaxWidth: 20,
+          itemStyle: { color: '#0284c7', borderRadius: [3, 3, 0, 0] },
+          data: list.map((pt) => Number((pt.egress_bytes / divisor).toFixed(useMB ? 2 : useKB ? 1 : 0))),
+        },
+      ],
+    };
   }
-  return max;
+
+  if (chartMetric.value === 'data') {
+    return {
+      ...baseAxis,
+      tooltip,
+      legend: { top: 0, right: 8, textStyle: { color: 'var(--text-secondary)', fontSize: 11 } },
+      yAxis: {
+        type: 'value',
+        minInterval: 1,
+        splitLine: { lineStyle: { color: 'var(--border-line)', type: 'dashed' } },
+        axisLabel: { color: 'var(--text-muted)', fontSize: 11 },
+      },
+      series: [
+        {
+          name: '读写单元 (RU+WU)',
+          type: 'bar',
+          barMaxWidth: 20,
+          itemStyle: { color: '#d97706', borderRadius: [3, 3, 0, 0] },
+          data: list.map((pt) => pt.data_units),
+        },
+      ],
+    };
+  }
+
+  return {
+    ...baseAxis,
+    tooltip,
+    legend: { top: 0, right: 8, textStyle: { color: 'var(--text-secondary)', fontSize: 11 } },
+    yAxis: {
+      type: 'value',
+      minInterval: 1,
+      splitLine: { lineStyle: { color: 'var(--border-line)', type: 'dashed' } },
+      axisLabel: { color: 'var(--text-muted)', fontSize: 11 },
+    },
+    series: [
+      {
+        name: '正常事件',
+        type: 'bar',
+        stack: 'events',
+        barMaxWidth: 20,
+        itemStyle: { color: 'var(--accent)', borderRadius: [2, 2, 0, 0] },
+        data: list.map((pt) => Math.max(0, pt.count - pt.errors)),
+      },
+      {
+        name: '异常事件',
+        type: 'bar',
+        stack: 'events',
+        barMaxWidth: 20,
+        itemStyle: { color: 'var(--danger)', borderRadius: [3, 3, 0, 0] },
+        data: list.map((pt) => pt.errors),
+      },
+    ],
+  };
 });
 
 function formatBytes(bytes: unknown): string {
@@ -394,33 +506,57 @@ onMounted(() => {
             </div>
           </div>
 
-          <!-- 轻量消耗趋势图（直接渲染 OpenObserve histogram 分桶） -->
+          <!-- 趋势图：复用全局 ECharts MonitorChart，后端已按时间窗补全连续等距时间轴 -->
           <div v-if="(analysis?.series?.length || 0) > 0" class="mt-4">
-            <div class="flex items-center justify-between text-xs mb-1.5" style="color: var(--text-secondary)">
-              <span>事件趋势（总计 {{ analysis?.total_events || 0 }} 条，错误率 {{ analysis?.error_rate || 0 }}%）</span>
-              <span class="font-mono-num">
-                {{ analysis?.series[0]?.time }} ~ {{ analysis?.series[analysis.series.length - 1]?.time }}
-              </span>
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs mb-2">
+              <div class="flex items-center gap-2" style="color: var(--text-secondary)">
+                <span class="font-medium" style="color: var(--text-primary)">消耗与事件趋势</span>
+                <span>总计 {{ analysis?.total_events || 0 }} 条 · 错误率 {{ analysis?.error_rate || 0 }}%</span>
+              </div>
+              <div class="inline-flex rounded-md border overflow-hidden text-xs" style="border-color: var(--border-strong)">
+                <button
+                  type="button"
+                  class="px-2.5 py-1 cursor-pointer"
+                  :style="
+                    chartMetric === 'events'
+                      ? { background: 'var(--accent)', color: '#fff' }
+                      : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+                  "
+                  @click="chartMetric = 'events'"
+                >
+                  事件 / 异常
+                </button>
+                <button
+                  type="button"
+                  class="px-2.5 py-1 cursor-pointer"
+                  :style="
+                    chartMetric === 'egress'
+                      ? { background: 'var(--accent)', color: '#fff' }
+                      : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+                  "
+                  @click="chartMetric = 'egress'"
+                >
+                  出网流量
+                </button>
+                <button
+                  type="button"
+                  class="px-2.5 py-1 cursor-pointer"
+                  :style="
+                    chartMetric === 'data'
+                      ? { background: 'var(--accent)', color: '#fff' }
+                      : { background: 'var(--bg-surface)', color: 'var(--text-secondary)' }
+                  "
+                  @click="chartMetric = 'data'"
+                >
+                  读写 RU/WU
+                </button>
+              </div>
             </div>
             <div
-              class="h-20 px-2 pt-2 pb-1 rounded-md border flex items-end gap-1 overflow-hidden"
+              class="rounded-lg border px-2 pt-2 pb-1"
               style="background: var(--bg-surface); border-color: var(--border-line)"
             >
-              <div
-                v-for="(pt, idx) in analysis?.series || []"
-                :key="idx"
-                class="flex-1 min-w-[4px] h-full flex flex-col justify-end group relative"
-                :title="`${pt.time}\n事件: ${pt.count}（异常 ${pt.errors}）\n出网: ${formatBytes(pt.egress_bytes)}\n读写单元: ${pt.data_units}`"
-              >
-                <div
-                  class="w-full rounded-t-sm transition-all"
-                  :style="{
-                    height: `${Math.max(4, Math.round((pt.count / maxBucketCount) * 100))}%`,
-                    background: pt.errors > 0 ? '#f59e0b' : 'var(--accent)',
-                    opacity: pt.count > 0 ? 0.85 : 0.2,
-                  }"
-                />
-              </div>
+              <MonitorChart :option="trendChartOption" :height="190" />
             </div>
           </div>
         </section>

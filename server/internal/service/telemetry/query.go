@@ -418,15 +418,7 @@ func (m *Manager) QueryAppAnalysis(ctx context.Context, workspace, app string, u
 		out.AvgLatencyMs = round1(weightedLatency / float64(out.TotalEvents))
 	}
 
-	for _, row := range seriesHits {
-		out.Series = append(out.Series, AnalysisBucket{
-			Time:        formatBucketLabel(row["bucket"], normRange),
-			Count:       toInt64(row["cnt"]),
-			Errors:      toInt64(row["err_cnt"]),
-			EgressBytes: toInt64(row["egress_bytes"]),
-			DataUnits:   toInt64(row["data_units"]),
-		})
-	}
+	out.Series = buildDenseSeries(seriesHits, from, to, normRange)
 
 	for _, row := range egressHits {
 		out.TopEgress = append(out.TopEgress, CostRankItem{
@@ -606,27 +598,81 @@ func defaultTarget(s string) string {
 	return s
 }
 
-func formatBucketLabel(v any, rangeKey string) string {
+func bucketStepDuration(rangeKey string) time.Duration {
+	switch rangeKey {
+	case "15m":
+		return time.Minute
+	case "6h":
+		return 15 * time.Minute
+	case "24h":
+		return time.Hour
+	case "7d":
+		return 6 * time.Hour
+	default:
+		return 5 * time.Minute
+	}
+}
+
+// buildDenseSeries 按时间窗步长补全连续等距时间轴，避免 OpenObserve 仅返回非空桶导致前端时间轴失真。
+func buildDenseSeries(seriesHits []AccessLogItem, from, to time.Time, rangeKey string) []AnalysisBucket {
+	step := bucketStepDuration(rangeKey)
+	start := from.UTC().Truncate(step)
+	end := to.UTC().Truncate(step)
+	if end.Before(start) {
+		end = start
+	}
+
+	byUnix := make(map[int64]AnalysisBucket, len(seriesHits))
+	for _, row := range seriesHits {
+		ts, ok := parseBucketTime(row["bucket"])
+		if !ok {
+			continue
+		}
+		key := ts.UTC().Truncate(step).Unix()
+		cur := byUnix[key]
+		cur.Count += toInt64(row["cnt"])
+		cur.Errors += toInt64(row["err_cnt"])
+		cur.EgressBytes += toInt64(row["egress_bytes"])
+		cur.DataUnits += toInt64(row["data_units"])
+		byUnix[key] = cur
+	}
+
+	out := make([]AnalysisBucket, 0, int(end.Sub(start)/step)+1)
+	for t := start; !t.After(end); t = t.Add(step) {
+		item := byUnix[t.Unix()]
+		item.Time = formatBucketTime(t, rangeKey)
+		out = append(out, item)
+	}
+	return out
+}
+
+func parseBucketTime(v any) (time.Time, bool) {
 	s := strings.TrimSpace(toString(v))
 	if s == "" {
-		return ""
+		return time.Time{}, false
 	}
+	// OpenObserve histogram 默认返回不带 Z 的 UTC 时间串（如 2026-12-25T07:00:00），Go time.Parse 默认按 UTC 解析。
 	layouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02T15:04:05.999999999",
 		"2006-01-02T15:04:05",
 		"2006-01-02 15:04:05",
 	}
 	for _, layout := range layouts {
 		if t, err := time.Parse(layout, s); err == nil {
-			local := t.Local()
-			if rangeKey == "7d" || rangeKey == "24h" {
-				return local.Format("01-02 15:04")
-			}
-			return local.Format("15:04")
+			return t.UTC(), true
 		}
 	}
-	return s
+	return time.Time{}, false
+}
+
+func formatBucketTime(t time.Time, rangeKey string) string {
+	local := t.Local()
+	if rangeKey == "7d" || rangeKey == "24h" {
+		return local.Format("01-02 15:04")
+	}
+	return local.Format("15:04")
 }
 
 func toString(v any) string {

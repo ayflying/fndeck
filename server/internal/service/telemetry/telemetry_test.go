@@ -271,8 +271,9 @@ func TestOpenObserveQueryAndAnalysisProxy(t *testing.T) {
 				{"operation": "sql_read", "target": "SELECT * FROM users", "cnt": 30, "db_ru": 60, "db_wu": 0},
 			}
 		case strings.Contains(sql, "histogram(_timestamp"):
+			bucketStr := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour).Format("2006-01-02T15:04:05")
 			hits = []map[string]any{
-				{"bucket": "2026-12-24T13:00:00Z", "cnt": 60, "err_cnt": 1, "egress_bytes": 210000, "data_units": 60},
+				{"bucket": bucketStr, "cnt": 60, "err_cnt": 1, "egress_bytes": 210000, "data_units": 60},
 			}
 		case strings.Contains(sql, "GROUP BY fndeck_category"):
 			hits = []map[string]any{
@@ -308,8 +309,15 @@ func TestOpenObserveQueryAndAnalysisProxy(t *testing.T) {
 	if !analysis.Enabled || analysis.TotalEvents != 60 || analysis.TotalErrors != 1 || analysis.TotalEgressBytes != 210000 || analysis.TotalDBRU != 60 || analysis.TotalDBWU != 12 {
 		t.Fatalf("分析聚合汇总异常: %+v", analysis)
 	}
-	if len(analysis.TopEgress) != 1 || len(analysis.TopLatency) != 1 || len(analysis.TopDataOps) != 1 || len(analysis.Series) != 1 {
-		t.Fatalf("Top 榜单或趋势分桶数量异常: %+v", analysis)
+	if len(analysis.TopEgress) != 1 || len(analysis.TopLatency) != 1 || len(analysis.TopDataOps) != 1 || len(analysis.Series) < 24 {
+		t.Fatalf("Top 榜单或连续 24 小时趋势分桶数量异常: series=%d analysis=%+v", len(analysis.Series), analysis)
+	}
+	var seriesSum int64
+	for _, pt := range analysis.Series {
+		seriesSum += pt.Count
+	}
+	if seriesSum != 60 {
+		t.Fatalf("补零后的连续时间桶总量应保留原非空桶数据 60，实际 %d", seriesSum)
 	}
 
 	logs, err := mgr.QueryAccessLogs(context.Background(), AccessLogQuery{
