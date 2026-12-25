@@ -374,6 +374,8 @@ export interface CategorySummary {
 
 export interface AnalysisBucket {
   time: string;
+  start?: string;
+  end?: string;
   count: number;
   errors: number;
   egress_bytes: number;

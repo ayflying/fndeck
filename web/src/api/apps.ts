@@ -50,6 +50,8 @@ export function getAppAccessLogsApi(
   app: string,
   opts: {
     range?: LogTimeRange;
+    from?: string;
+    to?: string;
     category?: LogCategoryFilter;
     statusGroup?: LogStatusFilter;
     keyword?: string;
@@ -62,6 +64,8 @@ export function getAppAccessLogsApi(
     limit: String(opts.limit ?? 50),
     offset: String(opts.offset ?? 0),
   });
+  if (opts.from) query.set('from', opts.from);
+  if (opts.to) query.set('to', opts.to);
   if (opts.category && opts.category !== 'all') query.set('category', opts.category);
   if (opts.statusGroup && opts.statusGroup !== 'all') query.set('status_group', opts.statusGroup);
   if (opts.keyword?.trim()) query.set('keyword', opts.keyword.trim());

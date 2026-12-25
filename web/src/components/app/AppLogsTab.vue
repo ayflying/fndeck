@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue';
 import type { EChartsCoreOption } from 'echarts/core';
-import { ExternalLink, RefreshCw, Search } from 'lucide-vue-next';
+import { ExternalLink, RefreshCw, Search, X } from 'lucide-vue-next';
 import {
   getAppAccessLogsApi,
   getAppAccessStatsApi,
@@ -40,6 +40,8 @@ const accessLogsLoading = ref(false);
 const loadingMore = ref(false);
 const hasMore = ref(false);
 const expandedRow = ref<number | null>(null);
+const selectedBucket = ref<{ label: string; from: string; to: string } | null>(null);
+const logsSectionRef = ref<HTMLElement | null>(null);
 const pageSize = 50;
 
 // 实时运行 / 构建日志
@@ -136,6 +138,7 @@ const trendChartOption = computed<EChartsCoreOption>(() => {
         `<div>总事件：<b>${pt.count}</b>（正常 ${okCount} · 异常 <span style="color:${pt.errors > 0 ? '#dc2626' : 'inherit'}">${pt.errors}</span>）</div>`,
         `<div>出网流量：<b>${formatBytes(pt.egress_bytes)}</b></div>`,
         `<div>读写单元：<b>${pt.data_units}</b>（RU+WU）</div>`,
+        pt.count > 0 ? `<div style="margin-top:4px;font-size:11px;opacity:0.75">点击柱子定位该时段明细</div>` : '',
       ].join('');
     },
   };
@@ -172,6 +175,7 @@ const trendChartOption = computed<EChartsCoreOption>(() => {
           name: `出网流量 (${unit})`,
           type: 'bar',
           barMaxWidth: 20,
+          cursor: 'pointer',
           itemStyle: { color: '#0284c7', borderRadius: [3, 3, 0, 0] },
           data: list.map((pt) => Number((pt.egress_bytes / divisor).toFixed(useMB ? 2 : useKB ? 1 : 0))),
         },
@@ -195,6 +199,7 @@ const trendChartOption = computed<EChartsCoreOption>(() => {
           name: '读写单元 (RU+WU)',
           type: 'bar',
           barMaxWidth: 20,
+          cursor: 'pointer',
           itemStyle: { color: '#d97706', borderRadius: [3, 3, 0, 0] },
           data: list.map((pt) => pt.data_units),
         },
@@ -218,16 +223,23 @@ const trendChartOption = computed<EChartsCoreOption>(() => {
         type: 'bar',
         stack: 'events',
         barMaxWidth: 20,
+        barMinHeight: 3,
+        cursor: 'pointer',
         itemStyle: { color: 'var(--accent)', borderRadius: [2, 2, 0, 0] },
-        data: list.map((pt) => Math.max(0, pt.count - pt.errors)),
+        data: list.map((pt) => {
+          const ok = Math.max(0, pt.count - pt.errors);
+          return ok > 0 ? ok : null;
+        }),
       },
       {
         name: '异常事件',
         type: 'bar',
         stack: 'events',
         barMaxWidth: 20,
+        barMinHeight: 4,
+        cursor: 'pointer',
         itemStyle: { color: 'var(--danger)', borderRadius: [3, 3, 0, 0] },
-        data: list.map((pt) => pt.errors),
+        data: list.map((pt) => (pt.errors > 0 ? pt.errors : null)),
       },
     ],
   };
@@ -291,7 +303,29 @@ async function loadAnalysis() {
   }
 }
 
-async function loadAccessLogs(append = false) {
+function isErrorStatus(code: unknown): boolean {
+  const n = Number(code || 0);
+  return Number.isFinite(n) && n >= 400;
+}
+
+function formatBucketRangeLabel(startISO: string, endISO: string, fallback: string): string {
+  const s = new Date(startISO);
+  const e = new Date(endISO);
+  if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) return fallback;
+  const pad = (v: number) => String(v).padStart(2, '0');
+  const fmt = (d: Date) =>
+    timeRange.value === '24h' || timeRange.value === '7d'
+      ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+      : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${fmt(s)} ~ ${fmt(e)}`;
+}
+
+async function scrollToLogsSection() {
+  await nextTick();
+  logsSectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function loadAccessLogs(append = false, autoExpandFirst = false) {
   if (append) {
     loadingMore.value = true;
   } else {
@@ -302,6 +336,8 @@ async function loadAccessLogs(append = false) {
     const offset = append ? accessLogs.value.length : 0;
     const res = await getAppAccessLogsApi(props.workspace, props.appSlug, {
       range: timeRange.value,
+      from: selectedBucket.value?.from,
+      to: selectedBucket.value?.to,
       category: categoryFilter.value,
       statusGroup: statusFilter.value,
       keyword: accessKeyword.value,
@@ -311,12 +347,75 @@ async function loadAccessLogs(append = false) {
     const batch = res.items || [];
     accessLogs.value = append ? [...accessLogs.value, ...batch] : batch;
     hasMore.value = batch.length >= pageSize;
+    if (!append && autoExpandFirst && accessLogs.value.length > 0) {
+      expandedRow.value = 0;
+    }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '查询历史日志明细失败');
   } finally {
     accessLogsLoading.value = false;
     loadingMore.value = false;
   }
+}
+
+// 一键查看当前时间窗内的异常明细（点击顶部“异常 N”或趋势区异常标签触发）
+async function inspectErrors(category: LogCategoryFilter = 'all') {
+  selectedBucket.value = null;
+  categoryFilter.value = category;
+  statusFilter.value = 'error';
+  accessKeyword.value = '';
+  await loadAccessLogs(false, true);
+  await scrollToLogsSection();
+}
+
+// 点击趋势图柱子，按精确时间桶下钻并自动展开首条明细
+async function handleTrendBarClick(params: { dataIndex?: number; seriesName?: string }) {
+  const list = analysis.value?.series || [];
+  const idx = params.dataIndex;
+  if (idx == null || idx < 0 || idx >= list.length) return;
+  const pt = list[idx];
+  if (!pt || pt.count <= 0) return;
+
+  if (pt.start && pt.end) {
+    selectedBucket.value = {
+      label: formatBucketRangeLabel(pt.start, pt.end, pt.time),
+      from: pt.start,
+      to: pt.end,
+    };
+  } else {
+    selectedBucket.value = null;
+  }
+
+  // 点击红色“异常事件”柱子，或该时段全部都是异常时，自动切到异常筛选
+  const clickedError = params.seriesName === '异常事件' || (pt.errors > 0 && pt.count === pt.errors);
+  statusFilter.value = clickedError ? 'error' : 'all';
+  categoryFilter.value = chartMetric.value === 'data' ? 'data' : 'all';
+  accessKeyword.value = '';
+  await loadAccessLogs(false, true);
+  await scrollToLogsSection();
+}
+
+// 点击 Top 10 消耗排行或异常数，按路径/目标快速下钻查看对应明细
+async function inspectRankTarget(target: string, onlyError = false) {
+  selectedBucket.value = null;
+  categoryFilter.value = 'all';
+  statusFilter.value = onlyError ? 'error' : 'all';
+  accessKeyword.value = target === '/' ? '' : target;
+  await loadAccessLogs(false, true);
+  await scrollToLogsSection();
+}
+
+async function clearBucketFilter() {
+  selectedBucket.value = null;
+  await loadAccessLogs(false);
+}
+
+async function resetDetailFilters() {
+  selectedBucket.value = null;
+  categoryFilter.value = 'all';
+  statusFilter.value = 'all';
+  accessKeyword.value = '';
+  await loadAccessLogs(false);
 }
 
 async function refreshAnalysisView() {
@@ -336,10 +435,8 @@ async function loadConsoleLogs() {
 }
 
 watch(timeRange, () => {
+  selectedBucket.value = null;
   void refreshAnalysisView();
-});
-watch([categoryFilter, statusFilter], () => {
-  void loadAccessLogs(false);
 });
 watch(logType, () => {
   void loadConsoleLogs();
@@ -470,7 +567,15 @@ onMounted(() => {
             <div class="rounded-lg p-3 border" style="background: var(--bg-surface); border-color: var(--border-line)">
               <div class="flex items-center justify-between text-xs mb-1" style="color: var(--text-secondary)">
                 <span>云函数（含定时）</span>
-                <span v-if="fnTotal.errors > 0" class="text-red-500">异常 {{ fnTotal.errors }}</span>
+                <button
+                  v-if="fnTotal.errors > 0"
+                  type="button"
+                  class="px-1.5 py-0.5 rounded bg-red-500/10 text-red-500 hover:bg-red-500/20 font-medium cursor-pointer transition-colors"
+                  title="点击查看异常请求明细"
+                  @click="inspectErrors('all')"
+                >
+                  异常 {{ fnTotal.errors }} · 查看
+                </button>
               </div>
               <div class="text-lg font-semibold font-mono-num">{{ fnTotal.count }} 次</div>
               <div class="text-xs mt-1 font-mono-num" style="color: var(--text-muted)">
@@ -509,9 +614,18 @@ onMounted(() => {
           <!-- 趋势图：复用全局 ECharts MonitorChart，后端已按时间窗补全连续等距时间轴 -->
           <div v-if="(analysis?.series?.length || 0) > 0" class="mt-4">
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs mb-2">
-              <div class="flex items-center gap-2" style="color: var(--text-secondary)">
+              <div class="flex items-center gap-2 flex-wrap" style="color: var(--text-secondary)">
                 <span class="font-medium" style="color: var(--text-primary)">消耗与事件趋势</span>
                 <span>总计 {{ analysis?.total_events || 0 }} 条 · 错误率 {{ analysis?.error_rate || 0 }}%</span>
+                <button
+                  v-if="(analysis?.total_errors || 0) > 0"
+                  type="button"
+                  class="px-2 py-0.5 rounded bg-red-500/10 text-red-500 hover:bg-red-500/20 font-medium cursor-pointer transition-colors"
+                  @click="inspectErrors('all')"
+                >
+                  只看 {{ analysis?.total_errors }} 条异常
+                </button>
+                <span class="text-[11px]" style="color: var(--text-muted)">点击任意柱子可定位该时段明细</span>
               </div>
               <div class="inline-flex rounded-md border overflow-hidden text-xs" style="border-color: var(--border-strong)">
                 <button
@@ -556,7 +670,7 @@ onMounted(() => {
               class="rounded-lg border px-2 pt-2 pb-1"
               style="background: var(--bg-surface); border-color: var(--border-line)"
             >
-              <MonitorChart :option="trendChartOption" :height="190" />
+              <MonitorChart :option="trendChartOption" :height="190" @chart-click="handleTrendBarClick" />
             </div>
           </div>
         </section>
@@ -619,7 +733,13 @@ onMounted(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(item, idx) in analysis?.top_egress || []" :key="idx">
+                <tr
+                  v-for="(item, idx) in analysis?.top_egress || []"
+                  :key="idx"
+                  class="cursor-pointer"
+                  title="点击按此路径筛选明细"
+                  @click="inspectRankTarget(item.target, false)"
+                >
                   <td>
                     <span
                       class="px-1.5 py-0.5 rounded text-[11px] text-white"
@@ -650,7 +770,13 @@ onMounted(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(item, idx) in analysis?.top_latency || []" :key="idx">
+                <tr
+                  v-for="(item, idx) in analysis?.top_latency || []"
+                  :key="idx"
+                  class="cursor-pointer"
+                  title="点击按此接口筛选明细"
+                  @click="inspectRankTarget(item.target, false)"
+                >
                   <td>
                     <span
                       class="px-1.5 py-0.5 rounded text-[11px] text-white"
@@ -661,8 +787,17 @@ onMounted(() => {
                   </td>
                   <td class="font-mono break-all">{{ item.target }}</td>
                   <td class="text-right font-mono-num">{{ item.count }}</td>
-                  <td class="text-right font-mono-num" :class="(item.errors || 0) > 0 ? 'text-red-500' : ''">
-                    {{ item.errors || 0 }}
+                  <td class="text-right font-mono-num">
+                    <button
+                      v-if="(item.errors || 0) > 0"
+                      type="button"
+                      class="px-1.5 py-0.5 rounded bg-red-500/10 text-red-500 hover:bg-red-500/20 font-semibold cursor-pointer"
+                      title="点击仅看此接口的异常明细"
+                      @click.stop="inspectRankTarget(item.target, true)"
+                    >
+                      {{ item.errors }}
+                    </button>
+                    <span v-else>0</span>
                   </td>
                   <td class="text-right font-mono-num">{{ formatMs(item.avg_ms) }}</td>
                   <td class="text-right font-mono-num font-semibold">{{ formatMs(item.total_ms) }}</td>
@@ -684,7 +819,13 @@ onMounted(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(item, idx) in analysis?.top_data_ops || []" :key="idx">
+                <tr
+                  v-for="(item, idx) in analysis?.top_data_ops || []"
+                  :key="idx"
+                  class="cursor-pointer"
+                  title="点击按此 SQL/KV 目标筛选明细"
+                  @click="inspectRankTarget(item.target, false)"
+                >
                   <td class="font-mono">{{ item.operation || 'data' }}</td>
                   <td class="font-mono break-all max-w-md">{{ item.target }}</td>
                   <td class="text-right font-mono-num">{{ item.count }}</td>
@@ -698,13 +839,52 @@ onMounted(() => {
         </section>
 
         <!-- 历史扣费与访问明细 -->
-        <section class="p-4">
+        <section ref="logsSectionRef" class="p-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="text-sm font-semibold">历史访问与异常明细</h3>
+              <span
+                v-if="selectedBucket"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium"
+                style="background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent)"
+              >
+                时段：{{ selectedBucket.label }}
+                <button
+                  type="button"
+                  class="cursor-pointer hover:opacity-75"
+                  title="清除时段锁定"
+                  @click="clearBucketFilter"
+                >
+                  <X class="w-3 h-3" />
+                </button>
+              </span>
+              <span
+                v-if="statusFilter !== 'all'"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-red-500/10 text-red-500"
+              >
+                {{ statusFilter === '5xx' ? '仅 5xx' : '仅看异常 4xx/5xx' }}
+              </span>
+              <button
+                v-if="selectedBucket || categoryFilter !== 'all' || statusFilter !== 'all' || accessKeyword.trim()"
+                type="button"
+                class="text-xs underline cursor-pointer"
+                style="color: var(--text-muted)"
+                @click="resetDetailFilters"
+              >
+                重置筛选
+              </button>
+            </div>
+            <span class="text-xs font-mono-num" style="color: var(--text-muted)">
+              已加载 {{ accessLogs.length }} 条（点击行展开完整日志）
+            </span>
+          </div>
+
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div class="flex flex-wrap items-center gap-2 text-xs">
-              <select v-model="categoryFilter" class="deck-input !w-auto !py-1.5">
+              <select v-model="categoryFilter" class="deck-input !w-auto !py-1.5" @change="loadAccessLogs(false)">
                 <option v-for="opt in categoryOptions" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
               </select>
-              <select v-model="statusFilter" class="deck-input !w-auto !py-1.5">
+              <select v-model="statusFilter" class="deck-input !w-auto !py-1.5" @change="loadAccessLogs(false)">
                 <option v-for="opt in statusOptions" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
               </select>
               <div class="flex items-center gap-1">
@@ -725,9 +905,6 @@ onMounted(() => {
                 </button>
               </div>
             </div>
-            <span class="text-xs font-mono-num" style="color: var(--text-muted)">
-              已加载 {{ accessLogs.length }} 条
-            </span>
           </div>
 
           <div v-if="accessLogs.length > 0" class="overflow-auto max-h-[520px]">
@@ -745,7 +922,15 @@ onMounted(() => {
               </thead>
               <tbody>
                 <template v-for="(item, idx) in accessLogs" :key="idx">
-                  <tr class="cursor-pointer" @click="expandedRow = expandedRow === idx ? null : idx">
+                  <tr
+                    class="cursor-pointer"
+                    :style="
+                      isErrorStatus(item.http_response_status_code || item.status)
+                        ? { background: 'rgba(239, 68, 68, 0.06)' }
+                        : undefined
+                    "
+                    @click="expandedRow = expandedRow === idx ? null : idx"
+                  >
                     <td class="whitespace-nowrap font-mono-num">
                       {{ formatLogTime(item._timestamp || item.timestamp) }}
                     </td>
@@ -779,6 +964,17 @@ onMounted(() => {
                   </tr>
                   <tr v-if="expandedRow === idx">
                     <td colspan="7" class="p-3" style="background: var(--bg-surface)">
+                      <div
+                        v-if="item.body"
+                        class="mb-2 px-2.5 py-1.5 rounded text-xs font-mono break-all border"
+                        :style="
+                          isErrorStatus(item.http_response_status_code || item.status)
+                            ? { borderColor: 'rgba(239, 68, 68, 0.35)', background: 'rgba(239, 68, 68, 0.08)' }
+                            : { borderColor: 'var(--border-line)', background: 'var(--bg-panel)' }
+                        "
+                      >
+                        {{ String(item.body) }}
+                      </div>
                       <pre class="text-[11px] font-mono whitespace-pre-wrap break-all m-0">{{ JSON.stringify(item, null, 2) }}</pre>
                     </td>
                   </tr>

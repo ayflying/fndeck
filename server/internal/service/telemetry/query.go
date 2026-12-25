@@ -50,6 +50,8 @@ type CategorySummary struct {
 // AnalysisBucket 表示 OpenObserve histogram 聚合返回的单时间桶消耗趋势。
 type AnalysisBucket struct {
 	Time        string `json:"time"`
+	Start       string `json:"start,omitempty"`
+	End         string `json:"end,omitempty"`
 	Count       int64  `json:"count"`
 	Errors      int64  `json:"errors"`
 	EgressBytes int64  `json:"egress_bytes"`
@@ -641,6 +643,8 @@ func buildDenseSeries(seriesHits []AccessLogItem, from, to time.Time, rangeKey s
 	for t := start; !t.After(end); t = t.Add(step) {
 		item := byUnix[t.Unix()]
 		item.Time = formatBucketTime(t, rangeKey)
+		item.Start = t.UTC().Format(time.RFC3339)
+		item.End = t.Add(step).UTC().Format(time.RFC3339)
 		out = append(out, item)
 	}
 	return out

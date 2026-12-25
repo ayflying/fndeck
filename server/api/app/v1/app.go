@@ -287,7 +287,7 @@ type AccessLogsReq struct {
 	From        string `in:"query" dc:"开始时间，RFC3339"`
 	To          string `in:"query" dc:"结束时间，RFC3339"`
 	Category    string `in:"query" v:"in:all,fn,cron,static,data,storage," dc:"计费分类过滤"`
-	StatusGroup string `in:"query" v:"in:all,error,5xx," dc:"状态码过滤：all / error(4xx+5xx) / 5xx"`
+	StatusGroup string `in:"query" json:"status_group" v:"in:all,error,5xx," dc:"状态码过滤：all / error(4xx+5xx) / 5xx"`
 	Limit       int    `in:"query" v:"min:0|max:200" dc:"返回条数（默认 50，最大 200）"`
 	Offset      int    `in:"query" v:"min:0|max:2000" dc:"分页偏移量"`
 	Keyword     string `in:"query" dc:"请求路径、SQL/KV 摘要或日志关键词"`

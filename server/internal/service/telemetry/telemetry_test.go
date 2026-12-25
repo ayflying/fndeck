@@ -315,6 +315,9 @@ func TestOpenObserveQueryAndAnalysisProxy(t *testing.T) {
 	var seriesSum int64
 	for _, pt := range analysis.Series {
 		seriesSum += pt.Count
+		if pt.Start == "" || pt.End == "" {
+			t.Fatalf("时间桶缺少精确起止时间 Start/End，无法支持前端点击下钻: %+v", pt)
+		}
 	}
 	if seriesSum != 60 {
 		t.Fatalf("补零后的连续时间桶总量应保留原非空桶数据 60，实际 %d", seriesSum)

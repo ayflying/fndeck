@@ -7,6 +7,9 @@ import { SVGRenderer } from 'echarts/renderers';
 
 use([LineChart, PieChart, BarChart, GridComponent, LegendComponent, TooltipComponent, SVGRenderer]);
 const props = defineProps<{ option: EChartsCoreOption; height?: number }>();
+const emit = defineEmits<{
+  chartClick: [params: { dataIndex?: number; seriesName?: string; name?: string }];
+}>();
 const root = ref<HTMLDivElement>();
 let chart: ECharts | undefined;
 let resize: ResizeObserver | undefined;
@@ -31,6 +34,13 @@ function render() {
 watch(() => props.option, render);
 onMounted(() => {
   chart = init(root.value!, undefined, { renderer: 'svg' });
+  chart.on('click', (params) => {
+    emit('chartClick', {
+      dataIndex: typeof params.dataIndex === 'number' ? params.dataIndex : undefined,
+      seriesName: typeof params.seriesName === 'string' ? params.seriesName : undefined,
+      name: typeof params.name === 'string' ? params.name : undefined,
+    });
+  });
   resize = new ResizeObserver(() => chart?.resize());
   resize.observe(root.value!);
   theme = new MutationObserver(render);
