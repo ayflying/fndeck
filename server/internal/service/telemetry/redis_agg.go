@@ -19,7 +19,98 @@ func telSumKey(minUnix int64) string  { return fmt.Sprintf("fnd:tel:{m:%d}:sum",
 func telLatKey(minUnix int64) string  { return fmt.Sprintf("fnd:tel:{m:%d}:lat", minUnix) }
 func telAppsKey(minUnix int64) string { return fmt.Sprintf("fnd:tel:{m:%d}:apps", minUnix) }
 
-// recordGatewayRequestRedis 将单次网关请求指标写入共享 Redis 分钟桶（带 Hash Tag 兼容 Redis Cluster）。
+// redisMinuteDelta 在进程内按 (minuteUnix, workspace/app) 预聚合增量，由后台定时打包刷写 Redis。
+type redisMinuteDelta struct {
+	minUnix   int64
+	workspace string
+	app       string
+	requests  int64
+	errors    int64
+	sumMs     float64
+	latencies []float64
+}
+
+func (m *Manager) stageRedisDeltaLocked(minUnix int64, wsSlug, appSlug string, reqDelta, errDelta int64, sumMs float64, lats []float64) {
+	if reqDelta <= 0 {
+		return
+	}
+	if m.pendingRedisDeltas == nil {
+		m.pendingRedisDeltas = make(map[string]*redisMinuteDelta)
+	}
+	key := fmt.Sprintf("%d:%s/%s", minUnix, wsSlug, appSlug)
+	cur, ok := m.pendingRedisDeltas[key]
+	if !ok {
+		cur = &redisMinuteDelta{
+			minUnix:   minUnix,
+			workspace: wsSlug,
+			app:       appSlug,
+		}
+		m.pendingRedisDeltas[key] = cur
+	}
+	cur.requests += reqDelta
+	cur.errors += errDelta
+	cur.sumMs += sumMs
+	for _, lat := range lats {
+		if len(cur.latencies) < 64 {
+			cur.latencies = append(cur.latencies, lat)
+		}
+	}
+}
+
+// flushRedisDeltas 将本地分钟级预聚合增量一次性打包通过 Redis Pipeline 刷入共享分钟桶。
+func (m *Manager) flushRedisDeltas() {
+	rdb := redisclient.Default()
+	if rdb == nil {
+		m.mu.Lock()
+		m.pendingRedisDeltas = nil
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Lock()
+	if len(m.pendingRedisDeltas) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	batch := m.pendingRedisDeltas
+	m.pendingRedisDeltas = nil
+	m.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	pipe := rdb.Pipeline()
+	for _, d := range batch {
+		sumKey := telSumKey(d.minUnix)
+		latKey := telLatKey(d.minUnix)
+		appsKey := telAppsKey(d.minUnix)
+		appKey := d.workspace + "/" + d.app
+
+		pipe.HIncrBy(ctx, sumKey, "requests", d.requests)
+		if d.errors > 0 {
+			pipe.HIncrBy(ctx, sumKey, "errors", d.errors)
+		}
+		pipe.Expire(ctx, sumKey, redisTelemetryTTL)
+
+		if len(d.latencies) > 0 {
+			vals := make([]any, 0, len(d.latencies))
+			for _, lat := range d.latencies {
+				vals = append(vals, strconv.FormatFloat(lat, 'f', 2, 64))
+			}
+			pipe.LPush(ctx, latKey, vals...)
+			pipe.LTrim(ctx, latKey, 0, 199)
+			pipe.Expire(ctx, latKey, redisTelemetryTTL)
+		}
+
+		pipe.HIncrBy(ctx, appsKey, "req:"+appKey, d.requests)
+		if d.errors > 0 {
+			pipe.HIncrBy(ctx, appsKey, "err:"+appKey, d.errors)
+		}
+		pipe.HIncrByFloat(ctx, appsKey, "ms:"+appKey, d.sumMs)
+		pipe.Expire(ctx, appsKey, redisTelemetryTTL)
+	}
+	_, _ = pipe.Exec(ctx)
+}
+
+// recordGatewayRequestRedis 将单次网关请求指标写入共享 Redis 分钟桶（兼容单测直调）。
 // 采用独立短超时上下文，Redis 抖动时静默降级不阻塞业务流量。
 func recordGatewayRequestRedis(minUnix int64, wsSlug, appSlug string, status int, latencyMs float64) {
 	rdb := redisclient.Default()

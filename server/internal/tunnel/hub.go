@@ -359,6 +359,47 @@ func (h *Hub) HasLocalSession(nodeUID string) bool {
 	return ok && !as.session.IsClosed()
 }
 
+// OnlineLocalNodeUIDs 返回当前直连在本实例上的全部在线 Agent 节点 UID 列表。
+func (h *Hub) OnlineLocalNodeUIDs() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]string, 0, len(h.sessions))
+	for uid, as := range h.sessions {
+		if !as.session.IsClosed() {
+			out = append(out, uid)
+		}
+	}
+	return out
+}
+
+// AttachExternalSession 供纯边缘网关挂接已完成鉴权的 Agent 数据隧道会话，阻塞直至断线后自动清理。
+func (h *Hub) AttachExternalSession(nodeUID, clientIP string, session *yamux.Session) {
+	as := &agentSession{
+		nodeUID:    nodeUID,
+		clientIP:   strings.TrimSpace(clientIP),
+		session:    session,
+		closed:     make(chan struct{}),
+		hostedApps: make(map[int64]bool),
+	}
+	h.mu.Lock()
+	if old, ok := h.sessions[nodeUID]; ok {
+		_ = old.session.Close()
+	}
+	h.sessions[nodeUID] = as
+	delete(h.offlineSince, nodeUID)
+	h.mu.Unlock()
+
+	<-session.CloseChan()
+	close(as.closed)
+
+	h.mu.Lock()
+	if cur, ok := h.sessions[nodeUID]; ok && cur == as {
+		delete(h.sessions, nodeUID)
+		h.offlineSince[nodeUID] = time.Now()
+	}
+	h.mu.Unlock()
+}
+
 // IsOnline 判断指定节点当前是否在线（支持多副本跨 Hub 识别）。
 func (h *Hub) IsOnline(nodeUID string) bool {
 	if h.HasLocalSession(nodeUID) {

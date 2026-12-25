@@ -541,6 +541,11 @@ func detectCommonTopDir(paths []string) string {
 	return top
 }
 
+// ParseManifest 解析静态站点清单 JSON，供网关层与边缘快照构建复用。
+func ParseManifest(raw string) map[string]ManifestEntry {
+	return parseManifest(raw)
+}
+
 func parseManifest(raw string) map[string]ManifestEntry {
 	out := make(map[string]ManifestEntry)
 	if strings.TrimSpace(raw) == "" {

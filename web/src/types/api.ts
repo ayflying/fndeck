@@ -5,10 +5,33 @@ import type { ActivePlanBrief } from './billing';
 export interface HealthInfo {
   status: string;
   version: string;
+  role?: string;
   hub_mode: string;
+  online_gateways?: number;
   kv_backend: string;
   artifact_backend: string;
   otlp_enabled: boolean;
+}
+
+export interface EdgeGatewayItem {
+  id: number;
+  gateway_uid: string;
+  name: string;
+  region: string;
+  public_url: string;
+  agent_ws_url: string;
+  peer_url: string;
+  weight: number;
+  max_agents: number;
+  status: 'online' | 'offline' | 'draining' | 'disabled' | string;
+  draining: boolean;
+  connected_agents: number;
+  active_conns: number;
+  blocked_ips_count: number;
+  version: string;
+  arch: string;
+  metrics?: Record<string, unknown>;
+  last_heartbeat_at: string;
 }
 
 export interface UserInfo {

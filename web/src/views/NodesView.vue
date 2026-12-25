@@ -9,12 +9,13 @@ import {
   Layers,
   Pencil,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   Terminal,
   Trash2,
 } from 'lucide-vue-next';
-import type { DataNodeItem, DataPoolItem, NodeItem, NodePoolItem } from '@/types/api';
+import type { DataNodeItem, DataPoolItem, EdgeGatewayItem, NodeItem, NodePoolItem } from '@/types/api';
 import {
   deleteNodeApi,
   deletePoolApi,
@@ -26,6 +27,7 @@ import {
   type BootstrapTokenResult,
 } from '@/api/nodes';
 import { listDataPoolsApi } from '@/api/datapools';
+import { listGatewaysApi } from '@/api/gateways';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import { buildNodeJoinManifest } from '@/utils/nodeManifest';
@@ -37,17 +39,18 @@ import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 import DataPoolSection from '@/components/nodes/DataPoolSection.vue';
+import EdgeGatewaySection from '@/components/nodes/EdgeGatewaySection.vue';
 
 const route = useRoute();
 const router = useRouter();
 const { currentWorkspace, isSuperAdmin } = useSession();
 const toast = useToast();
 
-type NodesTabKey = 'compute' | 'pg' | 'redis';
+type NodesTabKey = 'compute' | 'gateway' | 'pg' | 'redis';
 
 function resolveTabFromRoute(): NodesTabKey {
   const raw = String(route.params.tab || route.query.tab || '').toLowerCase();
-  if (raw === 'pg' || raw === 'redis') return raw;
+  if (raw === 'gateway' || raw === 'pg' || raw === 'redis') return raw;
   return 'compute';
 }
 
@@ -62,6 +65,7 @@ function switchTab(tab: NodesTabKey) {
 
 const pools = ref<NodePoolItem[]>([]);
 const nodes = ref<NodeItem[]>([]);
+const gateways = ref<EdgeGatewayItem[]>([]);
 const dataPools = ref<DataPoolItem[]>([]);
 const dataNodes = ref<DataNodeItem[]>([]);
 const loading = ref(false);
@@ -144,12 +148,14 @@ const joinManifestView = computed(() => {
 async function loadData() {
   loading.value = true;
   try {
-    const [nodeRes, dataRes] = await Promise.all([
+    const [nodeRes, dataRes, gwRes] = await Promise.all([
       listNodesApi(currentWorkspace.value),
       listDataPoolsApi({ workspace: currentWorkspace.value }),
+      isSuperAdmin.value ? listGatewaysApi().catch(() => ({ gateways: [] })) : Promise.resolve({ gateways: [] }),
     ]);
     pools.value = nodeRes.pools || [];
     nodes.value = nodeRes.nodes || [];
+    gateways.value = gwRes.gateways || [];
     dataPools.value = dataRes.pools || [];
     dataNodes.value = dataRes.nodes || [];
     if (!joinForm.pool_slug && pools.value.length > 0) {
@@ -327,7 +333,7 @@ onMounted(() => void loadData());
   <div class="w-full flex flex-col gap-4">
     <PageHeader
       title="节点与资源池"
-      :subtitle="`算力 ${nodes.length} 台 · PG 数据节点 ${pgNodes.length} 台 · Redis 数据节点 ${redisNodes.length} 台`"
+      :subtitle="`算力 ${nodes.length} 台 · 边缘网关 ${gateways.length} 台 · PG 数据节点 ${pgNodes.length} 台 · Redis 数据节点 ${redisNodes.length} 台`"
     >
       <template #actions>
         <button type="button" class="deck-btn" :disabled="loading" @click="loadData">
@@ -363,6 +369,23 @@ onMounted(() => void loadData());
         <Cpu class="w-4 h-4" />
         <span>算力节点</span>
         <span class="font-mono-num opacity-75">({{ nodes.length }})</span>
+      </button>
+
+      <button
+        v-if="isSuperAdmin"
+        type="button"
+        class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+        :aria-pressed="activeTab === 'gateway'"
+        :style="
+          activeTab === 'gateway'
+            ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+            : { color: 'var(--text-secondary)' }
+        "
+        @click="switchTab('gateway')"
+      >
+        <Radio class="w-4 h-4" />
+        <span>边缘网关</span>
+        <span class="font-mono-num opacity-75">({{ gateways.length }})</span>
       </button>
 
       <button
@@ -535,6 +558,15 @@ onMounted(() => void loadData());
         </div>
       </div>
     </template>
+
+    <!-- 边缘网关视图 -->
+    <EdgeGatewaySection
+      v-else-if="activeTab === 'gateway'"
+      :gateways="gateways"
+      :loading="loading"
+      :is-super-admin="isSuperAdmin"
+      @refresh="loadData"
+    />
 
     <!-- PG 数据池视图 -->
     <DataPoolSection

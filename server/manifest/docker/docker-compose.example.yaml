@@ -52,6 +52,8 @@ services:
       FNDECK_JWT_SECRET: ${FNDECK_JWT_SECRET:?请在 .env 中配置 FNDECK_JWT_SECRET}
       FNDECK_BASE_DOMAIN: ${FNDECK_BASE_DOMAIN:-fn.example.com}
       FNDECK_HUB_INTERNAL_URL: ${FNDECK_HUB_INTERNAL_URL:-https://fn.example.com}
+      # Hub 运行角色：默认 all（兼任入口，兼容单机）；control 为纯中枢总控（关闭泛域名公网业务入口，配合独立边缘网关使用）
+      FNDECK_ROLE: ${FNDECK_ROLE:-all}
       # 多副本 Hub 协作时填入本副本内网可达地址（如 http://hub-1:8000）；单副本留空即可
       FNDECK_HUB_PEER_URL: ${FNDECK_HUB_PEER_URL:-}
       # 可选 S3 兼容对象存储（配合 --profile s3 启动 minio 或直接填七牛/OSS/R2 凭据），留空则用本地卷
@@ -78,6 +80,21 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_strong_pass}
     volumes:
       - fndeck_minio_data:/data
+
+  # 可选：纯边缘零主库入口网关（独立部署在任意公网服务器时仅需此服务，不依赖 PostgreSQL / Redis）
+  # 启动方式：docker compose --profile gateway up -d
+  gateway:
+    image: ghcr.io/ayflying/fndeck-gateway:${FNDECK_IMAGE_TAG:-latest}
+    profiles: ["gateway"]
+    restart: unless-stopped
+    ports:
+      - "18080:8000"
+    environment:
+      TZ: Asia/Shanghai
+      FNDECK_HUB_WS_URL: ${FNDECK_GATEWAY_HUB_WS_URL:-ws://hub:8000/gateway/connect}
+      FNDECK_GATEWAY_UID: ${FNDECK_GATEWAY_UID:-}
+      FNDECK_GATEWAY_TOKEN: ${FNDECK_GATEWAY_TOKEN:-}
+      FNDECK_LISTEN_ADDR: ":8000"
 
 volumes:
   fndeck_pg_data:

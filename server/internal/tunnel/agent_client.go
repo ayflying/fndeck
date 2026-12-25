@@ -15,6 +15,8 @@ import (
 	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
+
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 )
 
 // ControlHandler 由具体驱动（docker / k3s-knative）实现，用于处理 Hub 下发的控制指令。
@@ -32,16 +34,22 @@ type DataContainerHandler interface {
 	HandleDataContainerRemove(ctx context.Context, req DataContainerRemoveRequest) error
 }
 
-// AgentClient 负责在节点侧主动维护与 Hub 的加密长连接、断线指数退避重连与心跳上报。
+// AgentClient 负责在节点侧主动维护与 Hub 的加密长连接、断线指数退避重连、心跳上报，
+// 并根据 Hub 下发的 SyncGateways 指令自动管理多条并行边缘网关数据隧道。
 type AgentClient struct {
 	HubWSURL   string
 	NodeUID    string
 	AgentToken string
 	Handler    ControlHandler
+
+	edgePool *edgeGatewayPool
 }
 
 // RunForever 持续运行并在断线时按指数退避（1s → 最大 30s）自动重连，直至 ctx 取消。
 func (c *AgentClient) RunForever(ctx context.Context) error {
+	c.edgePool = newEdgeGatewayPool(ctx, c)
+	defer c.edgePool.CloseAll()
+
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
@@ -182,6 +190,9 @@ func (c *AgentClient) dispatchStream(ctx context.Context, stream *yamux.Stream) 
 		if hdrErr != nil || c.Handler == nil {
 			return
 		}
+		if rejectBannedProxyStream(stream, hdr.ClientIP) {
+			return
+		}
 		_ = c.Handler.HandleProxyStream(ctx, hdr, stream, br)
 	}
 }
@@ -238,6 +249,16 @@ func (c *AgentClient) handleControl(ctx context.Context, br *bufio.Reader, w io.
 			if err = json.Unmarshal(env.Payload, &req); err == nil {
 				err = dh.HandleDataContainerRemove(ctx, req)
 			}
+		}
+	case CmdSyncGateways:
+		var req SyncGatewaysPayload
+		if err = json.Unmarshal(env.Payload, &req); err == nil && c.edgePool != nil {
+			c.edgePool.Sync(req)
+		}
+	case CmdSyncBanList:
+		var req secguard.BanSyncPayload
+		if err = json.Unmarshal(env.Payload, &req); err == nil {
+			secguard.ApplySyncedBanList(req)
 		}
 	default:
 		err = gerror.New("未知控制指令：" + env.Command)

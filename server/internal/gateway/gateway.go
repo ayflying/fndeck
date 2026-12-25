@@ -442,6 +442,7 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		AppID:         appRec.Id,
 		WorkspaceSlug: ws.Slug,
 		AppSlug:       appRec.Slug,
+		ClientIP:      clientIP,
 	}
 	transport := &http.Transport{
 		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {

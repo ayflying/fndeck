@@ -1,0 +1,192 @@
+package tunnel
+
+import (
+	"encoding/json"
+
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
+	"github.com/ayflying/fndeck/server/internal/service/telemetry"
+)
+
+// Hub ↔ 纯边缘 Gateway 专属控制指令常量（复用 WebSocket + yamux 长连接，无需直连主库）。
+const (
+	// Gateway -> Hub 上行指令
+	GwCmdHeartbeat        = "gw_heartbeat"
+	GwCmdReportBans       = "gw_report_bans"
+	GwCmdReportLogs       = "gw_report_logs"
+	GwCmdReportUsage      = "gw_report_usage"
+	GwCmdFetchStaticAsset = "gw_fetch_static_asset"
+	GwCmdEnsureHosted     = "gw_ensure_hosted"
+	GwCmdPullSnapshot     = "gw_pull_snapshot"
+
+	// Hub -> Gateway 下行指令
+	GwCmdSyncSnapshot = "gw_sync_snapshot"
+	GwCmdSyncBanList  = "gw_sync_ban_list"
+	GwCmdSetDraining  = "gw_set_draining"
+)
+
+// EdgeBlockReason 表示应用因欠费或配额触发拦截的快照信息。
+type EdgeBlockReason struct {
+	HTTPStatus int    `json:"http_status"`
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+}
+
+// EdgeStaticEntry 表示静态站点清单中的单文件元信息（用于边缘纯内存路由匹配与回源缓存）。
+type EdgeStaticEntry struct {
+	Path        string `json:"path"`
+	ContentType string `json:"content_type"`
+	Size        int64  `json:"size"`
+	StorageKey  string `json:"storage_key"`
+	SHA256      string `json:"sha256,omitempty"`
+}
+
+// EdgeStaticSite 描述单个应用当前生效的前端静态站点索引。
+type EdgeStaticSite struct {
+	SiteID      int64                      `json:"site_id"`
+	VersionNo   int                        `json:"version_no"`
+	SPAFallback bool                       `json:"spa_fallback"`
+	Entries     map[string]EdgeStaticEntry `json:"entries"`
+}
+
+// EdgeAppRoute 描述边缘网关热路径路由单个应用所需的完整内存快照（零查库）。
+type EdgeAppRoute struct {
+	AppID           int64            `json:"app_id"`
+	WorkspaceID     int64            `json:"workspace_id"`
+	OwnerUserID     int64            `json:"owner_user_id"`
+	WorkspaceSlug   string           `json:"workspace_slug"`
+	AppSlug         string           `json:"app_slug"`
+	PoolID          int64            `json:"pool_id"`
+	AssignedNodeID  int64            `json:"assigned_node_id"`
+	AssignedNodeUID string           `json:"assigned_node_uid"`
+	ActiveReleaseID int64            `json:"active_release_id"`
+	AuthMode        string           `json:"auth_mode"`
+	AccessTokenHash string           `json:"access_token_hash,omitempty"`
+	RateLimitQPS    int              `json:"rate_limit_qps"`
+	Status          string           `json:"status"`
+	MigratingFrozen bool             `json:"migrating_frozen,omitempty"`
+	CPUCores        float64          `json:"cpu_cores,omitempty"`
+	MemoryMB        int              `json:"memory_mb,omitempty"`
+	MinScale        int              `json:"min_scale,omitempty"`
+	FnBlock         *EdgeBlockReason `json:"fn_block,omitempty"`
+	StaticBlock     *EdgeBlockReason `json:"static_block,omitempty"`
+	StaticSite      *EdgeStaticSite  `json:"static_site,omitempty"`
+}
+
+// EdgeNodeInfo 描述边缘网关校验 Agent 身份与路由转发所需的节点元信息（仅含令牌哈希，不传明文）。
+type EdgeNodeInfo struct {
+	NodeID           int64  `json:"node_id"`
+	NodeUID          string `json:"node_uid"`
+	PoolID           int64  `json:"pool_id"`
+	DriverType       string `json:"driver_type"`
+	DirectIngressURL string `json:"direct_ingress_url,omitempty"`
+	AgentTokenHash   string `json:"agent_token_hash"`
+	Status           string `json:"status"`
+}
+
+// EdgeDomainCert 描述自定义域名的 TLS SNI 证书（走加密 WSS 隧道下发，仅驻留边缘网关内存）。
+type EdgeDomainCert struct {
+	Domain  string `json:"domain"`
+	CertPEM string `json:"cert_pem"`
+	KeyPEM  string `json:"key_pem"`
+}
+
+// EdgeSnapshot 为 Hub 下发给纯边缘网关的全量路由、安全策略、证书与节点快照。
+type EdgeSnapshot struct {
+	Version        int64                   `json:"version"`
+	BaseDomain     string                  `json:"base_domain"`
+	Draining       bool                    `json:"draining"`
+	SecurityConfig secguard.SecurityConfig `json:"security_config"`
+	OTLPConfig     *telemetry.OTLPConfig   `json:"otlp_config,omitempty"`
+	Apps           []EdgeAppRoute          `json:"apps"`
+	CustomDomains  map[string]int64        `json:"custom_domains,omitempty"`
+	Certs          []EdgeDomainCert        `json:"certs,omitempty"`
+	Nodes          map[string]EdgeNodeInfo `json:"nodes,omitempty"`
+	PeerGateways   map[string]string       `json:"peer_gateways,omitempty"` // node_uid -> 其他持有隧道的在线网关 PeerURL
+	Bans           []secguard.BanSyncEntry `json:"bans,omitempty"`
+}
+
+// GatewayHeartbeatPayload 为边缘网关每 10 秒向 Hub 上报的实时运行指标与已连 Agent 清单。
+type GatewayHeartbeatPayload struct {
+	Version         string         `json:"version,omitempty"`
+	Arch            string         `json:"arch,omitempty"`
+	Draining        bool           `json:"draining,omitempty"`
+	ConnectedAgents int            `json:"connected_agents"`
+	ActiveConns     int            `json:"active_conns"`
+	BlockedIPsCount int            `json:"blocked_ips_count"`
+	PendingLogs     int            `json:"pending_logs"`
+	DroppedLogs     int64          `json:"dropped_logs"`
+	NodeUIDs        []string       `json:"node_uids,omitempty"`
+	Metrics         map[string]any `json:"metrics,omitempty"`
+}
+
+// GatewayReportBansPayload 为边缘网关去重排队上报给 Hub 的新清洗恶意 IP 批次。
+type GatewayReportBansPayload struct {
+	Bans []secguard.BanSyncEntry `json:"bans"`
+}
+
+// GatewayReportLogsPayload 为边缘网关排队攒批上报给 Hub 排队消费池的访问日志批次。
+type GatewayReportLogsPayload struct {
+	Logs []telemetry.EdgeLogItem `json:"logs"`
+}
+
+// EdgeUsageDelta 表示边缘网关按应用预聚合的计费增量，低频批量入账，压缩千倍写入压力。
+type EdgeUsageDelta struct {
+	AppID           int64   `json:"app_id"`
+	WorkspaceID     int64   `json:"workspace_id"`
+	OwnerUserID     int64   `json:"owner_user_id"`
+	PoolID          int64   `json:"pool_id"`
+	FnInvocations   int64   `json:"fn_invocations,omitempty"`
+	FnVCPUSec       float64 `json:"fn_vcpu_sec,omitempty"`
+	FnGBs           float64 `json:"fn_gbs,omitempty"`
+	FnEgressBytes   int64   `json:"fn_egress_bytes,omitempty"`
+	StaticRequests  int64   `json:"static_requests,omitempty"`
+	StaticEgress    int64   `json:"static_egress_bytes,omitempty"`
+}
+
+// GatewayReportUsagePayload 为边缘网关预聚合的分钟统计与计费增量批次。
+type GatewayReportUsagePayload struct {
+	Minutes []telemetry.EdgeMinuteBucket `json:"minutes,omitempty"`
+	Usage   []EdgeUsageDelta             `json:"usage,omitempty"`
+}
+
+// FetchStaticAssetRequest 为边缘网关静态缓存未命中时向 Hub 的一次性回源拉取请求。
+type FetchStaticAssetRequest struct {
+	AppID      int64  `json:"app_id"`
+	StorageKey string `json:"storage_key"`
+}
+
+// FetchStaticAssetResult 返回静态文件原始字节（JSON base64 编码）。
+type FetchStaticAssetResult struct {
+	Data []byte `json:"data"`
+}
+
+// EnsureHostedRequest 为边缘网关发现 Docker 节点重连后尚未托管目标应用时请求 Hub 自愈下发。
+type EnsureHostedRequest struct {
+	AppID   int64  `json:"app_id"`
+	NodeUID string `json:"node_uid"`
+}
+
+// SetDrainingPayload 为 Hub 向边缘网关实时下发排空维护开关的载荷。
+type SetDrainingPayload struct {
+	Draining bool `json:"draining"`
+}
+
+// GatewaySnapshotProvider 由 Hub 业务层实现，负责组装最新边缘路由与安全快照。
+type GatewaySnapshotProvider interface {
+	VerifyGatewayCredentials(ctx any, gatewayUID, token string) (*AssignedGateway, bool, error)
+	BuildEdgeSnapshot(gatewayUID string) (*EdgeSnapshot, error)
+	OnGatewayHeartbeat(gatewayUID string, hb GatewayHeartbeatPayload)
+	OnGatewayDisconnect(gatewayUID string)
+	ListAssignableGateways() []AssignedGateway
+	OnEdgeUsageReport(gatewayUID string, payload GatewayReportUsagePayload)
+	FetchStaticAsset(appID int64, storageKey string) ([]byte, error)
+	EnsureDockerNodeHosted(appID int64, nodeUID string) error
+}
+
+// ParseRawJSON 辅助函数，统一解包控制流载荷。
+func ParseRawJSON(raw json.RawMessage, dst any) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}

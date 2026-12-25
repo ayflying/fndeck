@@ -119,6 +119,7 @@ func IsBypassPath(rawPath string) bool {
 	switch {
 	case p == "/health",
 		p == "/agent/connect",
+		p == "/gateway/connect",
 		p == "/internal/peer/control",
 		p == "/internal/artifacts/download":
 		return true
@@ -270,8 +271,12 @@ func RecordAnomaly(ctx context.Context, ip, reason string, weight int) {
 	}
 }
 
-// BanIPTemporary 将指定 IP 写入临时封禁名单（支持多副本 Redis 共享 + 本地内存降级）。
+// BanIPTemporary 将指定 IP 写入临时封禁名单（支持多副本 Redis 共享 + 本地内存降级），并触发联防广播钩子。
 func BanIPTemporary(ctx context.Context, ip, reason string, durationSec int) {
+	banIPInternal(ctx, ip, reason, durationSec, true)
+}
+
+func banIPInternal(ctx context.Context, ip, reason string, durationSec int, emitHook bool) {
 	ip = stripPort(ip)
 	if ip == "" || IsWhitelisted(ip) {
 		return
@@ -312,6 +317,10 @@ func BanIPTemporary(ctx context.Context, ip, reason string, durationSec int) {
 	}
 	localBans[ip] = localBanEntry{record: rec, expiresAt: exp}
 	localGuardMu.Unlock()
+
+	if emitHook {
+		emitBanHook(ip, rec.Reason, exp)
+	}
 }
 
 // GetActiveBan 查询单个 IP 当前是否处于临时封禁期。
@@ -437,6 +446,7 @@ func UnbanIP(ctx context.Context, targetIP string) int {
 		localBans = make(map[string]localBanEntry)
 		localStrikes = make(map[string]localCounter)
 		localGuardMu.Unlock()
+		emitUnbanHook("*")
 		return removed
 	}
 
@@ -459,6 +469,9 @@ func UnbanIP(ctx context.Context, targetIP string) int {
 	}
 	delete(localStrikes, ip)
 	localGuardMu.Unlock()
+	if ip != "" {
+		emitUnbanHook(ip)
+	}
 	return removed
 }
 

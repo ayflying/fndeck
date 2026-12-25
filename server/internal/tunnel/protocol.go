@@ -29,6 +29,8 @@ const (
 	CmdInspectApp          = "inspect_app"
 	CmdDataContainerUp     = "data_container_up"
 	CmdDataContainerRemove = "data_container_remove"
+	CmdSyncGateways        = "sync_gateways"
+	CmdSyncBanList         = "sync_ban_list"
 )
 
 // ControlEnvelope 表示控制流上的单次请求或响应消息。
@@ -136,11 +138,28 @@ type DataContainerRemoveRequest struct {
 	RemoveVolume  bool   `json:"remove_volume,omitempty"`
 }
 
-// ProxyHeader 在 ProxyStream 首行以 JSON 换行写入，指明目标应用身份。
+// ProxyHeader 在 ProxyStream 首行以 JSON 换行写入，指明目标应用身份与客户端真实源 IP（供 Agent 二次联防拦截）。
 type ProxyHeader struct {
 	AppID         int64  `json:"app_id"`
 	WorkspaceSlug string `json:"workspace_slug"`
 	AppSlug       string `json:"app_slug"`
+	ClientIP      string `json:"client_ip,omitempty"`
+}
+
+// AssignedGateway 表示 Hub 自动调度分配给某个算力节点 Agent 的边缘入口网关信息。
+type AssignedGateway struct {
+	GatewayUID string `json:"gateway_uid"`
+	Name       string `json:"name,omitempty"`
+	Region     string `json:"region,omitempty"`
+	AgentWSURL string `json:"agent_ws_url"`
+	PeerURL    string `json:"peer_url,omitempty"`
+	Weight     int    `json:"weight,omitempty"`
+}
+
+// SyncGatewaysPayload 为 Hub 下发给 Agent 的目标边缘网关清单（Agent 据此自动增删数据隧道）。
+type SyncGatewaysPayload struct {
+	Version  int64             `json:"version"`
+	Gateways []AssignedGateway `json:"gateways"`
 }
 
 // wsNetConn 将 gorilla/websocket 连接适配为标准 net.Conn，供 yamux 直接复用。

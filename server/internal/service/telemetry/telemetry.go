@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gerror"
-	"github.com/gogf/gf/v2/frame/g"
 )
 
 // 扣费与访问日志分类常量，与计费核心维度一一对应。
@@ -27,8 +26,7 @@ const (
 	CategoryData    = "data"    // 内置数据库 SQL / KV / 集合读写
 	CategoryStorage = "storage" // 内置云存储上传 / 下载
 
-	maxPendingLogQueue = 2000 // 单批 15 秒窗口最大缓存条数，防止极端流量打爆内存或下游 OTLP
-	gzipMinBodyBytes   = 1024 // 超过 1KB 自动启用 gzip 压缩，降低 OTLP 出口带宽与下游解析压力
+	gzipMinBodyBytes = 1024 // 超过 1KB 自动启用 gzip 压缩，降低 OTLP 出口带宽与下游解析压力
 )
 
 // OTLPConfig 定义系统管理中可动态热更新的 OTLP 可观测性配置。
@@ -145,19 +143,23 @@ type pendingLog struct {
 	dbWU        int64
 }
 
-// Manager 维护实时滑动窗口、异步 OTLP 导出队列与热配置状态。
+// Manager 维护实时滑动窗口、异步有界 OTLP 排队导出引擎、预聚合 Redis 刷写缓冲与热配置状态。
 type Manager struct {
-	mu           sync.RWMutex
-	cfg          OTLPConfig
-	buckets      [60]*minuteBucket
-	logQueue     []pendingLog
-	droppedLogs  int64
-	lastFlushReq int64
-	lastFlushErr int64
-	totalReq     int64
-	totalErr     int64
-	started      bool
-	httpClient   *http.Client
+	mu                     sync.RWMutex
+	cfg                    OTLPConfig
+	buckets                [60]*minuteBucket
+	logQueue               []pendingLog
+	droppedLogs            int64
+	totalDroppedLogs       int64
+	consecutiveLogFailures int
+	logBackoffUntil        time.Time
+	pendingRedisDeltas     map[string]*redisMinuteDelta // 本地分钟级预聚合缓冲，定时批量刷写共享 Redis
+	lastFlushReq           int64
+	lastFlushErr           int64
+	totalReq               int64
+	totalErr               int64
+	started                bool
+	httpClient             *http.Client
 }
 
 var (
@@ -268,34 +270,33 @@ func (m *Manager) RecordGatewayRequest(rec GatewayRequestRecord) {
 
 	category := normalizeCategory(rec.Category, CategoryFn)
 	if m.cfg.Enabled && m.cfg.EnableLogs {
-		if len(m.logQueue) < maxPendingLogQueue {
-			sev := severityFromStatus(rec.Status)
-			target := truncateLogField(rec.Path, 180)
-			m.logQueue = append(m.logQueue, pendingLog{
-				tsNano:      now.UnixNano(),
-				severity:    sev,
-				body:        truncateLogField(fmt.Sprintf("%s %s -> %d (%.1fms, %dB)", rec.Method, target, rec.Status, rec.LatencyMs, rec.EgressBytes), 256),
-				userID:      rec.UserID,
-				workspaceID: rec.WorkspaceID,
-				appID:       rec.AppID,
-				app:         rec.App,
-				category:    category,
-				operation:   strings.ToUpper(strings.TrimSpace(rec.Method)),
-				target:      target,
-				method:      rec.Method,
-				path:        target,
-				status:      rec.Status,
-				latencyMs:   round1(rec.LatencyMs),
-				egressBytes: maxInt64Zero(rec.EgressBytes),
-			})
-		} else {
-			m.droppedLogs++
-		}
+		sev := severityFromStatus(rec.Status)
+		target := truncateLogField(rec.Path, 180)
+		m.enqueueLogLocked(pendingLog{
+			tsNano:      now.UnixNano(),
+			severity:    sev,
+			body:        truncateLogField(fmt.Sprintf("%s %s -> %d (%.1fms, %dB)", rec.Method, target, rec.Status, rec.LatencyMs, rec.EgressBytes), 256),
+			userID:      rec.UserID,
+			workspaceID: rec.WorkspaceID,
+			appID:       rec.AppID,
+			app:         rec.App,
+			category:    category,
+			operation:   strings.ToUpper(strings.TrimSpace(rec.Method)),
+			target:      target,
+			method:      rec.Method,
+			path:        target,
+			status:      rec.Status,
+			latencyMs:   round1(rec.LatencyMs),
+			egressBytes: maxInt64Zero(rec.EgressBytes),
+		})
 	}
+	// 先写入进程内分钟级预聚合缓冲，由后台 Worker 批量管道刷写共享 Redis，避免高 QPS 下每请求打穿 Redis。
+	var errDelta int64
+	if rec.Status >= 400 {
+		errDelta = 1
+	}
+	m.stageRedisDeltaLocked(minUnix, rec.Workspace, rec.App, 1, errDelta, rec.LatencyMs, []float64{rec.LatencyMs})
 	m.mu.Unlock()
-
-	// 同步写入共享 Redis 分钟桶（支持多副本 Hub 仪表盘全局指标一致，不持有进程锁）
-	recordGatewayRequestRedis(minUnix, rec.Workspace, rec.App, rec.Status, rec.LatencyMs)
 }
 
 // RecordUsageEvent 记录一次非网关扣费事件（内置 SQL/KV 读写或云存储上传/下载），仅异步推往 OTLP，不做自研聚合。
@@ -324,29 +325,25 @@ func (m *Manager) RecordUsageEvent(rec UsageEventRecord) {
 
 	m.mu.Lock()
 	if m.cfg.Enabled && m.cfg.EnableLogs {
-		if len(m.logQueue) < maxPendingLogQueue {
-			m.logQueue = append(m.logQueue, pendingLog{
-				tsNano:      now.UnixNano(),
-				severity:    severityFromStatus(status),
-				body:        truncateLogField(body, 256),
-				userID:      rec.UserID,
-				workspaceID: rec.WorkspaceID,
-				appID:       rec.AppID,
-				app:         rec.App,
-				category:    category,
-				operation:   op,
-				target:      target,
-				method:      rec.Method,
-				path:        truncateLogField(rec.Path, 180),
-				status:      status,
-				latencyMs:   round1(rec.LatencyMs),
-				egressBytes: maxInt64Zero(rec.EgressBytes),
-				dbRU:        maxInt64Zero(rec.DBRU),
-				dbWU:        maxInt64Zero(rec.DBWU),
-			})
-		} else {
-			m.droppedLogs++
-		}
+		m.enqueueLogLocked(pendingLog{
+			tsNano:      now.UnixNano(),
+			severity:    severityFromStatus(status),
+			body:        truncateLogField(body, 256),
+			userID:      rec.UserID,
+			workspaceID: rec.WorkspaceID,
+			appID:       rec.AppID,
+			app:         rec.App,
+			category:    category,
+			operation:   op,
+			target:      target,
+			method:      rec.Method,
+			path:        truncateLogField(rec.Path, 180),
+			status:      status,
+			latencyMs:   round1(rec.LatencyMs),
+			egressBytes: maxInt64Zero(rec.EgressBytes),
+			dbRU:        maxInt64Zero(rec.DBRU),
+			dbWU:        maxInt64Zero(rec.DBWU),
+		})
 	}
 	m.mu.Unlock()
 }
@@ -357,6 +354,8 @@ func (m *Manager) Snapshot(minutes int) DashboardSnapshot {
 	if minutes <= 0 || minutes > 60 {
 		minutes = 60
 	}
+	// 查询前顺手将本地未刷写的分钟预聚合增量立即刷新到 Redis，保证实时仪表盘无 2 秒延迟感。
+	m.flushRedisDeltas()
 	if snap, ok := snapshotFromRedis(minutes); ok {
 		return snap
 	}
@@ -484,50 +483,35 @@ func (m *Manager) startWorker() {
 	m.mu.Unlock()
 
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			m.flushOnce()
+		logTicker := time.NewTicker(3 * time.Second)
+		redisTicker := time.NewTicker(2 * time.Second)
+		metricTicker := time.NewTicker(15 * time.Second)
+		defer logTicker.Stop()
+		defer redisTicker.Stop()
+		defer metricTicker.Stop()
+		for {
+			select {
+			case <-redisTicker.C:
+				m.flushRedisDeltas()
+			case <-logTicker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				m.flushLogsStep(ctx, false)
+				cancel()
+			case <-metricTicker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				m.flushMetricsStep(ctx)
+				cancel()
+			}
 		}
 	}()
 }
 
 func (m *Manager) flushOnce() {
-	m.mu.Lock()
-	cfg := m.cfg
-	if !cfg.Enabled {
-		m.logQueue = nil
-		m.droppedLogs = 0
-		m.mu.Unlock()
-		return
-	}
-	logsBatch := m.logQueue
-	m.logQueue = nil
-	dropped := m.droppedLogs
-	m.droppedLogs = 0
-	deltaReq := m.totalReq - m.lastFlushReq
-	deltaErr := m.totalErr - m.lastFlushErr
-	m.lastFlushReq = m.totalReq
-	m.lastFlushErr = m.totalErr
-	m.mu.Unlock()
-
-	logsURL, metricsURL := resolveOTLPEndpoints(cfg)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	m.flushRedisDeltas()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	if dropped > 0 {
-		g.Log().Warningf(ctx, "OTLP 日志队列达到单批上限（%d），本周期丢弃 %d 条事件以保护主业务", maxPendingLogQueue, dropped)
-	}
-	if cfg.EnableLogs && logsURL != "" && len(logsBatch) > 0 {
-		if _, err := m.pushOTLPLogs(ctx, cfg, logsURL, logsBatch); err != nil {
-			g.Log().Warningf(ctx, "OTLP 日志批量上报失败（count=%d, url=%s）: %v", len(logsBatch), logsURL, err)
-		}
-	}
-	if cfg.EnableMetrics && metricsURL != "" && (deltaReq > 0 || deltaErr > 0) {
-		if _, err := m.pushOTLPMetrics(ctx, cfg, metricsURL, deltaReq, deltaErr); err != nil {
-			g.Log().Warningf(ctx, "OTLP 指标批量上报失败（url=%s）: %v", metricsURL, err)
-		}
-	}
+	m.flushLogsStep(ctx, true)
+	m.flushMetricsStep(ctx)
 }
 
 func resolveOTLPEndpoints(cfg OTLPConfig) (logsURL, metricsURL string) {

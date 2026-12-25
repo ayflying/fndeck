@@ -50,6 +50,13 @@
 | `InspectStatus` | 返回应用当前状态（`sleeping` / `starting` / `running` / `error`）、活跃实例数与最近错误 |
 | `data.container_up` | 算力节点托管数据容器启动/原地无损重建（供 PG / Redis 托管池在线改参数与切换单机/哨兵/集群模式，严格保留持久化命名卷） |
 | `data.container_remove` | 停止并清理算力节点上的托管 PG / Redis 数据容器（默认保留持久化数据卷防误删） |
+| `sync_gateways` | Hub 向算力节点 Agent 下发最新自动调度的边缘网关清单（Agent 仅配置 1 个 Hub 地址即可自动并行建连/摘除多台边缘网关的数据隧道） |
+| `sync_ban_list` | Hub 向全网边缘网关与全部在线 Agent 广播全量或增量联防封禁/解封 IP 名单（Agent 在代理流入口校验 `ProxyHeader.client_ip` 实现二次联防拦截） |
+
+### 1.4 Hub ↔ 纯边缘入口网关（`/gateway/connect`）协议
+- **连接认证**：独立边缘网关（`fndeck-gateway`）主动以 `WSS` 连向 Hub `/gateway/connect`，握手头携带 `X-Gateway-ID` 与 `X-Gateway-Token`，封装 `yamux` 多路复用控制会话，不直连主库与 Redis。
+- **下行指令（Hub → Gateway）**：`gw_sync_snapshot`（全量/增量路由、节点令牌哈希、静态清单、自定义域名 SNI 证书与安全策略快照）、`gw_sync_ban_list`（全网联防封禁/解封同步）、`gw_set_draining`（排空维护开关，`/health` 即时返回 `503`）。
+- **上行指令（Gateway → Hub）**：`gw_heartbeat`（连接数、拦截数、日志队列水位与主机指标）、`gw_report_bans`（CC 清洗封禁 IP 去重排队批量上报）、`gw_report_logs`（访问日志有界排队分片匀速上报）、`gw_report_usage`（分钟级指标与计费增量本地预聚合低频上报）、`gw_fetch_static_asset`（静态文件本地 LRU 缓存未命中时的一次性安全回源）。
 
 ---
 

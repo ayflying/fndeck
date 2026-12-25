@@ -49,6 +49,10 @@
 | `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发 Agent 接入令牌并登记新节点（指定归属节点池、名称、架构与直连地址） | `super_admin` |
 | `POST` | `/api/v1/admin/nodes/{id}/bootstrap-token` | 再次获取尚未连接成功节点的接入令牌与编排（支持主动重置；首次连接成功后自动焚毁密文并禁止回显） | `super_admin` |
 | `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、归属节点池、CPU 架构、直连入口地址；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
+| `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关，或注册新边缘网关并一次性签发 `fng_` 接入令牌 | `super_admin` |
+| `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关地址/区域/权重/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
+| `POST` | `/api/v1/admin/gateways/{id}/drain` | 一键切换边缘网关排空维护状态（网关 `/health` 即时返回 `503` 且通知 Agent 摘除隧道） | `super_admin` |
+| `POST` | `/api/v1/admin/gateways/{id}/reset-token` | 重置边缘网关接入令牌并主动断开旧会话 | `super_admin` |
 | `GET` | `/api/v1/admin/settings` | 读取系统动态配置快照（平台基础策略 / 防刷保护 / OTLP / S3 / Casdoor，敏感密钥脱敏，附平台今日防刷消耗汇总） | `super_admin` |
 | `PUT` | `/api/v1/admin/settings/otlp` | 保存并热生效 OTLP 日志与指标上报配置（独立 `stream_name` 字段指定日志流名，对应 OpenObserve 的 `stream-name` 请求头，兼容旧版自定义 Headers 中的同名项；统一异步批量上报云函数、定时任务、静态托管、数据读写与云存储四类扣费事件，超过 1KB 自动 gzip 压缩并附带 `fndeck.user_id`、`fndeck.workspace_id`、`fndeck.app_id` 归属属性） | `super_admin` |
 | `GET` | `/api/v1/workspaces/{ws}/apps/{app}/access-stats` | 通过 Hub 代理直接向 OpenObserve 执行租户隔离 SQL 聚合，返回应用在 `15m`/`1h`/`6h`/`24h`/`7d` 内的分类汇总、趋势分桶与流量/耗时/读写 Top 10 费用去向榜 | `viewer` + `logs:read` |

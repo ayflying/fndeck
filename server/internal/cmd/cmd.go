@@ -21,6 +21,7 @@ import (
 	ctrlCloud "github.com/ayflying/fndeck/server/internal/controller/cloud"
 	ctrlData "github.com/ayflying/fndeck/server/internal/controller/data"
 	ctrlDataPool "github.com/ayflying/fndeck/server/internal/controller/datapool"
+	ctrlGateway "github.com/ayflying/fndeck/server/internal/controller/gateway"
 	ctrlNode "github.com/ayflying/fndeck/server/internal/controller/node"
 	ctrlToken "github.com/ayflying/fndeck/server/internal/controller/token"
 	ctrlWorkspace "github.com/ayflying/fndeck/server/internal/controller/workspace"
@@ -36,6 +37,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/cronsched"
 	"github.com/ayflying/fndeck/server/internal/service/datapool"
 	"github.com/ayflying/fndeck/server/internal/service/domaintls"
+	"github.com/ayflying/fndeck/server/internal/service/gatewaymgr"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
@@ -46,16 +48,29 @@ import (
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
-// RegisterRoutes 统一装配 Hub 的泛域名网关、隧道入口、控制面 REST API、内置数据 API 与 MCP 服务。
+// CurrentHubRole 解析当前 Hub 启动角色：默认 all（兼任入口，兼容单机）；control 为纯中枢总控（关闭泛域名业务入口）。
+func CurrentHubRole() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FNDECK_ROLE"))) {
+	case consts.HubRoleControl:
+		return consts.HubRoleControl
+	default:
+		return consts.HubRoleAll
+	}
+}
+
+// RegisterRoutes 统一装配 Hub 的泛域名网关、隧道入口、边缘网关调度中枢、控制面 REST API、内置数据 API 与 MCP 服务。
 func RegisterRoutes(s *ghttp.Server) {
 	configureOpenAPI(s)
 
 	var (
+		hubRole       = CurrentHubRole()
 		middlewareSvc = svcMiddleware.New()
 		nodeSvc       = svcNode.New()
 		appSvc        = svcApp.New()
 		artifactSvc   = artifact.New()
 		tunnelHub     = tunnel.DefaultHub()
+		gwHub         = tunnel.DefaultGatewayHub()
+		gwMgr         = gatewaymgr.Default()
 		gw            = gateway.New(tunnelHub)
 		mcpSrv        = mcp.New()
 		publicRoutes  = map[string]struct{}{
@@ -67,31 +82,42 @@ func RegisterRoutes(s *ghttp.Server) {
 		}
 	)
 
-	// 绑定 Agent 握手鉴权、心跳更新、断线与重连自愈对账回调
+	// 绑定边缘网关中枢提供器与全网联防封禁广播钩子
+	gwHub.SetProvider(gwMgr)
+	secguard.SetSyncHooks("hub", gwHub.EnqueueBanBroadcast, gwHub.EnqueueUnbanBroadcast)
+
+	// 绑定 Agent 握手鉴权、心跳更新、断线与重连自愈对账回调（含自动下发边缘网关分配清单与联防黑名单）
 	tunnelHub.SetCallbacks(
 		nodeSvc.VerifyAgentCredentials,
 		nodeSvc.OnAgentHeartbeat,
 		nodeSvc.OnAgentDisconnect,
 	)
-	tunnelHub.SetConnectCallback(appSvc.ReconcileNodeOnConnect)
+	tunnelHub.SetConnectCallback(func(ctx context.Context, nodeUID string) {
+		appSvc.ReconcileNodeOnConnect(ctx, nodeUID)
+		gwHub.SyncAgentOnConnect(ctx, nodeUID)
+	})
 	gw.SetReconciler(appSvc)
 
-	// 注册多副本 Hub 集群广播回调（热配置与缓存失效跨副本秒级同步）
-	registerClusterHandlers(gw)
+	// 注册多副本 Hub 集群广播回调（热配置与缓存失效跨副本秒级同步，同时触发边缘网关快照更新）
+	registerClusterHandlers(gw, gwHub)
 
-	// 最外层前置 Hook（早于静态文件服务）：识别 <app>.<ws>.<base_domain> 泛域名请求并透传至对应节点，
-	// 防止泛域名根路径 `/` 或同名静态路径被 Vue 控制台的 index.html 拦截，其余放行给控制面与前端页。
-	s.BindHookHandler("/*", ghttp.HookBeforeServe, gw.HookBeforeServe)
+	// 仅在 all 模式下挂载泛域名与自定义域名公网应用转发；control 模式下 Hub 作为纯中枢总控，彻底隔离公网业务攻击面。
+	if hubRole != consts.HubRoleControl {
+		s.BindHookHandler("/*", ghttp.HookBeforeServe, gw.HookBeforeServe)
+	}
 
-	// 健康检查接口（免鉴权），附带当前服务版本号、运行模式、存储后端与 OTLP 状态
+	// 健康检查接口（免鉴权），附带当前服务版本号、运行角色、集群模式、在线边缘网关数、存储后端与 OTLP 排队水位
 	s.BindHandler("GET:/health", func(r *ghttp.Request) {
 		r.Response.WriteJson(g.Map{
 			"status":           "ok",
 			"version":          consts.CurrentVersion(),
+			"role":             hubRole,
 			"hub_mode":         tunnelHub.HubMode(),
+			"online_gateways":  len(gwHub.OnlineGatewayUIDs()),
 			"kv_backend":       appdata.DefaultKVStore().Backend(),
 			"artifact_backend": artifactSvc.Backend(),
 			"otlp_enabled":     telemetry.Default().Enabled(),
+			"telemetry_queue":  telemetry.Default().QueueStats(),
 		})
 	})
 
@@ -103,6 +129,9 @@ func RegisterRoutes(s *ghttp.Server) {
 
 	// Agent 加密 WebSocket + yamux 长连接入口
 	s.BindHandler("GET:/agent/connect", tunnelHub.HandleAgentConnect)
+
+	// 纯边缘入口网关（fndeck-gateway）加密控制长连接入口
+	s.BindHandler("GET:/gateway/connect", gwHub.HandleGatewayConnect)
 
 	// 多副本 Hub 内部跨节点控制指令转发入口（HMAC 签名校验）
 	s.BindHandler("POST:/internal/peer/control", tunnelHub.HandlePeerControl)
@@ -203,6 +232,7 @@ func RegisterRoutes(s *ghttp.Server) {
 			ctrlWorkspace.NewV1(),
 			ctrlToken.NewV1(),
 			ctrlNode.NewV1(),
+			ctrlGateway.NewV1(),
 			ctrlDataPool.NewV1(),
 			ctrlApp.NewV1(),
 			ctrlAdmin.NewV1(),
@@ -221,25 +251,29 @@ func RegisterRoutes(s *ghttp.Server) {
 	}
 }
 
-func registerClusterHandlers(gw *gateway.Gateway) {
+func registerClusterHandlers(gw *gateway.Gateway, gwHub *tunnel.GatewayHub) {
 	cfgSvc := sysconfig.New()
 	clusterbus.RegisterHandler(clusterbus.TopicSysConfigReload, func(ctx context.Context, key string) {
 		cfgSvc.ReloadKey(ctx, key)
+		gwHub.ScheduleSnapshotBroadcast()
 	})
 	clusterbus.RegisterHandler(clusterbus.TopicBillingInvalidateUser, func(_ context.Context, rawUserID string) {
 		if uid, err := strconv.ParseInt(strings.TrimSpace(rawUserID), 10, 64); err == nil && uid > 0 {
 			billing.DefaultMeter().InvalidateUserCacheLocal(uid)
 		}
+		gwHub.ScheduleSnapshotBroadcast()
 	})
 	clusterbus.RegisterHandler(clusterbus.TopicStaticInvalidateApp, func(_ context.Context, rawAppID string) {
 		if appID, err := strconv.ParseInt(strings.TrimSpace(rawAppID), 10, 64); err == nil && appID > 0 {
 			staticsite.InvalidateAppCacheLocal(appID)
 		}
+		gwHub.ScheduleSnapshotBroadcast()
 	})
 	clusterbus.RegisterHandler(clusterbus.TopicDomainInvalidate, func(_ context.Context, domain string) {
 		gw.InvalidateDomainCache(domain)
 		domaintls.InvalidateHost(domain)
 		secguard.InvalidateSubdomainCacheLocal(domain)
+		gwHub.ScheduleSnapshotBroadcast()
 	})
 	clusterbus.RegisterHandler(clusterbus.TopicDataPoolInvalidate, func(_ context.Context, rawNodeID string) {
 		nodeID, _ := strconv.ParseInt(strings.TrimSpace(rawNodeID), 10, 64)
@@ -248,6 +282,7 @@ func registerClusterHandlers(gw *gateway.Gateway) {
 	clusterbus.RegisterHandler(clusterbus.TopicMigrationInvalidate, func(_ context.Context, rawAppID string) {
 		appID, _ := strconv.ParseInt(strings.TrimSpace(rawAppID), 10, 64)
 		migrationguard.InvalidateLocal(appID)
+		gwHub.ScheduleSnapshotBroadcast()
 	})
 }
 
@@ -269,6 +304,8 @@ var (
 			svcApp.New().RecoverInterruptedMigrations(ctx)
 			// 启动异常错误率主动告警巡检
 			alert.StartMonitor(ctx)
+			// 启动边缘网关路由快照低频兜底同步（每 30 秒，实时变更由事件防抖秒级触发）
+			gatewaymgr.Default().StartPeriodicSync(ctx)
 			s := g.Server()
 			RegisterRoutes(s)
 			// 可选启用原生 SNI HTTPS 监听（配置 FNDECK_HTTPS_ADDR 如 :8443 时直接按自定义域名上传的证书完成 TLS 握手）

@@ -115,6 +115,27 @@
 
 - **索引**：`UNIQUE(node_uid)`、`INDEX(pool_id, status)`。
 
+#### 6.5 `edge_gateways`（独立边缘入口网关表，迁移 `000015`）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 边缘网关主键 ID |
+| `gateway_uid` | `VARCHAR(64)` | NOT NULL | 网关全局唯一标识（握手 `X-Gateway-ID`，未删除唯一） |
+| `name` | `VARCHAR(64)` | NOT NULL | 网关备注名称 |
+| `region` | `VARCHAR(64)` | NOT NULL DEFAULT '' | 区域或分组标签（留空表示全局通用） |
+| `public_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 公网入口展示地址 |
+| `agent_ws_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 供 Agent 主动建连的数据隧道 WebSocket 地址 |
+| `peer_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 可选跨网关兜底转发地址 |
+| `token_hash` | `CHAR(64)` | NOT NULL | 网关持久认证令牌 SHA-256 哈希 |
+| `weight` | `INT` | NOT NULL DEFAULT 100 | 调度权重（1~1000） |
+| `max_agents` | `INT` | NOT NULL DEFAULT 0 | 最大可接入 Agent 隧道数（0 表示不限） |
+| `status` | `VARCHAR(32)` | NOT NULL DEFAULT 'offline' | 运行状态：`online` / `offline` / `draining` / `disabled` |
+| `draining` | `BOOLEAN` | NOT NULL DEFAULT FALSE | 是否处于排空维护模式 |
+| `connected_agents` / `active_conns` / `blocked_ips_count` | `INT` | NOT NULL DEFAULT 0 | 实时已连 Agent 数、活跃连接数与联防封禁 IP 数 |
+| `version` / `arch` / `metrics_json` | `VARCHAR / JSONB` | DEFAULT | 版本、架构及最近心跳指标（含日志队列水位） |
+| `last_heartbeat_at` / `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 心跳与 GoFrame 自动维护时间字段 |
+
+- **索引**：`UNIQUE(gateway_uid) WHERE deleted_at IS NULL`、`INDEX(status, region)`。
+
 ---
 
 ### 三、应用与发版配置域（3 张）

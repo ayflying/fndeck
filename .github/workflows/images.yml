@@ -164,6 +164,9 @@ jobs:
           - name: agent
             context: .
             file: server/manifest/docker/Dockerfile.agent
+          - name: gateway
+            context: .
+            file: server/manifest/docker/Dockerfile.gateway
           - name: runtime-node
             context: runtimes/node
             file: runtimes/node/Dockerfile

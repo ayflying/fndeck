@@ -55,6 +55,18 @@ const (
 	NodeStatusOffline  = "offline"
 	NodeStatusDraining = "draining"
 
+	// Hub 运行角色常量（默认 all 兼容单机；control 为中枢总控关闭公网业务流量；gateway 为纯边缘入口）
+	HubRoleAll     = "all"
+	HubRoleControl = "control"
+	HubRoleGateway = "gateway"
+
+	// 边缘网关状态与令牌前缀常量
+	GatewayTokenPrefix    = "fng_"
+	GatewayStatusOnline   = "online"
+	GatewayStatusOffline  = "offline"
+	GatewayStatusDraining = "draining"
+	GatewayStatusDisabled = "disabled"
+
 	DataEnginePG    = "pg"
 	DataEngineRedis = "redis"
 
