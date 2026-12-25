@@ -83,6 +83,7 @@ func RegisterRoutes(s *ghttp.Server) {
 	)
 
 	// 绑定边缘网关中枢提供器与全网联防封禁广播钩子
+	gwMgr.SetReconciler(appSvc)
 	gwHub.SetProvider(gwMgr)
 	secguard.SetSyncHooks("hub", gwHub.EnqueueBanBroadcast, gwHub.EnqueueUnbanBroadcast)
 

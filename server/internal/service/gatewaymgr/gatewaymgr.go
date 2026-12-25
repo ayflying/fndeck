@@ -75,10 +75,21 @@ type UpdateInput struct {
 	Draining   *bool
 }
 
+// AppReconciler 定义按需触发 Docker 节点重连后应用自愈的薄接口，与中心网关保持一致。
+type AppReconciler interface {
+	EnsureAppReady(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, preferFailover bool) (*entity.Nodes, error)
+}
+
 // Service 实现边缘网关的持久化管理与 tunnel.GatewaySnapshotProvider 协议回调。
 type Service struct {
 	gwHub           *tunnel.GatewayHub
+	reconciler      AppReconciler
 	snapshotVersion atomic.Int64
+}
+
+// SetReconciler 注入应用自愈对账服务，确保纯边缘网关首包访问刚重启的 Docker 节点时自动补发活跃版本。
+func (s *Service) SetReconciler(r AppReconciler) {
+	s.reconciler = r
 }
 
 var defaultSvc *Service
@@ -591,9 +602,26 @@ func (s *Service) FetchStaticAsset(_ int64, storageKey string) ([]byte, error) {
 	return artifact.DefaultStore().Get(ctx, key)
 }
 
-// EnsureDockerNodeHosted 保留扩展钩子，供边缘网关发现重启后的 Docker 节点需要重下发时触发。
-func (s *Service) EnsureDockerNodeHosted(_ int64, _ string) error {
-	return nil
+// EnsureDockerNodeHosted 当纯边缘网关首包访问刚重启的 Docker 算力节点时，由 Hub 触发该应用活跃版本自动重下发自愈。
+func (s *Service) EnsureDockerNodeHosted(appID int64, nodeUID string) error {
+	if s.reconciler == nil || appID <= 0 || strings.TrimSpace(nodeUID) == "" {
+		return nil
+	}
+	if tunnel.DefaultHub().IsAppHostedOnNode(nodeUID, appID) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	var appRec *entity.Apps
+	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&appRec); err != nil || appRec == nil || appRec.ActiveReleaseId <= 0 {
+		return nil
+	}
+	var ws *entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws); err != nil || ws == nil {
+		return nil
+	}
+	_, err := s.reconciler.EnsureAppReady(ctx, ws, appRec, false)
+	return err
 }
 
 func normalizeWeight(w int) int {

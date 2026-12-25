@@ -10,11 +10,13 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/gateway"
@@ -36,6 +38,10 @@ type Server struct {
 	reporter    *Reporter
 	upgrader    websocket.Upgrader
 	activeConns atomic.Int64
+
+	hostedMu   sync.RWMutex
+	hostedApps map[string]struct{} // "<node_uid>:<app_id>"，节点重连时自动清空触发首包自愈
+	healGroup  singleflight.Group
 }
 
 // NewServer 组装纯边缘网关请求处理器，并绑定本地 CC 清洗事件到联防上报队列。
@@ -49,6 +55,7 @@ func NewServer(gatewayUID string, store *Store, agentHub *tunnel.Hub, hubClient 
 		agentHub:   agentHub,
 		hubClient:  hubClient,
 		reporter:   reporter,
+		hostedApps: make(map[string]struct{}),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
@@ -155,7 +162,46 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		_ = ws.Close()
 		return
 	}
+	// 算力节点刚重连边缘网关时清理其已托管缓存，确保休眠应用在首包请求时经 Hub 完成自愈重下发
+	s.clearNodeHosted(nodeUID)
 	s.agentHub.AttachExternalSession(nodeUID, secguard.ExtractRealClientIP(r), session)
+	s.clearNodeHosted(nodeUID)
+}
+
+func (s *Server) clearNodeHosted(nodeUID string) {
+	prefix := strings.TrimSpace(nodeUID) + ":"
+	s.hostedMu.Lock()
+	for k := range s.hostedApps {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.hostedApps, k)
+		}
+	}
+	s.hostedMu.Unlock()
+}
+
+func (s *Server) ensureDockerHosted(ctx context.Context, appID int64, nodeUID string) error {
+	if s.hubClient == nil || appID <= 0 || strings.TrimSpace(nodeUID) == "" {
+		return nil
+	}
+	key := fmt.Sprintf("%s:%d", strings.TrimSpace(nodeUID), appID)
+	s.hostedMu.RLock()
+	_, ok := s.hostedApps[key]
+	s.hostedMu.RUnlock()
+	if ok {
+		return nil
+	}
+	_, err, _ := s.healGroup.Do(key, func() (any, error) {
+		callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		if err := s.hubClient.EnsureHosted(callCtx, appID, nodeUID); err != nil {
+			return nil, err
+		}
+		s.hostedMu.Lock()
+		s.hostedApps[key] = struct{}{}
+		s.hostedMu.Unlock()
+		return nil, nil
+	})
+	return err
 }
 
 func (s *Server) resolveRoute(r *http.Request) (*tunnel.EdgeAppRoute, string, bool) {
@@ -266,6 +312,12 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 	if strings.TrimSpace(nodeInfo.DirectIngressURL) != "" {
 		proxyStatus = s.proxyDirect(cw, r, nodeInfo.DirectIngressURL, route)
 	} else if s.agentHub.HasLocalSession(route.AssignedNodeUID) {
+		if nodeInfo.DriverType == consts.DriverDocker {
+			if healErr := s.ensureDockerHosted(r.Context(), route.AppID, route.AssignedNodeUID); healErr != nil {
+				writeEdgeJSON(w, http.StatusBadGateway, "节点重连自愈恢复应用失败："+healErr.Error())
+				return
+			}
+		}
 		proxyStatus = s.proxyLocalTunnel(cw, r, route, clientIP)
 	} else if peerURL := s.store.LookupPeerGateway(route.AssignedNodeUID); peerURL != "" && strings.TrimSpace(r.Header.Get(tunnel.HeaderPeerHop)) == "" {
 		proxyStatus = s.proxyPeerGateway(cw, r, peerURL, route.AssignedNodeUID)
