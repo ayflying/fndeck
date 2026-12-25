@@ -144,7 +144,10 @@ onMounted(() => void loadOverview());
         >
           <Crown class="w-3.5 h-3.5 text-amber-500" />
           <span>套餐：{{ overview.active_plan.plan_name }}</span>
-          <label class="inline-flex items-center gap-1 font-normal cursor-pointer pl-1 border-l" style="border-color: var(--border-line); color: var(--text-secondary)">
+          <label
+            class="inline-flex items-center gap-1 font-normal cursor-pointer pl-1 border-l"
+            style="border-color: var(--border-line); color: var(--text-secondary)"
+          >
             <input
               type="checkbox"
               :checked="overview.active_plan.overage_payg"
@@ -185,15 +188,37 @@ onMounted(() => void loadOverview());
       正在统计应用实时资源用量…
     </div>
 
-    <!-- 四栏资源概况网格 -->
-    <div
-      v-else-if="overview"
-      class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6"
-    >
-      <!-- 第 1 栏：云函数 -->
-      <div class="flex flex-col gap-4 min-w-0">
+    <template v-else-if="overview">
+      <!-- 上半区：6 项核心动态消耗统一采用圆环图形展示（手机 2×3 / 平板 3×2 / 桌面 6×1） -->
+      <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
+        <!-- 1. CPU 使用量 -->
         <UsageRingGauge
-          title="云函数内存使用量"
+          title="CPU 使用量"
+          caption="本月已用"
+          :value-text="formatVCPUs(overview.fn_month_vcpu_sec)"
+          tip-title="云函数 CPU 使用量（vCPUs）如何计算？"
+          :tip-lines="[
+            '公式：有效活跃副本数 × 实例配置 CPU 核数（vCPU）× 容器实际活跃时长（秒）。',
+            '与内存 GBs 共享同应用并发去重与冷启动剔除机制，前端静态网页直出不消耗本项额度。',
+          ]"
+          tip-example="例：0.5 核应用活跃 10 分钟 = 0.5 × 600 = 300 vCPUs；若调高至 2 核则为 1200 vCPUs。"
+          :limit-text="
+            activeLimits?.max_monthly_vcpu_sec
+              ? `总限额 ${formatCount(activeLimits.max_monthly_vcpu_sec)} vCPUs`
+              : activeLimits?.max_daily_vcpu_sec
+                ? `日限 ${formatVCPUs(activeLimits.max_daily_vcpu_sec)}`
+                : '按量 · 不限额'
+          "
+          :percent="
+            activeLimits?.max_monthly_vcpu_sec
+              ? pct(overview.fn_month_vcpu_sec, activeLimits.max_monthly_vcpu_sec)
+              : pct(overview.fn_today_vcpu_sec, activeLimits?.max_daily_vcpu_sec || 0)
+          "
+        />
+
+        <!-- 2. 内存使用量 -->
+        <UsageRingGauge
+          title="内存使用量"
           caption="本月已用"
           :value-text="formatGBs(overview.fn_month_gbs)"
           tip-title="云函数内存使用量（GBs）如何计算？"
@@ -218,92 +243,106 @@ onMounted(() => void loadOverview());
               : pct(overview.fn_today_gbs, activeLimits?.max_daily_gbs || 0)
           "
         />
-        <div class="flex flex-col gap-3.5 pt-2 border-t" style="border-color: var(--border-line)">
-          <UsageMetricBar
-            label="CPU 使用量"
-            period-tag="本月"
-            tip-title="云函数 CPU 使用量（vCPUs）如何计算？"
-            :tip-lines="[
-              '公式：有效活跃副本数 × 实例配置 CPU 核数（vCPU）× 容器实际活跃时长（秒）。',
-              '与内存 GBs 共享同应用并发去重与冷启动剔除机制，前端静态网页直出不消耗本项额度。',
-            ]"
-            tip-example="例：0.5 核应用活跃 10 分钟 = 0.5 × 600 = 300 vCPUs；若调高至 2 核则为 1200 vCPUs。"
-            :percent="
-              activeLimits?.max_monthly_vcpu_sec
-                ? pct(overview.fn_month_vcpu_sec, activeLimits.max_monthly_vcpu_sec)
-                : pct(overview.fn_today_vcpu_sec, activeLimits?.max_daily_vcpu_sec || 0)
-            "
-            :summary-text="
-              activeLimits?.max_monthly_vcpu_sec
-                ? `本月已用 ${formatVCPUs(overview.fn_month_vcpu_sec)}，总限额 ${formatCount(activeLimits.max_monthly_vcpu_sec)} vCPUs`
-                : activeLimits?.max_daily_vcpu_sec
-                  ? `本月 ${formatVCPUs(overview.fn_month_vcpu_sec)} · 日限 ${formatVCPUs(activeLimits.max_daily_vcpu_sec)}`
-                  : `本月已用 ${formatVCPUs(overview.fn_month_vcpu_sec)}，按量不限额`
-            "
-          />
-          <UsageMetricBar
-            label="调用次数"
-            period-tag="本月"
-            :tip-lines="[
-              '每次成功转发至后端应用容器的 HTTP 请求或 WebSocket 握手记为 1 次调用。',
-              '前端静态网页直出、以及被网关限流/鉴权拦截的请求均不计入调用次数。',
-            ]"
-            :percent="
-              activeLimits?.max_monthly_invocations
-                ? pct(overview.fn_month_invocations, activeLimits.max_monthly_invocations)
-                : pct(overview.fn_today_invocations, activeLimits?.max_daily_invocations || 0)
-            "
-            :summary-text="
-              activeLimits?.max_monthly_invocations
-                ? `本月已用 ${formatCount(overview.fn_month_invocations)}次，总限额 ${formatCount(activeLimits.max_monthly_invocations)}次`
-                : activeLimits?.max_daily_invocations
-                  ? `本月 ${formatCount(overview.fn_month_invocations)}次 · 今日 ${formatCount(overview.fn_today_invocations)} / ${formatCount(activeLimits.max_daily_invocations)}次`
-                  : `本月已用 ${formatCount(overview.fn_month_invocations)}次，按量不限额`
-            "
-          />
-          <UsageMetricBar
-            label="出网流量"
-            period-tag="本月"
-            :tip-lines="[
-              '统计后端云函数返回给客户端的响应体下行流量（1 GB = 1024 MB）。',
-              '请求入站流量不计费；内置云存储与前端网页托管的流量单独核算，不重复计入此处。',
-            ]"
-            :percent="
-              activeLimits?.max_monthly_fn_egress_mb
-                ? pct(overview.fn_month_egress_bytes, activeLimits.max_monthly_fn_egress_mb * 1024 * 1024)
-                : pct(overview.fn_today_egress_bytes, (activeLimits?.max_daily_egress_mb || 0) * 1024 * 1024)
-            "
-            :summary-text="
-              activeLimits?.max_monthly_fn_egress_mb
-                ? `本月已用 ${formatBytes(overview.fn_month_egress_bytes)}，总限额 ${formatMB(activeLimits.max_monthly_fn_egress_mb)}`
-                : activeLimits?.max_daily_egress_mb
-                  ? `本月 ${formatBytes(overview.fn_month_egress_bytes)} · 今日上限 ${formatMB(activeLimits.max_daily_egress_mb)}`
-                  : `本月已用 ${formatBytes(overview.fn_month_egress_bytes)}，按量不限额`
-            "
-          />
-        </div>
-      </div>
 
-      <!-- 第 2 栏：云数据库（KV + Collections + PG Schema） -->
-      <div class="flex flex-col gap-4 min-w-0">
+        <!-- 3. 函数调用次数 -->
         <UsageRingGauge
-          title="云数据库容量"
-          caption="当前容量"
-          :value-text="formatBytes(overview.db_storage_bytes)"
+          title="函数调用次数"
+          caption="本月已用"
+          :value-text="`${formatCount(overview.fn_month_invocations)} 次`"
           :tip-lines="[
-            '实时汇总当前应用在内置数据层的磁盘占用，包含：KV 键值存储、轻量集合文档（Collections）及已开通的独立 PostgreSQL Schema。',
-            '清理无用表数据或过期 KV 后，当前占用容量会自动下降。',
+            '每次成功转发至后端应用容器的 HTTP 请求或 WebSocket 握手记为 1 次调用。',
+            '前端静态网页直出、以及被网关限流/鉴权拦截的请求均不计入调用次数。',
           ]"
           :limit-text="
-            maxDBBytes > 0
-              ? `总限额 ${formatMB(activeLimits!.max_db_storage_mb || activeLimits!.max_storage_mb)}`
-              : app.enable_postgres
-                ? 'KV + PG · 按量'
-                : 'KV / 集合 · 按量'
+            activeLimits?.max_monthly_invocations
+              ? `总限额 ${formatCount(activeLimits.max_monthly_invocations)} 次`
+              : activeLimits?.max_daily_invocations
+                ? `今日 ${formatCount(overview.fn_today_invocations)} / ${formatCount(activeLimits.max_daily_invocations)}`
+                : '按量 · 不限额'
           "
-          :percent="pct(overview.db_storage_bytes, maxDBBytes)"
+          :percent="
+            activeLimits?.max_monthly_invocations
+              ? pct(overview.fn_month_invocations, activeLimits.max_monthly_invocations)
+              : pct(overview.fn_today_invocations, activeLimits?.max_daily_invocations || 0)
+          "
         />
-        <div class="flex flex-col gap-3.5 pt-2 border-t" style="border-color: var(--border-line)">
+
+        <!-- 4. 函数出网流量 -->
+        <UsageRingGauge
+          title="函数出网流量"
+          caption="本月已用"
+          :value-text="formatBytes(overview.fn_month_egress_bytes)"
+          :tip-lines="[
+            '统计后端云函数返回给客户端的响应体下行流量（1 GB = 1024 MB）。',
+            '请求入站流量不计费；内置云存储与前端网页托管的流量单独核算，不重复计入此处。',
+          ]"
+          :limit-text="
+            activeLimits?.max_monthly_fn_egress_mb
+              ? `总限额 ${formatMB(activeLimits.max_monthly_fn_egress_mb)}`
+              : activeLimits?.max_daily_egress_mb
+                ? `日限 ${formatMB(activeLimits.max_daily_egress_mb)}`
+                : '按量 · 不限额'
+          "
+          :percent="
+            activeLimits?.max_monthly_fn_egress_mb
+              ? pct(overview.fn_month_egress_bytes, activeLimits.max_monthly_fn_egress_mb * 1024 * 1024)
+              : pct(overview.fn_today_egress_bytes, (activeLimits?.max_daily_egress_mb || 0) * 1024 * 1024)
+          "
+        />
+
+        <!-- 5. 托管出网流量 -->
+        <UsageRingGauge
+          title="托管出网流量"
+          caption="本月已用"
+          :value-text="formatBytes(overview.static_month_egress_bytes)"
+          :tip-lines="[
+            '统计前端静态网页托管资源（HTML / JS / CSS / 图片等）返回给访问者的下行出网流量。',
+            '静态资源由网关直接输出，与后端云函数流量独立计量，不启动应用容器。',
+          ]"
+          :limit-text="
+            activeLimits?.max_monthly_static_egress_mb
+              ? `总限额 ${formatMB(activeLimits.max_monthly_static_egress_mb)}`
+              : '按量 · 不限额'
+          "
+          :percent="pct(overview.static_month_egress_bytes, (activeLimits?.max_monthly_static_egress_mb || 0) * 1024 * 1024)"
+        />
+
+        <!-- 6. 静态访问次数 -->
+        <UsageRingGauge
+          title="静态访问次数"
+          caption="本月访问"
+          :value-text="`${formatCount(overview.static_month_requests)} 次`"
+          :tip-lines="[
+            '统计前端静态网页托管的月度请求次数（包含页面与静态资源文件访问）。',
+            '不消耗云函数调用次数与容器算力，当前不设次数上限。',
+          ]"
+          limit-text="不计函数额度"
+          :percent="null"
+        />
+      </div>
+
+      <!-- 下半区：容量与数据/存储明细进度条（三栏紧凑分组，不与上方 6 项重复） -->
+      <div
+        class="grid grid-cols-1 md:grid-cols-3 gap-6 pt-4 border-t"
+        style="border-color: var(--border-line)"
+      >
+        <!-- 第 1 栏：云数据库（KV + Collections + PG Schema） -->
+        <div class="flex flex-col gap-3.5 min-w-0">
+          <div class="text-xs font-semibold" style="color: var(--text-primary)">云数据库</div>
+          <UsageMetricBar
+            label="数据库容量"
+            period-tag="当前"
+            :tip-lines="[
+              '实时汇总当前应用在内置数据层的磁盘占用，包含：KV 键值存储、轻量集合文档（Collections）及已开通的独立 PostgreSQL Schema。',
+              '清理无用表数据或过期 KV 后，当前占用容量会自动下降。',
+            ]"
+            :percent="pct(overview.db_storage_bytes, maxDBBytes)"
+            :summary-text="
+              maxDBBytes > 0
+                ? `当前已用 ${formatBytes(overview.db_storage_bytes)}，总限额 ${formatMB(activeLimits!.max_db_storage_mb || activeLimits!.max_storage_mb)}`
+                : `当前已用 ${formatBytes(overview.db_storage_bytes)}（${app.enable_postgres ? 'KV + PG' : 'KV / 集合'} · 按量）`
+            "
+          />
           <UsageMetricBar
             label="读操作使用量"
             period-tag="每日"
@@ -350,28 +389,26 @@ onMounted(() => void loadOverview());
             :summary-text="`集合/表 ${overview.db_collections_count}${activeLimits?.max_db_collections ? ' / ' + activeLimits.max_db_collections : ''} · 索引 ${overview.db_indexes_count}${activeLimits?.max_db_indexes ? ' / ' + activeLimits.max_db_indexes : ''}`"
           />
         </div>
-      </div>
 
-      <!-- 第 3 栏：内置云存储 -->
-      <div class="flex flex-col gap-4 min-w-0">
-        <UsageRingGauge
-          title="内置云存储容量"
-          caption="当前容量"
-          :value-text="formatBytes(overview.storage_bytes)"
-          :tip-lines="[
-            '存放应用运行期与控制台上传的业务文件（图片、音视频、导出附件等）的实际体积。',
-            '支持公开直链或签名访问，与「前端网页托管」相互独立、各自计量。',
-          ]"
-          :limit-text="
-            maxCloudStorageBytes > 0
-              ? `总限额 ${formatMB(activeLimits!.max_cloud_storage_mb)}`
-              : overview.storage_file_count > 0
-                ? `共 ${overview.storage_file_count} 个文件`
-                : '暂无存储文件'
-          "
-          :percent="pct(overview.storage_bytes, maxCloudStorageBytes)"
-        />
-        <div class="flex flex-col gap-3.5 pt-2 border-t" style="border-color: var(--border-line)">
+        <!-- 第 2 栏：内置云存储 -->
+        <div class="flex flex-col gap-3.5 min-w-0">
+          <div class="text-xs font-semibold" style="color: var(--text-primary)">内置云存储</div>
+          <UsageMetricBar
+            label="云存储容量"
+            period-tag="当前"
+            :tip-lines="[
+              '存放应用运行期与控制台上传的业务文件（图片、音视频、导出附件等）的实际体积。',
+              '支持公开直链或签名访问，与「前端网页托管」相互独立、各自计量。',
+            ]"
+            :percent="pct(overview.storage_bytes, maxCloudStorageBytes)"
+            :summary-text="
+              maxCloudStorageBytes > 0
+                ? `当前已用 ${formatBytes(overview.storage_bytes)}，总限额 ${formatMB(activeLimits!.max_cloud_storage_mb)}（共 ${overview.storage_file_count} 个文件）`
+                : overview.storage_file_count > 0
+                  ? `当前已用 ${formatBytes(overview.storage_bytes)}（共 ${overview.storage_file_count} 个文件）`
+                  : '暂无存储文件'
+            "
+          />
           <UsageMetricBar
             label="存储上传请求"
             period-tag="本月"
@@ -403,47 +440,30 @@ onMounted(() => void loadOverview());
             "
           />
         </div>
-      </div>
 
-      <!-- 第 4 栏：前端网页托管 -->
-      <div class="flex flex-col gap-4 min-w-0">
-        <UsageRingGauge
-          title="前端网页托管"
-          caption="当前容量"
-          :value-text="formatBytes(overview.static_bytes)"
-          :tip-lines="[
-            '仅统计当前生效静态站点的文件总大小（单活目录，重新发布自动替换旧文件，不保留历史副本占空间）。',
-            '访问静态页面由网关直接输出，不启动后端容器，不消耗云函数 GBs 与调用次数。',
-          ]"
-          :limit-text="
-            maxStaticBytes > 0
-              ? `总限额 ${formatMB(activeLimits!.max_static_storage_mb)}`
-              : overview.static_file_count > 0
-                ? `生效 ${overview.static_file_count} 个文件`
-                : '暂未发布站点'
-          "
-          :percent="pct(overview.static_bytes, maxStaticBytes)"
-        />
-        <div class="flex flex-col gap-3.5 pt-2 border-t" style="border-color: var(--border-line)">
+        <!-- 第 3 栏：前端网页托管容量与生效策略 -->
+        <div class="flex flex-col gap-3.5 min-w-0">
+          <div class="text-xs font-semibold" style="color: var(--text-primary)">前端网页托管</div>
           <UsageMetricBar
-            label="托管出网流量"
-            period-tag="本月"
-            :percent="pct(overview.static_month_egress_bytes, (activeLimits?.max_monthly_static_egress_mb || 0) * 1024 * 1024)"
+            label="静态站点容量"
+            period-tag="当前"
+            :tip-lines="[
+              '仅统计当前生效静态站点的文件总大小（单活目录，重新发布自动替换旧文件，不保留历史副本占空间）。',
+              '访问静态页面由网关直接输出，不启动后端容器，不消耗云函数 GBs 与调用次数。',
+            ]"
+            :percent="pct(overview.static_bytes, maxStaticBytes)"
             :summary-text="
-              activeLimits?.max_monthly_static_egress_mb
-                ? `本月已用 ${formatBytes(overview.static_month_egress_bytes)}，总限额 ${formatMB(activeLimits.max_monthly_static_egress_mb)}`
-                : `本月已用 ${formatBytes(overview.static_month_egress_bytes)}，按量不限额`
+              maxStaticBytes > 0
+                ? `当前已用 ${formatBytes(overview.static_bytes)}，总限额 ${formatMB(activeLimits!.max_static_storage_mb)}（生效 ${overview.static_file_count} 个文件）`
+                : overview.static_file_count > 0
+                  ? `当前已用 ${formatBytes(overview.static_bytes)}（生效 ${overview.static_file_count} 个文件）`
+                  : '暂未发布站点'
             "
-          />
-          <UsageMetricBar
-            label="静态访问次数"
-            period-tag="本月"
-            :summary-text="`本月已用 ${formatCount(overview.static_month_requests)}次`"
             :hint="limitScopeLabel ? `当前生效限额：${limitScopeLabel}` : ''"
           />
         </div>
       </div>
-    </div>
+    </template>
 
     <!-- 应用级套餐切换与超额策略管理弹窗 -->
     <AppPlanModal
