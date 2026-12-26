@@ -1,6 +1,6 @@
 # fndeck 通信协议、双驱动与通用运行时规范
 
-> 文档状态：已同步当前生产实现（含纯边缘入口网关自上报调度、全网 CC 联防与 Docker 双链防火墙隔离）  
+> 文档状态：已同步当前生产实现（迁移 `000016`；含纯 Docker `0 → N` 跨机多实例、多通道 `yamux` 连接池、WebSocket 零拷贝、粘性一致性哈希、四层 TCP/UDP(KCP) + QUIC Datagram 穿透、边缘自上报调度、全网 CC 联防与双链防火墙）  
 > 目标：定义 Hub、纯边缘网关与 Agent 的加密隧道协议、`docker` 与 `k3s-knative` 两种底层驱动的行为契约，以及免构建热加载运行时规范。
 
 ---
@@ -17,14 +17,12 @@
 
 已使用宿主网络的 Agent 可设 `FNDECK_NET_DEV_PATH=/proc/net/dev`；桥接网络可单独只读挂载 `/proc/1/net/dev:/host/proc/net/dev:ro` 并将该变量设为容器内路径。用 `FNDECK_NET_INTERFACES=eth0` 指定实际出口，多网卡用逗号分隔。无需特权模式，勿将整个宿主根目录或 `/proc` 挂进容器。以上设置只适用于管理员部署的节点代理，不向业务应用开放。
 
-### 1.1 连接模型：单连接双复用（控制信令 + 业务流量）
-为了解决 NAS 及边缘纯 Docker 设备处于家庭/内网、无公网 IP 的问题，**所有 Agent 统一采用主动出站长连接回连 Hub**。
+### 1.1 连接模型：单 Hub 控制面 + 多通道并行边缘数据隧道 + QUIC UDP 穿透
+为了解决 NAS 及边缘纯 Docker 设备处于家庭/内网、无公网 IP 的问题，**所有 Agent 统一采用主动出站长连接回连**，且**仅需配置 1 个 Hub 地址**：
 
-- **底层传输**：`WSS`（WebSocket over TLS，走前置 Nginx/Caddy 的 443 端口），路径例如 `/agent/connect`。
-- **连接认证**：连接握手时在请求头携带 `X-Agent-ID` 与 `X-Agent-Token`（首次注册通过超管签发的一次性 `Bootstrap Token` 换取持久凭据）。
-- **多路复用**：在单条 WebSocket 之上封装 **`yamux`**（Go 成熟的多路复用流协议），将单连接切分为两类逻辑流（Stream）：
-  1. **Control Stream（控制流，常驻 1 条）**：承载心跳上报（节点 CPU/内存/运行中容器清单）、下发部署/更新/回滚/停机指令、拉取日志流。
-  2. **Proxy Stream（流量代理流，按请求动态开启）**：当公网请求打到 Hub 泛域名网关且命中该节点上的应用时，Hub 在该节点对应的 `yamux` 会话上打开一条新流，直接透传 HTTP/1.1 或 WebSocket 业务流量到 Agent，由 Agent 转发至目标容器或 Knative 入口。
+- **控制面通道（Agent ↔ Hub）**：`WSS`（WebSocket over TLS）接入 `/agent/connect`，握手头携带 `X-Agent-ID` 与 `X-Agent-Token`，封装 `yamux` 承载控制流（每 `10s` 心跳、各应用逐副本连接数与本地端点回报、部署/回滚/扩缩/日志/托管数据容器指令，以及 `sync_gateways` / `sync_ban_list` 广播）。
+- **多通道并行数据隧道池（Agent ↔ 边缘网关）**：Agent 收到 Hub 下发的 `sync_gateways` 清单后，对每台分配的边缘网关自动建立并行多条独立 `WSS + yamux` 数据连接（默认 `FNDECK_AGENT_TUNNEL_LANES=4`）。边缘网关开流时按**最少活跃流**选取健康通道，大幅缓解高并发 WebSocket / 裸 TCP 场景下的单 TCP 队头阻塞与锁竞争。
+- **QUIC Unreliable Datagram 隧道（NAT 节点 UDP/KCP 穿透）**：若边缘网关开启了 `FNDECK_QUIC_ADDR`（如 `:18443`），NAT 后算力节点的 Agent 自动使用 `quic-go`（ALPN `fndeck-udp-v1`，RFC 9221 `EnableDatagrams: true`）建立原生无队头阻塞 UDP 穿透通道，以 16 字节紧凑二进制帧头转发 KCP / 游戏 UDP 报文，彻底避免 UDP-over-TCP 退化。
 
 ### 1.2 心跳与断线自愈
 - **心跳周期**：Agent 每 `10s` 上报一次状态（节点健康、CPU/内存占用、活跃应用与副本数）；Hub 超过 `30s` 未收到心跳则标记节点为 `offline`，网关直接返回 `503 Node Offline`。
@@ -44,7 +42,7 @@
 | :--- | :--- |
 | `ApplyRelease` | 下发或更新某个应用的期望版本（含运行轨道、代码包地址或镜像、环境变量、资源上限、扩缩容策略） |
 | `DeleteApp` | 彻底停止并清理该应用的容器/Knative Service 及临时缓存 |
-| `ScalePolicy` | 更新最小/最大副本数或休眠超时（Docker 驱动仅生效 `0↔1` 或 `always-on`） |
+| `ScalePolicy` | 更新最小/最大副本数、单实例并发阈值或休眠超时（`docker` 与 `k3s-knative` 双驱动均已支持 `0 → N` 自动弹缩，上限 `1~20`） |
 | `ProxyRequest` | 承接 Hub 隧道转发来的业务 HTTP/WebSocket 请求（触发冷启动唤醒后转发） |
 | `StreamLogs` | 按行数或实时流式返回该应用的标准输出/错误日志与装包日志 |
 | `InspectStatus` | 返回应用当前状态（`sleeping` / `starting` / `running` / `error`）、活跃实例数与最近错误 |
@@ -53,15 +51,35 @@
 | `sync_gateways` | Hub 向算力节点 Agent 下发最新自动调度的边缘网关清单（Agent 仅配置 1 个 Hub 地址即可自动并行建连/摘除多台边缘网关的数据隧道） |
 | `sync_ban_list` | Hub 向全网边缘网关与全部在线 Agent 广播全量或增量联防封禁/解封 IP 名单（Agent 在代理流入口校验 `ProxyHeader.client_ip` 实现二次联防拦截） |
 
-### 1.4 Hub ↔ 纯边缘入口网关（`/gateway/connect`）协议与四层/长连接通道
+### 1.4 Hub ↔ 纯边缘入口网关（`/gateway/connect`）协议、长连接零拷贝与四层转发
 - **连接认证与端点自上报**：独立边缘网关（`fndeck-gateway`）主动以 `WSS` 连向 Hub `/gateway/connect`，握手头携带 `X-Gateway-ID`、`X-Gateway-Token` 及编排/探测头（`X-Gateway-Public-URL`、`X-Gateway-Agent-WS-URL`、`X-Gateway-Quic-Addr`、`X-Gateway-Peer-URL`、`X-Gateway-Listen-Port`、`X-Gateway-Host-IPs`），封装 `yamux` 控制会话，不直连主库与 Redis。
-- **多通道并行数据隧道与 QUIC Datagram UDP 隧道**：
-  - Agent 与每台分配的边缘网关默认并行维护多条独立 `WSS + yamux` 通道（`FNDECK_AGENT_TUNNEL_LANES`，默认 `4`），按最少活跃流打散，消除单 TCP 队头阻塞；
-  - 边缘网关开启 `FNDECK_QUIC_ADDR` 后，NAT 算力节点自动基于 `quic-go`（RFC 9221 Unreliable Datagrams + 16 字节紧凑二进制帧头）建立无队头阻塞的原生 UDP/KCP 穿透通道，严禁 UDP-over-TCP 退化；
-  - 边缘网关开启 `FNDECK_L4_PORT_RANGE` 后，自动按快照差量监听四层裸 TCP 与 UDP 端口，直连/组网节点优先原生直通，NAT 节点走并行隧道/QUIC Datagram。
 - **数据隧道地址生效优先级**：Hub 按「控制台手动覆盖（`edge_gateways.agent_ws_url`）> 网关编排显式上报（`FNDECK_AGENT_WS_URL` / `FNDECK_PUBLIC_URL`）> 网关网卡自动探测（公网 > 组网 > 局域网 + 端口）> Hub 观测源 IP」计算并同步全网 Agent。
+- **高并发 WebSocket 零拷贝直通与连接限流分离**：
+  - 边缘网关检测 `Upgrade: websocket` 后直接调用原生 `http.Hijacker.Hijack()` 接管底层 TCP，向目标 Agent 隧道写入原始升级请求并双向执行 32KB `sync.Pool` 零拷贝转发，彻底绕开 `httputil.ReverseProxy` 的缓冲与 GC 抖动；
+  - 普通 HTTP 短请求按目标后端复用共享 `http.Transport` 连接池；
+  - 短请求并发（`FNDECK_MAX_CONNS`，默认 `8192`）与 WebSocket / L4 长连接并发（`FNDECK_MAX_LONG_CONNS`，默认 `50000`）拆分为独立配额互不挤占，单 IP 长连接上限自动放宽至 HTTP 上限的 8 倍。
+- **应用级多后端负载均衡与粘性一致性哈希**：
+  - 路由快照为每个应用下发全部健康节点后端 `Backends[]`（含 `node_uid`、`weight`、`active_conns`、`direct_ingress_url`、`draining`）；
+  - 边缘网关 `BackendSelector` 支持 `least_conn`（最少活跃连接）、`round_robin`（平滑轮询）与 `consistent_hash`（Jump Consistent Hash 粘性路由）；
+  - `sticky_key` 支持 `query:<param>`（如 `query:room_id`）、`header:<name>`（如 `header:X-Room-ID`）、`cookie:<name>` 与 `client_ip`，确保同房间/同会话流量始终命中同一台节点实例。
+- **四层裸 TCP / UDP（KCP）代理与 QUIC Datagram 二进制帧格式**：
+  - 边缘网关配置 `FNDECK_L4_PORT_RANGE`（如 `30000-39999`）后，自动随路由快照增量监听和释放公网 TCP/UDP 端口；
+  - **裸 TCP**：公网连接直接经多通道 `yamux` 隧道开流并携带目标 `container_port` 双向零拷贝透传至目标容器；
+  - **UDP / KCP**：若目标节点位于直连/组网环境（配置了 `direct_ingress_url` 且 Agent 配置了 `FNDECK_AGENT_L4_BIND_IP`）则优先原生 UDP→UDP 旁路直通；位于 NAT 内网的节点自动经 QUIC Unreliable Datagrams（`FNDECK_QUIC_ADDR`）穿透，16 字节紧凑帧头布局为：`[1B version=1][8B appID(BE)][2B containerPort(BE)][4B sessionID(BE)][1B flags][Payload...]`，热路径零 JSON 序列化，NAT 会话表按客户端五元组映射并 60 秒空闲自动回收。
 - **下行指令（Hub → Gateway）**：`gw_sync_snapshot`（含多节点后端 `Backends`、路由策略/粘性键、四层端口 `L4Ports`、静态清单、SNI 证书与安全策略）、`gw_sync_ban_list`、`gw_set_draining`。
 - **上行指令（Gateway → Hub）**：`gw_heartbeat`（含 HTTP 并发与独立长连接数 `active_long_conns`、四层端口池、队列水位与编排端点）、`gw_report_bans`、`gw_report_logs`、`gw_report_usage`、`gw_fetch_static_asset`。
+
+#### 关键环境变量一览（边缘网关与 Agent 调优）
+
+| 组件 | 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| Gateway | `FNDECK_PUBLIC_URL` | 空 | 推荐：公网入口地址，自动上报并推导 `agent_ws_url` 与 `peer_url` |
+| Gateway | `FNDECK_MAX_CONNS` | `8192` | 单网关 HTTP 短请求全局并发上限 |
+| Gateway | `FNDECK_MAX_LONG_CONNS` | `50000` | 单网关 WebSocket + L4 长连接独立并发上限 |
+| Gateway | `FNDECK_L4_PORT_RANGE` | 空（关闭） | 四层裸 TCP / UDP(KCP) 公网端口池范围（如 `30000-39999`） |
+| Gateway | `FNDECK_QUIC_ADDR` | 空（关闭） | QUIC Datagram UDP 隧道监听地址（如 `:18443`） |
+| Agent | `FNDECK_AGENT_TUNNEL_LANES` | `4` | 单网关并行 `yamux` 数据通道数量（有效范围 `1~16`） |
+| Agent | `FNDECK_AGENT_L4_BIND_IP` | `127.0.0.1` | Docker 容器四层端口宿主机绑定 IP（直连/组网节点可填内网组网 IP 实现 UDP 旁路） |
 
 ---
 
@@ -69,11 +87,13 @@
 
 面向纯 Docker 节点，目标是**极简、低内存占用、不丢首包**：
 
-### 3.1 `0 → N` 单机自动弹缩与零停机滚动更新
-1. **副本池与按需扩容**：纯 Docker 驱动支持与 K3s 一致的 `min_scale` / `max_scale` / `concurrency` 配置；每次流量到达时按最少活跃连接选中健康副本，若所有运行副本均达到 `concurrency` 阈值且未达本机上限，经 `singleflight` 自动拉起新容器副本（`fndeck-app-<id>-v<ver>-r<seq>`）。
-2. **首包挂起与防并发雪崩**：`min_scale = 0` 时预建冷备容器壳，首包到达经 `singleflight` 合并唤醒并等待 `/__health` 就绪（最长 `15s`）。
-3. **零停机滚动更新与长连接排空**：发版时先拉起新版本副本通过健康探针，切入新流量后将旧副本标记 `draining`，等待在途长连接宽限退出（最长 `30s`）再清理旧容器。
-4. **空闲自动缩容**：空闲超过 `idle_timeout` 且活跃连接归零的多余副本自动停删回收，直至回到 `min_scale`。
+### 3.1 `0 → N` 单机/跨机自动弹缩、零停机滚动更新与四层端口映射
+1. **单机副本池与按需扩容**：纯 Docker 驱动支持与 K3s 一致的 `min_scale` / `max_scale`（`1~20`）/ `concurrency` 配置；每次请求到达时按最少活跃连接选中健康副本，若所有运行副本均达到 `concurrency` 阈值且未达本机上限，经 `singleflight` 自动拉起新容器副本（`fndeck-app-<id>-v<ver>-r<seq>`）。
+2. **跨多台纯 Docker 服务器自动扩缩节点**：当应用所在纯 Docker 节点池存在多台在线主机且 `max_scale > 1` 时，Hub 后台巡检结合各节点心跳回报的 `active_conns` 与副本数评估负载水位：连续高压超过 `15s` 自动挑选同池空闲节点扩出新 `app_deployments` 并同步发版与更新边缘网关快照；连续低载超过 `5min` 先标记多余节点 `draining` 排空流量后再回收容器，杜绝抖动震荡。
+3. **首包挂起与防并发雪崩**：`min_scale = 0` 时预建冷备容器壳，首包到达经 `singleflight` 合并唤醒并等待 `/__health` 就绪（最长 `15s`）。
+4. **零停机滚动更新与长连接排空**：发版时先拉起新版本副本通过健康探针，切入新流量后将旧副本标记 `draining`，等待在途长连接宽限退出（最长 `30s`）再清理旧容器；查询日志时自动汇总全部活跃副本并附带 `[node/instance]` 前缀。
+5. **四层 TCP / UDP 端口绑定安全默认**：应用配置 `app_ports` 后，Agent 为每个副本自动分配本地宿主映射端口，默认仅绑定 `127.0.0.1`（避免宿主机公网直接裸露容器端口），经多通道隧道或 QUIC Datagram 对外转发；受控内网/组网主机可显式配置 `FNDECK_AGENT_L4_BIND_IP` 开启原生直通。
+6. **空闲自动缩容**：空闲超过 `idle_timeout` 且活跃连接归零的多余副本自动停删回收，直至回到 `min_scale`。
 
 ### 3.2 容器安全与资源隔离参数
 Agent 创建租户容器时强制写入：
@@ -113,18 +133,16 @@ Agent 创建租户容器时强制写入：
 ### 5.1 主流云函数标准兼容约定（零私有签名，方便开发与迁移）
 `fndeck` 不强加私有函数接口规范，通用运行时在启动时自动识别并兼容以下行业已有云函数写法，开发者和 AI 可直接复用或无缝迁移既有函数代码：
 
-- **Node / JS / TS 运行时（`fndeck/runtime-node`）**：
-  1. **Cloudflare Workers / Vercel Edge / Web Fetch 标准**：`export default { async fetch(request, env, ctx) { return Response.json(...) } }`
-  2. **Vercel Functions / Express 风格**：`export default async function (req, res) { res.status(200).json(...) }`（自动增强 `req.query`、`req.body`、`res.status().json()`、`res.send()`）
-  3. **AWS Lambda / 阿里云 FC 标准**：`export const handler = async (event, context) => ({ statusCode: 200, headers: {}, body: '...' })`
-  4. **腾讯云 SCF / 微信云开发标准**：`export const main_handler / main = async (event, context) => ...`
+- **Node / Bun / JS / TS 运行时（`fndeck/runtime-node`、`fndeck/runtime-bun`）**：
+  1. **Web Fetch / 标准边缘函数风格**：`export default { async fetch(request, env, ctx) { return Response.json(...) }, websocket: { ... } }`（支持原生 WebSocket 升级与上下文注入）
+  2. **Express / 请求响应中间件风格**：`export default async function (req, res) { res.status(200).json(...) }`（自动增强 `req.query`、`req.body`、`res.status().json()`、`res.send()`）
+  3. **通用无服务器事件处理器风格**：`export const handler / main_handler / main = async (event, context) => ({ statusCode: 200, headers: {}, body: '...' })`
   - 预装高频依赖：`zod`、`axios` / 原生 `fetch`、`dayjs`、`uuid` 等。
 - **Python 运行时（`fndeck/runtime-python`）**：
   1. **标准 ASGI（FastAPI / Starlette / Litestar）**：导出 `app` 对象，零改动挂载
   2. **标准 WSGI（Flask / Bottle / Django）**：导出 `app` 或 `application`，自动通过 `a2wsgi` 适配
-  3. **AWS Lambda / 阿里云 FC / 腾讯云 SCF 标准**：导出 `def handler(event, context)` 或 `def main_handler(event, context)`（自动封装标准 API Gateway Proxy Event v2 字典，支持返回 `{statusCode, headers, body}` 或直接返回 `dict`）
-  4. **Google Cloud Functions 风格**：导出 `def main(request)`
-  - 预装高频依赖：`fastapi`、`uvicorn`、`a2wsgi`、`flask`、`httpx`、`pydantic`、`openai` 等。
+  3. **通用无服务器事件处理器风格**：导出 `def handler(event, context)`、`def main_handler(event, context)` 或 `def main(request)`（自动封装标准 HTTP Proxy Event v2 字典，支持返回 `{statusCode, headers, body}` 或直接返回 `dict`）
+  - 预装高频依赖：`fastapi`、`uvicorn`、`a2wsgi`、`flask`、`httpx`、`pydantic` 等。
 
 ### 5.2 代码分发与依赖哈希缓存流程
 1. **代码包打包**：AI 通过 MCP/API 提交源码文件映射（JSON 或 tar.gz）后，Hub 计算内容 SHA-256 存入制品存储，生成内网可拉取的签名 URL。

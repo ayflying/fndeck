@@ -56,7 +56,7 @@ services:
       FNDECK_ROLE: ${FNDECK_ROLE:-all}
       # 多副本 Hub 协作时填入本副本内网可达地址（如 http://hub-1:8000）；单副本留空即可
       FNDECK_HUB_PEER_URL: ${FNDECK_HUB_PEER_URL:-}
-      # 可选 S3 兼容对象存储（配合 --profile s3 启动 minio 或直接填七牛/OSS/R2 凭据），留空则用本地卷
+      # 可选 S3 兼容对象存储（配合 --profile s3 启动 MinIO 或填入外部标准 S3 兼容对象存储凭据），留空则用本地卷
       FNDECK_S3_ENDPOINT: ${FNDECK_S3_ENDPOINT:-}
       FNDECK_S3_BUCKET: ${FNDECK_S3_BUCKET:-}
       FNDECK_S3_ACCESS_KEY: ${FNDECK_S3_ACCESS_KEY:-}

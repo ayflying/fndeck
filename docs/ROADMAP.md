@@ -1,7 +1,7 @@
 # fndeck 实施路线图与验收标准
 
-> 文档状态：一期（M1~M3）与二期（M4 数据层、M5 无状态多副本扩容）均已实现并进入真机验收  
-> 目标：按“先跑通最小闭环、再补齐 K3s 弹性与数据扩展能力、最后实现平台全链路无状态多副本扩容”的节奏推进，每阶段均有明确的端到端可量化验收标准。
+> 文档状态：M1~M11 已全部实现并完成真机/生产验收（当前数据库迁移版本 `000016`）  
+> 目标：按“最小闭环 → K3s 弹性与数据层 → 多副本无状态扩容 → 控数分离纯边缘网关 → 纯 Docker 跨机多实例与四层长连接升级”的节奏推进，每阶段均有端到端可量化验收标准。
 
 ---
 
@@ -18,8 +18,10 @@
 | **M7（二期闭环：自定义域名 + 分布式 Cron + 配额强执行 + 审计日志，v0.5.0）** | 已实现并进入真机验收 | 补齐二期规划的自定义独立域名、分布式 Cron 定时任务触发器、用户组配额/节点池授权真实拦截、平台审计日志与废弃节点清理 | 000003 迁移（`app_domains`/`app_crons`/`audit_logs`）、`policy` 配额与节点池强执行、自定义域名网关路由、Redis 防重 Cron 调度器、MCP 13 工具与 Web 全屏管理页 |
 | **M8（计费一期：个人账号按量计费 + 每日资源上限防刷）** | 已实现并完成端到端测试（见 [BILLING.md](BILLING.md)） | 落地个人账号按量计费（暂不做充值）：云函数 4 项（GBs/调用次数/出网流量/常驻保活）+ 数据层 3 项（存储容量/RU/WU）、每日资源上限防刷、每小时自动出账与可选欠费拦截开关 | 000004 迁移（4 张计费表）、网关/数据代理/巡检计量采集、小时结算引擎、每日上限实时熔断、个人账单与超管定价/调账页 |
 | **M9（云开发核心补齐：云存储 + 静态托管 + 主动告警）** | 已实现并完成线上验收（见 [CLOUD-DEV.md](CLOUD-DEV.md)） | 补齐应用级文件云存储、纯静态/函数同域一体前端托管、监控与计费 Webhook 主动告警通知 | 000005 迁移（4 张新表）、`/data/v1/files` 与 `/files` 直链、静态站点发版与网关同域融合、告警渠道/冷却防重/事件历史、MCP 扩展工具与 Vue 3 管理页 |
-| **M9.5（多副本分布式一致性补齐）** | 已实现并进入线上验收 | 消除多副本 Hub 进程内残留状态，补齐跨副本配置广播、全局网关指标聚合与多 PG 实例池存储采样 | Redis Pub/Sub 集群事件总线（热配置/计费/静态站点/自定义域名缓存秒级同步）、网关 60 分钟指标 Redis 跨副本聚合、多 PG 租户实例池容量精准采样 |
-| **M10+（后续规划与远期扩展清单，暂不实施）** | 远期留档规划 | 1. 商业化二期：包月套餐（免费/基础/标准/团队/企业档）、套餐超限转按量、升配与转按量退费、在线充值支付插件（见 [BILLING.md](BILLING.md)）；<br>2. 云开发进阶：异步任务队列与失败延时重试、云数据库集合可视化表浏览与导入导出、内置应用终端用户认证服务、同空间函数内网安全互调、托管式长连接推送（Push）、高密度轻量隔离运行时池 | 按业务需求分批评审与立项 |
+| **M9.5（多副本分布式一致性补齐）** | 已验收 | 消除多副本 Hub 进程内残留状态，补齐跨副本配置广播、全局网关指标聚合与多 PG 实例池存储采样 | Redis Pub/Sub 集群事件总线（热配置/计费/静态站点/自定义域名缓存秒级同步）、网关 60 分钟指标 Redis 跨副本聚合、多 PG 租户实例池容量精准采样 |
+| **M10（控数分离 + 纯边缘零主库网关 + CC 全网联防 + 排队削峰）** | 已验收上线 | Hub 支持 `FNDECK_ROLE=control` 纯中枢总控，公网可独立部署 1~N 台零主库/零 Redis 边缘网关；Agent 单 Hub 配置自动调度多隧道，内置 CC 清洗全网联防、Docker 双链主机防火墙与有界优先级日志队列 | `000015` 迁移（`edge_gateways`）、`server/cmd/gateway` 与 `internal/edgegateway`（编排自上报/自动发现地址、纯内存快照与 SNI）、全网 IP 黑名单广播、Docker `FNDECK-APP-EGRESS`/`INPUT` 双链防护 |
+| **M11（纯 Docker 跨机 `0→N` 多实例 + 万级长连接 + 粘性哈希 + L4 TCP/UDP(KCP) 与 QUIC Datagram）** | 已验收上线 | 解除纯 Docker 单实例限制，支持大型项目与实时/游戏服所需的跨机多实例、万级 WebSocket 长连接、粘性分房路由与四层 TCP/UDP(KCP) 无队头阻塞穿透 | `000016` 迁移（`app_deployments` / `app_ports`）、Docker 副本池与零停机滚动更新、Hub 跨节点自动扩缩巡检、多通道并行 `yamux` 连接池、WS `Hijack` 零拷贝、Jump Consistent Hash、四层端口池 + `quic-go` QUIC Datagram 穿透、`/data/v1/endpoints` 自发现 |
+| **M12+（远期规划清单，按需立项）** | 远期留档规划 | 1. 商业化在线支付插件（应用包月套餐 `000011`~`000014` 已落地，待按需补齐在线充值订单流）；<br>2. 云开发进阶：异步任务队列与失败延时重试、云数据库集合可视化表浏览与导入导出、内置应用终端用户认证服务、同空间函数内网安全互调、托管式长连接推送（Push） | 按业务需求分批评审与立项 |
 
 ---
 
@@ -112,6 +114,24 @@
 1. **Redis Pub/Sub 集群事件与缓存失效广播（`clusterbus`）**：通过共享频道 `fnd:cluster:events` 广播热配置变更（`sysconfig.reload`）与计费账户、静态站点、自定义域名缓存失效事件，基于实例 ID 过滤自身回环消息，断线自动退避重连，未配置 Redis 时自动降级为空操作。
 2. **网关 60 分钟实时流量指标 Redis 跨副本聚合**：在 `telemetry` 层写入带 Hash Tag 的分钟桶键（`fnd:tel:{m:<minUnix>}:sum` / `lat` / `apps`，兼容 Redis Cluster，90 分钟 TTL），仪表盘 `Snapshot` 优先单次 Pipeline 批量拉取全局聚合结果，无 Redis 时透明回落本地内存窗口。
 3. **计费存储采样多 PG 租户实例池适配**：`billing.SampleAllAppStorage` 改为通过 `pgschema.ResolveExecPool(a.PgDsnCipher, true)` 动态解析目标租户 PG 连接池，兼容 `FNDECK_PG_TENANT_DSNS` 分库与只读副本分流。
+
+---
+
+### M10（Hub 控数分离 + 纯边缘零主库网关 + CC 全网联防 + 排队削峰）
+**实现范围与验收结果**：
+- [x] 新增 `000015` 迁移（`edge_gateways`）与纯边缘零主库进程 `server/cmd/gateway`（`fndeck-gateway`），支持 `FNDECK_ROLE=all|control` 控数分离。
+- [x] 边缘网关支持容器编排 `FNDECK_PUBLIC_URL` / `FNDECK_AGENT_WS_URL` / `FNDECK_PEER_URL` 自动上报与本机网卡自动发现，控制台可选覆盖，单 Hub 配置的 Agent 自动根据 `sync_gateways` 建立并行数据隧道。
+- [x] 边缘 WAF/CC 清洗封禁恶意 IP 自动去重上报 Hub，防抖合批秒级广播给全部在线边缘网关与全部在线 Agent 实现全网联防；日志采用有界优先级队列（满载保 4xx/5xx、分片匀速、退避回放）削峰上报。
+- [x] 纯 Docker Agent 引入 `FNDECK-APP-EGRESS` / `FNDECK-APP-INPUT` 双链 `iptables` 宿主机与出站隔离（最小权限 `cap_add: [NET_ADMIN]`，自动兼容 `nft`/`legacy` 后端）。
+
+---
+
+### M11（纯 Docker 跨机 `0→N` 多实例 + 万级长连接 + 粘性哈希 + 四层 TCP/UDP(KCP) 与 QUIC Datagram）
+**实现范围与验收结果**：
+- [x] 新增 `000016` 迁移（`app_deployments`、`app_ports` 及 `apps.routing_strategy` / `sticky_key`），自动平滑回填存量应用记录并通过 `up → down → up` 核验。
+- [x] 解除纯 Docker `MaxScale=1` 硬锁（支持 `1~20`），落地单机 `0 → N` 副本池、30s 排空零停机滚动更新、多实例聚合日志及 Hub 跨节点自动扩缩巡检（扩容 `15s` / 缩容 `5min` 防抖）。
+- [x] Agent ↔ 边缘网关升级为并行多通道 `yamux` 数据池（默认 4 通道）；边缘网关 WebSocket 采用原生 `Hijack()` 零拷贝直通、普通 HTTP 复用共享 `Transport` 与 32KB 缓冲池，长连接并发配额独立（默认 `50000`）。
+- [x] 边缘网关落地 Jump Consistent Hash 粘性路由（`query:*` / `header:*` / `cookie:*` / `client_ip`）与四层裸 TCP/UDP(KCP) 端口池（`FNDECK_L4_PORT_RANGE`），NAT 节点基于 `quic-go` RFC 9221 Unreliable Datagrams（`FNDECK_QUIC_ADDR`）实现无队头阻塞穿透；同步上线 `/apps/{app}/endpoints`、`/apps/{app}/ports`、`/data/v1/endpoints` 与前端多实例管理面板，完成生产发布与实测核验。
 
 ---
 

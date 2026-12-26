@@ -1,7 +1,7 @@
 # fndeck REST API、内置数据接口与 MCP 契约
 
-> 文档状态：已同步当前生产实现（含纯边缘入口网关自上报管理接口、SQL 代理安全护栏与完整 MCP 工具集）  
-> 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向迷你项目代码的内置数据 API 契约。  
+> 文档状态：已同步当前生产实现（迁移 `000016`；含纯边缘网关自上报、纯 Docker 跨机多实例与粘性路由、四层 TCP/UDP 端口池、运行期 `/data/v1/endpoints` 自发现、SQL 代理安全护栏与完整 MCP 工具集）  
+> 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向项目代码的内置数据与服务发现 API 契约。  
 > 实现约定：全部 REST 接口按 GoFrame v2 规范在 `server/api/*/v1/*.go` 定义请求/响应结构体（含 `g.Meta` 路由、HTTP 方法与 `v:` 校验规则），通过 `gf gen ctrl` 生成接口与控制器骨架，并使用 GoFrame 标准响应中间件统一包装返回。
 
 ---
@@ -49,7 +49,7 @@
 | `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发 Agent 接入令牌并登记新节点（指定归属节点池、名称、架构与直连地址） | `super_admin` |
 | `POST` | `/api/v1/admin/nodes/{id}/bootstrap-token` | 再次获取尚未连接成功节点的接入令牌与编排（支持主动重置；首次连接成功后自动焚毁密文并禁止回显） | `super_admin` |
 | `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、归属节点池、CPU 架构、直连入口地址；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
-| `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关（实时融合内存中枢生效地址与来源），或注册新边缘网关并一次性签发 `fng_` 接入令牌（仅 `name` 必填，`agent_ws_url`/`public_url`/`peer_url` 均可留空以自动采用网关容器编排上报或网卡自动发现地址） | `super_admin` |
+| `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关（实时返回生效地址与来源、`quic_addr`、`l4_port_range`、`active_conns`、`active_long_conns`、`connected_agents`），或注册新边缘网关并一次性签发 `fng_` 接入令牌（仅 `name` 必填，`agent_ws_url`/`public_url`/`peer_url` 均可留空以自动采用网关容器编排上报或网卡自动发现地址） | `super_admin` |
 | `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关名称/区域/权重/可选覆盖地址/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/drain` | 一键切换边缘网关排空维护状态（网关 `/health` 即时返回 `503` 且通知 Agent 摘除隧道） | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/reset-token` | 重置边缘网关接入令牌并主动断开旧会话 | `super_admin` |
@@ -108,6 +108,28 @@
 | `DELETE` | `/api/v1/admin/nodes/{id}` | 移除已下线或废弃的计算节点（仍绑定应用时拒绝并提示先迁移） | `super_admin` |
 | `GET` | `/api/v1/admin/audit-logs` | 查询平台关键操作脱敏审计日志（支持按动作/资源类型/操作人筛选） | `super_admin` |
 
+### 3.1 多实例路由策略与四层 TCP/UDP(KCP) 端口契约
+
+1. **配置多实例弹缩与粘性路由（`PATCH /api/v1/workspaces/{ws}/apps/{app}`）**：
+   - 请求示例：
+     ```json
+     {
+       "routing_strategy": "consistent_hash",
+       "sticky_key": "query:room_id",
+       "scale_config": { "min_scale": 1, "max_scale": 8, "concurrency": 500, "idle_timeout_sec": 300 }
+     }
+     ```
+   - `routing_strategy` 支持 `least_conn`（默认最少连接）、`round_robin`（轮询）、`consistent_hash`（Jump Consistent Hash 粘性路由）；
+   - `sticky_key` 支持 `query:<参数名>`、`header:<请求头名>`、`cookie:<Cookie名>`、`client_ip`。
+2. **新增/删除四层裸 TCP / UDP(KCP) 端口（`POST /apps/{app}/ports`、`DELETE /apps/{app}/ports/{portId}`）**：
+   - 请求示例（`public_port` 传 `0` 或省略时自动从 `30000-39999` 端口池分配）：
+     ```json
+     { "protocol": "udp", "container_port": 7777, "public_port": 0, "note": "KCP 战斗服入口" }
+     ```
+   - 变更提交后自动下发目标算力节点 Agent 绑定容器端口，并秒级同步全网在线边缘网关开启/关闭对应四层监听。
+3. **查询跨节点实例分布与四层端点（`GET /api/v1/workspaces/{ws}/apps/{app}/endpoints`）**：
+   - 返回 `{ routing_strategy, sticky_key, deployments[], ports[], gateway_hosts[] }`，其中 `deployments[]` 包含每台算力节点的 `node_uid`、`node_name`、`desired_replicas`、`max_replicas`、`ready_replicas`、`active_conns`、`draining` 及逐容器实例清单 `endpoints[]`（含 `instance_id`、`container`、`active_conns`、`local_port`、`l4_ports`）。
+
 ---
 
 ## 4. 内置轻量数据层契约（供迷你项目运行期调用）
@@ -139,6 +161,34 @@
    - **安全与限流护栏**：服务端共享连接池 + 事务内 `SET LOCAL ROLE` & `SET LOCAL search_path` 强制租户隔离；静态拦截 `set_config`、`DO`、`pg_sleep`、`dblink`、`pg_read_file`、`COPY ... PROGRAM` 等越权与 DoS 语句；单条超时默认 `5s`；单次返回行数上限默认 `1000` 行；按 `app_id` 限制在途 SQL 并发度。
 2. **兼容传统 ORM（同内网/直连场景）：标准 `DATABASE_URL` 环境变量**
    - Hub 仍自动向容器注入隔离后的标准 PostgreSQL `DATABASE_URL`，兼容 `pg` / `Prisma` / `Drizzle` / `psycopg` / `SQLAlchemy` 等原生驱动。
+
+### 4.3 运行期多实例与四层端口自发现接口
+面向游戏大厅、匹配服或有状态服务集群，应用容器在运行期可凭自动注入的 `FNDECK_DATA_URL` 与 `Authorization: Bearer $FNDECK_DATA_TOKEN` 直接查询本应用的跨节点实例分布、实时连接负载与对外暴露的 TCP/UDP 端口：
+
+- `GET /data/v1/endpoints`
+- 响应体结构与管理台 `GET /api/v1/workspaces/{ws}/apps/{app}/endpoints` 一致：
+  ```json
+  {
+    "routing_strategy": "consistent_hash",
+    "sticky_key": "query:room_id",
+    "deployments": [
+      {
+        "node_uid": "node-xxxx",
+        "node_name": "docker-worker-1",
+        "ready_replicas": 3,
+        "active_conns": 420,
+        "draining": false,
+        "endpoints": [
+          { "instance_id": "r0", "container": "fndeck-app-12-v3-r0", "running": true, "active_conns": 140, "local_port": 41234, "l4_ports": { "udp:7777": 52100 } }
+        ]
+      }
+    ],
+    "ports": [
+      { "id": 1, "protocol": "udp", "container_port": 7777, "public_port": 30001, "enabled": true, "note": "KCP 战斗服入口" }
+    ],
+    "gateway_hosts": ["gw1.example.com"]
+  }
+  ```
 
 ---
 

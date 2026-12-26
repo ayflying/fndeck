@@ -1,6 +1,6 @@
 # fndeck 主数据库表结构设计（PostgreSQL）
 
-> 文档状态：一期 11 张表已迁移落地，二期补充 Redis KV 降级约定与云关系数据库代理规范  
+> 文档状态：已迁移至 `000016` 并落地生产（涵盖核心元数据、边缘网关、跨节点多实例部署、四层 TCP/UDP 端口池、用户数据资源池、跨池迁移、计费与云开发全量表结构）  
 > 数据库：PostgreSQL 16+（优先）+ Redis / Valkey（KV 推荐后端，未配置时降级回 PG）  
 > 迁移工具：`golang-migrate`（脚本目录：`server/manifest/migrations/`）
 
@@ -136,10 +136,39 @@
 
 - **索引**：`UNIQUE(gateway_uid) WHERE deleted_at IS NULL`、`INDEX(status, region)`。
 
-#### 6.6 `app_deployments` 与 `app_ports`（跨节点多实例部署表与四层端口表，迁移 `000016`）
-- `apps` 表新增 `routing_strategy`（`least_conn` / `round_robin` / `consistent_hash`）与 `sticky_key`（如 `query:room_id`、`header:X-Room-ID`）。
-- **`app_deployments`**：记录应用在多台算力节点上的多实例分布（`app_id`、`node_id`、`desired_replicas`、`max_replicas`、`ready_replicas`、`active_conns`、`weight`、`status`、`draining`、`endpoints_json`、`last_sync_at`），唯一索引 `UNIQUE(app_id, node_id) WHERE deleted_at IS NULL`。
-- **`app_ports`**：记录应用对外暴露的四层裸 TCP / UDP（KCP）公网端口映射（`app_id`、`protocol`、`container_port`、`public_port`、`enabled`、`note`），唯一索引 `UNIQUE(protocol, public_port) WHERE deleted_at IS NULL` 与 `UNIQUE(app_id, protocol, container_port) WHERE deleted_at IS NULL`。
+#### 6.6 `app_deployments`（应用跨节点多实例部署表，迁移 `000016`）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 部署记录主键 ID |
+| `app_id` | `BIGINT` | NOT NULL | 所属应用 ID |
+| `node_id` | `BIGINT` | NOT NULL | 承接该应用副本的算力节点 ID |
+| `desired_replicas` | `INT` | NOT NULL DEFAULT 1 | 本节点期望最低副本数 |
+| `max_replicas` | `INT` | NOT NULL DEFAULT 1 | 本节点允许自动扩容的最大副本数 |
+| `ready_replicas` | `INT` | NOT NULL DEFAULT 0 | 本节点当前运行就绪副本数（由心跳回写） |
+| `active_conns` | `INT` | NOT NULL DEFAULT 0 | 本节点该应用当前在途活跃连接数（由心跳回写） |
+| `weight` | `INT` | NOT NULL DEFAULT 100 | 该节点后端路由权重（1~1000） |
+| `status` | `VARCHAR(32)` | NOT NULL DEFAULT 'pending' | 节点部署状态：`pending` / `running` / `sleeping` / `draining` / `error` |
+| `draining` | `BOOLEAN` | NOT NULL DEFAULT FALSE | 是否处于排空下线中（`true` 时不再分配新请求与新长连接） |
+| `endpoints_json` | `JSONB` | NOT NULL DEFAULT '[]' | 本节点各容器副本实时状态与本地端口映射清单（JSONB） |
+| `last_sync_at` | `TIMESTAMPTZ` | NULL | 最近一次下发或心跳同步时间 |
+| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
+
+- **索引**：`UNIQUE(app_id, node_id) WHERE deleted_at IS NULL`、`INDEX(node_id, status) WHERE deleted_at IS NULL`。
+- **兼容迁移**：`000016` 自动将存量应用的 `assigned_node_id` 平滑回填为初始 `app_deployments` 记录，保持向后兼容。
+
+#### 6.7 `app_ports`（应用四层裸 TCP / UDP(KCP) 公网端口暴露映射表，迁移 `000016`）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 端口映射主键 ID |
+| `app_id` | `BIGINT` | NOT NULL | 所属应用 ID |
+| `protocol` | `VARCHAR(16)` | NOT NULL | 传输层协议：`tcp` 或 `udp`（KCP/游戏服选 `udp`） |
+| `container_port` | `INT` | NOT NULL | 容器内部业务监听端口（1~65535） |
+| `public_port` | `INT` | NOT NULL | 边缘网关公网端口池自动分配或指定的对外端口（默认从 `30000-39999` 分配） |
+| `enabled` | `BOOLEAN` | NOT NULL DEFAULT TRUE | 是否启用对外转发 |
+| `note` | `VARCHAR(128)` | NOT NULL DEFAULT '' | 端口用途备注（如 KCP 战斗服、TCP 游戏网关） |
+| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
+
+- **索引**：`UNIQUE(protocol, public_port) WHERE deleted_at IS NULL`、`UNIQUE(app_id, protocol, container_port) WHERE deleted_at IS NULL`、`INDEX(app_id, enabled) WHERE deleted_at IS NULL`。
 
 ---
 
@@ -151,10 +180,10 @@
 | `id` | `BIGSERIAL` | PK | 应用主键 ID |
 | `workspace_id` | `BIGINT` | NOT NULL, FK -> `workspaces.id` | 所属工作空间 ID |
 | `pool_id` | `BIGINT` | NOT NULL, FK -> `node_pools.id` | 目标调度节点池 ID（支持修改实现一键迁移） |
-| `assigned_node_id` | `BIGINT` | NULL, FK -> `nodes.id` | 当前绑定执行节点 ID（Docker 驱动固定落地节点，K3s 对应集群 Agent） |
+| `assigned_node_id` | `BIGINT` | NULL, FK -> `nodes.id` | 兼容保留的主执行节点 ID（完整跨节点多实例分布记录在 `app_deployments`） |
 | `slug` | `VARCHAR(64)` | NOT NULL | 应用短名（空间内唯一，构成 `<app>.<ws>.fn.<domain>`） |
 | `mode` | `VARCHAR(16)` | NOT NULL | 运行轨道：`code`（热加载）/ `image`（自定义镜像） |
-| `runtime` | `VARCHAR(32)` | NOT NULL DEFAULT '' | 代码运行时：`node` / `python`（`mode=code` 时必填） |
+| `runtime` | `VARCHAR(32)` | NOT NULL DEFAULT '' | 代码运行时：`node` / `bun` / `python`（`mode=code` 时必填） |
 | `active_release_id` | `BIGINT` | NULL | 当前生效发布版本 ID |
 | `auth_mode` | `VARCHAR(16)` | NOT NULL DEFAULT 'public' | 访问控制：`public`（公开）/ `token`（需携带访问令牌） |
 | `access_token_hash` | `CHAR(64)` | NOT NULL DEFAULT '' | 应用访问令牌哈希（`auth_mode=token` 时生效） |
@@ -164,6 +193,8 @@
 | `pg_dsn_cipher` | `TEXT` | NOT NULL DEFAULT '' | 加密存储的独立 PG 连接串（AES-256-GCM） |
 | `scale_config_json` | `JSONB` | NOT NULL DEFAULT '{}' | 扩缩容与资源上限（`min_scale`/`max_scale`/`concurrency`/`idle_timeout`/`cpu`/`memory`/`timeout`） |
 | `rate_limit_qps` | `INTEGER` | NOT NULL DEFAULT 20 | 网关入口默认 QPS 限流阈值 |
+| `routing_strategy` | `VARCHAR(32)` | NOT NULL DEFAULT 'least_conn' | 多实例路由策略：`least_conn` / `round_robin` / `consistent_hash`（迁移 `000016`） |
+| `sticky_key` | `VARCHAR(128)` | NOT NULL DEFAULT '' | 粘性路由键提取规则（如 `query:room_id`、`header:X-Room-ID`、`cookie:sid`、`client_ip`，迁移 `000016`） |
 | `status` | `VARCHAR(32)` | NOT NULL DEFAULT 'created' | 应用状态：`created` / `deploying` / `sleeping` / `running` / `error` |
 | `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
 

@@ -26,13 +26,13 @@
 
 ## 设计文档索引
 
-- [系统架构总览](docs/ARCHITECTURE.md) — Hub 中枢 + 独立边缘入口网关总体拓扑、技术栈、多用户 RBAC 模型与多层安全护栏
-- [主库表结构设计](docs/DATABASE.md) — PostgreSQL 版本化迁移表结构（含边缘网关、数据池、计费与审计）、索引与迁移工作流
-- [通信协议与驱动规范](docs/PROTOCOL.md) — Hub/Edge Gateway/Agent 加密隧道协议、网关地址自上报与自动发现、双驱动网络隔离与通用运行时
-- [API 与 MCP 契约](docs/API-AND-MCP.md) — REST API、内置轻量数据 API、PG Schema 分配与核心 MCP 工具定义
-- [计费与商业化设计](docs/BILLING.md) — 个人账号按量计费、每日资源上限防刷（一期）与包月套餐/充值支付规划（二期）
+- [系统架构总览](docs/ARCHITECTURE.md) — Hub 中枢 + 独立边缘入口网关总体拓扑、纯 Docker/K3s 双引擎 `0→N` 多实例、万级长连接、四层 TCP/UDP(KCP) 与多层安全护栏
+- [主库表结构设计](docs/DATABASE.md) — PostgreSQL 版本化迁移表结构（`000001`~`000016`，含边缘网关、跨节点多实例、四层端口池、数据池、计费与审计）、索引与迁移工作流
+- [通信协议与驱动规范](docs/PROTOCOL.md) — Hub/Edge Gateway/Agent 多通道 `yamux` 与 QUIC Datagram 隧道协议、粘性一致性哈希、WS 零拷贝直通、纯 Docker `0→N` 弹缩与双链防火墙
+- [API 与 MCP 契约](docs/API-AND-MCP.md) — REST API、多实例与四层端口接口、运行期 `/data/v1/endpoints` 自发现、PG Schema 代理与核心 MCP 工具定义
+- [计费与商业化设计](docs/BILLING.md) — 个人账号按量计费、每日资源上限防刷（一期）与应用级包月套餐（二期）
 - [云开发核心扩展规范](docs/CLOUD-DEV.md) — 应用级云存储、前端静态网页托管（含同域一体）与监控计费主动告警设计
-- [实施路线图与验收标准](docs/ROADMAP.md) — M1~M10 阶段拆分、端到端验收标准与前置环境清单
+- [实施路线图与验收标准](docs/ROADMAP.md) — M1~M11 已验收里程碑、端到端验收标准与后续规划
 - [项目开发规范](AGENTS.md) — GoFrame v2、PostgreSQL 迁移、Vue 3 与 Git 提交红线
 
 ## 开源协议
