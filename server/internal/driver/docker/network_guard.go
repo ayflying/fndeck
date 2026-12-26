@@ -212,7 +212,8 @@ func (d *Driver) syncDockerEgressFirewall(subnet string) {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("FNDECK_BLOCK_PRIVATE_EGRESS")), "false") {
 		return
 	}
-	if _, err := exec.LookPath("iptables"); err != nil {
+	iptablesBin := resolveIptablesBinary()
+	if iptablesBin == "" {
 		return
 	}
 
@@ -226,16 +227,16 @@ func (d *Driver) syncDockerEgressFirewall(subnet string) {
 	for _, k := range keys {
 		endpoints = append(endpoints, egressAllowMap[k])
 	}
-	stateKey := subnet + "|" + strings.Join(keys, ",")
+	stateKey := iptablesBin + "|" + subnet + "|" + strings.Join(keys, ",")
 	if stateKey == egressLastState {
 		egressMu.Unlock()
 		return
 	}
 	egressMu.Unlock()
 
-	if err := applyIptablesEgressRules(subnet, endpoints); err != nil {
+	if err := applyIptablesEgressRules(iptablesBin, subnet, endpoints); err != nil {
 		egressWarnOnce.Do(func() {
-			fmt.Printf("安全提示：同步宿主机 DOCKER-USER 私网出向隔离规则未生效（%v）。如需彻底阻断容器访问宿主机内网服务，请为 fndeck-agent 授予 NET_ADMIN 权限并在宿主机启用 iptables\n", err)
+			fmt.Printf("安全提示：同步宿主机容器隔离防火墙规则未生效（%v）。如需彻底阻断容器访问宿主机与内网服务，请确保 fndeck-agent 具备 network_mode: host 与 cap_add: [NET_ADMIN]\n", err)
 		})
 		return
 	}
@@ -245,12 +246,32 @@ func (d *Driver) syncDockerEgressFirewall(subnet string) {
 	egressMu.Unlock()
 }
 
-func applyIptablesEgressRules(subnet string, allowed []egressEndpoint) error {
+// resolveIptablesBinary 自动匹配宿主机 Docker 实际使用的内核后端（iptables-nft 或 iptables-legacy）：
+// 优先选择已存在 DOCKER-USER 链的后端，彻底避免 Alpine(nft) 与老宿主机(legacy) 写进不同规则表导致防火墙失效。
+func resolveIptablesBinary() string {
+	candidates := []string{"iptables", "iptables-nft", "iptables-legacy"}
+	var firstFound string
+	for _, name := range candidates {
+		bin, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		if firstFound == "" {
+			firstFound = bin
+		}
+		if exec.Command(bin, "-L", "DOCKER-USER", "-n").Run() == nil {
+			return bin
+		}
+	}
+	return firstFound
+}
+
+func applyIptablesEgressRules(iptablesBin, subnet string, allowed []egressEndpoint) error {
 	run := func(args ...string) error {
-		cmd := exec.Command("iptables", args...)
+		cmd := exec.Command(iptablesBin, args...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			return fmt.Errorf("iptables %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+			return fmt.Errorf("%s %s: %v (%s)", iptablesBin, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 		}
 		return nil
 	}
@@ -280,9 +301,14 @@ func applyIptablesEgressRules(subnet string, allowed []egressEndpoint) error {
 	if err := run("-A", fndeckEgressChain, "-j", "RETURN"); err != nil {
 		return err
 	}
-	// 6. 幂等挂载到 DOCKER-USER 首位（拦住容器 -> 局域网/P2P 其他机器与跨网段探测）
-	if err := run("-C", "DOCKER-USER", "-s", subnet, "-j", fndeckEgressChain); err != nil {
-		if insErr := run("-I", "DOCKER-USER", "1", "-s", subnet, "-j", fndeckEgressChain); insErr != nil {
+	// 6. 优先挂载到 DOCKER-USER 首位；若宿主机 Docker 禁用了 iptables（无 DOCKER-USER 链），自动回落至内核 FORWARD 链首位，
+	// 确保即使宿主机未开启 ufw/firewalld 也能生效。
+	forwardTarget := "DOCKER-USER"
+	if run("-L", "DOCKER-USER", "-n") != nil {
+		forwardTarget = "FORWARD"
+	}
+	if err := run("-C", forwardTarget, "-s", subnet, "-j", fndeckEgressChain); err != nil {
+		if insErr := run("-I", forwardTarget, "1", "-s", subnet, "-j", fndeckEgressChain); insErr != nil {
 			return insErr
 		}
 	}

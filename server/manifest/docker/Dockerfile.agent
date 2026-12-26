@@ -11,7 +11,7 @@ RUN APP_VERSION="$(tr -d '\r\n ' < /src/VERSION)" \
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-agent ./cmd/agent
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata iptables
+RUN apk add --no-cache ca-certificates tzdata iptables iptables-legacy
 WORKDIR /app
 COPY --from=builder /out/fndeck-agent /app/fndeck-agent
 

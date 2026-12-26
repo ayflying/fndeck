@@ -27,6 +27,8 @@ export function buildNodeJoinManifest(
         `    container_name: fndeck-agent-${suffix}`,
         `    restart: unless-stopped`,
         `    network_mode: host`,
+        `    cap_add:`,
+        `      - NET_ADMIN`,
         `    volumes:`,
         `      - /var/run/docker.sock:/var/run/docker.sock`,
         `      - fndeck_work:/var/lib/fndeck`,
