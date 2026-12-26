@@ -10,6 +10,7 @@ import (
 type KVItem struct {
 	Key       string          `json:"key"        dc:"键名"`
 	Value     json.RawMessage `json:"value"      dc:"JSON 值"`
+	Version   int64           `json:"version"    dc:"单调递增版本号（用于乐观锁 CAS 与安全解锁）"`
 	ExpiresAt string          `json:"expires_at" dc:"过期时间（空表示永不过期）"`
 	UpdatedAt string          `json:"updated_at" dc:"更新时间"`
 }
@@ -25,12 +26,14 @@ type KVGetRes struct {
 	Item KVItem `json:"item" dc:"KV 记录"`
 }
 
-// KVPutReq 写入或覆盖单个 KV 键。
+// KVPutReq 写入或覆盖单个 KV 键（支持 NX 租约锁与 expected_version 乐观锁 CAS）。
 type KVPutReq struct {
-	g.Meta     `path:"/kv/{key}" method:"put" tags:"内置数据层" summary:"写入 KV 键"`
-	Key        string          `in:"path" v:"required|max-length:255" dc:"键名"`
-	Value      json.RawMessage `json:"value" v:"required"             dc:"JSON 格式值"`
-	TTLSeconds int             `json:"ttl_seconds" v:"min:0"          dc:"可选过期秒数（0 表示永不过期）"`
+	g.Meta          `path:"/kv/{key}" method:"put" tags:"内置数据层" summary:"写入 KV 键（支持 NX 与 CAS）"`
+	Key             string          `in:"path" v:"required|max-length:255" dc:"键名"`
+	Value           json.RawMessage `json:"value" v:"required"             dc:"JSON 格式值"`
+	TTLSeconds      int             `json:"ttl_seconds" v:"min:0"          dc:"可选过期秒数（0 表示永不过期）"`
+	Nx              bool            `json:"nx"                             dc:"为 true 时仅在键不存在或已过期时写入（分布式租约锁/防重），已存在返回 409"`
+	ExpectedVersion int64           `json:"expected_version" v:"min:0"     dc:"乐观锁 CAS 期望版本号（>0 时仅当当前版本匹配才写入，冲突返回 409）"`
 }
 
 // KVPutRes 写入 KV 响应。
@@ -38,10 +41,40 @@ type KVPutRes struct {
 	Item KVItem `json:"item" dc:"写入后的 KV 记录"`
 }
 
-// KVDeleteReq 删除单个 KV 键。
+// KVPatchReq 原子合并或移除 JSON 对象键值中的指定字段（防多实例并发整块覆盖）。
+type KVPatchReq struct {
+	g.Meta          `path:"/kv/{key}" method:"patch" tags:"内置数据层" summary:"原子局部更新 KV JSON 字段"`
+	Key             string         `in:"path" v:"required|max-length:255" dc:"键名"`
+	Fields          map[string]any `json:"fields"                         dc:"待合并写入的顶层 JSON 字段键值对"`
+	RemoveFields    []string       `json:"remove_fields"                  dc:"待删除的顶层 JSON 字段名列表"`
+	TTLSeconds      int            `json:"ttl_seconds" v:"min:0"          dc:"可选过期秒数（0 表示保持原 TTL 或永不过期）"`
+	ExpectedVersion int64          `json:"expected_version" v:"min:0"     dc:"可选乐观锁期望版本号（>0 时仅版本匹配才合并，冲突返回 409）"`
+}
+
+// KVPatchRes 原子局部更新 KV 响应。
+type KVPatchRes struct {
+	Item KVItem `json:"item" dc:"更新后的 KV 记录"`
+}
+
+// KVIncrReq 对 KV 键执行原子整数增减（适用于在线人数、房号自增与限流计数）。
+type KVIncrReq struct {
+	g.Meta     `path:"/kv/{key}/incr" method:"post" tags:"内置数据层" summary:"原子增减 KV 整数计数器"`
+	Key        string `in:"path" v:"required|max-length:255" dc:"键名"`
+	Delta      int64  `json:"delta"                          dc:"增量（可为负数，0 时默认按 +1 处理）"`
+	TTLSeconds int    `json:"ttl_seconds" v:"min:0"          dc:"可选过期秒数（0 表示保持原 TTL 或永不过期）"`
+}
+
+// KVIncrRes 原子增减响应。
+type KVIncrRes struct {
+	Item  KVItem `json:"item"  dc:"更新后的 KV 记录"`
+	Value int64  `json:"value" dc:"递增/递减后的最新整数值"`
+}
+
+// KVDeleteReq 删除单个 KV 键（支持 expected_version 原子安全解锁）。
 type KVDeleteReq struct {
-	g.Meta `path:"/kv/{key}" method:"delete" tags:"内置数据层" summary:"删除 KV 键"`
-	Key    string `in:"path" v:"required|max-length:255" dc:"键名"`
+	g.Meta          `path:"/kv/{key}" method:"delete" tags:"内置数据层" summary:"删除 KV 键（支持版本校验安全解锁）"`
+	Key             string `in:"path"  v:"required|max-length:255" dc:"键名"`
+	ExpectedVersion int64  `in:"query" json:"expected_version" v:"min:0" dc:"可选安全解锁期望版本号（>0 时仅版本匹配才删除，不匹配返回 409）"`
 }
 
 // KVDeleteRes 删除 KV 响应。

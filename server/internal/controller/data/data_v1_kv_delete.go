@@ -12,8 +12,11 @@ func (c *ControllerV1) KVDelete(ctx context.Context, req *v1.KVDeleteReq) (res *
 	if err != nil {
 		return nil, err
 	}
-	if err = c.dataSvc.KVDeleteByApp(ctx, appID, req.Key); err != nil {
+	deleted, err := c.dataSvc.KVDeleteWithOptsByApp(ctx, appID, req.Key, appdata.KVDeleteOptions{
+		ExpectedVersion: req.ExpectedVersion,
+	})
+	if err != nil {
 		return nil, err
 	}
-	return &v1.KVDeleteRes{Deleted: true}, nil
+	return &v1.KVDeleteRes{Deleted: deleted}, nil
 }

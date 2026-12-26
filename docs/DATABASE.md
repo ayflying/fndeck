@@ -251,14 +251,15 @@
 
 ### 四、内置轻量数据层域（2 张）
 
-#### 10. `app_kv`（应用内置 KV 存储表 — 无 Redis 时的降级后端）
-> **运行时存储路由说明**：当 Hub 配置了 `FNDECK_REDIS_URL`（支持单机 / 哨兵 / Redis Cluster）时，`/data/v1/kv` 读写直接路由至 Redis（Key 命名：`fnd:kv:{app:<app_id>}:<key>`，自带 Hash Tag 兼容 Cluster 分片，TTL 交由 Redis 原生过期），不再写入本表；未配置 Redis 时自动透明降级读写 `app_kv`，确保 2 容器极简模式可用。
+#### 10. `app_kv`（应用内置 KV 存储表 — 无 Redis 时的降级后端，迁移 `000020` 扩展 `version`）
+> **运行时存储路由说明**：当 Hub 配置了 `FNDECK_REDIS_URL`（支持单机 / 哨兵 / Redis Cluster）时，`/data/v1/kv` 读写直接路由至 Redis（数据键 `fnd:kv:{app:<app_id>}:<key>`、同槽位容量元键 `fnd:kvmeta:{app:<app_id>}:bytes`，均带 Hash Tag 兼容 Cluster 分片，写入/局部合并/原子增减/安全删除均走极短 O(1) Lua `EVALSHA` 1 次 RTT 完成并按字节容量限额，彻底消除新建键 `SCAN` 与键数硬封顶）；未配置 Redis 时自动透明降级读写 `app_kv`，提供一致的 `version` 乐观锁与原子并发语义。
 
 | 字段 | 类型 | 约束 | 中文注释 |
 | :--- | :--- | :--- | :--- |
 | `app_id` | `BIGINT` | PK(复合), FK -> `apps.id` | 所属应用 ID（强隔离命名空间） |
 | `kv_key` | `VARCHAR(255)` | PK(复合) | 键名（支持按前缀查询） |
 | `kv_value` | `JSONB` | NOT NULL | JSON 格式键值内容 |
+| `version` | `BIGINT` | NOT NULL DEFAULT 1 | 记录单调递增版本号（迁移 `000020`，用于乐观锁 CAS 与安全解锁） |
 | `expires_at` | `TIMESTAMPTZ` | NULL | 过期时间（NULL 表示永不过期） |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新时间 |
 

@@ -1,6 +1,6 @@
 # fndeck REST API、内置数据接口与 MCP 契约
 
-> 文档状态：已同步当前生产实现（迁移 `000019`；含纯边缘网关自上报、纯 Docker 跨机多实例与粘性路由、四层 TCP/UDP 端口池、运行期 `/data/v1/endpoints` 自发现、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 MCP 工具集）  
+> 文档状态：已同步当前生产实现（迁移 `000020`；含纯边缘网关自上报、纯 Docker 跨机多实例与粘性路由、四层 TCP/UDP 端口池、运行期 `/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与 Token 内存缓存、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 MCP 工具集）  
 > 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向项目代码的内置数据与服务发现 API 契约。  
 > 实现约定：全部 REST 接口按 GoFrame v2 规范在 `server/api/*/v1/*.go` 定义请求/响应结构体（含 `g.Meta` 路由、HTTP 方法与 `v:` 校验规则），通过 `gf gen ctrl` 生成接口与控制器骨架，并使用 GoFrame 标准响应中间件统一包装返回。
 
@@ -141,10 +141,12 @@
 ### 4.1 默认档：内置 KV（支持 Redis / PG 双后端）与轻量集合 HTTP API
 容器内代码无需安装数据库驱动，直接使用 `FNDECK_DATA_URL` 与 `Authorization: Bearer $FNDECK_DATA_TOKEN` 即可读写数据，天然支持 K3s 多副本并发：
 
-- **KV 键值操作（适合缓存、配置、计数器；配置 `FNDECK_REDIS_URL` 后自动走 Redis/Cluster，否则降级 PG）**：
-  - `GET /data/v1/kv/{key}` — 读取单个键
-  - `PUT /data/v1/kv/{key}` — 写入 JSON 值（支持可选 `ttl_seconds` 自动过期；受单值大小与键数配额保护）
-  - `DELETE /data/v1/kv/{key}` — 删除键
+- **KV 键值操作（适合缓存、配置、分布式租约锁、房间态字段与原子计数器；配置 `FNDECK_REDIS_URL` 后自动走 Redis/Cluster O(1) Lua `EVALSHA`，否则降级 PG 事务保持一致语义；按应用总字节容量与 RU/WU 调用次数计量，取消键数量硬上限与新建键 `SCAN`；`FNDECK_DATA_TOKEN` 鉴权走 60s 内存缓存 + 集群失效广播零 PG 查询）**：
+  - `GET /data/v1/kv/{key}` — 读取单个键（返回 `value`、`version`、`expires_at`、`updated_at`）
+  - `PUT /data/v1/kv/{key}` — 写入 JSON 值（支持 `ttl_seconds` 自动过期、`nx: true` 分布式租约锁/防重、`expected_version` 乐观锁 CAS；锁或版本冲突统一返回 HTTP `409`）
+  - `PATCH /data/v1/kv/{key}` — 原子合并或移除 JSON 对象顶层字段（`fields`、`remove_fields`、可选 `expected_version` 与 `ttl_seconds`，防多实例整块覆盖踩踏）
+  - `POST /data/v1/kv/{key}/incr` — 原子整数增减计数器（`delta` 支持正负数、可选 `ttl_seconds`，返回最新整数值与版本号）
+  - `DELETE /data/v1/kv/{key}` — 删除键（支持可选查询参数 `?expected_version=N` 原子安全解锁，版本不匹配返回 HTTP `409`）
   - `GET /data/v1/kv?prefix=xxx&limit=50` — 按前缀列举（Redis 后端采用增量 `SCAN` + Hash Tag，不阻塞主线程）
 - **轻量集合/表操作（适合留言板、存档、表单记录，底层 PG JSONB）**：
   - `POST /data/v1/collections/{col}/items` — 插入一条 JSON 文档（自动生成 `id`、`created_at`、`updated_at`）

@@ -13,6 +13,8 @@ import (
 type IDataV1 interface {
 	KVGet(ctx context.Context, req *v1.KVGetReq) (res *v1.KVGetRes, err error)
 	KVPut(ctx context.Context, req *v1.KVPutReq) (res *v1.KVPutRes, err error)
+	KVPatch(ctx context.Context, req *v1.KVPatchReq) (res *v1.KVPatchRes, err error)
+	KVIncr(ctx context.Context, req *v1.KVIncrReq) (res *v1.KVIncrRes, err error)
 	KVDelete(ctx context.Context, req *v1.KVDeleteReq) (res *v1.KVDeleteRes, err error)
 	KVList(ctx context.Context, req *v1.KVListReq) (res *v1.KVListRes, err error)
 	CollectionCreate(ctx context.Context, req *v1.CollectionCreateReq) (res *v1.CollectionCreateRes, err error)

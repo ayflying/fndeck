@@ -12,7 +12,11 @@ func (c *ControllerV1) KVPut(ctx context.Context, req *v1.KVPutReq) (res *v1.KVP
 	if err != nil {
 		return nil, err
 	}
-	item, err := c.dataSvc.KVPutByApp(ctx, appID, req.Key, req.Value, req.TTLSeconds)
+	item, err := c.dataSvc.KVPutWithOptsByApp(ctx, appID, req.Key, req.Value, appdata.KVPutOptions{
+		TTLSeconds:      req.TTLSeconds,
+		Nx:              req.Nx,
+		ExpectedVersion: req.ExpectedVersion,
+	})
 	if err != nil {
 		return nil, err
 	}

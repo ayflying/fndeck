@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gcode"
@@ -17,21 +19,35 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
-// redisKVEnvelope 在 Redis 中存储原始 JSON 值与最近更新时间，TTL 由 Redis 原生维护。
+const (
+	// kvReconcileCooldown 同一应用容量计数触顶触发校准的最小冷却间隔，防止高频回退 SCAN。
+	kvReconcileCooldown = 60 * time.Second
+)
+
+// redisKVEnvelope 在 Redis 中存储原始 JSON 值、单调递增版本号与最近更新时间，TTL 由 Redis 原生维护。
 type redisKVEnvelope struct {
 	Value     json.RawMessage `json:"v"`
 	UpdatedAt string          `json:"u"`
+	Version   int64           `json:"ver,omitempty"`
 }
 
 // redisKVStore 是基于 Redis / Valkey / Redis Cluster 的高速可扩容 KV 存储后端。
-// 键名统一携带 Hash Tag `{app:<app_id>}`，保证同一应用的全部键落入相同 Cluster 槽位，
-// 既可将不同应用水平打散到多节点，又能安全执行同应用 SCAN 与批量清理。
+// 设计要点：
+//  1. 键名与同槽位容量元键统一携带 Hash Tag `{app:<app_id>}`，保证同一应用的全部键落入相同 Cluster 槽位；
+//  2. 写入/局部合并/原子增减/安全删除全部通过极短 O(1) Lua（EVALSHA 缓存）1 次 RTT 原子完成，
+//     彻底移除旧版每次建新键全量 SCAN 与 1 万键硬封顶；
+//  3. 容量上限按应用总字节数计量，仅在计数触顶且超出冷却期时执行一次低频校准以回收 TTL 自然过期误差。
 type redisKVStore struct {
-	client redis.UniversalClient
+	client          redis.UniversalClient
+	reconcileMu     sync.Mutex
+	lastReconcileAt map[int64]time.Time
 }
 
 func newRedisKVStore(client redis.UniversalClient) KVStore {
-	return &redisKVStore{client: client}
+	return &redisKVStore{
+		client:          client,
+		lastReconcileAt: make(map[int64]time.Time),
+	}
 }
 
 // clientFor 优先路由至应用绑定的独立 Redis 数据节点（或平台默认 Redis 数据池），
@@ -53,6 +69,12 @@ func redisKVPrefix(appID int64) string {
 
 func redisKVKey(appID int64, key string) string {
 	return redisKVPrefix(appID) + key
+}
+
+// redisKVBytesMetaKey 返回与数据键同 Cluster 槽位（相同 Hash Tag `{app:<id>}`）但前缀隔离的字节容量计数键，
+// 既允许 Lua 脚本单次 RTT 原子读写两键，又绝不会混入 fnd:kv:{app:<id>}:* 的 List 扫描结果。
+func redisKVBytesMetaKey(appID int64) string {
+	return fmt.Sprintf("fnd:kvmeta:{app:%d}:bytes", appID)
 }
 
 func (r *redisKVStore) Get(ctx context.Context, appID int64, key string) (*v1.KVItem, error) {
@@ -77,56 +99,261 @@ func (r *redisKVStore) Get(ctx context.Context, appID int64, key string) (*v1.KV
 }
 
 func (r *redisKVStore) Put(ctx context.Context, appID int64, key string, val json.RawMessage, ttlSec int) (*v1.KVItem, error) {
+	return r.PutWithOpts(ctx, appID, key, val, KVPutOptions{TTLSeconds: ttlSec})
+}
+
+func (r *redisKVStore) PutWithOpts(ctx context.Context, appID int64, key string, val json.RawMessage, opts KVPutOptions) (*v1.KVItem, error) {
 	if err := validateKVPayload(val); err != nil {
 		return nil, err
 	}
 	rc := r.clientFor(ctx, appID)
 	fullKey := redisKVKey(appID, key)
+	metaKey := redisKVBytesMetaKey(appID)
+	maxBytes := kvMaxBytesPerApp()
 
-	// 仅在写入新键时做应用级键数配额检查，覆盖已有键不额外增加数量
-	exists, exErr := rc.Exists(ctx, fullKey).Result()
-	if exErr != nil {
-		return nil, gerror.Wrap(exErr, "校验 Redis KV 键存在性失败")
+	nxFlag := 0
+	if opts.Nx {
+		nxFlag = 1
 	}
-	if exists == 0 {
-		maxKeys := kvMaxKeysPerApp()
-		if cnt, cntErr := r.countAppKeys(ctx, appID, maxKeys); cntErr == nil && cnt >= maxKeys {
-			return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "应用 KV 键数已达上限（最大 %d 个）", maxKeys)
+	now := time.Now()
+	nowStr := now.Format(time.RFC3339)
+
+	runPut := func() (string, int64, error) {
+		rawRes, err := luaKVPut.Run(ctx, rc, []string{fullKey, metaKey},
+			string(val), nowStr, opts.TTLSeconds, nxFlag, opts.ExpectedVersion, maxBytes,
+		).Slice()
+		if err != nil {
+			return "", 0, gerror.Wrap(err, "写入 Redis KV 失败")
+		}
+		return parseLuaStatusInt(rawRes)
+	}
+
+	status, num, err := runPut()
+	if err != nil {
+		return nil, err
+	}
+	// 若 O(1) 容量计数触顶，按 60s 冷却间隔执行一次精准校准回收 TTL 自然过期空间后再重试
+	if status == "ERR_QUOTA" && r.tryReconcileAppBytes(ctx, rc, appID) {
+		status, num, err = runPut()
+		if err != nil {
+			return nil, err
 		}
 	}
 
+	switch status {
+	case "OK":
+		expStr := ""
+		if opts.TTLSeconds > 0 {
+			expStr = now.Add(time.Duration(opts.TTLSeconds) * time.Second).Format(time.RFC3339)
+		}
+		return &v1.KVItem{
+			Key:       key,
+			Value:     val,
+			Version:   num,
+			ExpiresAt: expStr,
+			UpdatedAt: nowStr,
+		}, nil
+	case "ERR_NX":
+		return nil, gerror.NewCodef(CodeKVConflict, "键 %q 已存在，NX 写入冲突", key)
+	case "ERR_CAS":
+		return nil, gerror.NewCodef(CodeKVConflict, "乐观锁版本冲突（期望 version=%d，当前 version=%d）", opts.ExpectedVersion, num)
+	case "ERR_QUOTA":
+		return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "应用 KV 总容量已达上限（最大 %s）", formatBytesHuman(maxBytes))
+	default:
+		return nil, gerror.Newf("写入 Redis KV 返回未知状态：%s", status)
+	}
+}
+
+func (r *redisKVStore) Patch(ctx context.Context, appID int64, key string, opts KVPatchOptions) (*v1.KVItem, error) {
+	if len(opts.Fields) == 0 && len(opts.RemoveFields) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "fields 与 remove_fields 不能同时为空")
+	}
+	fieldsJSON := ""
+	if len(opts.Fields) > 0 {
+		b, err := json.Marshal(opts.Fields)
+		if err != nil {
+			return nil, gerror.Wrap(err, "序列化 fields 失败")
+		}
+		fieldsJSON = string(b)
+	}
+	removeJSON := ""
+	if len(opts.RemoveFields) > 0 {
+		b, err := json.Marshal(opts.RemoveFields)
+		if err != nil {
+			return nil, gerror.Wrap(err, "序列化 remove_fields 失败")
+		}
+		removeJSON = string(b)
+	}
+
+	rc := r.clientFor(ctx, appID)
+	fullKey := redisKVKey(appID, key)
+	metaKey := redisKVBytesMetaKey(appID)
+	maxValBytes := kvMaxValueBytes()
+	maxBytes := kvMaxBytesPerApp()
 	now := time.Now()
-	envBytes, err := json.Marshal(redisKVEnvelope{
-		Value:     val,
-		UpdatedAt: now.Format(time.RFC3339),
-	})
+	nowStr := now.Format(time.RFC3339)
+
+	runPatch := func() ([]any, error) {
+		rawRes, err := luaKVPatch.Run(ctx, rc, []string{fullKey, metaKey},
+			fieldsJSON, removeJSON, nowStr, opts.TTLSeconds, opts.ExpectedVersion, maxValBytes, maxBytes,
+		).Slice()
+		if err != nil {
+			return nil, gerror.Wrap(err, "原子更新 Redis KV 字段失败")
+		}
+		return rawRes, nil
+	}
+
+	rawRes, err := runPatch()
 	if err != nil {
-		return nil, gerror.Wrap(err, "序列化 KV 记录失败")
+		return nil, err
+	}
+	status, num, err := parseLuaStatusInt(rawRes)
+	if err != nil {
+		return nil, err
+	}
+	if status == "ERR_QUOTA" && r.tryReconcileAppBytes(ctx, rc, appID) {
+		rawRes, err = runPatch()
+		if err != nil {
+			return nil, err
+		}
+		status, num, err = parseLuaStatusInt(rawRes)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	var expiration time.Duration
-	expStr := ""
-	if ttlSec > 0 {
-		expiration = time.Duration(ttlSec) * time.Second
-		expStr = now.Add(expiration).Format(time.RFC3339)
+	switch status {
+	case "OK":
+		merged := ""
+		if len(rawRes) > 2 {
+			merged = fmt.Sprint(rawRes[2])
+		}
+		var pttlMs int64 = -1
+		if len(rawRes) > 3 {
+			pttlMs = toInt64Any(rawRes[3])
+		}
+		expStr := ""
+		if pttlMs > 0 {
+			expStr = now.Add(time.Duration(pttlMs) * time.Millisecond).Format(time.RFC3339)
+		}
+		return &v1.KVItem{
+			Key:       key,
+			Value:     json.RawMessage(merged),
+			Version:   num,
+			ExpiresAt: expStr,
+			UpdatedAt: nowStr,
+		}, nil
+	case "ERR_NOT_OBJECT":
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "当前键值不是 JSON 对象，无法执行字段级合并")
+	case "ERR_INVALID_FIELDS":
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "fields 必须是合法的 JSON 对象")
+	case "ERR_VALUE_TOO_LARGE":
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "合并后单条 KV 值超过上限（最大 %d 字节）", maxValBytes)
+	case "ERR_CAS":
+		return nil, gerror.NewCodef(CodeKVConflict, "乐观锁版本冲突（期望 version=%d，当前 version=%d）", opts.ExpectedVersion, num)
+	case "ERR_QUOTA":
+		return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "应用 KV 总容量已达上限（最大 %s）", formatBytesHuman(maxBytes))
+	default:
+		return nil, gerror.Newf("原子更新 Redis KV 字段返回未知状态：%s", status)
 	}
-	if err = rc.Set(ctx, fullKey, envBytes, expiration).Err(); err != nil {
-		return nil, gerror.Wrap(err, "写入 Redis KV 失败")
+}
+
+func (r *redisKVStore) Incr(ctx context.Context, appID int64, key string, opts KVIncrOptions) (*v1.KVItem, int64, error) {
+	delta := opts.Delta
+	if delta == 0 {
+		delta = 1
+	}
+	rc := r.clientFor(ctx, appID)
+	fullKey := redisKVKey(appID, key)
+	metaKey := redisKVBytesMetaKey(appID)
+	maxBytes := kvMaxBytesPerApp()
+	now := time.Now()
+	nowStr := now.Format(time.RFC3339)
+
+	runIncr := func() ([]any, error) {
+		rawRes, err := luaKVIncr.Run(ctx, rc, []string{fullKey, metaKey},
+			delta, nowStr, opts.TTLSeconds, maxBytes,
+		).Slice()
+		if err != nil {
+			return nil, gerror.Wrap(err, "原子增减 Redis KV 计数器失败")
+		}
+		return rawRes, nil
 	}
 
-	return &v1.KVItem{
-		Key:       key,
-		Value:     val,
-		ExpiresAt: expStr,
-		UpdatedAt: now.Format(time.RFC3339),
-	}, nil
+	rawRes, err := runIncr()
+	if err != nil {
+		return nil, 0, err
+	}
+	status, num, err := parseLuaStatusInt(rawRes)
+	if err != nil {
+		return nil, 0, err
+	}
+	if status == "ERR_QUOTA" && r.tryReconcileAppBytes(ctx, rc, appID) {
+		rawRes, err = runIncr()
+		if err != nil {
+			return nil, 0, err
+		}
+		status, num, err = parseLuaStatusInt(rawRes)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+
+	switch status {
+	case "OK":
+		valStr := "0"
+		if len(rawRes) > 2 {
+			valStr = fmt.Sprint(rawRes[2])
+		}
+		nextVal, _ := strconv.ParseInt(valStr, 10, 64)
+		var pttlMs int64 = -1
+		if len(rawRes) > 3 {
+			pttlMs = toInt64Any(rawRes[3])
+		}
+		expStr := ""
+		if pttlMs > 0 {
+			expStr = now.Add(time.Duration(pttlMs) * time.Millisecond).Format(time.RFC3339)
+		}
+		item := &v1.KVItem{
+			Key:       key,
+			Value:     json.RawMessage(valStr),
+			Version:   num,
+			ExpiresAt: expStr,
+			UpdatedAt: nowStr,
+		}
+		return item, nextVal, nil
+	case "ERR_NOT_NUMBER":
+		return nil, 0, gerror.NewCode(gcode.CodeBusinessValidationFailed, "当前键值不是数字类型，无法执行原子增减")
+	case "ERR_QUOTA":
+		return nil, 0, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "应用 KV 总容量已达上限（最大 %s）", formatBytesHuman(maxBytes))
+	default:
+		return nil, 0, gerror.Newf("原子增减 Redis KV 返回未知状态：%s", status)
+	}
 }
 
 func (r *redisKVStore) Delete(ctx context.Context, appID int64, key string) error {
-	if err := r.clientFor(ctx, appID).Del(ctx, redisKVKey(appID, key)).Err(); err != nil {
-		return gerror.Wrap(err, "删除 Redis KV 失败")
+	_, err := r.DeleteWithOpts(ctx, appID, key, KVDeleteOptions{})
+	return err
+}
+
+func (r *redisKVStore) DeleteWithOpts(ctx context.Context, appID int64, key string, opts KVDeleteOptions) (bool, error) {
+	rc := r.clientFor(ctx, appID)
+	rawRes, err := luaKVDelete.Run(ctx, rc, []string{redisKVKey(appID, key), redisKVBytesMetaKey(appID)}, opts.ExpectedVersion).Slice()
+	if err != nil {
+		return false, gerror.Wrap(err, "删除 Redis KV 失败")
 	}
-	return nil
+	status, num, err := parseLuaStatusInt(rawRes)
+	if err != nil {
+		return false, err
+	}
+	switch status {
+	case "OK":
+		return num > 0, nil
+	case "ERR_CAS":
+		return false, gerror.NewCodef(CodeKVConflict, "安全解锁版本冲突（期望 version=%d，当前 version=%d）", opts.ExpectedVersion, num)
+	default:
+		return false, gerror.Newf("删除 Redis KV 返回未知状态：%s", status)
+	}
 }
 
 func (r *redisKVStore) List(ctx context.Context, appID int64, prefix string, limit int) ([]v1.KVItem, error) {
@@ -192,26 +419,92 @@ func (r *redisKVStore) PurgeApp(ctx context.Context, appID int64) error {
 			return gerror.Wrap(err, "批量移除应用 Redis KV 失败")
 		}
 	}
+	_ = rc.Del(ctx, redisKVBytesMetaKey(appID)).Err()
 	return nil
 }
 
-func (r *redisKVStore) countAppKeys(ctx context.Context, appID int64, stopAt int) (int, error) {
-	rc := r.clientFor(ctx, appID)
-	pattern := redisKVPrefix(appID) + "*"
-	keys, err := redisclient.ScanKeys(ctx, rc, pattern, stopAt, 500)
-	if err != nil {
-		return 0, err
+// tryReconcileAppBytes 仅在 O(1) 容量计数触顶且距上次校准超过冷却期时，执行一次按需精准校准，
+// 回收因 TTL 自动过期而未扣减的字节误差；返回 true 表示已完成校准可立即重试写入。
+func (r *redisKVStore) tryReconcileAppBytes(ctx context.Context, rc redis.UniversalClient, appID int64) bool {
+	now := time.Now()
+	r.reconcileMu.Lock()
+	if r.lastReconcileAt == nil {
+		r.lastReconcileAt = make(map[int64]time.Time)
 	}
-	return len(keys), nil
+	if last, ok := r.lastReconcileAt[appID]; ok && now.Sub(last) < kvReconcileCooldown {
+		r.reconcileMu.Unlock()
+		return false
+	}
+	r.lastReconcileAt[appID] = now
+	r.reconcileMu.Unlock()
+
+	keys, err := redisclient.ScanKeys(ctx, rc, redisKVPrefix(appID)+"*", 0, 500)
+	if err != nil {
+		return false
+	}
+	var totalBytes int64
+	const batch = 200
+	for i := 0; i < len(keys); i += batch {
+		end := i + batch
+		if end > len(keys) {
+			end = len(keys)
+		}
+		pipe := rc.Pipeline()
+		lenCmds := make([]*redis.IntCmd, end-i)
+		for j, k := range keys[i:end] {
+			lenCmds[j] = pipe.StrLen(ctx, k)
+		}
+		_, _ = pipe.Exec(ctx)
+		for _, c := range lenCmds {
+			if n := c.Val(); n > 0 {
+				totalBytes += n
+			}
+		}
+	}
+	_ = rc.Set(ctx, redisKVBytesMetaKey(appID), strconv.FormatInt(totalBytes, 10), 0).Err()
+	return true
+}
+
+func parseLuaStatusInt(res []any) (string, int64, error) {
+	if len(res) < 1 {
+		return "", 0, gerror.New("Redis Lua 脚本返回为空")
+	}
+	status := fmt.Sprint(res[0])
+	var num int64
+	if len(res) > 1 {
+		num = toInt64Any(res[1])
+	}
+	return status, num, nil
+}
+
+func toInt64Any(v any) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case float64:
+		return int64(x)
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return n
+	default:
+		n, _ := strconv.ParseInt(strings.TrimSpace(fmt.Sprint(v)), 10, 64)
+		return n
+	}
 }
 
 func decodeRedisKVItem(key string, raw []byte, pttl time.Duration) v1.KVItem {
 	var env redisKVEnvelope
 	val := json.RawMessage(raw)
 	updatedAt := ""
+	var ver int64 = 1
 	if err := json.Unmarshal(raw, &env); err == nil && len(env.Value) > 0 && env.UpdatedAt != "" {
 		val = env.Value
 		updatedAt = env.UpdatedAt
+		if env.Version > 0 {
+			ver = env.Version
+		}
 	}
 	expiresAt := ""
 	if pttl > 0 {
@@ -220,6 +513,7 @@ func decodeRedisKVItem(key string, raw []byte, pttl time.Duration) v1.KVItem {
 	return v1.KVItem{
 		Key:       key,
 		Value:     val,
+		Version:   ver,
 		ExpiresAt: expiresAt,
 		UpdatedAt: updatedAt,
 	}

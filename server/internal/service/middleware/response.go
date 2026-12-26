@@ -38,6 +38,10 @@ func (s *Service) HandlerResponse(r *ghttp.Request) {
 		if code == gcode.CodeNil {
 			code = gcode.CodeInternalError
 		}
+		// 冲突错误（如 KV 租约锁已被占用或 CAS 版本不匹配）同步写出 HTTP 409 状态码便于客户端识别
+		if code.Code() == http.StatusConflict {
+			r.Response.WriteStatus(http.StatusConflict)
+		}
 		// 服务端保留原始报错方便排查，前端仅返回翻译整理后的中文提示
 		if code == gcode.CodeInternalError {
 			g.Log().Warningf(r.Context(), "API 内部异常 [%s %s]: %v", r.Method, r.URL.Path, err)

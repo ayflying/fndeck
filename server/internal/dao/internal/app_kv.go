@@ -27,6 +27,7 @@ type AppKvColumns struct {
 	ExpiresAt string // 过期时间（NULL 表示永不过期）
 	CreatedAt string // 创建时间
 	UpdatedAt string // 更新时间
+	Version   string // 记录版本号（每次写入/局部合并/原子增减自动递增，用于乐观锁 CAS 与安全解锁）
 }
 
 // appKvColumns holds the columns for the table app_kv.
@@ -37,6 +38,7 @@ var appKvColumns = AppKvColumns{
 	ExpiresAt: "expires_at",
 	CreatedAt: "created_at",
 	UpdatedAt: "updated_at",
+	Version:   "version",
 }
 
 // NewAppKvDao creates and returns a new DAO object for table data access.

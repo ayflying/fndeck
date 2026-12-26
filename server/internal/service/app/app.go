@@ -16,6 +16,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
@@ -618,6 +619,8 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 	if err != nil {
 		return nil, gerror.Wrap(err, "删除应用失败")
 	}
+	// 立即驱逐全集群 Hub 的 FNDECK_DATA_TOKEN 内存缓存，防止已删应用令牌在 TTL 窗口内继续访问数据面
+	appdata.InvalidateDataTokenApp(ctx, appRec.Id)
 	audit.Record(ctx, "app.delete", "app", ws.Slug+"/"+appRec.Slug, map[string]any{
 		"purged_all": true,
 	})

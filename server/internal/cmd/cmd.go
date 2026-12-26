@@ -315,6 +315,7 @@ func registerClusterHandlers(gw *gateway.Gateway, gwHub *tunnel.GatewayHub) {
 		migrationguard.InvalidateLocal(appID)
 		gwHub.ScheduleSnapshotBroadcast()
 	})
+	clusterbus.RegisterHandler(clusterbus.TopicDataTokenInvalidate, appdata.HandleDataTokenInvalidateEvent)
 }
 
 var (

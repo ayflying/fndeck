@@ -62,14 +62,20 @@ func (s *Service) KVPurgeByApp(ctx context.Context, appID int64) error {
 }
 
 // AuthenticateDataToken 通过 FNDECK_DATA_TOKEN 校验并返回绑定的应用主键 ID。
+// 优先命中 60 秒本机内存 TTL 缓存（零 PG 查询），删除应用时通过 clusterbus 跨副本秒级驱逐。
 func (s *Service) AuthenticateDataToken(ctx context.Context, plainToken string) (int64, error) {
 	token := strings.TrimSpace(plainToken)
 	if token == "" {
 		return 0, gerror.NewCode(gcode.CodeNotAuthorized, "缺少应用数据令牌")
 	}
+	tokenHash := crypto.SHA256Hex(token)
+	if cachedID, ok := getCachedDataTokenAppID(tokenHash); ok {
+		return cachedID, nil
+	}
+
 	var appRec *entity.Apps
 	err := dao.Apps.Ctx(ctx).
-		Where(do.Apps{DataTokenHash: crypto.SHA256Hex(token)}).
+		Where(do.Apps{DataTokenHash: tokenHash}).
 		Scan(&appRec)
 	if err != nil {
 		return 0, gerror.Wrap(err, "校验应用数据令牌失败")
@@ -77,6 +83,7 @@ func (s *Service) AuthenticateDataToken(ctx context.Context, plainToken string) 
 	if appRec == nil {
 		return 0, gerror.NewCode(gcode.CodeNotAuthorized, "应用数据令牌无效")
 	}
+	setCachedDataTokenAppID(tokenHash, appRec.Id)
 	return appRec.Id, nil
 }
 
@@ -90,9 +97,29 @@ func (s *Service) KVPutByApp(ctx context.Context, appID int64, key string, val j
 	return s.kvStore.Put(ctx, appID, key, val, ttlSec)
 }
 
+// KVPutWithOptsByApp 按应用 ID 写入单个 KV 键（支持 NX 租约锁与 expected_version 乐观锁 CAS）。
+func (s *Service) KVPutWithOptsByApp(ctx context.Context, appID int64, key string, val json.RawMessage, opts KVPutOptions) (*v1.KVItem, error) {
+	return s.kvStore.PutWithOpts(ctx, appID, key, val, opts)
+}
+
+// KVPatchByApp 按应用 ID 原子合并或移除 JSON 对象键中的顶层字段。
+func (s *Service) KVPatchByApp(ctx context.Context, appID int64, key string, opts KVPatchOptions) (*v1.KVItem, error) {
+	return s.kvStore.Patch(ctx, appID, key, opts)
+}
+
+// KVIncrByApp 按应用 ID 对数值键执行原子整数增减。
+func (s *Service) KVIncrByApp(ctx context.Context, appID int64, key string, opts KVIncrOptions) (*v1.KVItem, int64, error) {
+	return s.kvStore.Incr(ctx, appID, key, opts)
+}
+
 // KVDeleteByApp 删除指定应用的 KV 键。
 func (s *Service) KVDeleteByApp(ctx context.Context, appID int64, key string) error {
 	return s.kvStore.Delete(ctx, appID, key)
+}
+
+// KVDeleteWithOptsByApp 删除指定应用的 KV 键（支持 expected_version 安全解锁）。
+func (s *Service) KVDeleteWithOptsByApp(ctx context.Context, appID int64, key string, opts KVDeleteOptions) (bool, error) {
+	return s.kvStore.DeleteWithOpts(ctx, appID, key, opts)
 }
 
 // KVListByApp 按前缀列举未过期的 KV 记录。
@@ -244,9 +271,14 @@ func toKVItem(r *entity.AppKv) v1.KVItem {
 	if r.UpdatedAt != nil && !r.UpdatedAt.IsZero() {
 		upd = r.UpdatedAt.Time.Format(time.RFC3339)
 	}
+	ver := r.Version
+	if ver <= 0 {
+		ver = 1
+	}
 	return v1.KVItem{
 		Key:       r.KvKey,
 		Value:     json.RawMessage(r.KvValue),
+		Version:   ver,
 		ExpiresAt: exp,
 		UpdatedAt: upd,
 	}

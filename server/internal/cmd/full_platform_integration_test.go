@@ -519,8 +519,27 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	_, kvPut := doJSON[datav1.KVPutRes](t, baseURL, http.MethodPut, "/data/v1/kv/top-score", appADataToken, map[string]any{
 		"value": map[string]any{"player": "alice", "score": 999}, "ttl_seconds": 300,
 	})
-	if kvPut.Code != 0 {
-		t.Fatalf("Data API 写 KV 失败: %+v", kvPut)
+	if kvPut.Code != 0 || kvPut.Data.Item.Version != 1 {
+		t.Fatalf("Data API 写 KV 失败或版本号异常: %+v", kvPut)
+	}
+	// 校验原子并发接口：NX 冲突返回 409、PATCH 局部字段合并递增 version、INCR 原子递增
+	nxStatus, nxRes := doJSON[datav1.KVPutRes](t, baseURL, http.MethodPut, "/data/v1/kv/top-score", appADataToken, map[string]any{
+		"value": map[string]any{"player": "bob"}, "nx": true,
+	})
+	if nxStatus != http.StatusConflict || nxRes.Code != http.StatusConflict {
+		t.Fatalf("重复 NX 写入应返回 HTTP 409，实际 status=%d res=%+v", nxStatus, nxRes)
+	}
+	_, kvPatch := doJSON[datav1.KVPatchRes](t, baseURL, http.MethodPatch, "/data/v1/kv/top-score", appADataToken, map[string]any{
+		"fields": map[string]any{"score": 1024, "rank": 1}, "expected_version": 1,
+	})
+	if kvPatch.Code != 0 || kvPatch.Data.Item.Version != 2 {
+		t.Fatalf("Data API PATCH 局部更新 KV 失败: %+v", kvPatch)
+	}
+	_, kvIncr := doJSON[datav1.KVIncrRes](t, baseURL, http.MethodPost, "/data/v1/kv/online-cnt/incr", appADataToken, map[string]any{
+		"delta": 3, "ttl_seconds": 300,
+	})
+	if kvIncr.Code != 0 || kvIncr.Data.Value != 3 || kvIncr.Data.Item.Version != 1 {
+		t.Fatalf("Data API INCR 原子递增失败: %+v", kvIncr)
 	}
 	_, colCreate := doJSON[datav1.CollectionCreateRes](t, baseURL, http.MethodPost, "/data/v1/collections/scores/items", appADataToken, map[string]any{
 		"doc": map[string]any{"player": "alice", "mode": "hard", "score": 999},
