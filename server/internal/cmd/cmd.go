@@ -125,6 +125,7 @@ func RegisterRoutes(s *ghttp.Server) {
 			"artifact_backend": artifactSvc.Backend(),
 			"otlp_enabled":     telemetry.Default().Enabled(),
 			"telemetry_queue":  telemetry.Default().QueueStats(),
+			"control_traffic":  tunnel.SnapshotControlTrafficStats(),
 		})
 	})
 

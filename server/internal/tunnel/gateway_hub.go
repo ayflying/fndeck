@@ -29,19 +29,21 @@ const (
 // gatewaySession 维护单台在线纯边缘网关的控制会话与运行态指标。
 // 高频并发读取的 draining 与 activeConns 使用原子变量，避免调度与心跳读写产生数据竞争。
 type gatewaySession struct {
-	gatewayUID  string
-	clientIP    string
-	session     *yamux.Session
-	draining    atomic.Bool
-	activeConns atomic.Int64
-	closed      chan struct{}
+	gatewayUID   string
+	clientIP     string
+	session      *yamux.Session
+	supportsGzip bool
+	draining     atomic.Bool
+	activeConns  atomic.Int64
+	closed       chan struct{}
 
-	mu         sync.RWMutex
-	manualMeta AssignedGateway           // 控制台 DB 人工配置（AgentWSURL / PeerURL 可留空）
-	advertised GatewayAdvertisedEndpoint // 网关握手头与心跳上报的编排地址及本机探测 IP
-	meta       AssignedGateway           // 合并后的最终生效元信息（用于 Agent 调度与 Peer 兜底转发）
-	metaSource string                    // 生效地址来源：manual / reported / auto
-	nodeUIDs   map[string]struct{}       // 该边缘网关最近心跳上报的已连 Agent 集合
+	mu           sync.RWMutex
+	manualMeta   AssignedGateway           // 控制台 DB 人工配置（AgentWSURL / PeerURL 可留空）
+	advertised   GatewayAdvertisedEndpoint // 网关握手头与心跳上报的编排地址及本机探测 IP
+	meta         AssignedGateway           // 合并后的最终生效元信息（用于 Agent 调度与 Peer 兜底转发）
+	metaSource   string                    // 生效地址来源：manual / reported / auto
+	nodeUIDs     map[string]struct{}       // 该边缘网关最近心跳上报的已连 Agent 集合
+	lastSnapHash string                    // 最近一次已成功下发给该网关的快照内容 SHA-256（防周期重复全量推送）
 }
 
 func (gs *gatewaySession) getMeta() AssignedGateway {
@@ -277,7 +279,8 @@ func (gh *GatewayHub) HandleGatewayConnect(r *ghttp.Request) {
 		draining = isDraining
 	}
 
-	ws, err := gh.upgrader.Upgrade(r.Response.Writer, r.Request, nil)
+	respHdr, supportsGzip := TunnelCapabilityUpgradeHeader(r.Header)
+	ws, err := gh.upgrader.Upgrade(r.Response.Writer, r.Request, respHdr)
 	if err != nil {
 		g.Log().Errorf(r.Context(), "升级边缘网关(%s) WebSocket 失败: %v", gwUID, err)
 		return
@@ -294,13 +297,14 @@ func (gh *GatewayHub) HandleGatewayConnect(r *ghttp.Request) {
 		clientIP = strings.TrimSpace(r.GetClientIp())
 	}
 	gs := &gatewaySession{
-		gatewayUID: gwUID,
-		manualMeta: meta,
-		advertised: ParseGatewayAdvertisedHeaders(r.Header),
-		clientIP:   clientIP,
-		session:    session,
-		nodeUIDs:   make(map[string]struct{}),
-		closed:     make(chan struct{}),
+		gatewayUID:   gwUID,
+		manualMeta:   meta,
+		advertised:   ParseGatewayAdvertisedHeaders(r.Header),
+		clientIP:     clientIP,
+		session:      session,
+		supportsGzip: supportsGzip,
+		nodeUIDs:     make(map[string]struct{}),
+		closed:       make(chan struct{}),
 	}
 	gs.recomputeMetaLocked()
 	gs.draining.Store(draining)
@@ -312,9 +316,9 @@ func (gh *GatewayHub) HandleGatewayConnect(r *ghttp.Request) {
 	gh.sessions[gwUID] = gs
 	gh.mu.Unlock()
 
-	// 上线后立即推送完整路由与联防封禁快照，并重新调度所有在线 Agent 自动接入新网关
+	// 上线后立即强制推送完整路由与联防封禁快照，并重新调度所有在线 Agent 自动接入新网关
 	go func() {
-		gh.pushSnapshotToGateway(gs)
+		gh.pushSnapshotToGateway(gs, true)
 		gh.ReconcileAllAgents(context.Background())
 	}()
 
@@ -363,15 +367,29 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		var hb GatewayHeartbeatPayload
 		_ = ParseRawJSON(env.Payload, &hb)
 		gs.activeConns.Store(int64(hb.ActiveConns))
-		nextNodes := make(map[string]struct{}, len(hb.NodeUIDs))
-		for _, uid := range hb.NodeUIDs {
-			if uid = strings.TrimSpace(uid); uid != "" {
-				nextNodes[uid] = struct{}{}
+		if hb.NodeUIDsOmitted {
+			// 网关差量心跳省略未变化的 NodeUIDs 时，从内存会话回填给指标持久化，避免误清空已连节点表
+			gs.mu.RLock()
+			if len(gs.nodeUIDs) > 0 {
+				cached := make([]string, 0, len(gs.nodeUIDs))
+				for uid := range gs.nodeUIDs {
+					cached = append(cached, uid)
+				}
+				sort.Strings(cached)
+				hb.NodeUIDs = cached
 			}
+			gs.mu.RUnlock()
+		} else {
+			nextNodes := make(map[string]struct{}, len(hb.NodeUIDs))
+			for _, uid := range hb.NodeUIDs {
+				if uid = strings.TrimSpace(uid); uid != "" {
+					nextNodes[uid] = struct{}{}
+				}
+			}
+			gs.mu.Lock()
+			gs.nodeUIDs = nextNodes
+			gs.mu.Unlock()
 		}
-		gs.mu.Lock()
-		gs.nodeUIDs = nextNodes
-		gs.mu.Unlock()
 		effMeta, effSource, endpointChanged := gs.updateAdvertised(GatewayAdvertisedEndpoint{
 			PublicURL:  strings.TrimRight(strings.TrimSpace(hb.AdvertisedPublicURL), "/"),
 			AgentWSURL: strings.TrimSpace(hb.AdvertisedAgentWSURL),
@@ -406,7 +424,7 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 			hb.Metrics["host_ips"] = hb.HostIPs
 		}
 		// 先回执释放流再异步持久化，避免主库抖动拖慢网关心跳
-		_ = json.NewEncoder(st).Encode(resp)
+		_ = WriteControlResponseEnvelope(st, resp, gs.supportsGzip)
 		_ = st.Close()
 		if provider != nil {
 			provider.OnGatewayHeartbeat(gs.gatewayUID, hb)
@@ -425,6 +443,11 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		} else {
 			snap.PeerGateways = gh.PeerGatewayMap(gs.gatewayUID)
 			snap.PeerSecret = DeriveEdgePeerSecret()
+			if hash := ComputeEdgeSnapshotHash(snap); hash != "" {
+				gs.mu.Lock()
+				gs.lastSnapHash = hash
+				gs.mu.Unlock()
+			}
 			resp.Payload, _ = json.Marshal(snap)
 		}
 
@@ -491,12 +514,12 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		resp.Error = "未知边缘网关控制指令：" + env.Command
 	}
 
-	_ = json.NewEncoder(st).Encode(resp)
+	_ = WriteControlResponseEnvelope(st, resp, gs.supportsGzip)
 }
 
 func (gh *GatewayHub) callGateway(ctx context.Context, gs *gatewaySession, command string, payload any) error {
 	if gs == nil {
 		return nil
 	}
-	return CallControlStream(ctx, gs.session, 10*time.Second, command, payload, nil)
+	return CallControlStreamWithOptions(ctx, gs.session, 10*time.Second, command, payload, nil, gs.supportsGzip)
 }

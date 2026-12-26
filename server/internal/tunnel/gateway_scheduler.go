@@ -10,7 +10,8 @@ import (
 )
 
 // pushSnapshotToGateway 向单台在线边缘网关推送最新路由、证书与安全策略全量快照。
-func (gh *GatewayHub) pushSnapshotToGateway(gs *gatewaySession) {
+// 当 force=false 时先比对内容 SHA-256 摘要，与上次已下发快照完全一致则直接跳过（0 字节发送），避免周期巡检空跑带宽。
+func (gh *GatewayHub) pushSnapshotToGateway(gs *gatewaySession, force bool) {
 	gh.mu.RLock()
 	provider := gh.provider
 	gh.mu.RUnlock()
@@ -23,9 +24,25 @@ func (gh *GatewayHub) pushSnapshotToGateway(gs *gatewaySession) {
 	}
 	snap.PeerGateways = gh.PeerGatewayMap(gs.gatewayUID)
 	snap.PeerSecret = DeriveEdgePeerSecret()
+
+	hash := ComputeEdgeSnapshotHash(snap)
+	if !force && hash != "" {
+		gs.mu.RLock()
+		prev := gs.lastSnapHash
+		gs.mu.RUnlock()
+		if prev == hash {
+			RecordSkippedSnapshot()
+			return
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	_ = gh.callGateway(ctx, gs, GwCmdSyncSnapshot, snap)
+	if err = gh.callGateway(ctx, gs, GwCmdSyncSnapshot, snap); err == nil && hash != "" {
+		gs.mu.Lock()
+		gs.lastSnapHash = hash
+		gs.mu.Unlock()
+	}
 }
 
 // ScheduleSnapshotBroadcast 防抖触发一次全网路由快照推送（应用发版、改域名、改限流或安全策略变更时调用）。
@@ -55,7 +72,7 @@ func (gh *GatewayHub) PushSnapshotToAll() {
 	}
 	gh.mu.RUnlock()
 	for _, gs := range targets {
-		go gh.pushSnapshotToGateway(gs)
+		go gh.pushSnapshotToGateway(gs, false)
 	}
 }
 

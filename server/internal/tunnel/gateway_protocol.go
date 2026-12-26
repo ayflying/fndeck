@@ -1,6 +1,8 @@
 package tunnel
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 
 	"github.com/ayflying/fndeck/server/internal/service/secguard"
@@ -129,7 +131,23 @@ type EdgeSnapshot struct {
 	Bans           []secguard.BanSyncEntry `json:"bans,omitempty"`
 }
 
-// GatewayHeartbeatPayload 为边缘网关每 10 秒向 Hub 上报的实时运行指标、本机自动发现地址与已连 Agent 清单。
+// ComputeEdgeSnapshotHash 计算边缘路由快照的内容摘要（显式归零递增的 Version），
+// 供 Hub 在周期兜底巡检与防抖推送时判重：内容未变化直接跳过 0 字节发送，彻底消灭周期空转流量。
+func ComputeEdgeSnapshotHash(snap *EdgeSnapshot) string {
+	if snap == nil {
+		return ""
+	}
+	cp := *snap
+	cp.Version = 0
+	raw, err := json.Marshal(&cp)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// GatewayHeartbeatPayload 为边缘网关定期向 Hub 上报的实时运行指标、本机自动发现地址与已连 Agent 清单。
 type GatewayHeartbeatPayload struct {
 	Version              string         `json:"version,omitempty"`
 	Arch                 string         `json:"arch,omitempty"`
@@ -141,6 +159,7 @@ type GatewayHeartbeatPayload struct {
 	PendingLogs          int            `json:"pending_logs"`
 	DroppedLogs          int64          `json:"dropped_logs"`
 	NodeUIDs             []string       `json:"node_uids,omitempty"`
+	NodeUIDsOmitted      bool           `json:"node_uids_omitted,omitempty"` // 为 true 时表示已连节点清单未变化，Hub 复用上次缓存以省流
 	AdvertisedPublicURL  string         `json:"advertised_public_url,omitempty"`   // 网关编排通过 FNDECK_PUBLIC_URL 主动上报的公网入口
 	AdvertisedAgentWSURL string         `json:"advertised_agent_ws_url,omitempty"` // 网关编排主动上报或自动推导的 Agent 数据隧道地址
 	AdvertisedQuicAddr   string         `json:"advertised_quic_addr,omitempty"`    // 网关上报的 QUIC Datagram UDP 隧道监听地址（供 NAT 节点穿透 UDP/KCP）

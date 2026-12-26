@@ -20,12 +20,13 @@
 ### 1.1 连接模型：单 Hub 控制面 + 多通道并行边缘数据隧道 + QUIC UDP 穿透
 为了解决 NAS 及边缘纯 Docker 设备处于家庭/内网、无公网 IP 的问题，**所有 Agent 统一采用主动出站长连接回连**，且**仅需配置 1 个 Hub 地址**：
 
-- **控制面通道（Agent ↔ Hub）**：`WSS`（WebSocket over TLS）接入 `/agent/connect`，握手头携带 `X-Agent-ID` 与 `X-Agent-Token`，封装 `yamux` 承载控制流（每 `10s` 心跳、各应用逐副本连接数与本地端点回报、部署/回滚/扩缩/日志/托管数据容器指令，以及 `sync_gateways` / `sync_ban_list` 广播）。
-- **多通道并行数据隧道池（Agent ↔ 边缘网关）**：Agent 收到 Hub 下发的 `sync_gateways` 清单后，对每台分配的边缘网关自动建立并行多条独立 `WSS + yamux` 数据连接（默认 `FNDECK_AGENT_TUNNEL_LANES=4`）。边缘网关开流时按**最少活跃流**选取健康通道，大幅缓解高并发 WebSocket / 裸 TCP 场景下的单 TCP 队头阻塞与锁竞争。
-- **QUIC Unreliable Datagram 隧道（NAT 节点 UDP/KCP 穿透）**：若边缘网关开启了 `FNDECK_QUIC_ADDR`（如 `:18443`），NAT 后算力节点的 Agent 自动使用 `quic-go`（ALPN `fndeck-udp-v1`，RFC 9221 `EnableDatagrams: true`）建立原生无队头阻塞 UDP 穿透通道，以 16 字节紧凑二进制帧头转发 KCP / 游戏 UDP 报文，彻底避免 UDP-over-TCP 退化。
+- **控制面通道（Agent ↔ Hub）**：`WSS`（WebSocket over TLS）接入 `/agent/connect`，握手头携带 `X-Agent-ID`、`X-Agent-Token` 及能力协商头 `X-Tunnel-Capabilities: gzip`，封装 `yamux`（`KeepAliveInterval=30s`）承载控制流（默认每 `20s` 差量心跳，未变化的 `AppInstances`/`HostIPs` 自动省略、每 5 分钟全量兜底；载荷超过 `1KB` 自动走 `0x03` 定长 gzip 压缩帧，压缩率 `80%~90%`）。
+- **多通道按需懒扩数据隧道池（Agent ↔ 边缘网关）**：Agent 收到 Hub 下发的 `sync_gateways` 清单后，对每台分配的边缘网关默认仅保活 `FNDECK_AGENT_TUNNEL_MIN_LANES=1` 条主通道（节省 75% 空闲保活包），本地每 `5s` 零流量监测活跃流数：单通道活跃流 `>= 32` 时自动按需拉起第 `2~N` 条独立 `WSS + yamux` 通道（上限 `FNDECK_AGENT_TUNNEL_LANES`，默认 `4`、最高 `16`）；总活跃流 `<= 4` 持续 `5 分钟` 后自动回收多余通道。
+- **QUIC Unreliable Datagram 隧道（NAT 节点 UDP/KCP 穿透）**：若边缘网关开启了 `FNDECK_QUIC_ADDR`（如 `:18443`），NAT 后算力节点的 Agent 自动使用 `quic-go`（ALPN `fndeck-udp-v1`，RFC 9221 `EnableDatagrams: true`，`KeepAlivePeriod=30s` / `MaxIdleTimeout=90s`）建立原生无队头阻塞 UDP 穿透通道，以 16 字节紧凑二进制帧头转发 KCP / 游戏 UDP 报文，彻底避免 UDP-over-TCP 退化。
 
-### 1.2 心跳与断线自愈
-- **心跳周期**：Agent 每 `10s` 上报一次状态（节点健康、CPU/内存占用、活跃应用与副本数）；Hub 超过 `30s` 未收到心跳则标记节点为 `offline`，网关直接返回 `503 Node Offline`。
+### 1.2 心跳、省流治理与断线自愈
+- **差量心跳与周期省流**：Agent 与边缘网关默认每 `20s`（可通过 `FNDECK_HEARTBEAT_INTERVAL_SEC` 调整，`5~60s`）发送精简差量心跳，并上报本端控制面累计收发字节数（`control_tx_bytes` / `control_rx_bytes`，同时暴露于 `/health` 的 `control_traffic`）；Hub 侧分布式归属键 TTL 为 `75s`。
+- **快照内容哈希判重与按需 gzip**：Hub 对每台边缘网关记录上次已下发 `EdgeSnapshot` 的内容 `SHA-256`（忽略递增 `Version`）；`120s` 兜底巡检若哈希未变则直接跳过（**0 字节发送**），真有变更时走定长 `0x03` gzip 压缩帧推送；边缘网关访问日志 `10s` 攒批（满 250 条立即唤醒）、用量与分钟统计 `20s` 预聚合上报且空闲 0 流量。
 - **指数退避重连**：Agent 断线后按 `1s → 2s → 4s → ... → 最大 30s` 自动重连；重连后同步本地实际运行状态与 Hub 期望状态做一次差量对账（Reconcile）。
 
 ### 1.3 K3s 节点的流量转发优化（可选直连旁路）
@@ -78,7 +79,9 @@
 | Gateway | `FNDECK_MAX_LONG_CONNS` | `50000` | 单网关 WebSocket + L4 长连接独立并发上限 |
 | Gateway | `FNDECK_L4_PORT_RANGE` | 空（关闭） | 四层裸 TCP / UDP(KCP) 公网端口池范围（如 `30000-39999`） |
 | Gateway | `FNDECK_QUIC_ADDR` | 空（关闭） | QUIC Datagram UDP 隧道监听地址（如 `:18443`） |
-| Agent | `FNDECK_AGENT_TUNNEL_LANES` | `4` | 单网关并行 `yamux` 数据通道数量（有效范围 `1~16`） |
+| Agent | `FNDECK_AGENT_TUNNEL_LANES` | `4` | 单网关最大并行 `yamux` 数据通道上限（按需懒扩，有效范围 `1~16`） |
+| Agent | `FNDECK_AGENT_TUNNEL_MIN_LANES` | `1` | 单网关空闲最小保活通道数（默认 `1` 节省保活包，高并发游戏服可预热设为 `4`） |
+| Agent / Gateway | `FNDECK_HEARTBEAT_INTERVAL_SEC` | `20` | 差量心跳间隔秒数（范围 `5~60`，默认 `20s`） |
 | Agent | `FNDECK_AGENT_L4_BIND_IP` | `127.0.0.1` | Docker 容器四层端口宿主机绑定 IP（直连/组网节点可填内网组网 IP 实现 UDP 旁路） |
 
 ---

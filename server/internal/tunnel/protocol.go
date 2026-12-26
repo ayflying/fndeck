@@ -16,8 +16,15 @@ import (
 
 // 多路复用流首字节类型标识
 const (
-	StreamTypeControl byte = 0x01
-	StreamTypeProxy   byte = 0x02
+	StreamTypeControl     byte = 0x01
+	StreamTypeProxy       byte = 0x02
+	StreamTypeControlGzip byte = 0x03 // 控制流自适应 gzip 压缩帧（仅当双端握手协商支持 gzip 时启用）
+)
+
+// 隧道能力协商 HTTP 头（保持向后兼容，旧端不携带时自动回退明文 JSON）
+const (
+	HeaderTunnelCapabilities = "X-Tunnel-Capabilities"
+	TunnelCapGzip            = "gzip"
 )
 
 // 控制指令类型常量

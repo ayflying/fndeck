@@ -19,35 +19,89 @@ import (
 )
 
 const (
-	defaultAgentTunnelLanes = 4
-	maxAgentTunnelLanes     = 16
+	defaultAgentTunnelMinLanes = 1
+	defaultAgentTunnelMaxLanes = 4
+	maxAgentTunnelLanes        = 16
+
+	// 懒扩通道阈值：空闲时只保活 1 条主通道（省 75% 空闲保活流量）；
+	// 当现有通道最高并发流达到 32 时自动按需拉起下一条并行通道，空闲低于 4 条持续 5 分钟自动回收多余通道。
+	lazyLaneCheckInterval      = 5 * time.Second
+	lazyLaneExpandStreams      = 32
+	lazyLaneShrinkTotalStreams = 4
+	lazyLaneShrinkIdleDuration = 5 * time.Minute
 )
+
+type laneSlot struct {
+	lane    int
+	cancel  context.CancelFunc
+	session *yamux.Session
+}
 
 type edgeGatewayConn struct {
 	uid      string
 	wsURL    string
 	quicAddr string
-	lanes    int
+	minLanes int
+	maxLanes int
+	rootCtx  context.Context
 	cancel   context.CancelFunc
+
+	mu         sync.Mutex
+	lanes      map[int]*laneSlot
+	lowLoadAt  time.Time
 }
 
-func resolveAgentTunnelLanes() int {
-	raw := strings.TrimSpace(os.Getenv("FNDECK_AGENT_TUNNEL_LANES"))
-	if raw == "" {
-		return defaultAgentTunnelLanes
+func resolveAgentTunnelLaneBounds() (minLanes, maxLanes int) {
+	maxLanes = defaultAgentTunnelMaxLanes
+	if raw := strings.TrimSpace(os.Getenv("FNDECK_AGENT_TUNNEL_LANES")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
+			if n > maxAgentTunnelLanes {
+				n = maxAgentTunnelLanes
+			}
+			maxLanes = n
+		}
 	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < 1 {
-		return defaultAgentTunnelLanes
+	minLanes = defaultAgentTunnelMinLanes
+	if raw := strings.TrimSpace(os.Getenv("FNDECK_AGENT_TUNNEL_MIN_LANES")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
+			minLanes = n
+		}
 	}
-	if n > maxAgentTunnelLanes {
-		return maxAgentTunnelLanes
+	if minLanes > maxLanes {
+		minLanes = maxLanes
 	}
-	return n
+	return minLanes, maxLanes
 }
 
-// edgeGatewayPool 管理 Agent 侧按 Hub 下发的 SyncGateways 清单自动建立的多条并行边缘网关数据隧道。
-// Agent 永远只需配置 1 个 Hub 地址，边缘网关的扩容、摘流、宕机替换均由 Hub 动态驱动。
+// evaluateLazyLaneAction 按当前已开通道数与并发流数决定按需扩容(+1)、空闲回收(-1)或保持不变(0)。
+// 拆为纯函数便于单元测试精确覆盖。
+func evaluateLazyLaneAction(openLanes, minLanes, maxLanes, maxLaneStreams, totalStreams int, lowLoadAt *time.Time, now time.Time) int {
+	if openLanes < minLanes {
+		*lowLoadAt = time.Time{}
+		return 1
+	}
+	if openLanes < maxLanes && maxLaneStreams >= lazyLaneExpandStreams {
+		*lowLoadAt = time.Time{}
+		return 1
+	}
+	if openLanes > minLanes && totalStreams <= lazyLaneShrinkTotalStreams {
+		if lowLoadAt.IsZero() {
+			*lowLoadAt = now
+			return 0
+		}
+		if now.Sub(*lowLoadAt) >= lazyLaneShrinkIdleDuration {
+			*lowLoadAt = now
+			return -1
+		}
+		return 0
+	}
+	*lowLoadAt = time.Time{}
+	return 0
+}
+
+// edgeGatewayPool 管理 Agent 侧按 Hub 下发的 SyncGateways 清单自动建立的并行边缘网关数据隧道。
+// Agent 永远只需配置 1 个 Hub 地址，边缘网关的扩容、摘流、宕机替换均由 Hub 动态驱动；
+// 空闲期只保活 minLanes（默认 1 条）减少空跑保活包，高并发时自动按需拉起至 maxLanes（默认 4~16 条）。
 type edgeGatewayPool struct {
 	mu      sync.Mutex
 	rootCtx context.Context
@@ -65,7 +119,7 @@ func newEdgeGatewayPool(ctx context.Context, parent *AgentClient) *edgeGatewayPo
 }
 
 // Sync 根据 Hub 下发的最新分配清单差量增删边缘网关数据隧道：
-// 新增或地址变更的网关立即并发拉起隧道；被移除或排空的网关立即取消并优雅断连。
+// 新增或地址变更的网关立即拉起初始通道并启动按需扩缩监测；被移除或排空的网关立即取消并优雅断连。
 func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -97,8 +151,8 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 		}
 	}
 
-	// 2. 为新分配的边缘网关并行拉起多条独立 WSS+yamux 数据通道（消除单 TCP 队头阻塞）与可选 QUIC UDP 通道
-	lanes := resolveAgentTunnelLanes()
+	// 2. 为新分配的边缘网关拉起最小保活通道（默认 1 条），并按本地并发流负载按需懒扩至 maxLanes
+	minLanes, maxLanes := resolveAgentTunnelLaneBounds()
 	for uid, gw := range desired {
 		if _, exists := p.conns[uid]; exists {
 			continue
@@ -106,19 +160,97 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 		wsURL := strings.TrimSpace(gw.AgentWSURL)
 		quicAddr := strings.TrimSpace(gw.QuicAddr)
 		cCtx, cancel := context.WithCancel(p.rootCtx)
-		p.conns[uid] = &edgeGatewayConn{
+		conn := &edgeGatewayConn{
 			uid:      uid,
 			wsURL:    wsURL,
 			quicAddr: quicAddr,
-			lanes:    lanes,
+			minLanes: minLanes,
+			maxLanes: maxLanes,
+			rootCtx:  cCtx,
 			cancel:   cancel,
+			lanes:    make(map[int]*laneSlot, maxLanes),
 		}
-		for lane := 0; lane < lanes; lane++ {
-			go p.runGatewayLoop(cCtx, uid, wsURL, lane)
+		p.conns[uid] = conn
+		for lane := 0; lane < minLanes; lane++ {
+			p.startLane(conn, lane)
+		}
+		if maxLanes > minLanes {
+			go p.runLazyLaneScaler(conn)
 		}
 		if quicAddr != "" {
 			if udpHandler, ok := p.parent.Handler.(UDPProxyHandler); ok {
 				go p.runQuicUDPLoop(cCtx, uid, quicAddr, udpHandler)
+			}
+		}
+	}
+}
+
+func (p *edgeGatewayPool) startLane(conn *edgeGatewayConn, lane int) {
+	conn.mu.Lock()
+	if _, exists := conn.lanes[lane]; exists {
+		conn.mu.Unlock()
+		return
+	}
+	laneCtx, cancel := context.WithCancel(conn.rootCtx)
+	slot := &laneSlot{lane: lane, cancel: cancel}
+	conn.lanes[lane] = slot
+	conn.mu.Unlock()
+
+	go p.runGatewayLoop(laneCtx, conn, slot)
+}
+
+func (p *edgeGatewayPool) stopHighestExtraLane(conn *edgeGatewayConn) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if len(conn.lanes) <= conn.minLanes {
+		return
+	}
+	highest := -1
+	for lane := range conn.lanes {
+		if lane > highest {
+			highest = lane
+		}
+	}
+	if highest >= conn.minLanes {
+		if slot, ok := conn.lanes[highest]; ok {
+			slot.cancel()
+			delete(conn.lanes, highest)
+		}
+	}
+}
+
+func (p *edgeGatewayPool) runLazyLaneScaler(conn *edgeGatewayConn) {
+	ticker := time.NewTicker(lazyLaneCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-conn.rootCtx.Done():
+			return
+		case now := <-ticker.C:
+			conn.mu.Lock()
+			openLanes := len(conn.lanes)
+			maxStreams := 0
+			totalStreams := 0
+			nextLane := 0
+			for lane, slot := range conn.lanes {
+				if lane >= nextLane {
+					nextLane = lane + 1
+				}
+				if slot.session != nil && !slot.session.IsClosed() {
+					n := slot.session.NumStreams()
+					totalStreams += n
+					if n > maxStreams {
+						maxStreams = n
+					}
+				}
+			}
+			action := evaluateLazyLaneAction(openLanes, conn.minLanes, conn.maxLanes, maxStreams, totalStreams, &conn.lowLoadAt, now)
+			conn.mu.Unlock()
+
+			if action > 0 {
+				p.startLane(conn, nextLane)
+			} else if action < 0 {
+				p.stopHighestExtraLane(conn)
 			}
 		}
 	}
@@ -142,23 +274,23 @@ func (p *edgeGatewayPool) CloseAll() {
 	}
 }
 
-func (p *edgeGatewayPool) runGatewayLoop(ctx context.Context, gwUID, wsURL string, lane int) {
+func (p *edgeGatewayPool) runGatewayLoop(ctx context.Context, conn *edgeGatewayConn, slot *laneSlot) {
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		start := time.Now()
-		err := p.connectOnce(ctx, gwUID, wsURL, lane)
+		err := p.connectOnce(ctx, conn, slot)
 		if ctx.Err() != nil {
 			return
 		}
 		if time.Since(start) > 30*time.Second {
 			backoff = time.Second
 		}
-		if err != nil && lane == 0 {
+		if err != nil && slot.lane == 0 {
 			fmt.Fprintf(os.Stderr, "[%s] 边缘网关(%s)数据隧道断开：%v（%s 后自动重连）\n",
-				time.Now().Format("2006-01-02 15:04:05"), gwUID, err, backoff)
+				time.Now().Format("2006-01-02 15:04:05"), conn.uid, err, backoff)
 		}
 		select {
 		case <-ctx.Done():
@@ -206,17 +338,17 @@ func (p *edgeGatewayPool) runQuicUDPLoop(ctx context.Context, gwUID, quicAddr st
 	}
 }
 
-func (p *edgeGatewayPool) connectOnce(ctx context.Context, gwUID, wsURL string, lane int) error {
+func (p *edgeGatewayPool) connectOnce(ctx context.Context, conn *edgeGatewayConn, slot *laneSlot) error {
 	header := http.Header{}
 	header.Set("X-Agent-ID", p.parent.NodeUID)
 	header.Set("X-Agent-Token", p.parent.AgentToken)
 	header.Set("X-Tunnel-Purpose", "edge-data")
-	header.Set("X-Tunnel-Lane", strconv.Itoa(lane))
+	header.Set("X-Tunnel-Lane", strconv.Itoa(slot.lane))
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
 	}
-	ws, resp, err := dialer.DialContext(ctx, wsURL, header)
+	ws, resp, err := dialer.DialContext(ctx, conn.wsURL, header)
 	if err != nil {
 		if resp != nil {
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
@@ -231,11 +363,21 @@ func (p *edgeGatewayPool) connectOnce(ctx context.Context, gwUID, wsURL string, 
 		_ = ws.Close()
 		return err
 	}
-	defer session.Close()
+	conn.mu.Lock()
+	slot.session = session
+	conn.mu.Unlock()
+	defer func() {
+		conn.mu.Lock()
+		if slot.session == session {
+			slot.session = nil
+		}
+		conn.mu.Unlock()
+		_ = session.Close()
+	}()
 
-	if lane == 0 {
-		fmt.Printf("[%s] 已建立边缘网关并行数据隧道池：node=%s -> gateway=%s (%s)\n",
-			time.Now().Format("2006-01-02 15:04:05"), p.parent.NodeUID, gwUID, wsURL)
+	if slot.lane == 0 {
+		fmt.Printf("[%s] 已建立边缘网关数据隧道池（最小 %d / 最大 %d 通道按需懒扩）：node=%s -> gateway=%s (%s)\n",
+			time.Now().Format("2006-01-02 15:04:05"), conn.minLanes, conn.maxLanes, p.parent.NodeUID, conn.uid, conn.wsURL)
 	}
 
 	go func() {
@@ -259,11 +401,10 @@ func (p *edgeGatewayPool) dispatchDataStream(ctx context.Context, stream *yamux.
 	if err != nil || streamType != StreamTypeProxy {
 		return
 	}
-	hdr, hdrErr := readProxyHeader(br)
-	if hdrErr != nil || p.parent.Handler == nil {
+	hdr, err := readProxyHeader(br)
+	if err != nil || p.parent.Handler == nil {
 		return
 	}
-	// Agent 侧全网联防二次拦截：被 Hub 广播清洗的恶意源 IP 在隧道入口直接秒拒，不唤醒休眠容器、不打穿业务进程。
 	if rejectBannedProxyStream(stream, hdr.ClientIP) {
 		return
 	}

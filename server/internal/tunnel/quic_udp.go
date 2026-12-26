@@ -97,8 +97,8 @@ func (s *QuicUDPServer) Start(ctx context.Context) (string, error) {
 	}
 	qConf := &quic.Config{
 		EnableDatagrams: true,
-		KeepAlivePeriod: 15 * time.Second,
-		MaxIdleTimeout:  60 * time.Second,
+		KeepAlivePeriod: 30 * time.Second,
+		MaxIdleTimeout:  90 * time.Second,
 	}
 	ln, err := quic.ListenAddr(s.listenAddr, tlsConf, qConf)
 	if err != nil {
@@ -218,8 +218,8 @@ func RunQuicUDPClient(ctx context.Context, quicAddr, nodeUID, agentToken string,
 	}
 	qConf := &quic.Config{
 		EnableDatagrams: true,
-		KeepAlivePeriod: 15 * time.Second,
-		MaxIdleTimeout:  60 * time.Second,
+		KeepAlivePeriod: 30 * time.Second,
+		MaxIdleTimeout:  90 * time.Second,
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, err := quic.DialAddr(dialCtx, strings.TrimSpace(quicAddr), tlsConf, qConf)

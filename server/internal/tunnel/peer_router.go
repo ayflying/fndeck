@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	peerOwnerTTL    = 45 * time.Second
-	peerReplicasTTL = 60 * time.Second
+	// 适配 20s 默认心跳间隔，预留 >3 倍容错宽限，防止网络抖动导致多副本归属键误过期。
+	peerOwnerTTL    = 75 * time.Second
+	peerReplicasTTL = 90 * time.Second
 
 	// HeaderPeerHop 用于限制跨 Hub 转发最多 1 跳，彻底杜绝路由环路。
 	HeaderPeerHop = "X-Fndeck-Peer-Hop"

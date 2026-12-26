@@ -102,10 +102,11 @@ func (s *Service) SetReconciler(r AppReconciler) {
 	s.reconciler = r
 }
 
-// StartPeriodicSync 启动边缘快照低频兜底同步（每 30 秒），确保欠费状态变更或极端漏广播事件最终一致。
+// StartPeriodicSync 启动边缘快照低频兜底同步（每 120 秒巡检一次；配合内容哈希判重，无变更时 0 字节发送），
+// 确保欠费状态变更或极端漏广播事件最终一致且不产生无效周期流量。
 func (s *Service) StartPeriodicSync(ctx context.Context) {
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(120 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {

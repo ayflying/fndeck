@@ -223,6 +223,7 @@ func (s *Server) handleHealth(w http.ResponseWriter) {
 		"blocked_ips":       secguard.LocalBanCount(),
 		"pending_logs":      pendingLogs,
 		"dropped_logs":      droppedLogs,
+		"control_traffic":   tunnel.SnapshotControlTrafficStats(),
 	})
 }
 

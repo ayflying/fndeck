@@ -1,7 +1,6 @@
 package tunnel
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"net"
@@ -38,6 +37,7 @@ type agentSession struct {
 	nodeUID      string
 	clientIP     string
 	hostIPs      []string
+	supportsGzip bool
 	session      *yamux.Session   // 主控制会话（Hub 侧单条；边缘网关纯数据隧道可为空，全部落在 dataSessions 池中）
 	dataSessions []*yamux.Session // 并行数据隧道会话池（多条独立底层 TCP/WSS 连接，消除单连接 TCP 队头阻塞与锁竞争）
 	mu           sync.Mutex
@@ -290,7 +290,8 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 		}
 	}
 
-	ws, err := h.upgrader.Upgrade(r.Response.Writer, r.Request, nil)
+	respHdr, supportsGzip := TunnelCapabilityUpgradeHeader(r.Header)
+	ws, err := h.upgrader.Upgrade(r.Response.Writer, r.Request, respHdr)
 	if err != nil {
 		g.Log().Errorf(r.Context(), "升级 Agent(%s) WebSocket 失败: %v", nodeUID, err)
 		return
@@ -304,11 +305,12 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 	}
 
 	as := &agentSession{
-		nodeUID:    nodeUID,
-		clientIP:   strings.TrimSpace(r.GetClientIp()),
-		session:    session,
-		closed:     make(chan struct{}),
-		hostedApps: make(map[int64]bool),
+		nodeUID:      nodeUID,
+		clientIP:     strings.TrimSpace(r.GetClientIp()),
+		supportsGzip: supportsGzip,
+		session:      session,
+		closed:       make(chan struct{}),
+		hostedApps:   make(map[int64]bool),
 	}
 
 	// 若同节点已有旧连接，关闭旧连接再替换，避免僵尸会话堆积
@@ -360,14 +362,8 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 		}
 		go func(st *yamux.Stream) {
 			defer st.Close()
-			br := bufio.NewReader(st)
-			streamType, err := br.ReadByte()
-			if err != nil || streamType != StreamTypeControl {
-				return
-			}
-			dec := json.NewDecoder(br)
-			var env ControlEnvelope
-			if err = dec.Decode(&env); err != nil {
+			env, err := ReadControlEnvelope(st)
+			if err != nil {
 				return
 			}
 			if env.Command == CmdHeartbeat {
@@ -394,10 +390,10 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 				}
 				// 先回复心跳确认并释放 yamux 流，再执行主库状态落盘，
 				// 避免磁盘短暂抖动导致 Agent 心跳 5s 超时或流堆积。
-				_ = json.NewEncoder(st).Encode(ControlEnvelope{
+				_ = WriteControlResponseEnvelope(st, ControlEnvelope{
 					ReqID:   env.ReqID,
 					Command: CmdHeartbeat,
-				})
+				}, as.supportsGzip)
 				_ = st.Close()
 				if hbCb != nil {
 					hbCb(context.Background(), as.nodeUID, hb)
@@ -574,7 +570,7 @@ func (h *Hub) callLocalControl(ctx context.Context, nodeUID, command string, pay
 	if !ok || as.session == nil || as.session.IsClosed() {
 		return gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
 	}
-	if err := CallControlStream(ctx, as.session, 30*time.Second, command, payload, out); err != nil {
+	if err := CallControlStreamWithOptions(ctx, as.session, 30*time.Second, command, payload, out, as.supportsGzip); err != nil {
 		return gerror.Wrap(err, "Agent 控制指令执行失败")
 	}
 	return nil

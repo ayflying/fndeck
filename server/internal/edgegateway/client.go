@@ -2,12 +2,15 @@ package edgegateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +25,8 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
+
+const gatewayHeartbeatFullSyncInterval = 5 * time.Minute
 
 // HubClient 维护纯边缘网关到中心 Hub（/gateway/connect）的加密控制长连接，
 // 接收全量/增量路由快照、联防封禁广播、排空指令，并承载排队上报与静态资源按需回源。
@@ -38,8 +43,9 @@ type HubClient struct {
 
 	sampler *hostmetrics.Sampler
 
-	mu      sync.RWMutex
-	session *yamux.Session
+	mu           sync.RWMutex
+	session      *yamux.Session
+	supportsGzip bool
 }
 
 // NewHubClient 创建边缘网关到 Hub 的控制面长连接客户端。
@@ -93,6 +99,7 @@ func (c *HubClient) connectAndServe(ctx context.Context) error {
 	header.Set("X-Gateway-ID", c.GatewayUID)
 	header.Set("X-Gateway-Token", c.GatewayToken)
 	c.Advertised.ApplyHandshakeHeaders(header, CollectAdvertisedHostIPs())
+	tunnel.ApplyTunnelCapabilityHeader(header)
 
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
 	ws, resp, err := dialer.DialContext(ctx, c.HubWSURL, header)
@@ -104,6 +111,7 @@ func (c *HubClient) connectAndServe(ctx context.Context) error {
 		}
 		return gerror.Wrap(err, "连接 Hub 控制入口失败")
 	}
+	supportsGzip := resp != nil && tunnel.SupportsGzipCapability(resp.Header)
 
 	session, err := yamux.Server(tunnel.WrapWebSocketConn(ws), tunnel.NewYamuxConfig())
 	if err != nil {
@@ -114,6 +122,7 @@ func (c *HubClient) connectAndServe(ctx context.Context) error {
 		c.mu.Lock()
 		if c.session == session {
 			c.session = nil
+			c.supportsGzip = false
 		}
 		c.mu.Unlock()
 		_ = session.Close()
@@ -121,15 +130,16 @@ func (c *HubClient) connectAndServe(ctx context.Context) error {
 
 	c.mu.Lock()
 	c.session = session
+	c.supportsGzip = supportsGzip
 	c.mu.Unlock()
 
-	fmt.Printf("[%s] 纯边缘网关已接入 Hub 中枢：gateway=%s, hub=%s\n",
-		time.Now().Format("2006-01-02 15:04:05"), c.GatewayUID, c.HubWSURL)
+	fmt.Printf("[%s] 纯边缘网关已接入 Hub 中枢：gateway=%s, hub=%s, gzip=%v\n",
+		time.Now().Format("2006-01-02 15:04:05"), c.GatewayUID, c.HubWSURL, supportsGzip)
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// 连接建立后主动拉一次快照兜底并启动 10 秒心跳循环
+	// 连接建立后主动拉一次快照兜底并启动差量心跳循环（默认每 20 秒一次）
 	go c.pullSnapshotSafe(sessionCtx)
 	go c.heartbeatLoop(sessionCtx, session)
 	go func() {
@@ -142,8 +152,66 @@ func (c *HubClient) connectAndServe(ctx context.Context) error {
 		if acceptErr != nil {
 			return acceptErr
 		}
-		go c.handleHubStream(st)
+		go c.handleHubStream(st, supportsGzip)
 	}
+}
+
+type gwHeartbeatDeltaState struct {
+	lastNodesHash  string
+	lastStaticHash string
+	lastFullSyncAt time.Time
+}
+
+func (s *gwHeartbeatDeltaState) slim(hb *tunnel.GatewayHeartbeatPayload, now time.Time) {
+	if hb == nil {
+		return
+	}
+	if len(hb.NodeUIDs) > 1 {
+		sort.Strings(hb.NodeUIDs)
+	}
+	nodesHash := hashGatewayValue(hb.NodeUIDs)
+	staticHash := hashGatewayValue([]any{
+		hb.AdvertisedPublicURL,
+		hb.AdvertisedAgentWSURL,
+		hb.AdvertisedQuicAddr,
+		hb.AdvertisedPeerURL,
+		hb.L4PortRange,
+		hb.ListenPort,
+		hb.HostIPs,
+	})
+	forceFull := s.lastFullSyncAt.IsZero() || now.Sub(s.lastFullSyncAt) >= gatewayHeartbeatFullSyncInterval
+	if forceFull {
+		s.lastFullSyncAt = now
+		s.lastNodesHash = nodesHash
+		s.lastStaticHash = staticHash
+		return
+	}
+	if nodesHash == s.lastNodesHash {
+		hb.NodeUIDs = nil
+		hb.NodeUIDsOmitted = true
+	} else {
+		s.lastNodesHash = nodesHash
+	}
+	if staticHash == s.lastStaticHash {
+		hb.AdvertisedPublicURL = ""
+		hb.AdvertisedAgentWSURL = ""
+		hb.AdvertisedQuicAddr = ""
+		hb.AdvertisedPeerURL = ""
+		hb.L4PortRange = ""
+		hb.ListenPort = 0
+		hb.HostIPs = nil
+	} else {
+		s.lastStaticHash = staticHash
+	}
+}
+
+func hashGatewayValue(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func (c *HubClient) pullSnapshotSafe(ctx context.Context) {
@@ -154,8 +222,9 @@ func (c *HubClient) pullSnapshotSafe(ctx context.Context) {
 }
 
 func (c *HubClient) heartbeatLoop(ctx context.Context, session *yamux.Session) {
-	c.sendHeartbeat(ctx)
-	ticker := time.NewTicker(10 * time.Second)
+	state := &gwHeartbeatDeltaState{}
+	c.sendHeartbeat(ctx, state)
+	ticker := time.NewTicker(tunnel.ResolveHeartbeatInterval())
 	defer ticker.Stop()
 	for {
 		select {
@@ -164,12 +233,12 @@ func (c *HubClient) heartbeatLoop(ctx context.Context, session *yamux.Session) {
 		case <-session.CloseChan():
 			return
 		case <-ticker.C:
-			c.sendHeartbeat(ctx)
+			c.sendHeartbeat(ctx, state)
 		}
 	}
 }
 
-func (c *HubClient) sendHeartbeat(ctx context.Context) {
+func (c *HubClient) sendHeartbeat(ctx context.Context, state *gwHeartbeatDeltaState) {
 	var nodeUIDs []string
 	if c.AgentHub != nil {
 		nodeUIDs = c.AgentHub.OnlineLocalNodeUIDs()
@@ -187,6 +256,14 @@ func (c *HubClient) sendHeartbeat(ctx context.Context) {
 	if c.QueueStats != nil {
 		pendingLogs, droppedLogs = c.QueueStats()
 	}
+	metrics := c.sampler.Sample()
+	if metrics == nil {
+		metrics = map[string]any{}
+	}
+	ctrlStats := tunnel.SnapshotControlTrafficStats()
+	metrics["control_tx_bytes"] = ctrlStats.TxBytes
+	metrics["control_rx_bytes"] = ctrlStats.RxBytes
+
 	hb := tunnel.GatewayHeartbeatPayload{
 		Version:         consts.CurrentVersion(),
 		Arch:            runtime.GOARCH,
@@ -198,15 +275,18 @@ func (c *HubClient) sendHeartbeat(ctx context.Context) {
 		PendingLogs:     pendingLogs,
 		DroppedLogs:     droppedLogs,
 		NodeUIDs:        nodeUIDs,
-		Metrics:         c.sampler.Sample(),
+		Metrics:         metrics,
 	}
 	c.Advertised.FillHeartbeat(&hb, CollectAdvertisedHostIPs())
+	if state != nil {
+		state.slim(&hb, time.Now())
+	}
 	hbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_ = c.callHub(hbCtx, tunnel.GwCmdHeartbeat, hb, nil)
 }
 
-func (c *HubClient) handleHubStream(st *yamux.Stream) {
+func (c *HubClient) handleHubStream(st *yamux.Stream, supportsGzip bool) {
 	defer st.Close()
 	env, err := tunnel.ReadControlEnvelope(st)
 	if err != nil {
@@ -241,17 +321,18 @@ func (c *HubClient) handleHubStream(st *yamux.Stream) {
 	default:
 		resp.Error = "边缘网关不支持的下行指令：" + env.Command
 	}
-	_ = json.NewEncoder(st).Encode(resp)
+	_ = tunnel.WriteControlResponseEnvelope(st, resp, supportsGzip)
 }
 
 func (c *HubClient) callHub(ctx context.Context, command string, payload any, out any) error {
 	c.mu.RLock()
 	sess := c.session
+	allowGzip := c.supportsGzip
 	c.mu.RUnlock()
 	if sess == nil || sess.IsClosed() {
 		return gerror.New("尚未连接至 Hub 中枢")
 	}
-	return tunnel.CallControlStream(ctx, sess, 8*time.Second, command, payload, out)
+	return tunnel.CallControlStreamWithOptions(ctx, sess, 8*time.Second, command, payload, out, allowGzip)
 }
 
 // SendBans 实现 ReporterSink：向 Hub 批量上报去重清洗封禁的恶意 IP。

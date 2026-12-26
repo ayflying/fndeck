@@ -17,6 +17,12 @@ const (
 	edgeLogBatchSize       = 250
 	edgeMaxBatchesPerFlush = 8
 	edgeMaxReportBackoff   = 60 * time.Second
+
+	// 降频合批周期：访问日志 10s 匀速合批（队列触达单批 250 条立即唤醒不积压）；
+	// 计费与分钟级指标 20s 预聚合上报，显著降低跨机小包频次，空闲 0 流量。
+	edgeBanFlushInterval   = 1 * time.Second
+	edgeLogFlushInterval   = 10 * time.Second
+	edgeUsageFlushInterval = 20 * time.Second
 )
 
 // ReporterSink 定义边缘排队引擎向 Hub 发送批量日志、预聚合用量与去重封禁名单的抽象接口。
@@ -37,7 +43,8 @@ type Reporter struct {
 	banMu      sync.Mutex
 	pendingBan map[string]secguard.BanSyncEntry
 
-	logQueue *telemetry.PriorityQueue[telemetry.EdgeLogItem]
+	logQueue  *telemetry.PriorityQueue[telemetry.EdgeLogItem]
+	logWakeCh chan struct{}
 
 	usageMu        sync.Mutex
 	pendingMinutes map[string]*telemetry.EdgeMinuteBucket
@@ -56,6 +63,7 @@ func NewReporter(gatewayUID string, sink ReporterSink) *Reporter {
 			func(it telemetry.EdgeLogItem) bool { return it.Status >= 400 },
 			func(it telemetry.EdgeLogItem) bool { return it.Status > 0 && it.Status < 400 },
 		),
+		logWakeCh:      make(chan struct{}, 1),
 		pendingMinutes: make(map[string]*telemetry.EdgeMinuteBucket),
 		pendingUsage:   make(map[int64]*tunnel.EdgeUsageDelta),
 	}
@@ -75,9 +83,16 @@ func (r *Reporter) EnqueueBan(entry secguard.BanSyncEntry) {
 	r.banMu.Unlock()
 }
 
-// EnqueueLog 将单条请求日志非阻塞压入有界优先级队列（满载优先保留 4xx/5xx 异常日志）。
+// EnqueueLog 将单条请求日志非阻塞压入有界优先级队列（满载优先保留 4xx/5xx 异常日志）；
+// 当积压达到整批上限（250 条）时主动唤醒立即冲刷，低频时段按 10s 周期攒批发送节省跨机流量。
 func (r *Reporter) EnqueueLog(item telemetry.EdgeLogItem) {
 	r.logQueue.Enqueue(item)
+	if r.logWakeCh != nil && r.logQueue.Status().PendingLogs >= edgeLogBatchSize {
+		select {
+		case r.logWakeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // RecordRequest 将单次请求同时记入本地分钟指标预聚合桶、计费增量桶与异步日志队列（微秒级无网络 I/O）。
@@ -168,9 +183,9 @@ func (r *Reporter) Stats() (pendingLogs int, droppedLogs int64) {
 
 // Run 启动三条独立定时排空协程，直至 ctx 取消并尽力做最后一次收尾刷写。
 func (r *Reporter) Run(ctx context.Context) {
-	banTicker := time.NewTicker(1 * time.Second)
-	logTicker := time.NewTicker(3 * time.Second)
-	usageTicker := time.NewTicker(5 * time.Second)
+	banTicker := time.NewTicker(edgeBanFlushInterval)
+	logTicker := time.NewTicker(edgeLogFlushInterval)
+	usageTicker := time.NewTicker(edgeUsageFlushInterval)
 	defer banTicker.Stop()
 	defer logTicker.Stop()
 	defer usageTicker.Stop()
@@ -187,6 +202,8 @@ func (r *Reporter) Run(ctx context.Context) {
 		case <-banTicker.C:
 			r.FlushBansOnce(ctx)
 		case <-logTicker.C:
+			r.FlushLogsOnce(ctx, false)
+		case <-r.logWakeCh:
 			r.FlushLogsOnce(ctx, false)
 		case <-usageTicker.C:
 			r.FlushUsageOnce(ctx)

@@ -3,6 +3,8 @@ package tunnel
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +20,8 @@ import (
 
 	"github.com/ayflying/fndeck/server/internal/service/secguard"
 )
+
+const agentHeartbeatFullSyncInterval = 5 * time.Minute
 
 // ControlHandler 由具体驱动（docker / k3s-knative）实现，用于处理 Hub 下发的控制指令。
 type ControlHandler interface {
@@ -94,6 +98,7 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 	header := http.Header{}
 	header.Set("X-Agent-ID", c.NodeUID)
 	header.Set("X-Agent-Token", c.AgentToken)
+	ApplyTunnelCapabilityHeader(header)
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
@@ -107,6 +112,7 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 		}
 		return gerror.Wrap(err, "连接 Hub WebSocket 隧道失败")
 	}
+	supportsGzip := resp != nil && SupportsGzipCapability(resp.Header)
 
 	session, err := yamux.Server(WrapWebSocketConn(ws), NewYamuxConfig())
 	if err != nil {
@@ -117,14 +123,14 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 	if c.edgePool != nil {
 		c.edgePool.ResetVersion()
 	}
-	fmt.Printf("[%s] 已成功建立 Hub 隧道连接：node=%s, hub=%s\n",
-		time.Now().Format("2006-01-02 15:04:05"), c.NodeUID, c.HubWSURL)
+	fmt.Printf("[%s] 已成功建立 Hub 隧道连接：node=%s, hub=%s, gzip=%v\n",
+		time.Now().Format("2006-01-02 15:04:05"), c.NodeUID, c.HubWSURL, supportsGzip)
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// 启动心跳上报协程（每 10 秒一次）
-	go c.heartbeatLoop(sessionCtx, session)
+	// 启动差量心跳上报协程（默认每 20 秒一次，未变化的静态字段省略以节省流量）
+	go c.heartbeatLoop(sessionCtx, session, supportsGzip)
 
 	// 监听外部 ctx 取消以优雅断开
 	go func() {
@@ -137,13 +143,54 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 		if acceptErr != nil {
 			return acceptErr
 		}
-		go c.dispatchStream(sessionCtx, stream)
+		go c.dispatchStream(sessionCtx, stream, supportsGzip)
 	}
 }
 
-func (c *AgentClient) heartbeatLoop(ctx context.Context, session *yamux.Session) {
-	c.sendHeartbeat(ctx, session)
-	ticker := time.NewTicker(10 * time.Second)
+type agentHeartbeatDeltaState struct {
+	lastInstancesHash string
+	lastHostIPsHash   string
+	lastFullSyncAt    time.Time
+}
+
+func (s *agentHeartbeatDeltaState) slim(hb *HeartbeatPayload, now time.Time) {
+	if hb == nil {
+		return
+	}
+	forceFull := s.lastFullSyncAt.IsZero() || now.Sub(s.lastFullSyncAt) >= agentHeartbeatFullSyncInterval
+	instHash := hashJSONValue(hb.AppInstances)
+	hostHash := hashJSONValue(hb.HostIPs)
+	if forceFull {
+		s.lastFullSyncAt = now
+		s.lastInstancesHash = instHash
+		s.lastHostIPsHash = hostHash
+		return
+	}
+	if instHash == s.lastInstancesHash {
+		hb.AppInstances = nil
+	} else {
+		s.lastInstancesHash = instHash
+	}
+	if hostHash == s.lastHostIPsHash {
+		hb.HostIPs = nil
+	} else {
+		s.lastHostIPsHash = hostHash
+	}
+}
+
+func hashJSONValue(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *AgentClient) heartbeatLoop(ctx context.Context, session *yamux.Session, supportsGzip bool) {
+	state := &agentHeartbeatDeltaState{}
+	c.sendHeartbeat(ctx, session, state, supportsGzip)
+	ticker := time.NewTicker(ResolveHeartbeatInterval())
 	defer ticker.Stop()
 	for {
 		select {
@@ -152,12 +199,12 @@ func (c *AgentClient) heartbeatLoop(ctx context.Context, session *yamux.Session)
 		case <-session.CloseChan():
 			return
 		case <-ticker.C:
-			c.sendHeartbeat(ctx, session)
+			c.sendHeartbeat(ctx, session, state, supportsGzip)
 		}
 	}
 }
 
-func (c *AgentClient) sendHeartbeat(ctx context.Context, session *yamux.Session) {
+func (c *AgentClient) sendHeartbeat(ctx context.Context, session *yamux.Session, state *agentHeartbeatDeltaState, supportsGzip bool) {
 	st, err := session.OpenStream()
 	if err != nil {
 		return
@@ -172,17 +219,25 @@ func (c *AgentClient) sendHeartbeat(ctx context.Context, session *yamux.Session)
 			hb.Arch = runtime.GOARCH
 		}
 	}
+	if state != nil {
+		state.slim(&hb, time.Now())
+	}
+	if hb.Metrics == nil {
+		hb.Metrics = map[string]any{}
+	}
+	stats := SnapshotControlTrafficStats()
+	hb.Metrics["control_tx_bytes"] = stats.TxBytes
+	hb.Metrics["control_rx_bytes"] = stats.RxBytes
+
 	raw, _ := json.Marshal(hb)
-	_, _ = st.Write([]byte{StreamTypeControl})
-	_ = json.NewEncoder(st).Encode(ControlEnvelope{
+	_ = WriteControlRequestEnvelope(st, ControlEnvelope{
 		Command: CmdHeartbeat,
 		Payload: raw,
-	})
-	var ack ControlEnvelope
-	_ = json.NewDecoder(st).Decode(&ack)
+	}, supportsGzip)
+	_, _ = ReadControlResponseEnvelope(st)
 }
 
-func (c *AgentClient) dispatchStream(ctx context.Context, stream *yamux.Stream) {
+func (c *AgentClient) dispatchStream(ctx context.Context, stream *yamux.Stream, supportsGzip bool) {
 	defer stream.Close()
 	br := bufio.NewReader(stream)
 	streamType, err := br.ReadByte()
@@ -190,8 +245,8 @@ func (c *AgentClient) dispatchStream(ctx context.Context, stream *yamux.Stream) 
 		return
 	}
 	switch streamType {
-	case StreamTypeControl:
-		c.handleControl(ctx, br, stream)
+	case StreamTypeControl, StreamTypeControlGzip:
+		c.handleControl(ctx, streamType, br, stream, supportsGzip)
 	case StreamTypeProxy:
 		hdr, hdrErr := readProxyHeader(br)
 		if hdrErr != nil || c.Handler == nil {
@@ -204,9 +259,9 @@ func (c *AgentClient) dispatchStream(ctx context.Context, stream *yamux.Stream) 
 	}
 }
 
-func (c *AgentClient) handleControl(ctx context.Context, br *bufio.Reader, w io.Writer) {
-	var env ControlEnvelope
-	if err := json.NewDecoder(br).Decode(&env); err != nil {
+func (c *AgentClient) handleControl(ctx context.Context, streamType byte, br *bufio.Reader, w io.Writer, supportsGzip bool) {
+	env, decErr := DecodeControlEnvelopeAfterType(streamType, br)
+	if decErr != nil {
 		return
 	}
 	resp := ControlEnvelope{
@@ -215,7 +270,7 @@ func (c *AgentClient) handleControl(ctx context.Context, br *bufio.Reader, w io.
 	}
 	if c.Handler == nil {
 		resp.Error = "Agent 未配置驱动处理器"
-		_ = json.NewEncoder(w).Encode(resp)
+		_ = WriteControlResponseEnvelope(w, resp, supportsGzip)
 		return
 	}
 
@@ -276,5 +331,5 @@ func (c *AgentClient) handleControl(ctx context.Context, br *bufio.Reader, w io.
 	} else if resObj != nil {
 		resp.Payload, _ = json.Marshal(resObj)
 	}
-	_ = json.NewEncoder(w).Encode(resp)
+	_ = WriteControlResponseEnvelope(w, resp, supportsGzip)
 }
