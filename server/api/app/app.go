@@ -41,4 +41,7 @@ type IAppV1 interface {
 	RunCron(ctx context.Context, req *v1.RunCronReq) (res *v1.RunCronRes, err error)
 	Migrate(ctx context.Context, req *v1.MigrateReq) (res *v1.MigrateRes, err error)
 	ListMigrations(ctx context.Context, req *v1.ListMigrationsReq) (res *v1.ListMigrationsRes, err error)
+	ListEndpoints(ctx context.Context, req *v1.ListEndpointsReq) (res *v1.ListEndpointsRes, err error)
+	CreatePort(ctx context.Context, req *v1.CreatePortReq) (res *v1.CreatePortRes, err error)
+	DeletePort(ctx context.Context, req *v1.DeletePortReq) (res *v1.DeletePortRes, err error)
 }

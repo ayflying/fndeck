@@ -87,10 +87,13 @@ func RegisterRoutes(s *ghttp.Server) {
 	gwHub.SetProvider(gwMgr)
 	secguard.SetSyncHooks("hub", gwHub.EnqueueBanBroadcast, gwHub.EnqueueUnbanBroadcast)
 
-	// 绑定 Agent 握手鉴权、心跳更新、断线与重连自愈对账回调（含自动下发边缘网关分配清单与联防黑名单）
+	// 绑定 Agent 握手鉴权、心跳更新（含跨节点多实例状态同步）、断线与重连自愈对账回调
 	tunnelHub.SetCallbacks(
 		nodeSvc.VerifyAgentCredentials,
-		nodeSvc.OnAgentHeartbeat,
+		func(ctx context.Context, nodeUID string, hb tunnel.HeartbeatPayload) {
+			nodeSvc.OnAgentHeartbeat(ctx, nodeUID, hb)
+			appSvc.OnNodeHeartbeatUpdateDeployments(ctx, nodeUID, hb)
+		},
 		nodeSvc.OnAgentDisconnect,
 	)
 	tunnelHub.SetConnectCallback(func(ctx context.Context, nodeUID string) {
@@ -182,6 +185,23 @@ func RegisterRoutes(s *ghttp.Server) {
 			middlewareSvc.AppDataAuth,
 		)
 		group.Bind(ctrlData.NewV1())
+		// 运行期多实例与四层端口自发现入口（供大厅/匹配服通过 FNDECK_DATA_TOKEN 读取本应用健康实例与 L4 入口）
+		group.GET("/endpoints", func(r *ghttp.Request) {
+			appID, err := appdata.MustDataAppID(r.Context())
+			if err != nil {
+				r.SetError(err)
+				return
+			}
+			res, err := appSvc.BuildEndpointsByAppID(r.Context(), appID)
+			if err != nil {
+				r.SetError(err)
+				return
+			}
+			r.Response.WriteJson(ghttp.DefaultHandlerResponse{
+				Code: 0,
+				Data: res,
+			})
+		})
 	})
 	// 注册应用云存储公开/签名直链与 /data/v1/files 运行期接口
 	registerFileRoutes(s, middlewareSvc)
@@ -312,6 +332,8 @@ var (
 			billing.Start(ctx)
 			// 启动时自动回退并解锁因上次 Hub 重启/异常退出而中断的跨节点池迁移任务
 			svcApp.New().RecoverInterruptedMigrations(ctx)
+			// 启动纯 Docker 多节点跨机自动扩缩容巡检（高负载 15s 防抖扩容、低负载 5min 防抖排空回收）
+			svcApp.New().StartCrossNodeAutoscaler(ctx)
 			// 启动异常错误率主动告警巡检
 			alert.StartMonitor(ctx)
 			// 启动边缘网关路由快照低频兜底同步（每 30 秒，实时变更由事件防抖秒级触发）

@@ -100,6 +100,10 @@ services:
       # 可选：若 Agent 需走独立内网/组网 IP 建连，可单独指定以覆盖 FNDECK_PUBLIC_URL 自动推导
       FNDECK_AGENT_WS_URL: ${FNDECK_GATEWAY_AGENT_WS_URL:-}
       FNDECK_PEER_URL: ${FNDECK_GATEWAY_PEER_URL:-}
+      # 可选：开启四层裸 TCP / UDP(KCP) 端口池与 QUIC Datagram UDP 隧道（供大型游戏/实时服务）
+      FNDECK_L4_PORT_RANGE: ${FNDECK_GATEWAY_L4_PORT_RANGE:-}
+      FNDECK_QUIC_ADDR: ${FNDECK_GATEWAY_QUIC_ADDR:-}
+      FNDECK_MAX_LONG_CONNS: ${FNDECK_GATEWAY_MAX_LONG_CONNS:-50000}
 
 volumes:
   fndeck_pg_data:

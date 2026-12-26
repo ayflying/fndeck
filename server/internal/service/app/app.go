@@ -217,10 +217,15 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		EnablePostgres:  req.EnablePostgres,
 		ScaleConfigJson: string(scaleBytes),
 		RateLimitQps:    20,
+		RoutingStrategy: consts.RoutingLeastConn,
+		StickyKey:       "",
 		Status:          consts.AppStatusCreated,
 	}).InsertAndGetId()
 	if err != nil {
 		return nil, gerror.Wrap(err, "创建应用记录失败")
+	}
+	if nodeID, ok := assignedNodeId.(int64); ok && nodeID > 0 {
+		s.ensurePrimaryDeployment(ctx, &entity.Apps{Id: appID, AssignedNodeId: nodeID}, scaleCfg)
 	}
 
 	// 将内置数据令牌明文以加密形式写入 app_envs（键名 FNDECK_DATA_TOKEN），供容器自动注入
@@ -411,6 +416,8 @@ func (s *Service) buildDetailRes(ctx context.Context, ws *entity.Workspaces, app
 		return nil, err
 	}
 	appItem := s.toAppItem(appRec, ws.Slug, pool.Slug, pool.DriverType)
+	appItem.Deployments = s.loadAppDeploymentItems(ctx, appRec.Id)
+	appItem.Ports = s.loadAppPortItems(ctx, appRec.Id)
 	appItem.ActivePlan = billing.New().GetAppActivePlanBrief(ctx, appRec.Id)
 	return &v1.DetailRes{
 		App:      appItem,
@@ -493,6 +500,19 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		hasUpdateFields = true
 	}
 
+	if strategy := strings.TrimSpace(req.RoutingStrategy); strategy != "" && strategy != appRec.RoutingStrategy {
+		updateData.RoutingStrategy = strategy
+		hasUpdateFields = true
+	}
+	if req.StickyKey != nil {
+		sk := strings.TrimSpace(*req.StickyKey)
+		if sk != appRec.StickyKey {
+			updateData.StickyKey = sk
+			hasUpdateFields = true
+		}
+	}
+
+	scaleChanged := false
 	if req.ScaleConfig != nil {
 		curScale := normalizeScaleConfig(req.ScaleConfig, newPool.DriverType)
 		if effPolicy != nil {
@@ -503,6 +523,7 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		b, _ := json.Marshal(curScale)
 		updateData.ScaleConfigJson = string(b)
 		hasUpdateFields = true
+		scaleChanged = true
 	}
 
 	if hasUpdateFields {
@@ -515,23 +536,30 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 	var refreshed *entity.Apps
 	_ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Scan(&refreshed)
 
-	// 若刚补开独立 PG 且已有生效版本，重新下发以注入 DATABASE_URL
-	if pgEnabledNow && refreshed.ActiveReleaseId > 0 {
+	// 若刚补开独立 PG 或修改了扩缩容配置且已有生效版本，重新下发多节点以立即生效新副本数与环境变量
+	if (pgEnabledNow || scaleChanged) && refreshed.ActiveReleaseId > 0 {
 		var rel *entity.AppReleases
 		_ = dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: refreshed.ActiveReleaseId}).Scan(&rel)
 		if rel != nil {
-			_, _ = s.dispatchReleaseToNode(ctx, ws, refreshed, rel)
+			_, _ = s.dispatchReleaseToDeployments(ctx, ws, refreshed, rel, nil)
 		}
+	}
+	if hasUpdateFields {
+		tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
 	}
 
 	audit.Record(ctx, "app.update", "app", ws.Slug+"/"+refreshed.Slug, map[string]any{
-		"pool_slug":      newPool.Slug,
-		"pg_enabled_now": pgEnabledNow,
-		"auth_mode":      refreshed.AuthMode,
-		"rate_limit_qps": refreshed.RateLimitQps,
+		"pool_slug":        newPool.Slug,
+		"pg_enabled_now":   pgEnabledNow,
+		"auth_mode":        refreshed.AuthMode,
+		"rate_limit_qps":   refreshed.RateLimitQps,
+		"routing_strategy": refreshed.RoutingStrategy,
+		"sticky_key":       refreshed.StickyKey,
 	})
 
 	updatedItem := s.toAppItem(refreshed, ws.Slug, newPool.Slug, newPool.DriverType)
+	updatedItem.Deployments = s.loadAppDeploymentItems(ctx, refreshed.Id)
+	updatedItem.Ports = s.loadAppPortItems(ctx, refreshed.Id)
 	updatedItem.ActivePlan = billing.New().GetAppActivePlanBrief(ctx, refreshed.Id)
 	return &v1.UpdateRes{
 		App:         updatedItem,
@@ -547,24 +575,8 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 		return nil, err
 	}
 
-	if appRec.AssignedNodeId > 0 {
-		if n := s.getNodeByID(ctx, appRec.AssignedNodeId); n != nil {
-			if s.hub.IsOnline(n.NodeUid) {
-				_ = s.hub.CallControl(ctx, n.NodeUid, tunnel.CmdDeleteApp, tunnel.DeleteAppRequest{
-					AppID:         appRec.Id,
-					WorkspaceSlug: ws.Slug,
-					AppSlug:       appRec.Slug,
-				}, nil)
-				s.hub.UnmarkAppHosted(n.NodeUid, appRec.Id)
-			} else {
-				recordStaleCleanup(n.NodeUid, staleAppCleanup{
-					AppID:         appRec.Id,
-					WorkspaceSlug: ws.Slug,
-					AppSlug:       appRec.Slug,
-				})
-			}
-		}
-	}
+	// 并发清理应用分布在全部算力节点上的多实例容器，防止跨机残留僵尸进程
+	s.deleteAppFromAllDeployments(ctx, ws, appRec)
 
 	// 无论调用方是否传参，销毁应用一律彻底清理关联数据与残留锁/缓存，避免产生孤儿垃圾
 	s.purgeAppAllResources(ctx, ws, appRec)
@@ -760,6 +772,10 @@ func (s *Service) toAppItem(a *entity.Apps, wsSlug, poolSlug, driverType string)
 		crt = a.CreatedAt.Time.Format(time.RFC3339)
 	}
 	replicas, replicasKnown := s.hub.LookupAppReplicas(a.Id)
+	strategy := strings.TrimSpace(a.RoutingStrategy)
+	if strategy == "" {
+		strategy = consts.RoutingLeastConn
+	}
 	return v1.AppItem{
 		Id:              a.Id,
 		WorkspaceSlug:   wsSlug,
@@ -778,6 +794,8 @@ func (s *Service) toAppItem(a *entity.Apps, wsSlug, poolSlug, driverType string)
 		Status:          resolveEffectiveAppStatus(a.Status, a.ActiveReleaseId, replicas, replicasKnown),
 		Replicas:        replicas,
 		RateLimitQps:    a.RateLimitQps,
+		RoutingStrategy: strategy,
+		StickyKey:       a.StickyKey,
 		ScaleConfig:     parseScaleConfig(a.ScaleConfigJson, driverType),
 		CreatedAt:       crt,
 	}
@@ -833,7 +851,8 @@ func workspaceAllowsCustomImage(quotaJSON string) bool {
 }
 
 // normalizeScaleConfig 强制应用单容器默认安全护栏，防止 AI 误配导致宿主机资源耗尽。
-func normalizeScaleConfig(in *v1.ScaleConfig, driverType string) v1.ScaleConfig {
+// 纯 Docker 驱动与 K3s-Knative 驱动统一支持多实例自动扩缩容（1~20 副本）。
+func normalizeScaleConfig(in *v1.ScaleConfig, _ string) v1.ScaleConfig {
 	cfg := v1.ScaleConfig{
 		MinScale:    0,
 		MaxScale:    5,
@@ -844,33 +863,26 @@ func normalizeScaleConfig(in *v1.ScaleConfig, driverType string) v1.ScaleConfig 
 		TimeoutSec:  30,
 	}
 	if in != nil {
-		if in.MinScale >= 0 && in.MinScale <= 5 {
+		if in.MinScale >= 0 && in.MinScale <= 20 {
 			cfg.MinScale = in.MinScale
 		}
 		if in.MaxScale >= 1 && in.MaxScale <= 20 {
 			cfg.MaxScale = in.MaxScale
 		}
-		if in.Concurrency >= 1 && in.Concurrency <= 200 {
+		if in.Concurrency >= 1 && in.Concurrency <= 500 {
 			cfg.Concurrency = in.Concurrency
 		}
 		if in.IdleTimeout >= 30 && in.IdleTimeout <= 86400 {
 			cfg.IdleTimeout = in.IdleTimeout
 		}
-		if in.CPUCores > 0 && in.CPUCores <= 4 {
+		if in.CPUCores > 0 && in.CPUCores <= 8 {
 			cfg.CPUCores = in.CPUCores
 		}
-		if in.MemoryMB >= 64 && in.MemoryMB <= 4096 {
+		if in.MemoryMB >= 64 && in.MemoryMB <= 8192 {
 			cfg.MemoryMB = in.MemoryMB
 		}
 		if in.TimeoutSec >= 1 && in.TimeoutSec <= 300 {
 			cfg.TimeoutSec = in.TimeoutSec
-		}
-	}
-	// 纯 Docker 驱动仅支持 0↔1 唤醒或常驻，强制 max_scale=1
-	if driverType == consts.DriverDocker {
-		cfg.MaxScale = 1
-		if cfg.MinScale > 1 {
-			cfg.MinScale = 1
 		}
 	}
 	if cfg.MinScale > cfg.MaxScale {

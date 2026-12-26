@@ -34,6 +34,13 @@ type DataContainerHandler interface {
 	HandleDataContainerRemove(ctx context.Context, req DataContainerRemoveRequest) error
 }
 
+// UDPProxyHandler 为支持原生 UDP/KCP 容器端口定位的可选扩展接口（由 Docker 驱动实现）。
+// 返回目标应用对应容器 UDP 端口当前绑定的宿主机本地监听地址（如 "127.0.0.1:41234"），
+// 供 QUIC Datagram 隧道实现零 TCP 封装、无队头阻塞的 NAT 穿透转发。
+type UDPProxyHandler interface {
+	ResolveLocalUDPTarget(ctx context.Context, appID int64, containerPort int) (string, error)
+}
+
 // AgentClient 负责在节点侧主动维护与 Hub 的加密长连接、断线指数退避重连、心跳上报，
 // 并根据 Hub 下发的 SyncGateways 指令自动管理多条并行边缘网关数据隧道。
 type AgentClient struct {

@@ -192,17 +192,49 @@ func (s *Service) Logs(ctx context.Context, req *v1.LogsReq) (*v1.LogsRes, error
 			rawLines = strings.Split(strings.TrimRight(rel.BuildLogs, "\n"), "\n")
 		}
 	} else {
-		if appRec.AssignedNodeId > 0 {
-			if n := s.getNodeByID(ctx, appRec.AssignedNodeId); n != nil && s.hub.IsOnline(n.NodeUid) {
-				var res tunnel.GetLogsResult
-				callErr := s.hub.CallControl(ctx, n.NodeUid, tunnel.CmdGetLogs, tunnel.GetLogsRequest{
-					AppID:         appRec.Id,
-					WorkspaceSlug: ws.Slug,
-					AppSlug:       appRec.Slug,
-					Lines:         limit,
-				}, &res)
-				if callErr == nil {
-					rawLines = res.Lines
+		filterNodeUID := strings.TrimSpace(req.NodeUid)
+		filterInstance := strings.TrimSpace(req.Instance)
+		targetNodes := make([]*entity.Nodes, 0, 2)
+		var deps []*entity.AppDeployments
+		_ = dao.AppDeployments.Ctx(ctx).Where(do.AppDeployments{AppId: appRec.Id}).OrderAsc(dao.AppDeployments.Columns().Id).Scan(&deps)
+		seenNode := make(map[int64]bool)
+		for _, dep := range deps {
+			if n := s.getNodeByID(ctx, dep.NodeId); n != nil && !seenNode[n.Id] {
+				if filterNodeUID != "" && n.NodeUid != filterNodeUID {
+					continue
+				}
+				seenNode[n.Id] = true
+				targetNodes = append(targetNodes, n)
+			}
+		}
+		if len(targetNodes) == 0 && appRec.AssignedNodeId > 0 {
+			if n := s.getNodeByID(ctx, appRec.AssignedNodeId); n != nil && (filterNodeUID == "" || n.NodeUid == filterNodeUID) {
+				targetNodes = append(targetNodes, n)
+			}
+		}
+		perNodeLimit := limit
+		if len(targetNodes) > 1 {
+			perNodeLimit = max(20, limit/len(targetNodes))
+		}
+		for _, n := range targetNodes {
+			if !s.hub.IsOnline(n.NodeUid) {
+				continue
+			}
+			var res tunnel.GetLogsResult
+			callErr := s.hub.CallControl(ctx, n.NodeUid, tunnel.CmdGetLogs, tunnel.GetLogsRequest{
+				AppID:         appRec.Id,
+				WorkspaceSlug: ws.Slug,
+				AppSlug:       appRec.Slug,
+				Lines:         perNodeLimit,
+				Instance:      filterInstance,
+			}, &res)
+			if callErr == nil {
+				for _, ln := range res.Lines {
+					if len(targetNodes) > 1 {
+						rawLines = append(rawLines, "["+n.Name+"] "+ln)
+					} else {
+						rawLines = append(rawLines, ln)
+					}
 				}
 			}
 		}
@@ -294,7 +326,7 @@ func (s *Service) activateRelease(ctx context.Context, ws *entity.Workspaces, ap
 		}
 	}
 
-	applyRes, dispatchErr := s.dispatchReleaseToNodeWithCmd(ctx, ws, appRec, rel, command)
+	applyRes, dispatchErr := s.dispatchReleaseToDeployments(ctx, ws, appRec, rel, command)
 	var (
 		relStatus    = consts.ReleaseStatusActive
 		appStatus    = consts.AppStatusRunning
@@ -389,7 +421,22 @@ func (s *Service) dispatchReleaseToNodeWithCmd(ctx context.Context, ws *entity.W
 
 func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases, targetNode *entity.Nodes, command []string) (*tunnel.ApplyReleaseResult, error) {
 	scaleCfg := parseScaleConfig(appRec.ScaleConfigJson, targetNode.DriverType)
+	return s.dispatchReleaseToSpecificNodeWithScale(ctx, ws, appRec, rel, targetNode, command, scaleCfg.MinScale, scaleCfg.MaxScale)
+}
+
+func (s *Service) dispatchReleaseToSpecificNodeWithScale(
+	ctx context.Context,
+	ws *entity.Workspaces,
+	appRec *entity.Apps,
+	rel *entity.AppReleases,
+	targetNode *entity.Nodes,
+	command []string,
+	minScale int,
+	maxScale int,
+) (*tunnel.ApplyReleaseResult, error) {
+	scaleCfg := parseScaleConfig(appRec.ScaleConfigJson, targetNode.DriverType)
 	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel)
+	l4Ports := s.loadAppL4PortSpecs(ctx, appRec.Id)
 
 	artifactURL := ""
 	if rel.ArtifactPath != "" {
@@ -415,13 +462,14 @@ func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.
 		ContainerPort:  rel.ContainerPort,
 		Command:        command,
 		EnvVars:        envVars,
-		MinScale:       scaleCfg.MinScale,
-		MaxScale:       scaleCfg.MaxScale,
+		MinScale:       minScale,
+		MaxScale:       maxScale,
 		Concurrency:    scaleCfg.Concurrency,
 		IdleTimeoutSec: scaleCfg.IdleTimeout,
 		CPUCores:       scaleCfg.CPUCores,
 		MemoryMB:       scaleCfg.MemoryMB,
 		TimeoutSec:     scaleCfg.TimeoutSec,
+		L4Ports:        l4Ports,
 	}
 
 	// 首次发布可能触发运行时镜像自动拉取与依赖安装，放宽控制流超时至 4 分钟避免 30 秒默认超时中断

@@ -2,6 +2,7 @@ package gatewaymgr
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -39,7 +40,9 @@ func (s *Service) BuildEdgeSnapshot(gatewayUID string) (*tunnel.EdgeSnapshot, er
 		return nil, err
 	}
 	staticByApp := loadActiveStaticMap(ctx)
-	edgeApps, err := buildEdgeAppRoutes(ctx, wsMap, nodeByID, staticByApp)
+	deploymentsByApp := loadAppDeploymentsMap(ctx, nodeByID)
+	portsByApp := loadAppPortsMap(ctx)
+	edgeApps, err := buildEdgeAppRoutes(ctx, wsMap, nodeByID, staticByApp, deploymentsByApp, portsByApp)
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +139,7 @@ func loadNodeMaps(ctx context.Context) (map[int64]*entity.Nodes, map[string]tunn
 			PoolID:           n.PoolId,
 			DriverType:       n.DriverType,
 			DirectIngressURL: strings.TrimSpace(n.DirectIngressUrl),
+			HostIPs:          tunnel.DefaultHub().HostIPs(n.NodeUid),
 			AgentTokenHash:   strings.TrimSpace(n.AgentTokenHash),
 			Status:           n.Status,
 		}
@@ -167,11 +171,69 @@ func loadActiveStaticMap(ctx context.Context) map[int64]*tunnel.EdgeStaticSite {
 	return out
 }
 
+func loadAppDeploymentsMap(ctx context.Context, nodeByID map[int64]*entity.Nodes) map[int64][]tunnel.EdgeAppBackend {
+	var rows []*entity.AppDeployments
+	_ = dao.AppDeployments.Ctx(ctx).OrderAsc(dao.AppDeployments.Columns().Id).Scan(&rows)
+	out := make(map[int64][]tunnel.EdgeAppBackend)
+	for _, r := range rows {
+		n := nodeByID[r.NodeId]
+		if n == nil {
+			continue
+		}
+		// 从心跳回写的实例清单中汇总首个健康副本的 L4 端口映射，供边缘网关同内网直通 UDP/TCP
+		var l4Ports map[string]int
+		if strings.TrimSpace(r.EndpointsJson) != "" && strings.TrimSpace(r.EndpointsJson) != "[]" {
+			var instances []tunnel.ReplicaRuntimeInfo
+			if json.Unmarshal([]byte(r.EndpointsJson), &instances) == nil {
+				for _, inst := range instances {
+					if inst.Running && !inst.Draining && len(inst.L4Ports) > 0 {
+						l4Ports = inst.L4Ports
+						break
+					}
+				}
+			}
+		}
+		directHost := ""
+		if ips := tunnel.DefaultHub().HostIPs(n.NodeUid); len(ips) > 0 {
+			directHost = ips[0]
+		}
+		out[r.AppId] = append(out[r.AppId], tunnel.EdgeAppBackend{
+			NodeUID:       n.NodeUid,
+			Weight:        r.Weight,
+			MaxReplicas:   r.MaxReplicas,
+			ReadyReplicas: r.ReadyReplicas,
+			ActiveConns:   r.ActiveConns,
+			Draining:      r.Draining,
+			DirectL4Host:  directHost,
+			L4Ports:       l4Ports,
+		})
+	}
+	return out
+}
+
+func loadAppPortsMap(ctx context.Context) map[int64][]tunnel.EdgeAppL4Port {
+	var rows []*entity.AppPorts
+	_ = dao.AppPorts.Ctx(ctx).Where(do.AppPorts{Enabled: true}).OrderAsc(dao.AppPorts.Columns().Id).Scan(&rows)
+	out := make(map[int64][]tunnel.EdgeAppL4Port)
+	for _, p := range rows {
+		out[p.AppId] = append(out[p.AppId], tunnel.EdgeAppL4Port{
+			ID:            p.Id,
+			Protocol:      strings.ToLower(strings.TrimSpace(p.Protocol)),
+			ContainerPort: p.ContainerPort,
+			PublicPort:    p.PublicPort,
+			Enabled:       p.Enabled,
+		})
+	}
+	return out
+}
+
 func buildEdgeAppRoutes(
 	ctx context.Context,
 	wsMap map[int64]*entity.Workspaces,
 	nodeByID map[int64]*entity.Nodes,
 	staticByApp map[int64]*tunnel.EdgeStaticSite,
+	deploymentsByApp map[int64][]tunnel.EdgeAppBackend,
+	portsByApp map[int64][]tunnel.EdgeAppL4Port,
 ) ([]tunnel.EdgeAppRoute, error) {
 	var apps []*entity.Apps
 	if err := dao.Apps.Ctx(ctx).Scan(&apps); err != nil {
@@ -205,6 +267,10 @@ func buildEdgeAppRoutes(
 			PoolID:          a.PoolId,
 			AssignedNodeID:  a.AssignedNodeId,
 			AssignedNodeUID: nodeUID,
+			RoutingStrategy: strings.TrimSpace(a.RoutingStrategy),
+			StickyKey:       strings.TrimSpace(a.StickyKey),
+			Backends:        deploymentsByApp[a.Id],
+			L4Ports:         portsByApp[a.Id],
 			ActiveReleaseID: a.ActiveReleaseId,
 			AuthMode:        a.AuthMode,
 			AccessTokenHash: strings.TrimSpace(a.AccessTokenHash),

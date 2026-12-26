@@ -35,13 +35,61 @@ type DisconnectCallback func(ctx context.Context, nodeUID string)
 type ConnectCallback func(ctx context.Context, nodeUID string)
 
 type agentSession struct {
-	nodeUID    string
-	clientIP   string
-	hostIPs    []string
-	session    *yamux.Session
-	mu         sync.Mutex
-	closed     chan struct{}
-	hostedApps map[int64]bool // 当前会话已确认托管（心跳上报或本次已下发）的应用集合
+	nodeUID      string
+	clientIP     string
+	hostIPs      []string
+	session      *yamux.Session   // 主控制会话（Hub 侧单条；边缘网关纯数据隧道可为空，全部落在 dataSessions 池中）
+	dataSessions []*yamux.Session // 并行数据隧道会话池（多条独立底层 TCP/WSS 连接，消除单连接 TCP 队头阻塞与锁竞争）
+	mu           sync.Mutex
+	closed       chan struct{}
+	hostedApps   map[int64]bool // 当前会话已确认托管（心跳上报或本次已下发）的应用集合
+}
+
+// isAlive 返回该节点是否至少持有 1 条活跃的底层控制或数据隧道。
+func (as *agentSession) isAlive() bool {
+	if as == nil {
+		return false
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.session != nil && !as.session.IsClosed() {
+		return true
+	}
+	for _, s := range as.dataSessions {
+		if s != nil && !s.IsClosed() {
+			return true
+		}
+	}
+	return false
+}
+
+// pickDataSession 从并行数据会话池中选取当前活跃流数量最少（NumStreams 最小）的健康会话，
+// 实现免全局重锁的多 TCP 通道负载均衡，大幅稀释高并发长连接下的队头阻塞。
+func (as *agentSession) pickDataSession() *yamux.Session {
+	if as == nil {
+		return nil
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	var best *yamux.Session
+	bestStreams := int(^uint(0) >> 1)
+	for _, s := range as.dataSessions {
+		if s == nil || s.IsClosed() {
+			continue
+		}
+		n := s.NumStreams()
+		if n < bestStreams {
+			best = s
+			bestStreams = n
+		}
+	}
+	if best != nil {
+		return best
+	}
+	if as.session != nil && !as.session.IsClosed() {
+		return as.session
+	}
+	return nil
 }
 
 // Hub 维护全部在线 Agent 的复用会话注册表，提供控制指令下发与流量穿透拨号能力。
@@ -195,7 +243,7 @@ func (h *Hub) IsAppHostedOnNode(nodeUID string, appID int64) bool {
 func (h *Hub) OfflineSince(nodeUID string) (time.Time, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if as, ok := h.sessions[nodeUID]; ok && !as.session.IsClosed() {
+	if as, ok := h.sessions[nodeUID]; ok && as.isAlive() {
 		return time.Time{}, false
 	}
 	ts, ok := h.offlineSince[nodeUID]
@@ -364,7 +412,29 @@ func (h *Hub) HasLocalSession(nodeUID string) bool {
 	h.mu.RLock()
 	as, ok := h.sessions[nodeUID]
 	h.mu.RUnlock()
-	return ok && !as.session.IsClosed()
+	return ok && as.isAlive()
+}
+
+// LocalSessionLaneCount 返回目标节点当前在本实例上建立的并行数据通道数（便于监控与单元测试核验）。
+func (h *Hub) LocalSessionLaneCount(nodeUID string) int {
+	h.mu.RLock()
+	as, ok := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if !ok || as == nil {
+		return 0
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	n := 0
+	for _, s := range as.dataSessions {
+		if s != nil && !s.IsClosed() {
+			n++
+		}
+	}
+	if n == 0 && as.session != nil && !as.session.IsClosed() {
+		return 1
+	}
+	return n
 }
 
 // OnlineLocalNodeUIDs 返回当前直连在本实例上的全部在线 Agent 节点 UID 列表。
@@ -373,37 +443,65 @@ func (h *Hub) OnlineLocalNodeUIDs() []string {
 	defer h.mu.RUnlock()
 	out := make([]string, 0, len(h.sessions))
 	for uid, as := range h.sessions {
-		if !as.session.IsClosed() {
+		if as.isAlive() {
 			out = append(out, uid)
 		}
 	}
 	return out
 }
 
-// AttachExternalSession 供纯边缘网关挂接已完成鉴权的 Agent 数据隧道会话，阻塞直至断线后自动清理。
+// AttachExternalSession 供纯边缘网关挂接已完成鉴权的 Agent 并行数据隧道通道（支持同节点同时挂载多条 lane），
+// 阻塞直至该通道断开后自动从池中精准摘除，仅当全部通道均断开时才标记节点离线。
 func (h *Hub) AttachExternalSession(nodeUID, clientIP string, session *yamux.Session) {
-	as := &agentSession{
-		nodeUID:    nodeUID,
-		clientIP:   strings.TrimSpace(clientIP),
-		session:    session,
-		closed:     make(chan struct{}),
-		hostedApps: make(map[int64]bool),
+	if session == nil {
+		return
 	}
 	h.mu.Lock()
-	if old, ok := h.sessions[nodeUID]; ok {
-		_ = old.session.Close()
+	as, exists := h.sessions[nodeUID]
+	if !exists || as == nil {
+		as = &agentSession{
+			nodeUID:    nodeUID,
+			clientIP:   strings.TrimSpace(clientIP),
+			closed:     make(chan struct{}),
+			hostedApps: make(map[int64]bool),
+		}
+		h.sessions[nodeUID] = as
 	}
-	h.sessions[nodeUID] = as
+	as.mu.Lock()
+	if strings.TrimSpace(clientIP) != "" {
+		as.clientIP = strings.TrimSpace(clientIP)
+	}
+	// 顺带清理池中残留的已关闭旧通道，防长时间重连切片膨胀
+	live := make([]*yamux.Session, 0, len(as.dataSessions)+1)
+	for _, s := range as.dataSessions {
+		if s != nil && !s.IsClosed() {
+			live = append(live, s)
+		}
+	}
+	live = append(live, session)
+	as.dataSessions = live
+	as.mu.Unlock()
 	delete(h.offlineSince, nodeUID)
 	h.mu.Unlock()
 
 	<-session.CloseChan()
-	close(as.closed)
 
 	h.mu.Lock()
 	if cur, ok := h.sessions[nodeUID]; ok && cur == as {
-		delete(h.sessions, nodeUID)
-		h.offlineSince[nodeUID] = time.Now()
+		as.mu.Lock()
+		rem := make([]*yamux.Session, 0, len(as.dataSessions))
+		for _, s := range as.dataSessions {
+			if s != nil && s != session && !s.IsClosed() {
+				rem = append(rem, s)
+			}
+		}
+		as.dataSessions = rem
+		stillAlive := (as.session != nil && !as.session.IsClosed()) || len(rem) > 0
+		as.mu.Unlock()
+		if !stillAlive {
+			delete(h.sessions, nodeUID)
+			h.offlineSince[nodeUID] = time.Now()
+		}
 	}
 	h.mu.Unlock()
 }
@@ -473,7 +571,7 @@ func (h *Hub) callLocalControl(ctx context.Context, nodeUID, command string, pay
 	h.mu.RLock()
 	as, ok := h.sessions[nodeUID]
 	h.mu.RUnlock()
-	if !ok || as.session.IsClosed() {
+	if !ok || as.session == nil || as.session.IsClosed() {
 		return gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
 	}
 	if err := CallControlStream(ctx, as.session, 30*time.Second, command, payload, out); err != nil {
@@ -482,16 +580,20 @@ func (h *Hub) callLocalControl(ctx context.Context, nodeUID, command string, pay
 	return nil
 }
 
-// DialProxy 在目标节点隧道上打开一条流量代理流，并返回标准 net.Conn 供反向代理直接使用。
+// DialProxy 在目标节点并行数据隧道池中挑流数最少的健康通道打开流量代理流，并返回标准 net.Conn。
 func (h *Hub) DialProxy(ctx context.Context, nodeUID string, hdr ProxyHeader) (net.Conn, error) {
 	h.mu.RLock()
 	as, ok := h.sessions[nodeUID]
 	h.mu.RUnlock()
-	if !ok || as.session.IsClosed() {
+	if !ok {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
+	}
+	sess := as.pickDataSession()
+	if sess == nil {
 		return nil, gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
 	}
 
-	stream, err := as.session.OpenStream()
+	stream, err := sess.OpenStream()
 	if err != nil {
 		return nil, gerror.Wrap(err, "打开 Agent 流量隧道失败")
 	}

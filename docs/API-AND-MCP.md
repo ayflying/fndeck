@@ -87,7 +87,9 @@
 | `GET` | `/apps` | 列出空间内应用、公网 URL、状态与当前副本数 | `viewer+` |
 | `GET` | `/apps/{app}` | 查看应用详情、版本历史、配额与存储连接状态 | `viewer+` |
 | `GET` | `/apps/{app}/usage-overview` | 查询应用自然月与今日的四栏资源概况（云函数、云数据库、内置云存储、前端网页托管）及生效防刷上限 | `viewer+` |
-| `PATCH` | `/apps/{app}` | 修改扩缩容策略、访问控制与**后期补开独立 PG Schema（`enable_postgres: true`）**（迁移期间锁定禁止修改） | `developer+` |
+| `PATCH` | `/apps/{app}` | 修改扩缩容策略（纯 Docker 与 K3s 均支持 `1~20` 多实例）、路由策略（`least_conn`/`round_robin`/`consistent_hash` + `sticky_key`）、访问控制与**后期补开独立 PG Schema（`enable_postgres: true`）** | `developer+` |
+| `GET` | `/apps/{app}/endpoints` | 查询应用跨节点多实例分布、逐容器实时连接数、四层暴露端口与在线边缘网关主机列表（另提供运行期免 JWT 入口 `GET /data/v1/endpoints`，凭 `FNDECK_DATA_TOKEN` 供大厅/匹配服自发现） | `viewer+` / 数据令牌 |
+| `POST/DELETE` | `/apps/{app}/ports[/{portId}]` | 为应用新增或移除四层裸 `tcp` / `udp`（KCP）公网端口映射（支持自动从平台端口池 `30000~39999` 分配并秒级同步边缘网关） | `developer+` |
 | `POST` | `/apps/{app}/migrate` | 发起应用跨节点池异步一键迁移（仅需传 `target_pool_slug`，系统自动匹配目标 PG/Redis 数据节点，迁移中锁定写操作，出错自动重试最多 3 次，重试耗尽自动回退且不丢失源数据） | `developer+` |
 | `GET` | `/apps/{app}/migrations` | 查询应用当前进行中的迁移任务实时进度/阶段日志以及历史迁移审计记录 | `viewer+` |
 | `DELETE` | `/apps/{app}` | 彻底销毁应用并自动回收容器、代码包、KV、独立 PG Schema/角色、云存储、静态托管、环境变量、域名证书、定时任务与残留锁/缓存 | `workspace_owner` |
@@ -97,7 +99,7 @@
 | `GET` | `/apps/{app}/releases/{release}/files` | 按发布版本 ID（非版本号）读取该应用代码归档，返回 `release` 摘要和按路径排序的 `files` 列表。每项含 `path`、原始字节数 `size`、`binary` 和 `content`（文本为 UTF-8，二进制为无前缀 Base64） | `viewer+` |
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |
 | `PUT` | `/apps/{app}/env` | 批量新增/更新/删除加密环境变量（仅返回键名，不回显明文） | `developer+` |
-| `GET` | `/apps/{app}/logs` | 查询最近 N 行运行日志或装包日志（支持 `follow=true` SSE 流） | `viewer+` |
+| `GET` | `/apps/{app}/logs` | 查询最近 N 行运行日志或装包日志（支持 `node_uid` / `instance` 精准按节点或副本筛选，多实例默认自动汇总前缀） | `viewer+` |
 | `GET/POST/PATCH/DELETE` | `/apps/{app}/domains[/{domainId}]` | 绑定、启停或解绑应用自定义独立域名，支持按域名开关 HTTPS 并上传/加密保存 TLS 证书（支持原生 SNI 热加载，永不回显私钥明文） | `developer+` |
 | `GET/POST/PATCH/DELETE` | `/apps/{app}/crons[/{cronId}]` | 管理应用标准 5 段 Cron 定时任务触发器 | `developer+` |
 | `POST` | `/apps/{app}/crons/{cronId}/run` | 立即手动触发一次指定定时任务并返回状态码、耗时与响应预览 | `developer+` |

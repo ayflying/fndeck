@@ -136,6 +136,11 @@
 
 - **索引**：`UNIQUE(gateway_uid) WHERE deleted_at IS NULL`、`INDEX(status, region)`。
 
+#### 6.6 `app_deployments` 与 `app_ports`（跨节点多实例部署表与四层端口表，迁移 `000016`）
+- `apps` 表新增 `routing_strategy`（`least_conn` / `round_robin` / `consistent_hash`）与 `sticky_key`（如 `query:room_id`、`header:X-Room-ID`）。
+- **`app_deployments`**：记录应用在多台算力节点上的多实例分布（`app_id`、`node_id`、`desired_replicas`、`max_replicas`、`ready_replicas`、`active_conns`、`weight`、`status`、`draining`、`endpoints_json`、`last_sync_at`），唯一索引 `UNIQUE(app_id, node_id) WHERE deleted_at IS NULL`。
+- **`app_ports`**：记录应用对外暴露的四层裸 TCP / UDP（KCP）公网端口映射（`app_id`、`protocol`、`container_port`、`public_port`、`enabled`、`note`），唯一索引 `UNIQUE(protocol, public_port) WHERE deleted_at IS NULL` 与 `UNIQUE(app_id, protocol, container_port) WHERE deleted_at IS NULL`。
+
 ---
 
 ### 三、应用与发版配置域（3 张）

@@ -41,13 +41,33 @@ type ControlEnvelope struct {
 	Error   string          `json:"error,omitempty"`
 }
 
+// AppL4PortSpec 描述需要暴露给容器的四层裸 TCP / UDP(KCP) 端口。
+type AppL4PortSpec struct {
+	Protocol      string `json:"protocol"`       // tcp 或 udp
+	ContainerPort int    `json:"container_port"` // 容器内部端口
+	PublicPort    int    `json:"public_port"`    // 边缘网关公网端口
+}
+
+// ReplicaRuntimeInfo 描述算力节点上单个应用容器副本的实时状态与本地端口映射。
+type ReplicaRuntimeInfo struct {
+	InstanceID  string         `json:"instance_id"`
+	Container   string         `json:"container,omitempty"`
+	Running     bool           `json:"running"`
+	Draining    bool           `json:"draining,omitempty"`
+	ActiveConns int64          `json:"active_conns"`
+	LocalPort   int            `json:"local_port,omitempty"`
+	L4Ports     map[string]int `json:"l4_ports,omitempty"` // "<proto>:<container_port>" -> host port
+}
+
 // HeartbeatPayload 为 Agent 定期上报的节点健康与运行概览。
 type HeartbeatPayload struct {
-	Arch        string         `json:"arch"`
-	ActiveApps  int            `json:"active_apps"`
-	AppReplicas map[int64]int  `json:"app_replicas,omitempty"`
-	Metrics     map[string]any `json:"metrics,omitempty"`
-	HostIPs     []string       `json:"host_ips,omitempty"`
+	Arch           string                         `json:"arch"`
+	ActiveApps     int                            `json:"active_apps"`
+	AppReplicas    map[int64]int                  `json:"app_replicas,omitempty"`
+	AppActiveConns map[int64]int                  `json:"app_active_conns,omitempty"`
+	AppInstances   map[int64][]ReplicaRuntimeInfo `json:"app_instances,omitempty"`
+	Metrics        map[string]any                 `json:"metrics,omitempty"`
+	HostIPs        []string                       `json:"host_ips,omitempty"`
 }
 
 // ReleaseSpec 为 Hub 下发给 Agent 的目标版本完整运行规格。
@@ -74,6 +94,7 @@ type ReleaseSpec struct {
 	CPUCores       float64           `json:"cpu_cores"`
 	MemoryMB       int               `json:"memory_mb"`
 	TimeoutSec     int               `json:"timeout_sec"`
+	L4Ports        []AppL4PortSpec   `json:"l4_ports,omitempty"`
 }
 
 // ApplyReleaseResult 为 Agent 执行部署后的回执。
@@ -97,6 +118,7 @@ type GetLogsRequest struct {
 	WorkspaceSlug string `json:"workspace_slug"`
 	AppSlug       string `json:"app_slug"`
 	Lines         int    `json:"lines"`
+	Instance      string `json:"instance,omitempty"` // 可选：指定容器实例标识（如 r0）
 }
 
 // GetLogsResult 为 Agent 返回的日志行。
@@ -138,12 +160,15 @@ type DataContainerRemoveRequest struct {
 	RemoveVolume  bool   `json:"remove_volume,omitempty"`
 }
 
-// ProxyHeader 在 ProxyStream 首行以 JSON 换行写入，指明目标应用身份与客户端真实源 IP（供 Agent 二次联防拦截）。
+// ProxyHeader 在 ProxyStream 首行以 JSON 换行写入，指明目标应用身份、四层协议/端口与客户端真实源 IP（供 Agent 二次联防拦截）。
 type ProxyHeader struct {
 	AppID         int64  `json:"app_id"`
 	WorkspaceSlug string `json:"workspace_slug"`
 	AppSlug       string `json:"app_slug"`
 	ClientIP      string `json:"client_ip,omitempty"`
+	Protocol      string `json:"protocol,omitempty"`       // 空或 http 为七层 HTTP/WS；tcp 为四层裸 TCP
+	ContainerPort int    `json:"container_port,omitempty"` // 四层裸 TCP 转发时的目标容器端口
+	InstanceID    string `json:"instance_id,omitempty"`    // 可选：指定宿主机上的目标副本标识
 }
 
 // AssignedGateway 表示 Hub 自动调度分配给某个算力节点 Agent 的边缘入口网关信息。
@@ -152,6 +177,7 @@ type AssignedGateway struct {
 	Name       string `json:"name,omitempty"`
 	Region     string `json:"region,omitempty"`
 	AgentWSURL string `json:"agent_ws_url"`
+	QuicAddr   string `json:"quic_addr,omitempty"` // 可选：边缘网关 QUIC Datagram UDP 隧道地址（供 NAT 节点无队头阻塞透传 UDP/KCP）
 	PeerURL    string `json:"peer_url,omitempty"`
 	Weight     int    `json:"weight,omitempty"`
 	MaxAgents  int    `json:"max_agents,omitempty"`

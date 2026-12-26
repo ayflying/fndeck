@@ -88,6 +88,17 @@ const (
 	AppAuthPublic = "public"
 	AppAuthToken  = "token"
 
+	// 应用多实例路由策略常量
+	RoutingLeastConn      = "least_conn"
+	RoutingRoundRobin     = "round_robin"
+	RoutingConsistentHash = "consistent_hash"
+
+	// 四层裸 TCP / UDP(KCP) 协议与默认端口池范围
+	ProtocolTCP      = "tcp"
+	ProtocolUDP      = "udp"
+	DefaultL4PortMin = 30000
+	DefaultL4PortMax = 39999
+
 	AppStatusCreated   = "created"
 	AppStatusDeploying = "deploying"
 	AppStatusMigrating = "migrating"

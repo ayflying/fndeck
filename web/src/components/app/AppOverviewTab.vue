@@ -7,6 +7,7 @@ import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import AppUsageOverview from '@/components/app/AppUsageOverview.vue';
+import AppMultiInstanceCard from '@/components/app/AppMultiInstanceCard.vue';
 
 const props = defineProps<{
   workspace: string;
@@ -33,6 +34,8 @@ const currentPoolLabel = computed(() => {
 const form = reactive({
   auth_mode: 'public',
   rate_limit_qps: 20,
+  routing_strategy: 'least_conn',
+  sticky_key: '',
   min_scale: 0,
   max_scale: 5,
   concurrency: 20,
@@ -45,6 +48,8 @@ const form = reactive({
 function syncFromApp(a: AppItem) {
   form.auth_mode = a.auth_mode;
   form.rate_limit_qps = a.rate_limit_qps || 20;
+  form.routing_strategy = a.routing_strategy || 'least_conn';
+  form.sticky_key = a.sticky_key || '';
   form.min_scale = a.scale_config?.min_scale ?? 0;
   form.max_scale = a.scale_config?.max_scale ?? 5;
   form.concurrency = a.scale_config?.concurrency ?? 20;
@@ -69,6 +74,8 @@ async function saveConfig() {
     const res = await updateAppApi(props.workspace, props.app.slug, {
       auth_mode: form.auth_mode,
       rate_limit_qps: Number(form.rate_limit_qps),
+      routing_strategy: form.routing_strategy,
+      sticky_key: form.sticky_key.trim(),
       scale_config: {
         min_scale: Number(form.min_scale),
         max_scale: Number(form.max_scale),
@@ -111,6 +118,9 @@ async function enablePostgresNow() {
     <!-- 应用首页顶部：资源概况四栏实时与本月用量统计 -->
     <AppUsageOverview :workspace="workspace" :app="app" />
 
+    <!-- 跨节点多实例分布与四层 TCP/UDP(KCP) 端口管理 -->
+    <AppMultiInstanceCard :workspace="workspace" :app="app" :disabled="isMigrating" @updated="emit('updated')" />
+
     <div class="w-full grid grid-cols-1 xl:grid-cols-12 gap-4">
     <!-- 左侧：调度、扩缩容与资源护栏 -->
     <div class="deck-panel p-5 xl:col-span-8 flex flex-col gap-4">
@@ -140,15 +150,36 @@ async function enablePostgresNow() {
         </FormField>
       </div>
 
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <FormField label="多实例路由策略" hint="有状态游戏房/聊天室/长会话请选择粘性一致性哈希">
+          <select v-model="form.routing_strategy" class="deck-select" :disabled="isMigrating">
+            <option value="least_conn">最少连接优先 (least_conn)</option>
+            <option value="round_robin">均衡轮询 (round_robin)</option>
+            <option value="consistent_hash">粘性一致性哈希 (consistent_hash)</option>
+          </select>
+        </FormField>
+        <FormField
+          label="粘性路由提取键"
+          hint="如 query:room_id、header:X-Room-ID、cookie:sid 或留空按 client_ip"
+        >
+          <input
+            v-model="form.sticky_key"
+            class="deck-input font-mono-num"
+            placeholder="query:room_id"
+            :disabled="isMigrating || form.routing_strategy !== 'consistent_hash'"
+          />
+        </FormField>
+      </div>
+
       <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
         <FormField label="最小实例数">
-          <input v-model.number="form.min_scale" type="number" min="0" max="5" class="deck-input font-mono-num" />
+          <input v-model.number="form.min_scale" type="number" min="0" max="20" class="deck-input font-mono-num" />
         </FormField>
         <FormField label="最大实例数">
           <input v-model.number="form.max_scale" type="number" min="1" max="20" class="deck-input font-mono-num" />
         </FormField>
         <FormField label="单实例并发阈值">
-          <input v-model.number="form.concurrency" type="number" min="1" max="200" class="deck-input font-mono-num" />
+          <input v-model.number="form.concurrency" type="number" min="1" max="500" class="deck-input font-mono-num" />
         </FormField>
         <FormField label="空闲休眠秒数">
           <input v-model.number="form.idle_timeout" type="number" min="30" max="86400" class="deck-input font-mono-num" />
@@ -157,10 +188,10 @@ async function enablePostgresNow() {
 
       <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
         <FormField label="CPU 核数上限">
-          <input v-model.number="form.cpu_cores" type="number" step="0.1" min="0.1" max="4" class="deck-input font-mono-num" />
+          <input v-model.number="form.cpu_cores" type="number" step="0.1" min="0.1" max="8" class="deck-input font-mono-num" />
         </FormField>
         <FormField label="内存上限 (MB)">
-          <input v-model.number="form.memory_mb" type="number" min="64" max="4096" class="deck-input font-mono-num" />
+          <input v-model.number="form.memory_mb" type="number" min="64" max="8192" class="deck-input font-mono-num" />
         </FormField>
         <FormField label="单请求超时 (秒)">
           <input v-model.number="form.timeout_sec" type="number" min="1" max="300" class="deck-input font-mono-num" />

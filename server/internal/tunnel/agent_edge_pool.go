@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,10 +18,32 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/secguard"
 )
 
+const (
+	defaultAgentTunnelLanes = 4
+	maxAgentTunnelLanes     = 16
+)
+
 type edgeGatewayConn struct {
-	uid    string
-	wsURL  string
-	cancel context.CancelFunc
+	uid      string
+	wsURL    string
+	quicAddr string
+	lanes    int
+	cancel   context.CancelFunc
+}
+
+func resolveAgentTunnelLanes() int {
+	raw := strings.TrimSpace(os.Getenv("FNDECK_AGENT_TUNNEL_LANES"))
+	if raw == "" {
+		return defaultAgentTunnelLanes
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return defaultAgentTunnelLanes
+	}
+	if n > maxAgentTunnelLanes {
+		return maxAgentTunnelLanes
+	}
+	return n
 }
 
 // edgeGatewayPool 管理 Agent 侧按 Hub 下发的 SyncGateways 清单自动建立的多条并行边缘网关数据隧道。
@@ -63,10 +86,10 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 		desired[uid] = gw
 	}
 
-	// 1. 移除已下线或被排空的旧网关连接
+	// 1. 移除已下线、被排空或地址/QUIC 端口变更的旧网关连接
 	for uid, cur := range p.conns {
 		next, ok := desired[uid]
-		if !ok || strings.TrimSpace(next.AgentWSURL) != cur.wsURL {
+		if !ok || strings.TrimSpace(next.AgentWSURL) != cur.wsURL || strings.TrimSpace(next.QuicAddr) != cur.quicAddr {
 			cur.cancel()
 			delete(p.conns, uid)
 			fmt.Printf("[%s] 已按 Hub 调度摘除边缘网关数据隧道：gateway=%s\n",
@@ -74,19 +97,30 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 		}
 	}
 
-	// 2. 为新分配的边缘网关拉起独立长连接协程
+	// 2. 为新分配的边缘网关并行拉起多条独立 WSS+yamux 数据通道（消除单 TCP 队头阻塞）与可选 QUIC UDP 通道
+	lanes := resolveAgentTunnelLanes()
 	for uid, gw := range desired {
 		if _, exists := p.conns[uid]; exists {
 			continue
 		}
 		wsURL := strings.TrimSpace(gw.AgentWSURL)
+		quicAddr := strings.TrimSpace(gw.QuicAddr)
 		cCtx, cancel := context.WithCancel(p.rootCtx)
 		p.conns[uid] = &edgeGatewayConn{
-			uid:    uid,
-			wsURL:  wsURL,
-			cancel: cancel,
+			uid:      uid,
+			wsURL:    wsURL,
+			quicAddr: quicAddr,
+			lanes:    lanes,
+			cancel:   cancel,
 		}
-		go p.runGatewayLoop(cCtx, uid, wsURL)
+		for lane := 0; lane < lanes; lane++ {
+			go p.runGatewayLoop(cCtx, uid, wsURL, lane)
+		}
+		if quicAddr != "" {
+			if udpHandler, ok := p.parent.Handler.(UDPProxyHandler); ok {
+				go p.runQuicUDPLoop(cCtx, uid, quicAddr, udpHandler)
+			}
+		}
 	}
 }
 
@@ -108,21 +142,21 @@ func (p *edgeGatewayPool) CloseAll() {
 	}
 }
 
-func (p *edgeGatewayPool) runGatewayLoop(ctx context.Context, gwUID, wsURL string) {
+func (p *edgeGatewayPool) runGatewayLoop(ctx context.Context, gwUID, wsURL string, lane int) {
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		start := time.Now()
-		err := p.connectOnce(ctx, gwUID, wsURL)
+		err := p.connectOnce(ctx, gwUID, wsURL, lane)
 		if ctx.Err() != nil {
 			return
 		}
 		if time.Since(start) > 30*time.Second {
 			backoff = time.Second
 		}
-		if err != nil {
+		if err != nil && lane == 0 {
 			fmt.Fprintf(os.Stderr, "[%s] 边缘网关(%s)数据隧道断开：%v（%s 后自动重连）\n",
 				time.Now().Format("2006-01-02 15:04:05"), gwUID, err, backoff)
 		}
@@ -140,11 +174,44 @@ func (p *edgeGatewayPool) runGatewayLoop(ctx context.Context, gwUID, wsURL strin
 	}
 }
 
-func (p *edgeGatewayPool) connectOnce(ctx context.Context, gwUID, wsURL string) error {
+func (p *edgeGatewayPool) runQuicUDPLoop(ctx context.Context, gwUID, quicAddr string, udpHandler UDPProxyHandler) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		start := time.Now()
+		err := RunQuicUDPClient(ctx, quicAddr, p.parent.NodeUID, p.parent.AgentToken, udpHandler)
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(start) > 30*time.Second {
+			backoff = time.Second
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[%s] 边缘网关(%s) QUIC UDP 隧道断开：%v（%s 后重连）\n",
+				time.Now().Format("2006-01-02 15:04:05"), gwUID, err, backoff)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+			if backoff < 30*time.Second {
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
+		}
+	}
+}
+
+func (p *edgeGatewayPool) connectOnce(ctx context.Context, gwUID, wsURL string, lane int) error {
 	header := http.Header{}
 	header.Set("X-Agent-ID", p.parent.NodeUID)
 	header.Set("X-Agent-Token", p.parent.AgentToken)
 	header.Set("X-Tunnel-Purpose", "edge-data")
+	header.Set("X-Tunnel-Lane", strconv.Itoa(lane))
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
@@ -166,8 +233,10 @@ func (p *edgeGatewayPool) connectOnce(ctx context.Context, gwUID, wsURL string) 
 	}
 	defer session.Close()
 
-	fmt.Printf("[%s] 已建立边缘网关数据隧道：node=%s -> gateway=%s (%s)\n",
-		time.Now().Format("2006-01-02 15:04:05"), p.parent.NodeUID, gwUID, wsURL)
+	if lane == 0 {
+		fmt.Printf("[%s] 已建立边缘网关并行数据隧道池：node=%s -> gateway=%s (%s)\n",
+			time.Now().Format("2006-01-02 15:04:05"), p.parent.NodeUID, gwUID, wsURL)
+	}
 
 	go func() {
 		<-ctx.Done()

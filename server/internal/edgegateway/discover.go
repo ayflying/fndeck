@@ -14,10 +14,12 @@ import (
 // 网关在握手请求头与周期心跳中自动上报给 Hub，由 Hub 统一计算生效隧道地址并下发给全网 Agent，
 // 从而省去在控制台手工重复填写 Agent WS URL。
 type AdvertisedEndpoints struct {
-	PublicURL  string // 容器编排配置的公网入口（FNDECK_PUBLIC_URL），例如 https://gw1.example.com 或 http://1.2.3.4:18080
-	AgentWSURL string // 可选：容器编排显式指定的 Agent 数据隧道地址（FNDECK_AGENT_WS_URL）
-	PeerURL    string // 可选：容器编排显式指定的跨网关兜底转发地址（FNDECK_PEER_URL）
-	ListenAddr string // 网关监听地址（FNDECK_LISTEN_ADDR），用于解析端口供本机自动发现
+	PublicURL   string // 容器编排配置的公网入口（FNDECK_PUBLIC_URL），例如 https://gw1.example.com 或 http://1.2.3.4:18080
+	AgentWSURL  string // 可选：容器编排显式指定的 Agent 数据隧道地址（FNDECK_AGENT_WS_URL）
+	QuicAddr    string // 可选：QUIC Datagram UDP 隧道监听地址（如 :18443 或 外网IP:18443）
+	PeerURL     string // 可选：容器编排显式指定的跨网关兜底转发地址（FNDECK_PEER_URL）
+	L4PortRange string // 可选：开启的四层端口池范围（如 30000-39999）
+	ListenAddr  string // 网关监听地址（FNDECK_LISTEN_ADDR），用于解析端口供本机自动发现
 }
 
 // ParseListenPort 从监听地址（如 ":18080"、"0.0.0.0:8000"）提取有效 TCP 端口号。
@@ -49,6 +51,9 @@ func (a AdvertisedEndpoints) ApplyHandshakeHeaders(header http.Header, hostIPs [
 	if ws := strings.TrimSpace(a.AgentWSURL); ws != "" {
 		header.Set(tunnel.HeaderGwAgentWSURL, ws)
 	}
+	if q := strings.TrimSpace(a.QuicAddr); q != "" {
+		header.Set(tunnel.HeaderGwQuicAddr, q)
+	}
 	if peer := strings.TrimRight(strings.TrimSpace(a.PeerURL), "/"); peer != "" {
 		header.Set(tunnel.HeaderGwPeerURL, peer)
 	}
@@ -67,7 +72,9 @@ func (a AdvertisedEndpoints) FillHeartbeat(hb *tunnel.GatewayHeartbeatPayload, h
 	}
 	hb.AdvertisedPublicURL = strings.TrimRight(strings.TrimSpace(a.PublicURL), "/")
 	hb.AdvertisedAgentWSURL = strings.TrimSpace(a.AgentWSURL)
+	hb.AdvertisedQuicAddr = strings.TrimSpace(a.QuicAddr)
 	hb.AdvertisedPeerURL = strings.TrimRight(strings.TrimSpace(a.PeerURL), "/")
+	hb.L4PortRange = strings.TrimSpace(a.L4PortRange)
 	hb.ListenPort = ParseListenPort(a.ListenAddr)
 	hb.HostIPs = hostIPs
 }

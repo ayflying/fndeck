@@ -14,6 +14,7 @@ import (
 const (
 	HeaderGwPublicURL  = "X-Gateway-Public-URL"
 	HeaderGwAgentWSURL = "X-Gateway-Agent-WS-URL"
+	HeaderGwQuicAddr   = "X-Gateway-Quic-Addr"
 	HeaderGwPeerURL    = "X-Gateway-Peer-URL"
 	HeaderGwListenPort = "X-Gateway-Listen-Port"
 	HeaderGwHostIPs    = "X-Gateway-Host-IPs"
@@ -30,6 +31,7 @@ const (
 type GatewayAdvertisedEndpoint struct {
 	PublicURL  string
 	AgentWSURL string
+	QuicAddr   string
 	PeerURL    string
 	ListenPort int
 	HostIPs    []string
@@ -55,6 +57,7 @@ func ParseGatewayAdvertisedHeaders(h http.Header) GatewayAdvertisedEndpoint {
 	return GatewayAdvertisedEndpoint{
 		PublicURL:  strings.TrimRight(strings.TrimSpace(h.Get(HeaderGwPublicURL)), "/"),
 		AgentWSURL: strings.TrimSpace(h.Get(HeaderGwAgentWSURL)),
+		QuicAddr:   strings.TrimSpace(h.Get(HeaderGwQuicAddr)),
 		PeerURL:    strings.TrimRight(strings.TrimSpace(h.Get(HeaderGwPeerURL)), "/"),
 		ListenPort: port,
 		HostIPs:    hostIPs,
@@ -106,7 +109,27 @@ func ResolveEffectiveGatewayMeta(
 	case effective.AgentWSURL != "":
 		effective.PeerURL = derivePeerHTTPFromWS(effective.AgentWSURL)
 	}
+	// QUIC Datagram UDP 隧道地址推导：优先使用网关显式上报的 host:port；若仅上报 ":port"，自动补齐生效主机名/IP。
+	effective.QuicAddr = resolveQuicAddr(adv.QuicAddr, effective.AgentWSURL)
 	return effective, source
+}
+
+func resolveQuicAddr(rawQuicAddr, effectiveWSURL string) string {
+	raw := strings.TrimSpace(rawQuicAddr)
+	if raw == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return raw
+	}
+	if host != "" && host != "0.0.0.0" && host != "::" {
+		return net.JoinHostPort(host, port)
+	}
+	if u, parseErr := url.Parse(effectiveWSURL); parseErr == nil && u.Hostname() != "" {
+		return net.JoinHostPort(u.Hostname(), port)
+	}
+	return ""
 }
 
 // DeriveAgentWSFromBaseURL 将公网 HTTP(S) 入口、裸域名/IP 或已有 WS(S) 地址规范化为 /agent/connect WebSocket 地址。

@@ -31,9 +31,10 @@ type HubClient struct {
 	GatewayToken string
 	Advertised   AdvertisedEndpoints
 	Store        *Store
-	AgentHub     *tunnel.Hub
-	ActiveConns  func() int
-	QueueStats   func() (pending int, dropped int64)
+	AgentHub        *tunnel.Hub
+	ActiveConns     func() int
+	ActiveLongConns func() int
+	QueueStats      func() (pending int, dropped int64)
 
 	sampler *hostmetrics.Sampler
 
@@ -177,6 +178,10 @@ func (c *HubClient) sendHeartbeat(ctx context.Context) {
 	if c.ActiveConns != nil {
 		activeConns = c.ActiveConns()
 	}
+	activeLongConns := 0
+	if c.ActiveLongConns != nil {
+		activeLongConns = c.ActiveLongConns()
+	}
 	pendingLogs := 0
 	var droppedLogs int64
 	if c.QueueStats != nil {
@@ -188,6 +193,7 @@ func (c *HubClient) sendHeartbeat(ctx context.Context) {
 		Draining:        c.Store.IsDraining(),
 		ConnectedAgents: len(nodeUIDs),
 		ActiveConns:     activeConns,
+		ActiveLongConns: activeLongConns,
 		BlockedIPsCount: secguard.LocalBanCount(),
 		PendingLogs:     pendingLogs,
 		DroppedLogs:     droppedLogs,

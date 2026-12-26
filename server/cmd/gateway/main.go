@@ -29,6 +29,8 @@ func main() {
 		gatewayToken  string
 		listenAddr    string
 		httpsAddr     string
+		quicAddr      string
+		l4PortRange   string
 		publicURL     string
 		agentWSURL    string
 		peerURL       string
@@ -36,6 +38,7 @@ func main() {
 		defaultKey    string
 		staticCacheMB int
 		maxConns      int
+		maxLongConns  int
 		maxConnsPerIP int
 	)
 
@@ -44,14 +47,17 @@ func main() {
 	flag.StringVar(&gatewayToken, "token", envOr("FNDECK_GATEWAY_TOKEN", ""), "边缘网关持久认证令牌（X-Gateway-Token）")
 	flag.StringVar(&listenAddr, "listen", envOr("FNDECK_LISTEN_ADDR", ":8000"), "公网 HTTP 监听地址（承载泛域名业务流量与 /agent/connect）")
 	flag.StringVar(&httpsAddr, "https-listen", envOr("FNDECK_HTTPS_ADDR", ""), "可选：原生 SNI HTTPS 监听地址（如 :8443）")
+	flag.StringVar(&quicAddr, "quic-listen", envOr("FNDECK_QUIC_ADDR", ""), "可选：QUIC Datagram UDP 隧道监听地址（如 :18443，供 NAT 算力节点零队头阻塞透传 UDP/KCP）")
+	flag.StringVar(&l4PortRange, "l4-port-range", envOr("FNDECK_L4_PORT_RANGE", ""), "可选：四层裸 TCP / UDP(KCP) 公网端口池范围（如 30000-39999）")
 	flag.StringVar(&publicURL, "public-url", envOr("FNDECK_PUBLIC_URL", ""), "推荐：网关公网入口地址（如 https://gw1.example.com 或 http://外网IP:18080），自动上报 Hub 并推导 Agent 隧道地址")
 	flag.StringVar(&agentWSURL, "agent-ws-url", envOr("FNDECK_AGENT_WS_URL", ""), "可选：显式指定供 Agent 建连的数据隧道 WebSocket 地址（覆盖 FNDECK_PUBLIC_URL 自动推导）")
 	flag.StringVar(&peerURL, "peer-url", envOr("FNDECK_PEER_URL", ""), "可选：显式指定跨网关一跳兜底转发地址（默认由 FNDECK_PUBLIC_URL 自动推导）")
 	flag.StringVar(&defaultCert, "tls-cert", envOr("FNDECK_TLS_CERT_FILE", ""), "可选：默认泛域名 TLS 证书路径")
 	flag.StringVar(&defaultKey, "tls-key", envOr("FNDECK_TLS_KEY_FILE", ""), "可选：默认泛域名 TLS 私钥路径")
 	flag.IntVar(&staticCacheMB, "static-cache-mb", envInt("FNDECK_STATIC_CACHE_MB", 128), "静态站点本地内存 LRU 缓存上限（MB）")
-	flag.IntVar(&maxConns, "max-conns", envInt("FNDECK_MAX_CONNS", 4096), "单网关全局最大并发连接上限（过载保护）")
-	flag.IntVar(&maxConnsPerIP, "max-conns-per-ip", envInt("FNDECK_MAX_CONNS_PER_IP", 120), "单 IP 最大并发连接上限（防慢连接占坑）")
+	flag.IntVar(&maxConns, "max-conns", envInt("FNDECK_MAX_CONNS", 8192), "单网关全局最大 HTTP 短请求并发上限（过载保护）")
+	flag.IntVar(&maxLongConns, "max-long-conns", envInt("FNDECK_MAX_LONG_CONNS", 50000), "单网关全局最大 WebSocket/L4 长连接并发上限")
+	flag.IntVar(&maxConnsPerIP, "max-conns-per-ip", envInt("FNDECK_MAX_CONNS_PER_IP", 120), "单 IP HTTP 并发连接上限（WS 长连接自动放宽 8 倍）")
 	flag.Parse()
 
 	if strings.TrimSpace(hubWSURL) == "" || strings.TrimSpace(gatewayUID) == "" || strings.TrimSpace(gatewayToken) == "" {
@@ -66,16 +72,40 @@ func main() {
 	agentHub := tunnel.NewHub()
 	hubClient := edgegateway.NewHubClient(hubWSURL, gatewayUID, gatewayToken, store, agentHub)
 	hubClient.Advertised = edgegateway.AdvertisedEndpoints{
-		PublicURL:  publicURL,
-		AgentWSURL: agentWSURL,
-		PeerURL:    peerURL,
-		ListenAddr: listenAddr,
+		PublicURL:   publicURL,
+		AgentWSURL:  agentWSURL,
+		QuicAddr:    quicAddr,
+		PeerURL:     peerURL,
+		L4PortRange: l4PortRange,
+		ListenAddr:  listenAddr,
 	}
 	reporter := edgegateway.NewReporter(gatewayUID, hubClient)
 	srvHandler := edgegateway.NewServer(gatewayUID, store, agentHub, hubClient, reporter)
 	srvHandler.SetConnLimits(int64(maxConns), maxConnsPerIP)
+	srvHandler.SetLongConnLimit(int64(maxLongConns))
+	srvHandler.SetL4PortRange(l4PortRange)
+
+	var quicSrv *tunnel.QuicUDPServer
+	if strings.TrimSpace(quicAddr) != "" {
+		quicSrv = tunnel.NewQuicUDPServer(quicAddr, store.VerifyAgentToken)
+		if actualAddr, qErr := quicSrv.Start(ctx); qErr != nil {
+			fmt.Fprintf(os.Stderr, "启动 QUIC UDP 隧道监听失败（%s）：%v\n", quicAddr, qErr)
+		} else {
+			fmt.Printf("fndeck 纯边缘网关已开启 QUIC Datagram UDP 隧道监听：%s\n", actualAddr)
+		}
+	}
+
+	var l4Mgr *edgegateway.L4ProxyManager
+	if strings.TrimSpace(l4PortRange) != "" {
+		l4Mgr = edgegateway.NewL4ProxyManager(ctx, l4PortRange, store, agentHub, quicSrv, srvHandler.Selector(), srvHandler.AddLongConns)
+		if l4Mgr.Enabled() {
+			store.SetSnapshotCallback(l4Mgr.SyncFromSnapshot)
+			fmt.Printf("fndeck 纯边缘网关已启用四层 TCP/UDP(KCP) 端口池：%s\n", l4Mgr.RangeString())
+		}
+	}
 
 	hubClient.ActiveConns = srvHandler.ActiveConns
+	hubClient.ActiveLongConns = srvHandler.ActiveLongConns
 	hubClient.QueueStats = reporter.Stats
 
 	go hubClient.RunForever(ctx)
@@ -124,6 +154,9 @@ func main() {
 	<-ctx.Done()
 	fmt.Println("fndeck 纯边缘网关正在优雅排空并退出...")
 	store.SetDraining(true)
+	if l4Mgr != nil {
+		l4Mgr.CloseAll()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)

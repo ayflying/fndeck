@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gerror"
@@ -53,12 +52,12 @@ func resolveCodeRuntimeImage(rt string) string {
 }
 
 type managedApp struct {
-	spec          tunnel.ReleaseSpec
-	containerName string
-	hostPort      int
-	running       bool
-	lastActiveAt  time.Time
-	activeConns   int64 // 当前在途代理连接数（含长连接 WebSocket/SSE），大于 0 时禁止空闲回收休眠
+	spec     tunnel.ReleaseSpec
+	imageRef string
+	codeDir  string
+	depsDir  string
+	replicas []*managedReplica
+	nextSeq  int
 }
 
 // Driver 为纯 Docker 节点驱动实现。
@@ -70,11 +69,12 @@ type Driver struct {
 	httpClient  *http.Client
 	apiBase     string
 
-	mu        sync.RWMutex
-	apps      map[int64]*managedApp
-	wakeGroup singleflight.Group
-	depsGroup singleflight.Group // 合并相同依赖哈希的并发装包请求，消除多应用同时发版的缓存目录竞态
-	stopCh    chan struct{}
+	mu         sync.RWMutex
+	apps       map[int64]*managedApp
+	wakeGroup  singleflight.Group
+	scaleGroup singleflight.Group // 合并并发单机自动扩容请求，防止瞬时并发洪峰过度拉起容器
+	depsGroup  singleflight.Group // 合并相同依赖哈希的并发装包请求，消除多应用同时发版的缓存目录竞态
+	stopCh     chan struct{}
 }
 
 // Config 定义 Docker 驱动初始化参数。
@@ -325,38 +325,63 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 		}
 	}
 
-	containerName := fmt.Sprintf("fndeck-app-%d", spec.AppID)
-	_ = d.removeContainer(ctx, containerName)
-
-	hostPort, err := pickFreeLocalPort()
-	if err != nil {
-		return nil, err
-	}
 	d.syncEgressForSpec(ctx, spec)
-	if err = d.createContainer(ctx, containerName, imageRef, spec, codeDir, depsDir, hostPort); err != nil {
-		return nil, err
-	}
 
-	state := &managedApp{
-		spec:          spec,
-		containerName: containerName,
-		hostPort:      hostPort,
-		running:       false,
-		lastActiveAt:  time.Now(),
-	}
+	// 兼容从单容器旧版平滑升级：清理历史单容器名 fndeck-app-<id>
+	_ = d.removeContainer(ctx, fmt.Sprintf("fndeck-app-%d", spec.AppID))
+
+	// 零停机滚动更新：保留旧版本运行副本承接在途长连接，先创建并拉起新版本副本通过健康探针后再优雅排空旧副本
 	d.mu.Lock()
-	d.apps[spec.AppID] = state
+	existing := d.apps[spec.AppID]
+	var oldReplicas []*managedReplica
+	nextSeq := 0
+	if existing != nil {
+		oldReplicas = append(oldReplicas, existing.replicas...)
+		nextSeq = existing.nextSeq
+		existing.spec = spec
+		existing.imageRef = imageRef
+		existing.codeDir = codeDir
+		existing.depsDir = depsDir
+	} else {
+		existing = &managedApp{
+			spec:     spec,
+			imageRef: imageRef,
+			codeDir:  codeDir,
+			depsDir:  depsDir,
+			nextSeq:  nextSeq,
+		}
+		d.apps[spec.AppID] = existing
+	}
 	d.mu.Unlock()
+
+	maxScale := spec.MaxScale
+	if maxScale <= 0 {
+		maxScale = 1
+	}
+	desiredStart := spec.MinScale
+	if desiredStart > maxScale {
+		desiredStart = maxScale
+	}
 
 	status := consts.AppStatusSleeping
 	replicas := 0
-	if spec.MinScale >= 1 {
-		if _, wakeErr := d.ensureRunning(ctx, spec.AppID); wakeErr != nil {
-			return nil, wakeErr
+	if desiredStart >= 1 {
+		for i := 0; i < desiredStart; i++ {
+			if _, spawnErr := d.spawnReplica(ctx, existing, true); spawnErr != nil {
+				return nil, spawnErr
+			}
+			replicas++
 		}
 		status = consts.AppStatusRunning
-		replicas = 1
+	} else {
+		// MinScale=0 时预建 1 个冷备容器壳，确保首包到来时毫秒级启动唤醒
+		if _, spawnErr := d.spawnReplica(ctx, existing, false); spawnErr != nil {
+			return nil, spawnErr
+		}
 	}
+
+	// 新副本已全部就绪，平滑排空并清理旧版本副本（保护在线长连接不瞬间断流）
+	d.drainAndRemoveReplicas(spec.AppID, oldReplicas)
 
 	// 容器重建成功后清理该应用超出上限的旧版本解压目录，避免宿主机磁盘持续增长
 	if spec.Mode == consts.AppModeCode {
@@ -371,14 +396,25 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 	}, nil
 }
 
-// HandleDeleteApp 停止并删除容器及本地代码目录。
+// HandleDeleteApp 停止并删除该应用的全部副本容器及本地代码目录。
 func (d *Driver) HandleDeleteApp(ctx context.Context, req tunnel.DeleteAppRequest) error {
 	d.mu.Lock()
+	st := d.apps[req.AppID]
 	delete(d.apps, req.AppID)
 	d.mu.Unlock()
-	err := d.removeContainer(ctx, fmt.Sprintf("fndeck-app-%d", req.AppID))
+
+	var firstErr error
+	if st != nil {
+		for _, r := range st.replicas {
+			if err := d.removeContainer(ctx, r.containerName); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	// 兜底清理历史单容器命名
+	_ = d.removeContainer(ctx, fmt.Sprintf("fndeck-app-%d", req.AppID))
 	removeAllAppCodeDirs(filepath.Join(d.workDir, "apps"), req.AppID)
-	return err
+	return firstErr
 }
 
 // pruneAppCodeDirs 清理指定应用在本地 apps/ 目录下超出 maxKeep 个的旧版本代码解压目录（绝不删除当前挂载的 keepDir）。
@@ -452,125 +488,202 @@ func removeAllAppCodeDirs(appsRoot string, appID int64) {
 	}
 }
 
-// HandleGetLogs 从 Docker Engine 拉取最近 N 行容器标准输出与错误日志。
+// HandleGetLogs 从 Docker Engine 拉取最近 N 行容器标准输出与错误日志（支持多副本汇总或按 instance 精确筛选）。
 func (d *Driver) HandleGetLogs(ctx context.Context, req tunnel.GetLogsRequest) (*tunnel.GetLogsResult, error) {
 	lines := req.Lines
 	if lines <= 0 {
 		lines = 100
 	}
-	name := fmt.Sprintf("fndeck-app-%d", req.AppID)
-	endpoint := fmt.Sprintf("%s/containers/%s/logs?stdout=1&stderr=1&tail=%d", d.apiBase, name, lines)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
+	targets := d.resolveLogTargets(req.AppID, strings.TrimSpace(req.Instance))
+	if len(targets) == 0 {
+		targets = []logTarget{{instanceID: "", containerName: fmt.Sprintf("fndeck-app-%d", req.AppID)}}
 	}
-	resp, err := d.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, gerror.Wrap(err, "拉取 Docker 容器日志失败")
+	out := make([]string, 0, lines)
+	perContainer := lines
+	if len(targets) > 1 {
+		perContainer = max(20, lines/len(targets))
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return &tunnel.GetLogsResult{Lines: []string{}}, nil
+	for _, tgt := range targets {
+		endpoint := fmt.Sprintf("%s/containers/%s/logs?stdout=1&stderr=1&tail=%d", d.apiBase, tgt.containerName, perContainer)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := d.httpClient.Do(httpReq)
+		if err != nil {
+			continue
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			_ = resp.Body.Close()
+			continue
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		decoded := stripDockerLogFrames(raw)
+		if strings.TrimSpace(decoded) == "" {
+			continue
+		}
+		for _, ln := range strings.Split(strings.TrimRight(decoded, "\n"), "\n") {
+			if len(targets) > 1 && tgt.instanceID != "" {
+				out = append(out, "["+tgt.instanceID+"] "+ln)
+			} else {
+				out = append(out, ln)
+			}
+		}
 	}
-	raw, _ := io.ReadAll(resp.Body)
-	decoded := stripDockerLogFrames(raw)
-	if strings.TrimSpace(decoded) == "" {
-		return &tunnel.GetLogsResult{Lines: []string{}}, nil
+	if len(out) > lines {
+		out = out[len(out)-lines:]
 	}
-	return &tunnel.GetLogsResult{
-		Lines: strings.Split(strings.TrimRight(decoded, "\n"), "\n"),
-	}, nil
+	return &tunnel.GetLogsResult{Lines: out}, nil
 }
 
-// HandleProxyStream 承接 Hub 隧道转发的业务请求：若容器休眠则经 singleflight 唤醒后透传流量，
-// 并在长连接（WebSocket / SSE）存活期间维护活跃连接计数，防止空闲回收误杀在线连接。
+type logTarget struct {
+	instanceID    string
+	containerName string
+}
+
+func (d *Driver) resolveLogTargets(appID int64, filterInstance string) []logTarget {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	st := d.apps[appID]
+	if st == nil || len(st.replicas) == 0 {
+		return nil
+	}
+	out := make([]logTarget, 0, len(st.replicas))
+	for _, r := range st.replicas {
+		if filterInstance != "" && r.instanceID != filterInstance {
+			continue
+		}
+		out = append(out, logTarget{instanceID: r.instanceID, containerName: r.containerName})
+	}
+	return out
+}
+
+// HandleProxyStream 承接隧道转发的七层 HTTP/WebSocket 与四层裸 TCP 流量：
+// 自动按最少连接选取健康副本并在高并发时触发单机 0→N 扩容，同时维护精确活跃连接计数保护在线长连接不被回收。
 func (d *Driver) HandleProxyStream(ctx context.Context, hdr tunnel.ProxyHeader, stream net.Conn, buffered io.Reader) error {
-	port, err := d.ensureRunning(ctx, hdr.AppID)
+	rep, err := d.selectOrScaleReplica(ctx, hdr.AppID, strings.TrimSpace(hdr.InstanceID))
 	if err != nil {
 		return err
 	}
-	d.mu.RLock()
-	st := d.apps[hdr.AppID]
-	d.mu.RUnlock()
-	if st != nil {
-		atomic.AddInt64(&st.activeConns, 1)
-		defer func() {
-			atomic.AddInt64(&st.activeConns, -1)
-			d.mu.Lock()
-			st.lastActiveAt = time.Now()
-			d.mu.Unlock()
-		}()
+	targetPort := rep.hostPort
+	if strings.EqualFold(strings.TrimSpace(hdr.Protocol), consts.ProtocolTCP) && hdr.ContainerPort > 0 {
+		if l4p := rep.l4HostPorts[fmt.Sprintf("%s:%d", consts.ProtocolTCP, hdr.ContainerPort)]; l4p > 0 {
+			targetPort = l4p
+		} else {
+			return gerror.Newf("应用 %d 未映射 TCP 端口 %d", hdr.AppID, hdr.ContainerPort)
+		}
 	}
-	upstream, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second)
+
+	rep.activeConns.Add(1)
+	defer func() {
+		rep.activeConns.Add(-1)
+		d.mu.Lock()
+		rep.lastActiveAt = time.Now()
+		d.mu.Unlock()
+	}()
+
+	upstream, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", targetPort), 5*time.Second)
 	if err != nil {
 		return gerror.Wrap(err, "连接本地应用容器端口失败")
 	}
 	return driver.RelayBidirectional(stream, buffered, upstream)
 }
 
-// CollectHeartbeat 汇总当前 Docker 节点架构与各托管应用活跃副本数。
+// CollectHeartbeat 汇总当前 Docker 节点架构、各应用总活跃副本数、总活跃连接数与逐实例状态清单。
 func (d *Driver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPayload {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	replicas := make(map[int64]int, len(d.apps))
+	activeConns := make(map[int64]int, len(d.apps))
+	instances := make(map[int64][]tunnel.ReplicaRuntimeInfo, len(d.apps))
 	active := 0
 	for id, st := range d.apps {
-		if st.running {
-			replicas[id] = 1
+		runCount := 0
+		connSum := int64(0)
+		list := make([]tunnel.ReplicaRuntimeInfo, 0, len(st.replicas))
+		for _, r := range st.replicas {
+			if r.running && !r.draining {
+				runCount++
+			}
+			connSum += r.activeConns.Load()
+			list = append(list, r.runtimeInfo())
+		}
+		replicas[id] = runCount
+		activeConns[id] = int(connSum)
+		instances[id] = list
+		if runCount > 0 {
 			active++
-		} else {
-			replicas[id] = 0
 		}
 	}
 	return tunnel.HeartbeatPayload{
-		Arch:        runtime.GOARCH,
-		ActiveApps:  active,
-		AppReplicas: replicas,
+		Arch:           runtime.GOARCH,
+		ActiveApps:     active,
+		AppReplicas:    replicas,
+		AppActiveConns: activeConns,
+		AppInstances:   instances,
 	}
 }
 
-// ensureRunning 使用 singleflight 合并并发冷启动唤醒请求，保证 0→1 仅启动一次且不丢首包。
-func (d *Driver) ensureRunning(ctx context.Context, appID int64) (int, error) {
-	d.mu.Lock()
-	st, ok := d.apps[appID]
-	if ok && st.running {
-		st.lastActiveAt = time.Now()
-		port := st.hostPort
-		d.mu.Unlock()
-		return port, nil
+func (d *Driver) reapIdleContainers() {
+	now := time.Now()
+	type idleCandidate struct {
+		appID      int64
+		rep        *managedReplica
+		removeHard bool // 超出 MinScale 的弹性扩容额外副本缩容时彻底删除释放端口；MinScale=0 最后一个保留冷备壳加速唤醒
 	}
-	d.mu.Unlock()
-	if !ok {
-		return 0, gerror.Newf("本地节点未托管应用 ID=%d", appID)
-	}
+	var toReap []idleCandidate
 
-	key := fmt.Sprintf("wake-%d", appID)
-	v, err, _ := d.wakeGroup.Do(key, func() (any, error) {
-		d.mu.RLock()
-		cur := d.apps[appID]
-		d.mu.RUnlock()
-		if cur == nil {
-			return 0, gerror.New("应用已被移除")
+	d.mu.RLock()
+	for appID, st := range d.apps {
+		idleSec := st.spec.IdleTimeoutSec
+		if idleSec <= 0 {
+			idleSec = 600
 		}
-		if cur.running {
-			return cur.hostPort, nil
+		runningCount := 0
+		for _, r := range st.replicas {
+			if r.running && !r.draining {
+				runningCount++
+			}
 		}
-		if startErr := d.startContainer(ctx, cur.containerName); startErr != nil {
-			return 0, startErr
+		for _, r := range st.replicas {
+			if !r.running || r.draining || r.activeConns.Load() > 0 {
+				continue
+			}
+			if runningCount <= st.spec.MinScale {
+				break
+			}
+			if now.Sub(r.lastActiveAt) > time.Duration(idleSec)*time.Second {
+				removeHard := runningCount > 1
+				toReap = append(toReap, idleCandidate{appID: appID, rep: r, removeHard: removeHard})
+				runningCount--
+			}
 		}
-		if waitErr := waitContainerReady(ctx, cur.hostPort, 15*time.Second); waitErr != nil {
-			return 0, waitErr
-		}
-		d.mu.Lock()
-		cur.running = true
-		cur.lastActiveAt = time.Now()
-		d.mu.Unlock()
-		return cur.hostPort, nil
-	})
-	if err != nil {
-		return 0, err
 	}
-	return v.(int), nil
+	d.mu.RUnlock()
+
+	for _, item := range toReap {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = d.stopContainer(stopCtx, item.rep.containerName)
+		if item.removeHard {
+			_ = d.removeContainer(stopCtx, item.rep.containerName)
+		}
+		cancel()
+		d.mu.Lock()
+		item.rep.running = false
+		if item.removeHard {
+			if st := d.apps[item.appID]; st != nil {
+				kept := make([]*managedReplica, 0, len(st.replicas))
+				for _, cur := range st.replicas {
+					if cur != item.rep {
+						kept = append(kept, cur)
+					}
+				}
+				st.replicas = kept
+			}
+		}
+		d.mu.Unlock()
+	}
 }
 
 func (d *Driver) idleReaperLoop() {
@@ -586,40 +699,19 @@ func (d *Driver) idleReaperLoop() {
 	}
 }
 
-func (d *Driver) reapIdleContainers() {
-	now := time.Now()
-	var toStop []*managedApp
-
-	d.mu.RLock()
-	for _, st := range d.apps {
-		if !st.running || st.spec.MinScale >= 1 || atomic.LoadInt64(&st.activeConns) > 0 {
-			continue
-		}
-		idleSec := st.spec.IdleTimeoutSec
-		if idleSec <= 0 {
-			idleSec = 600
-		}
-		if now.Sub(st.lastActiveAt) > time.Duration(idleSec)*time.Second {
-			toStop = append(toStop, st)
-		}
-	}
-	d.mu.RUnlock()
-
-	for _, st := range toStop {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = d.stopContainer(stopCtx, st.containerName)
-		cancel()
-		d.mu.Lock()
-		st.running = false
-		d.mu.Unlock()
-	}
-}
-
 func (d *Driver) ensureNetwork(ctx context.Context) error {
 	return d.ensureIsolatedNetwork(ctx)
 }
 
-func (d *Driver) createContainer(ctx context.Context, name, image string, spec tunnel.ReleaseSpec, codeDir, depsDir string, hostPort int) error {
+func (d *Driver) createContainerWithL4(
+	ctx context.Context,
+	name, image string,
+	spec tunnel.ReleaseSpec,
+	codeDir, depsDir string,
+	hostPort int,
+	l4BindIP string,
+	l4Bindings map[string]int,
+) error {
 	envs := make([]string, 0, len(spec.EnvVars)+3)
 	for k, v := range spec.EnvVars {
 		envs = append(envs, k+"="+v)
@@ -645,6 +737,33 @@ func (d *Driver) createContainer(ctx context.Context, name, image string, spec t
 		containerPort = 8080
 	}
 	portKey := fmt.Sprintf("%d/tcp", containerPort)
+	exposedPorts := map[string]any{
+		portKey: map[string]any{},
+	}
+	portBindings := map[string]any{
+		portKey: []map[string]string{
+			{"HostIp": "127.0.0.1", "HostPort": fmt.Sprintf("%d", hostPort)},
+		},
+	}
+	if strings.TrimSpace(l4BindIP) == "" {
+		l4BindIP = "127.0.0.1"
+	}
+	for _, p := range spec.L4Ports {
+		proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+		if p.ContainerPort <= 0 || (proto != consts.ProtocolTCP && proto != consts.ProtocolUDP) {
+			continue
+		}
+		hp := l4Bindings[fmt.Sprintf("%s:%d", proto, p.ContainerPort)]
+		if hp <= 0 {
+			continue
+		}
+		k := fmt.Sprintf("%d/%s", p.ContainerPort, proto)
+		exposedPorts[k] = map[string]any{}
+		portBindings[k] = []map[string]string{
+			{"HostIp": l4BindIP, "HostPort": fmt.Sprintf("%d", hp)},
+		}
+	}
+
 	memBytes := int64(spec.MemoryMB) * 1024 * 1024
 	if memBytes <= 0 {
 		memBytes = 256 * 1024 * 1024
@@ -656,11 +775,9 @@ func (d *Driver) createContainer(ctx context.Context, name, image string, spec t
 	pidsLimit := int64(128)
 
 	payload := map[string]any{
-		"Image": image,
-		"Env":   envs,
-		"ExposedPorts": map[string]any{
-			portKey: map[string]any{},
-		},
+		"Image":        image,
+		"Env":          envs,
+		"ExposedPorts": exposedPorts,
 		"Labels": map[string]string{
 			"fndeck.managed":   "true",
 			"fndeck.app_id":    fmt.Sprintf("%d", spec.AppID),
@@ -678,11 +795,7 @@ func (d *Driver) createContainer(ctx context.Context, name, image string, spec t
 			"Memory":         memBytes,
 			"MemorySwap":     memBytes,
 			"PidsLimit":      pidsLimit,
-			"PortBindings": map[string]any{
-				portKey: []map[string]string{
-					{"HostIp": "127.0.0.1", "HostPort": fmt.Sprintf("%d", hostPort)},
-				},
-			},
+			"PortBindings":   portBindings,
 		},
 	}
 	// 代码热加载模式强制以非 root 固定 UID/GID 运行，进一步收窄内核与容器逃逸面

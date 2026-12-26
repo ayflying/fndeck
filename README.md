@@ -20,8 +20,8 @@
 ## 核心定位
 
 - 让 AI 开发的迷你项目与小工具能够通过 MCP / API 快速获得后端联网能力。
-- 采用 **Hub 中枢总控（GoFrame v2 + PostgreSQL + Redis）+ 独立纯边缘入口网关（`fndeck-gateway`，零主库依赖）+ Agent 加密复用隧道** 架构，统一纳管 **K3s（基于 Knative Serving 实现 `0 → N` 动态扩缩容）** 与 **纯 Docker 设备（如 NAS、边缘或存量 Linux 主机，实现 `0 ↔ 1` 按需唤醒与休眠，无需公网端口）**。
-- 算力节点 Agent 仅需配置单个 Hub 地址，边缘网关通过容器编排自上报外网地址或本机自动发现后，由 Hub 自动调度全网 Agent 并行建连；内置 **WAF/CC 清洗全网联防、排队削峰日志上报、跨应用响应与宿主网络双链防火墙隔离**。
+- 采用 **Hub 中枢总控（GoFrame v2 + PostgreSQL + Redis）+ 独立纯边缘入口网关（`fndeck-gateway`，零主库依赖）+ Agent 加密复用隧道** 架构，统一纳管 **K3s（Knative Serving `0 → N`）** 与 **纯 Docker 算力池（单机 `0 → N` 自动弹缩 + 跨多台服务器自动扩缩节点 + 零停机滚动更新）**。
+- 面向大型项目与高并发长连接优化：Agent ↔ 边缘网关支持 **多通道并行 `yamux` 连接池**、WebSocket **原生 `Hijack` 零拷贝直通**（独立 5 万+ 长连接配额）、应用级 **粘性一致性哈希路由（如按 `room_id` 分房）** 以及 **四层裸 TCP / UDP（KCP）公网端口池与 QUIC Datagram 无队头阻塞穿透**；内置 **WAF/CC 清洗全网联防、排队削峰日志上报与双链宿主防火墙隔离**。
 - 支持 **代码热加载（Node/Bun/Python）+ 自定义镜像 + 零容器静态站点托管**，内置 **KV（Redis/PG）+ 集合 + 独立 PostgreSQL Schema 与免驱动 HTTP SQL 代理** 数据层，提供 **多用户 + RBAC + PAT + OIDC 单点登录** 体系与 **Vue 3** 管理台。
 
 ## 设计文档索引

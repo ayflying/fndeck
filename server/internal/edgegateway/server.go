@@ -22,23 +22,31 @@ import (
 )
 
 const (
-	// defaultEdgeMaxConns 纯边缘网关单实例全局并发连接硬上限（防止 CC/慢连接打垮进程，可通过 FNDECK_MAX_CONNS 调整）。
-	defaultEdgeMaxConns = 4096
+	// defaultEdgeMaxConns 纯边缘网关单实例 HTTP 短请求并发硬上限（可通过 FNDECK_MAX_CONNS 调整）。
+	defaultEdgeMaxConns = 8192
+	// defaultEdgeMaxLongConns 纯边缘网关单实例 WebSocket / SSE / L4 TCP 长连接独立并发上限（可通过 FNDECK_MAX_LONG_CONNS 调整）。
+	defaultEdgeMaxLongConns = 50000
 )
 
-// Server 为纯边缘零主库入口 HTTP/HTTPS 服务，与 proxy.go 按职责拆分：
-// - server.go：入口鉴权、防火墙/并发闸门、/health 探针、/agent/connect 防爆破隧道接管、域名路由、静态站点直出；
-// - proxy.go：直连 Ingress、本地 Agent 数据隧道代理、重启自愈 singleflight 与跨网关兜底转发。
+// Server 为纯边缘零主库入口 HTTP/HTTPS 服务，与 proxy.go、ws_hijack.go、balancer.go、l4_proxy.go 按职责拆分：
+// - server.go：入口鉴权、HTTP/长连接双闸门、/health 探针、/agent/connect 防爆破多通道隧道接管、域名路由、静态站点直出；
+// - proxy.go / ws_hijack.go：直连 Ingress、WebSocket Hijack 零拷贝直通、共享 Transport 池与跨网关兜底转发；
+// - balancer.go / l4_proxy.go：多节点路由与一致性哈希粘性路由、四层裸 TCP 与 UDP(KCP) 端口池转发。
 type Server struct {
-	gatewayUID  string
-	store       *Store
-	agentHub    *tunnel.Hub
-	hubClient   *HubClient
-	reporter    *Reporter
-	upgrader    websocket.Upgrader
-	activeConns atomic.Int64
-	maxConns    int64
-	maxPerIP    int
+	gatewayUID      string
+	store           *Store
+	agentHub        *tunnel.Hub
+	hubClient       *HubClient
+	reporter        *Reporter
+	upgrader        websocket.Upgrader
+	activeConns     atomic.Int64
+	activeLongConns atomic.Int64
+	maxConns        int64
+	maxLongConns    int64
+	maxPerIP        int
+	selector        *BackendSelector
+	tunnelTrPool    *tunnelTransportPool
+	l4PortRange     string
 
 	// hostedApps 记录本会话期间已确认托管的 "<node_uid>:<app_id>"，节点重连时清空以触发首包自愈。
 	hostedMu    sync.RWMutex
@@ -53,13 +61,16 @@ func NewServer(gatewayUID string, store *Store, agentHub *tunnel.Hub, hubClient 
 		agentHub = tunnel.NewHub()
 	}
 	s := &Server{
-		gatewayUID: strings.TrimSpace(gatewayUID),
-		store:      store,
-		agentHub:   agentHub,
-		hubClient:  hubClient,
-		reporter:   reporter,
-		maxConns:   defaultEdgeMaxConns,
-		hostedApps: make(map[string]struct{}),
+		gatewayUID:   strings.TrimSpace(gatewayUID),
+		store:        store,
+		agentHub:     agentHub,
+		hubClient:    hubClient,
+		reporter:     reporter,
+		maxConns:     defaultEdgeMaxConns,
+		maxLongConns: defaultEdgeMaxLongConns,
+		selector:     NewBackendSelector(),
+		tunnelTrPool: newTunnelTransportPool(),
+		hostedApps:   make(map[string]struct{}),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
@@ -73,7 +84,7 @@ func NewServer(gatewayUID string, store *Store, agentHub *tunnel.Hub, hubClient 
 	return s
 }
 
-// SetConnLimits 配置全局最大并发连接数与单 IP 最大并发连接数（<=0 保持安全基线默认值）。
+// SetConnLimits 配置 HTTP 并发上限与单 IP 并发上限（<=0 保持安全基线默认值）。
 func (s *Server) SetConnLimits(maxTotal int64, maxPerIP int) {
 	if maxTotal > 0 {
 		s.maxConns = maxTotal
@@ -83,9 +94,36 @@ func (s *Server) SetConnLimits(maxTotal int64, maxPerIP int) {
 	}
 }
 
-// ActiveConns 返回当前边缘网关正在处理的并发请求数。
+// SetLongConnLimit 配置 WebSocket / SSE / L4 TCP 长连接独立全局并发上限。
+func (s *Server) SetLongConnLimit(maxLong int64) {
+	if maxLong > 0 {
+		s.maxLongConns = maxLong
+	}
+}
+
+// SetL4PortRange 记录当前网关启用的四层端口池文本，供 /health 观测输出。
+func (s *Server) SetL4PortRange(r string) {
+	s.l4PortRange = strings.TrimSpace(r)
+}
+
+// Selector 返回当前边缘网关复用的多后端路由选择器（供四层代理复用）。
+func (s *Server) Selector() *BackendSelector {
+	return s.selector
+}
+
+// AddLongConns 增减活跃长连接计数（供四层 TCP 与 WS 长连接共用观测口径）。
+func (s *Server) AddLongConns(delta int64) {
+	s.activeLongConns.Add(delta)
+}
+
+// ActiveConns 返回当前边缘网关正在处理的 HTTP 并发请求数。
 func (s *Server) ActiveConns() int {
 	return int(s.activeConns.Load())
+}
+
+// ActiveLongConns 返回当前边缘网关承载的活跃 WebSocket / L4 长连接总数。
+func (s *Server) ActiveLongConns() int {
+	return int(s.activeLongConns.Load())
 }
 
 // ServeHTTP 实现标准 http.Handler，统一承接 HTTP(:8000)、SNI HTTPS(:8443) 与单元测试。
@@ -99,13 +137,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 全局过载保护：超出单实例最大并发连接硬上限直接 503 快速拒收，保住网关进程与管理隧道存活。
-	cur := s.activeConns.Add(1)
-	defer s.activeConns.Add(-1)
-	if s.maxConns > 0 && cur > s.maxConns {
-		w.Header().Set("Retry-After", "2")
-		writeEdgeJSON(w, http.StatusServiceUnavailable, "边缘网关当前并发已达保护上限，请稍后重试")
-		return
+	isWS := gateway.IsWebSocketUpgradeRequest(r)
+	if isWS {
+		// 长连接使用独立全局并发闸门（默认 5 万），避免与 HTTP 短请求互相挤占或受低阈值限制
+		curLong := s.activeLongConns.Add(1)
+		defer s.activeLongConns.Add(-1)
+		if s.maxLongConns > 0 && curLong > s.maxLongConns {
+			w.Header().Set("Retry-After", "2")
+			writeEdgeJSON(w, http.StatusServiceUnavailable, "边缘网关当前长连接数已达保护上限，请稍后重试")
+			return
+		}
+	} else {
+		// HTTP 短请求全局过载保护
+		cur := s.activeConns.Add(1)
+		defer s.activeConns.Add(-1)
+		if s.maxConns > 0 && cur > s.maxConns {
+			w.Header().Set("Retry-After", "2")
+			writeEdgeJSON(w, http.StatusServiceUnavailable, "边缘网关当前并发已达保护上限，请稍后重试")
+			return
+		}
 	}
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -118,8 +168,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeEdgeJSON(w, dec.HTTPStatus, dec.Message)
 		return
 	}
-	// 1.5 单 IP 并发连接闸门：防单 IP 慢连接/长连接占坑打爆网关。
-	releaseIPConn, connDec := secguard.AcquireIPConnSlot(r.Context(), clientIP, s.maxPerIP)
+	// 1.5 单 IP 并发连接闸门：长连接场景放宽至 8 倍（兼容公司/校园网 NAT 出口同 IP 多玩家长连接），同时挡住慢连接攻击。
+	ipLimit := s.maxPerIP
+	if isWS && ipLimit > 0 {
+		ipLimit = ipLimit * 8
+	}
+	releaseIPConn, connDec := secguard.AcquireIPConnSlot(r.Context(), clientIP, ipLimit)
 	if connDec != nil {
 		w.Header().Set("Retry-After", "2")
 		writeEdgeJSON(w, connDec.HTTPStatus, connDec.Message)
@@ -157,16 +211,18 @@ func (s *Server) handleHealth(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":           statusText,
-		"role":             consts.HubRoleGateway,
-		"gateway_uid":      s.gatewayUID,
-		"version":          consts.CurrentVersion(),
-		"snapshot_version": s.store.SnapshotVersion(),
-		"connected_agents": len(s.agentHub.OnlineLocalNodeUIDs()),
-		"active_conns":     s.ActiveConns(),
-		"blocked_ips":      secguard.LocalBanCount(),
-		"pending_logs":     pendingLogs,
-		"dropped_logs":     droppedLogs,
+		"status":            statusText,
+		"role":              consts.HubRoleGateway,
+		"gateway_uid":       s.gatewayUID,
+		"version":           consts.CurrentVersion(),
+		"snapshot_version":  s.store.SnapshotVersion(),
+		"connected_agents":  len(s.agentHub.OnlineLocalNodeUIDs()),
+		"active_conns":      s.ActiveConns(),
+		"active_long_conns": s.ActiveLongConns(),
+		"l4_port_range":     s.l4PortRange,
+		"blocked_ips":       secguard.LocalBanCount(),
+		"pending_logs":      pendingLogs,
+		"dropped_logs":      droppedLogs,
 	})
 }
 
@@ -230,11 +286,23 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 		return
 	}
 
-	// 0. 校验是否来自受信任相邻边缘网关的内部一跳兜底转发（须通过派生 HMAC 签名校验）：
+	// 0. 按应用路由策略（最少连接 / 轮询 / 按 room_id 等一致性哈希粘性路由）选出目标算力节点
+	isReachable := func(uid string) bool {
+		if info, ok := s.store.LookupNode(uid); ok && strings.TrimSpace(info.DirectIngressURL) != "" {
+			return true
+		}
+		return s.agentHub.HasLocalSession(uid) || s.store.LookupPeerGateway(uid) != ""
+	}
+	targetNodeUID, _ := s.selector.SelectBackend(route, r, clientIP, isReachable)
+	if targetNodeUID == "" {
+		targetNodeUID = route.AssignedNodeUID
+	}
+
+	// 校验是否来自受信任相邻边缘网关的内部一跳兜底转发（须通过派生 HMAC 签名校验）：
 	// 验签通过时免重复扣减 QPS 限流、免重复计费与重复日志，且严禁再次二次跳转；
 	// 外部伪造的 X-Fndeck-Peer-Hop 头因验签不通过将被视作普通外网请求，杜绝越权绕过。
 	peerVerified := strings.TrimSpace(r.Header.Get(tunnel.HeaderPeerHop)) != "" &&
-		tunnel.VerifyPeerRequestWithSecret(s.store.PeerSecret(), r, route.AssignedNodeUID)
+		tunnel.VerifyPeerRequestWithSecret(s.store.PeerSecret(), r, targetNodeUID)
 
 	// 1. 应用级本地令牌桶 QPS 限流（零中心 Redis 依赖，跨网关受信任内部转发不重复限流）
 	if !peerVerified && !s.store.AllowAppQPS(route.AppID, route.RateLimitQPS) {
@@ -253,8 +321,9 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 	}
 
 	// 3. 静态站点优先直出（复用了中心网关防串站缓存头策略，命中本地 LRU 0 回源）
+	isWS := gateway.IsWebSocketUpgradeRequest(r)
 	hasBackend := route.ActiveReleaseID > 0
-	if !peerVerified && (r.Method == http.MethodGet || r.Method == http.MethodHead) && !gateway.IsWebSocketUpgradeRequest(r) {
+	if !peerVerified && (r.Method == http.MethodGet || r.Method == http.MethodHead) && !isWS {
 		if ent, hit := MatchStaticEntry(route.StaticSite, hasBackend, r.URL.Path); hit {
 			if route.StaticBlock != nil {
 				writeEdgeJSON(w, route.StaticBlock.HTTPStatus, route.StaticBlock.Message)
@@ -274,8 +343,8 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 		return
 	}
 
-	nodeInfo, hasNode := s.store.LookupNode(route.AssignedNodeUID)
-	if !hasNode || route.AssignedNodeUID == "" {
+	nodeInfo, hasNode := s.store.LookupNode(targetNodeUID)
+	if !hasNode || targetNodeUID == "" {
 		writeEdgeJSON(w, http.StatusServiceUnavailable, "应用尚未分配可用执行节点")
 		return
 	}
@@ -303,9 +372,13 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 		})
 	}
 	cw := &gateway.CountingResponseWriter{ResponseWriter: w}
-	proxyStatus := s.dispatchUpstream(cw, r, route, nodeInfo, clientIP, peerVerified, markFirstResp)
+	proxyStatus, wsEgress := s.dispatchUpstream(w, cw, r, route, targetNodeUID, nodeInfo, clientIP, peerVerified, isWS, markFirstResp)
 	if proxyStatus == 0 {
 		return
+	}
+	egressTotal := cw.BytesWritten
+	if wsEgress > egressTotal {
+		egressTotal = wsEgress
 	}
 	// 仅在入口边缘网关（非跨网关受信任兜底一跳）记录日志与计费，彻底消除跨网关转发导致的双倍计费。
 	// 若为冷启动请求，从上游首包到达时间起算算力活跃时长，剔除容器冷启动等待时间（与中心网关口径一致）。
@@ -321,7 +394,7 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 			}
 		}
 		s.reporter.RecordRequest(route, telemetry.CategoryFn, r.Method, r.URL.Path, proxyStatus,
-			float64(totalElapsed.Microseconds())/1000.0, cw.BytesWritten, activeSec)
+			float64(totalElapsed.Microseconds())/1000.0, egressTotal, activeSec)
 	}
 }
 

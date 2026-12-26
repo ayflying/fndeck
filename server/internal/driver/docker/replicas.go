@@ -1,0 +1,381 @@
+package docker
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/gogf/gf/v2/errors/gerror"
+
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+const (
+	replicaDrainGracePeriod = 30 * time.Second
+)
+
+// managedReplica 表示纯 Docker 节点上单个应用容器副本的运行态，支撑单机 0→N 自动弹缩、滚动更新与四层端口映射。
+type managedReplica struct {
+	instanceID    string         // r0 / r1 / ...
+	containerName string         // fndeck-app-<appID>-v<ver>-r<seq>（带版本与序号避免滚动发版命名冲突）
+	releaseID     int64
+	hostPort      int            // 宿主机本地回环端口（承载主 HTTP/WS 端口）
+	l4HostPorts   map[string]int // "<proto>:<containerPort>" -> 宿主机映射端口（TCP/UDP）
+	running       bool
+	draining      bool
+	lastActiveAt  time.Time
+	activeConns   atomic.Int64
+}
+
+func (r *managedReplica) runtimeInfo() tunnel.ReplicaRuntimeInfo {
+	var l4Copy map[string]int
+	if len(r.l4HostPorts) > 0 {
+		l4Copy = make(map[string]int, len(r.l4HostPorts))
+		for k, v := range r.l4HostPorts {
+			l4Copy[k] = v
+		}
+	}
+	return tunnel.ReplicaRuntimeInfo{
+		InstanceID:  r.instanceID,
+		Container:   r.containerName,
+		Running:     r.running,
+		Draining:    r.draining,
+		ActiveConns: r.activeConns.Load(),
+		LocalPort:   r.hostPort,
+		L4Ports:     l4Copy,
+	}
+}
+
+func resolveL4BindIP() string {
+	// 默认仅绑定 127.0.0.1（由 Agent 隧道或 QUIC Datagram 转发，不裸露宿主机公网口）；
+	// 若节点位于受控内网/P2P 组网且希望边缘网关零封装直通 UDP/TCP，可通过 FNDECK_AGENT_L4_BIND_IP 指定内网组网 IP。
+	if ip := strings.TrimSpace(os.Getenv("FNDECK_AGENT_L4_BIND_IP")); ip != "" {
+		if parsed := net.ParseIP(ip); parsed != nil {
+			return parsed.String()
+		}
+	}
+	return "127.0.0.1"
+}
+
+func pickFreeLocalUDPPort(bindIP string) (int, error) {
+	if strings.TrimSpace(bindIP) == "" {
+		bindIP = "127.0.0.1"
+	}
+	pc, err := net.ListenPacket("udp", net.JoinHostPort(bindIP, "0"))
+	if err != nil {
+		return 0, gerror.Wrap(err, "分配本地空闲 UDP 端口失败")
+	}
+	defer pc.Close()
+	return pc.LocalAddr().(*net.UDPAddr).Port, nil
+}
+
+func pickFreeLocalTCPPortOn(bindIP string) (int, error) {
+	if strings.TrimSpace(bindIP) == "" {
+		bindIP = "127.0.0.1"
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(bindIP, "0"))
+	if err != nil {
+		return 0, gerror.Wrap(err, "分配本地空闲 TCP 端口失败")
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+// spawnReplica 创建单个新副本容器（按需启动并探针就绪），同时绑定主端口与可选四层 TCP/UDP 端口。
+func (d *Driver) spawnReplica(
+	ctx context.Context,
+	st *managedApp,
+	startNow bool,
+) (*managedReplica, error) {
+	d.mu.Lock()
+	seq := st.nextSeq
+	st.nextSeq++
+	spec := st.spec
+	imageRef := st.imageRef
+	codeDir := st.codeDir
+	depsDir := st.depsDir
+	d.mu.Unlock()
+
+	hostPort, err := pickFreeLocalPort()
+	if err != nil {
+		return nil, err
+	}
+	bindIP := resolveL4BindIP()
+	l4Bindings := make(map[string]int, len(spec.L4Ports))
+	for _, p := range spec.L4Ports {
+		proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+		if p.ContainerPort <= 0 || (proto != consts.ProtocolTCP && proto != consts.ProtocolUDP) {
+			continue
+		}
+		var hp int
+		if proto == consts.ProtocolUDP {
+			hp, err = pickFreeLocalUDPPort(bindIP)
+		} else {
+			hp, err = pickFreeLocalTCPPortOn(bindIP)
+		}
+		if err != nil {
+			return nil, err
+		}
+		l4Bindings[fmt.Sprintf("%s:%d", proto, p.ContainerPort)] = hp
+	}
+
+	instanceID := fmt.Sprintf("r%d", seq)
+	containerName := fmt.Sprintf("fndeck-app-%d-v%d-%s", spec.AppID, spec.VersionNo, instanceID)
+	_ = d.removeContainer(ctx, containerName)
+
+	if err = d.createContainerWithL4(ctx, containerName, imageRef, spec, codeDir, depsDir, hostPort, bindIP, l4Bindings); err != nil {
+		return nil, err
+	}
+
+	rep := &managedReplica{
+		instanceID:    instanceID,
+		containerName: containerName,
+		releaseID:     spec.ReleaseID,
+		hostPort:      hostPort,
+		l4HostPorts:   l4Bindings,
+		running:       false,
+		lastActiveAt:  time.Now(),
+	}
+	if startNow {
+		if err = d.startContainer(ctx, containerName); err != nil {
+			_ = d.removeContainer(ctx, containerName)
+			return nil, err
+		}
+		// 若仅暴露四层纯 TCP/UDP 自定义镜像且无 HTTP 探针时，仍先尝试 HTTP 探针，若主端口是标准 HTTP 则等就绪
+		if err = waitContainerReady(ctx, hostPort, 15*time.Second); err != nil {
+			if spec.Mode == consts.AppModeCode || len(spec.L4Ports) == 0 {
+				_ = d.removeContainer(ctx, containerName)
+				return nil, err
+			}
+			// 自定义镜像纯 L4 服务在短暂等待后若容器处于运行态即放行
+			time.Sleep(500 * time.Millisecond)
+		}
+		rep.running = true
+		rep.lastActiveAt = time.Now()
+	}
+
+	d.mu.Lock()
+	st.replicas = append(st.replicas, rep)
+	d.mu.Unlock()
+	return rep, nil
+}
+
+// selectOrScaleReplica 按最少活跃连接选择健康副本；无运行副本时经 singleflight 唤醒 0→1；
+// 当全部在跑副本均已触及 Concurrency 并发阈值且未超 MaxScale 时，自动单机扩容新副本（N→N+1）。
+func (d *Driver) selectOrScaleReplica(ctx context.Context, appID int64, preferredInstance string) (*managedReplica, error) {
+	d.mu.RLock()
+	st, ok := d.apps[appID]
+	if !ok || st == nil {
+		d.mu.RUnlock()
+		return nil, gerror.Newf("本地节点未托管应用 ID=%d", appID)
+	}
+	var (
+		best         *managedReplica
+		bestConns    int64 = 1<<62 - 1
+		runningCount int
+		activeTotal  int
+		allSaturated = true
+		concurrency  = st.spec.Concurrency
+		maxScale     = st.spec.MaxScale
+	)
+	if concurrency <= 0 {
+		concurrency = 20
+	}
+	if maxScale <= 0 {
+		maxScale = 1
+	}
+	for _, r := range st.replicas {
+		if r.draining {
+			continue
+		}
+		activeTotal++
+		if !r.running {
+			continue
+		}
+		runningCount++
+		c := r.activeConns.Load()
+		if preferredInstance != "" && r.instanceID == preferredInstance {
+			r.lastActiveAt = time.Now()
+			d.mu.RUnlock()
+			return r, nil
+		}
+		if c < int64(concurrency) {
+			allSaturated = false
+		}
+		if c < bestConns {
+			best = r
+			bestConns = c
+		}
+	}
+	d.mu.RUnlock()
+
+	// 1. 已有健康运行副本：若全部触及并发阈值且还有扩容余量，异步拉起新副本承接后续并发（不阻塞当前请求）
+	if best != nil {
+		if allSaturated && runningCount < maxScale {
+			go d.scaleOutOneAsync(appID)
+		}
+		return best, nil
+	}
+
+	// 2. 当前全部副本处于休眠（0 副本运行）：通过 singleflight 合并并发冷启动，保证 0→1 仅唤醒一次
+	key := fmt.Sprintf("wake-%d", appID)
+	v, err, _ := d.wakeGroup.Do(key, func() (any, error) {
+		d.mu.RLock()
+		cur := d.apps[appID]
+		if cur == nil {
+			d.mu.RUnlock()
+			return nil, gerror.New("应用已被移除")
+		}
+		var coldTarget *managedReplica
+		for _, r := range cur.replicas {
+			if r.draining {
+				continue
+			}
+			if r.running {
+				d.mu.RUnlock()
+				return r, nil
+			}
+			if coldTarget == nil {
+				coldTarget = r
+			}
+		}
+		d.mu.RUnlock()
+
+		if coldTarget != nil {
+			if err := d.startContainer(ctx, coldTarget.containerName); err != nil {
+				return nil, err
+			}
+			if err := waitContainerReady(ctx, coldTarget.hostPort, 15*time.Second); err != nil {
+				if cur.spec.Mode == consts.AppModeCode || len(cur.spec.L4Ports) == 0 {
+					return nil, err
+				}
+			}
+			d.mu.Lock()
+			coldTarget.running = true
+			coldTarget.lastActiveAt = time.Now()
+			d.mu.Unlock()
+			return coldTarget, nil
+		}
+		return d.spawnReplica(ctx, cur, true)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*managedReplica), nil
+}
+
+// scaleOutOneAsync 在高并发触发阈值时经 singleflight 防重拉起 1 个额外副本，避免瞬时洪峰同时拉起过多容器。
+func (d *Driver) scaleOutOneAsync(appID int64) {
+	key := fmt.Sprintf("scaleout-%d", appID)
+	_, _, _ = d.scaleGroup.Do(key, func() (any, error) {
+		d.mu.RLock()
+		st := d.apps[appID]
+		if st == nil {
+			d.mu.RUnlock()
+			return nil, nil
+		}
+		maxScale := st.spec.MaxScale
+		if maxScale <= 0 {
+			maxScale = 1
+		}
+		runningCount := 0
+		var cold *managedReplica
+		for _, r := range st.replicas {
+			if r.draining {
+				continue
+			}
+			if r.running {
+				runningCount++
+			} else if cold == nil {
+				cold = r
+			}
+		}
+		d.mu.RUnlock()
+
+		if runningCount >= maxScale {
+			return nil, nil
+		}
+		sCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if cold != nil {
+			if err := d.startContainer(sCtx, cold.containerName); err == nil {
+				if waitContainerReady(sCtx, cold.hostPort, 15*time.Second) == nil || len(st.spec.L4Ports) > 0 {
+					d.mu.Lock()
+					cold.running = true
+					cold.lastActiveAt = time.Now()
+					d.mu.Unlock()
+				}
+			}
+			return nil, nil
+		}
+		_, err := d.spawnReplica(sCtx, st, true)
+		return nil, err
+	})
+}
+
+// drainAndRemoveReplicas 异步优雅排空旧版本副本：等待在线长连接在宽限期内退出后再停删旧容器，实现零停机滚动更新。
+func (d *Driver) drainAndRemoveReplicas(appID int64, oldReplicas []*managedReplica) {
+	if len(oldReplicas) == 0 {
+		return
+	}
+	for _, r := range oldReplicas {
+		r.draining = true
+	}
+	go func() {
+		deadline := time.Now().Add(replicaDrainGracePeriod)
+		for time.Now().Before(deadline) {
+			allZero := true
+			for _, r := range oldReplicas {
+				if r.activeConns.Load() > 0 {
+					allZero = false
+					break
+				}
+			}
+			if allZero {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		rmCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		for _, r := range oldReplicas {
+			_ = d.stopContainer(rmCtx, r.containerName)
+			_ = d.removeContainer(rmCtx, r.containerName)
+		}
+		// 从内存副本列表中彻底移除已销毁的旧副本引用
+		removed := make(map[*managedReplica]struct{}, len(oldReplicas))
+		for _, r := range oldReplicas {
+			removed[r] = struct{}{}
+		}
+		d.mu.Lock()
+		if st := d.apps[appID]; st != nil {
+			kept := make([]*managedReplica, 0, len(st.replicas))
+			for _, cur := range st.replicas {
+				if _, gone := removed[cur]; !gone {
+					kept = append(kept, cur)
+				}
+			}
+			st.replicas = kept
+		}
+		d.mu.Unlock()
+	}()
+}
+
+// ResolveLocalUDPTarget 实现 tunnel.UDPProxyHandler：供 QUIC Datagram 隧道定位目标应用本地 UDP 容器端口。
+func (d *Driver) ResolveLocalUDPTarget(ctx context.Context, appID int64, containerPort int) (string, error) {
+	rep, err := d.selectOrScaleReplica(ctx, appID, "")
+	if err != nil {
+		return "", err
+	}
+	key := fmt.Sprintf("%s:%d", consts.ProtocolUDP, containerPort)
+	hostPort := rep.l4HostPorts[key]
+	if hostPort <= 0 {
+		return "", gerror.Newf("应用 %d 未暴露 UDP 端口 %d", appID, containerPort)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", hostPort), nil
+}

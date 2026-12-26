@@ -53,11 +53,15 @@
 | `sync_gateways` | Hub 向算力节点 Agent 下发最新自动调度的边缘网关清单（Agent 仅配置 1 个 Hub 地址即可自动并行建连/摘除多台边缘网关的数据隧道） |
 | `sync_ban_list` | Hub 向全网边缘网关与全部在线 Agent 广播全量或增量联防封禁/解封 IP 名单（Agent 在代理流入口校验 `ProxyHeader.client_ip` 实现二次联防拦截） |
 
-### 1.4 Hub ↔ 纯边缘入口网关（`/gateway/connect`）协议
-- **连接认证与端点自上报**：独立边缘网关（`fndeck-gateway`）主动以 `WSS` 连向 Hub `/gateway/connect`，握手头携带 `X-Gateway-ID` 与 `X-Gateway-Token`，并可自动携带容器编排配置与网卡探测头（`X-Gateway-Public-URL`、`X-Gateway-Agent-WS-URL`、`X-Gateway-Peer-URL`、`X-Gateway-Listen-Port`、`X-Gateway-Host-IPs`），封装 `yamux` 多路复用控制会话，不直连主库与 Redis。
-- **数据隧道地址生效优先级**：Hub 自动计算并下发给全网 Agent 的最终隧道地址，按「控制台手动覆盖（`edge_gateways.agent_ws_url`）> 网关编排显式上报（`FNDECK_AGENT_WS_URL` / `FNDECK_PUBLIC_URL` 自动推导 `ws(s)://.../agent/connect`）> 网关网卡自动探测（优选公网 IP > 组网 IP > 局域网 IP + `FNDECK_LISTEN_ADDR` 端口）> Hub 观测到的非回环源 IP」依次生效，无需在控制台重复手填外网隧道地址。
-- **下行指令（Hub → Gateway）**：`gw_sync_snapshot`（全量/增量路由、节点令牌哈希、静态清单、自定义域名 SNI 证书与安全策略快照）、`gw_sync_ban_list`（全网联防封禁/解封同步）、`gw_set_draining`（排空维护开关，`/health` 即时返回 `503`）。
-- **上行指令（Gateway → Hub）**：`gw_heartbeat`（连接数、拦截数、日志队列水位、编排/探测端点与主机指标）、`gw_report_bans`（CC 清洗封禁 IP 去重排队批量上报）、`gw_report_logs`（访问日志有界排队分片匀速上报）、`gw_report_usage`（分钟级指标与计费增量本地预聚合低频上报）、`gw_fetch_static_asset`（静态文件本地 LRU 缓存未命中时的一次性安全回源）。
+### 1.4 Hub ↔ 纯边缘入口网关（`/gateway/connect`）协议与四层/长连接通道
+- **连接认证与端点自上报**：独立边缘网关（`fndeck-gateway`）主动以 `WSS` 连向 Hub `/gateway/connect`，握手头携带 `X-Gateway-ID`、`X-Gateway-Token` 及编排/探测头（`X-Gateway-Public-URL`、`X-Gateway-Agent-WS-URL`、`X-Gateway-Quic-Addr`、`X-Gateway-Peer-URL`、`X-Gateway-Listen-Port`、`X-Gateway-Host-IPs`），封装 `yamux` 控制会话，不直连主库与 Redis。
+- **多通道并行数据隧道与 QUIC Datagram UDP 隧道**：
+  - Agent 与每台分配的边缘网关默认并行维护多条独立 `WSS + yamux` 通道（`FNDECK_AGENT_TUNNEL_LANES`，默认 `4`），按最少活跃流打散，消除单 TCP 队头阻塞；
+  - 边缘网关开启 `FNDECK_QUIC_ADDR` 后，NAT 算力节点自动基于 `quic-go`（RFC 9221 Unreliable Datagrams + 16 字节紧凑二进制帧头）建立无队头阻塞的原生 UDP/KCP 穿透通道，严禁 UDP-over-TCP 退化；
+  - 边缘网关开启 `FNDECK_L4_PORT_RANGE` 后，自动按快照差量监听四层裸 TCP 与 UDP 端口，直连/组网节点优先原生直通，NAT 节点走并行隧道/QUIC Datagram。
+- **数据隧道地址生效优先级**：Hub 按「控制台手动覆盖（`edge_gateways.agent_ws_url`）> 网关编排显式上报（`FNDECK_AGENT_WS_URL` / `FNDECK_PUBLIC_URL`）> 网关网卡自动探测（公网 > 组网 > 局域网 + 端口）> Hub 观测源 IP」计算并同步全网 Agent。
+- **下行指令（Hub → Gateway）**：`gw_sync_snapshot`（含多节点后端 `Backends`、路由策略/粘性键、四层端口 `L4Ports`、静态清单、SNI 证书与安全策略）、`gw_sync_ban_list`、`gw_set_draining`。
+- **上行指令（Gateway → Hub）**：`gw_heartbeat`（含 HTTP 并发与独立长连接数 `active_long_conns`、四层端口池、队列水位与编排端点）、`gw_report_bans`、`gw_report_logs`、`gw_report_usage`、`gw_fetch_static_asset`。
 
 ---
 
@@ -65,13 +69,11 @@
 
 面向纯 Docker 节点，目标是**极简、低内存占用、不丢首包**：
 
-### 3.1 `0 ↔ 1` 按需唤醒状态机
-1. **休眠态（`sleeping`）**：无流量超过 `idle_timeout`（默认 `10 分钟`）后，Agent 调用 Docker API 停止容器（可保留已创建容器壳或直接清理，释放 100% 内存）。
-2. **首包挂起与防并发雪崩**：
-   - 当请求经隧道到达 Agent，发现目标应用处于 `sleeping`，Agent 使用 Go 的 `singleflight` 按 `app_id` 合并并发唤醒请求（即使同时进来 50 个请求，也只触发 1 次容器启动）。
-   - 请求在内存中短暂挂起，等待容器启动并通过内置 `/__health` 探针（默认最长等待 `15s`，超时返回 `504`）。
-3. **运行态（`running`）**：探针通过后，挂起队列中的全部请求无缝反向代理至容器内部监听端口（默认 `8080`），同时刷新该应用的“最后活跃时间”。
-4. **常驻模式（`always-on`）**：若应用配置 `min_scale = 1`（如内网节点上的定时轮询或常驻小工具），跳过空闲休眠逻辑，并在异常退出时按重启策略自动拉起。
+### 3.1 `0 → N` 单机自动弹缩与零停机滚动更新
+1. **副本池与按需扩容**：纯 Docker 驱动支持与 K3s 一致的 `min_scale` / `max_scale` / `concurrency` 配置；每次流量到达时按最少活跃连接选中健康副本，若所有运行副本均达到 `concurrency` 阈值且未达本机上限，经 `singleflight` 自动拉起新容器副本（`fndeck-app-<id>-v<ver>-r<seq>`）。
+2. **首包挂起与防并发雪崩**：`min_scale = 0` 时预建冷备容器壳，首包到达经 `singleflight` 合并唤醒并等待 `/__health` 就绪（最长 `15s`）。
+3. **零停机滚动更新与长连接排空**：发版时先拉起新版本副本通过健康探针，切入新流量后将旧副本标记 `draining`，等待在途长连接宽限退出（最长 `30s`）再清理旧容器。
+4. **空闲自动缩容**：空闲超过 `idle_timeout` 且活跃连接归零的多余副本自动停删回收，直至回到 `min_scale`。
 
 ### 3.2 容器安全与资源隔离参数
 Agent 创建租户容器时强制写入：

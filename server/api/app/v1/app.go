@@ -12,12 +12,49 @@ import (
 // ScaleConfig 应用扩缩容与资源硬上限配置。
 type ScaleConfig struct {
 	MinScale    int     `json:"min_scale"    dc:"最小实例数（0 表示缩容到零）"`
-	MaxScale    int     `json:"max_scale"    dc:"最大实例数（Docker 驱动固定上限为 1）"`
+	MaxScale    int     `json:"max_scale"    dc:"最大实例数（支持纯 Docker 与 K3s 自动多实例，上限 20）"`
 	Concurrency int     `json:"concurrency"  dc:"单实例并发请求阈值"`
 	IdleTimeout int     `json:"idle_timeout" dc:"空闲自动休眠秒数"`
 	CPUCores    float64 `json:"cpu_cores"    dc:"单实例 CPU 核数上限"`
 	MemoryMB    int     `json:"memory_mb"    dc:"单实例内存上限（MB）"`
 	TimeoutSec  int     `json:"timeout_sec"  dc:"单请求最大超时秒数"`
+}
+
+// AppReplicaEndpoint 描述单个运行容器实例的实时状态与本地端口摘要。
+type AppReplicaEndpoint struct {
+	InstanceId  string         `json:"instance_id"            dc:"实例标识（如 r0 / r1）"`
+	Container   string         `json:"container,omitempty"    dc:"容器名称"`
+	Running     bool           `json:"running"                dc:"是否处于运行态"`
+	Draining    bool           `json:"draining,omitempty"     dc:"是否正在排空等待旧连接退出"`
+	ActiveConns int64          `json:"active_conns"           dc:"当前活跃连接数（含长连接）"`
+	LocalPort   int            `json:"local_port,omitempty"   dc:"宿主机本地回环端口"`
+	L4Ports     map[string]int `json:"l4_ports,omitempty"     dc:"容器四层端口到宿主机映射端口（如 udp:7777 -> 41234）"`
+}
+
+// AppDeploymentItem 描述应用在某台算力节点上的多实例部署与健康概览。
+type AppDeploymentItem struct {
+	Id              int64                `json:"id"               dc:"部署记录 ID"`
+	NodeId          int64                `json:"node_id"          dc:"算力节点 ID"`
+	NodeUid         string               `json:"node_uid"         dc:"算力节点唯一标识"`
+	NodeName        string               `json:"node_name"        dc:"算力节点名称"`
+	DesiredReplicas int                  `json:"desired_replicas" dc:"本节点期望最低副本数"`
+	MaxReplicas     int                  `json:"max_replicas"     dc:"本节点最大自动扩容副本数"`
+	ReadyReplicas   int                  `json:"ready_replicas"   dc:"本节点当前就绪副本数"`
+	ActiveConns     int                  `json:"active_conns"     dc:"本节点当前活跃连接数"`
+	Weight          int                  `json:"weight"           dc:"路由权重"`
+	Status          string               `json:"status"           dc:"部署状态"`
+	Draining        bool                 `json:"draining"         dc:"是否排空中"`
+	Instances       []AppReplicaEndpoint `json:"instances,omitempty" dc:"本节点容器实例实时清单"`
+}
+
+// AppPortItem 描述应用暴露的四层裸 TCP / UDP(KCP) 端口映射。
+type AppPortItem struct {
+	Id            int64  `json:"id"             dc:"端口映射 ID"`
+	Protocol      string `json:"protocol"       dc:"协议：tcp 或 udp（KCP 选 udp）"`
+	ContainerPort int    `json:"container_port" dc:"容器内部端口"`
+	PublicPort    int    `json:"public_port"    dc:"边缘网关公网监听端口"`
+	Enabled       bool   `json:"enabled"        dc:"是否启用"`
+	Note          string `json:"note"           dc:"备注"`
 }
 
 // AppItem 应用摘要信息。
@@ -39,7 +76,11 @@ type AppItem struct {
 	Status          string                   `json:"status"            dc:"运行状态"`
 	Replicas        int                      `json:"replicas"          dc:"当前活跃副本数"`
 	RateLimitQps    int                      `json:"rate_limit_qps"    dc:"网关 QPS 限流阈值"`
+	RoutingStrategy string                   `json:"routing_strategy"  dc:"多实例路由策略（least_conn / round_robin / consistent_hash）"`
+	StickyKey       string                   `json:"sticky_key"        dc:"粘性路由提取键（如 query:room_id、header:X-Room-ID、client_ip）"`
 	ScaleConfig     ScaleConfig              `json:"scale_config"      dc:"扩缩容与资源上限配置"`
+	Deployments     []AppDeploymentItem      `json:"deployments,omitempty" dc:"跨节点多实例部署分布"`
+	Ports           []AppPortItem            `json:"ports,omitempty"       dc:"四层裸 TCP / UDP(KCP) 暴露端口清单"`
 	ActivePlan      *billing.ActivePlanBrief `json:"active_plan,omitempty" dc:"当前生效的应用包月套餐摘要"`
 	CreatedAt       string                   `json:"created_at"        dc:"创建时间"`
 }
@@ -140,8 +181,10 @@ type UpdateReq struct {
 	PoolSlug       string       `json:"pool_slug" v:"max-length:64"   dc:"可选：切换目标节点池实现一键迁移"`
 	AuthMode       string       `json:"auth_mode" v:"in:public,token," dc:"可选：切换访问控制模式"`
 	EnablePostgres *bool        `json:"enable_postgres"               dc:"可选：设为 true 对已有应用补开独立 PostgreSQL Schema"`
-	RateLimitQps   *int         `json:"rate_limit_qps"                dc:"可选：更新网关 QPS 限流阈值"`
-	ScaleConfig    *ScaleConfig `json:"scale_config"                  dc:"可选：更新扩缩容与资源上限"`
+	RateLimitQps    *int         `json:"rate_limit_qps"                                                  dc:"可选：更新网关 QPS 限流阈值"`
+	RoutingStrategy string       `json:"routing_strategy" v:"in:least_conn,round_robin,consistent_hash," dc:"可选：切换多实例路由策略"`
+	StickyKey       *string      `json:"sticky_key"       v:"max-length:128"                             dc:"可选：粘性路由键提取规则（如 query:room_id）"`
+	ScaleConfig     *ScaleConfig `json:"scale_config"                                                    dc:"可选：更新扩缩容与资源上限"`
 }
 
 // UpdateRes 更新应用响应。
@@ -254,8 +297,10 @@ type LogsReq struct {
 	g.Meta `path:"/workspaces/{ws}/apps/{app}/logs" method:"get" tags:"应用观测" summary:"查看应用日志"`
 	Ws     string `in:"path"  v:"required"            dc:"工作空间 slug"`
 	App    string `in:"path"  v:"required"            dc:"应用 slug"`
-	Lines  int    `in:"query" v:"min:1|max:2000"      dc:"返回最近行数（默认 100）"`
-	Type   string `in:"query" v:"in:runtime,build,"   dc:"日志类型：runtime 或 build"`
+	Lines    int    `in:"query" v:"min:1|max:2000"      dc:"返回最近行数（默认 100）"`
+	Type     string `in:"query" v:"in:runtime,build,"   dc:"日志类型：runtime 或 build"`
+	NodeUid  string `in:"query"                         dc:"可选：按指定算力节点 UID 筛选运行日志"`
+	Instance string `in:"query"                         dc:"可选：按指定实例标识（如 r0）筛选运行日志"`
 }
 
 // LogsRes 应用日志响应（已做环境变量密钥脱敏）。
@@ -579,4 +624,51 @@ type ListMigrationsReq struct {
 type ListMigrationsRes struct {
 	Active *AppMigrationItem  `json:"active"`
 	Items  []AppMigrationItem `json:"items"`
+}
+
+// ==================== 多实例端点发现与四层 TCP / UDP(KCP) 端口管理 ====================
+
+// ListEndpointsReq 查询应用的多节点实例分布与四层暴露端点（供控制台与游戏大厅/匹配服发现实例）。
+type ListEndpointsReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/endpoints" method:"get" tags:"多实例与四层端口" summary:"查询应用多实例分布与四层端点"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+}
+
+// ListEndpointsRes 应用多实例分布与四层端点响应。
+type ListEndpointsRes struct {
+	RoutingStrategy string              `json:"routing_strategy" dc:"当前路由策略"`
+	StickyKey       string              `json:"sticky_key"       dc:"粘性路由键"`
+	Deployments     []AppDeploymentItem `json:"deployments"      dc:"跨节点部署与容器实例列表"`
+	Ports           []AppPortItem       `json:"ports"            dc:"四层裸 TCP / UDP(KCP) 暴露端口列表"`
+	GatewayHosts    []string            `json:"gateway_hosts"    dc:"当前在线边缘网关公网入口主机列表"`
+}
+
+// CreatePortReq 为应用新增四层裸 TCP 或 UDP(KCP) 公网端口映射。
+type CreatePortReq struct {
+	g.Meta        `path:"/workspaces/{ws}/apps/{app}/ports" method:"post" tags:"多实例与四层端口" summary:"新增应用四层 TCP/UDP 暴露端口"`
+	Ws            string `in:"path" v:"required"                 dc:"工作空间 slug"`
+	App           string `in:"path" v:"required"                 dc:"应用 slug"`
+	Protocol      string `json:"protocol"       v:"required|in:tcp,udp" dc:"协议：tcp 或 udp（KCP 游戏服选 udp）"`
+	ContainerPort int    `json:"container_port" v:"required|min:1|max:65535" dc:"容器内部监听端口"`
+	PublicPort    int    `json:"public_port"    v:"min:0|max:65535"          dc:"可选：指定边缘公网端口（0 表示由端口池自动分配）"`
+	Note          string `json:"note"           v:"max-length:128"           dc:"用途备注"`
+}
+
+// CreatePortRes 新增四层端口映射响应。
+type CreatePortRes struct {
+	Port AppPortItem `json:"port" dc:"新建的四层端口映射"`
+}
+
+// DeletePortReq 移除应用四层端口映射。
+type DeletePortReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/ports/{portId}" method:"delete" tags:"多实例与四层端口" summary:"删除应用四层暴露端口"`
+	Ws     string `in:"path" v:"required"       dc:"工作空间 slug"`
+	App    string `in:"path" v:"required"       dc:"应用 slug"`
+	PortId int64  `in:"path" v:"required|min:1" dc:"端口映射 ID"`
+}
+
+// DeletePortRes 移除四层端口映射响应。
+type DeletePortRes struct {
+	Deleted bool `json:"deleted" dc:"是否已删除"`
 }

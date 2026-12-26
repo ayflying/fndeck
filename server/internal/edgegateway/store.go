@@ -57,6 +57,15 @@ type Store struct {
 	staticBlobs    map[string]*cachedStaticBlob // "<app_id>:<storage_key>" -> bytes
 	staticBytes    int64
 	staticMaxBytes int64
+
+	onSnapshot func(*tunnel.EdgeSnapshot) // 快照更新后同步刷新四层 TCP/UDP 监听端口
+}
+
+// SetSnapshotCallback 注册快照生效后的异步通知钩子（供四层端口池管理器实时增删端口）。
+func (s *Store) SetSnapshotCallback(fn func(*tunnel.EdgeSnapshot)) {
+	s.mu.Lock()
+	s.onSnapshot = fn
+	s.mu.Unlock()
 }
 
 // NewStore 初始化边缘纯内存路由与缓存存储。
@@ -163,6 +172,12 @@ func (s *Store) ApplySnapshot(snap *tunnel.EdgeSnapshot) {
 			Bans:     snap.Bans,
 		})
 	}
+	s.mu.RLock()
+	cb := s.onSnapshot
+	s.mu.RUnlock()
+	if cb != nil {
+		go cb(snap)
+	}
 }
 
 // SetDraining 实时切换排空维护标记（/health 立即返回 503，方便外层 LB/CDN 自动摘流）。
@@ -190,6 +205,14 @@ func (s *Store) SnapshotVersion() int64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.version
+}
+
+// LookupByAppID 按应用主键 ID 在内存中 O(1) 查找路由快照（供四层 TCP/UDP 端口转发使用）。
+func (s *Store) LookupByAppID(appID int64) (*tunnel.EdgeAppRoute, bool) {
+	s.mu.RLock()
+	rec, ok := s.appsByID[appID]
+	s.mu.RUnlock()
+	return rec, ok
 }
 
 // LookupBySlug 按工作空间与应用的 slug 在内存中 O(1) 查找路由快照。

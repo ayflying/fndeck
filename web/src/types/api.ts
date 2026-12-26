@@ -283,6 +283,48 @@ export interface ScaleConfig {
   timeout_sec: number;
 }
 
+export interface AppReplicaEndpoint {
+  instance_id: string;
+  container?: string;
+  running: boolean;
+  draining?: boolean;
+  active_conns: number;
+  local_port?: number;
+  l4_ports?: Record<string, number>;
+}
+
+export interface AppDeploymentItem {
+  id: number;
+  node_id: number;
+  node_uid: string;
+  node_name: string;
+  desired_replicas: number;
+  max_replicas: number;
+  ready_replicas: number;
+  active_conns: number;
+  weight: number;
+  status: string;
+  draining: boolean;
+  instances?: AppReplicaEndpoint[];
+}
+
+export interface AppPortItem {
+  id: number;
+  protocol: 'tcp' | 'udp' | string;
+  container_port: number;
+  public_port: number;
+  enabled: boolean;
+  note: string;
+}
+
+export interface AppEndpointsRes {
+  routing_strategy: string;
+  sticky_key: string;
+  deployments: AppDeploymentItem[];
+  ports: AppPortItem[];
+  gateway_hosts: string[];
+}
+
 export interface AppItem {
   id: number;
   workspace_slug: string;
@@ -299,7 +341,11 @@ export interface AppItem {
   status: string;
   replicas: number;
   rate_limit_qps: number;
+  routing_strategy?: 'least_conn' | 'round_robin' | 'consistent_hash' | string;
+  sticky_key?: string;
   scale_config: ScaleConfig;
+  deployments?: AppDeploymentItem[];
+  ports?: AppPortItem[];
   active_plan?: ActivePlanBrief | null;
   created_at: string;
 }

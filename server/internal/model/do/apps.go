@@ -34,4 +34,6 @@ type Apps struct {
 	DeletedAt       *gtime.Time // 软删除时间
 	PgNodeId        any         // 应用独立 Schema 所在的 PG 数据节点 ID（0 表示沿用主库或环境变量池）
 	RedisNodeId     any         // 应用 KV 缓存所在的 Redis 数据节点 ID（0 表示沿用默认或系统 Redis）
+	RoutingStrategy any         // 应用多实例路由策略：least_conn（最少连接）/ round_robin（轮询）/ consistent_hash（粘性一致性哈希）
+	StickyKey       any         // 粘性路由键提取规则（如 query:room_id、header:X-Room-ID、client_ip）
 }

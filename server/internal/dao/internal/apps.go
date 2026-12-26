@@ -43,6 +43,8 @@ type AppsColumns struct {
 	DeletedAt       string // 软删除时间
 	PgNodeId        string // 应用独立 Schema 所在的 PG 数据节点 ID（0 表示沿用主库或环境变量池）
 	RedisNodeId     string // 应用 KV 缓存所在的 Redis 数据节点 ID（0 表示沿用默认或系统 Redis）
+	RoutingStrategy string // 应用多实例路由策略：least_conn（最少连接）/ round_robin（轮询）/ consistent_hash（粘性一致性哈希）
+	StickyKey       string // 粘性路由键提取规则（如 query:room_id、header:X-Room-ID、client_ip）
 }
 
 // appsColumns holds the columns for the table apps.
@@ -69,6 +71,8 @@ var appsColumns = AppsColumns{
 	DeletedAt:       "deleted_at",
 	PgNodeId:        "pg_node_id",
 	RedisNodeId:     "redis_node_id",
+	RoutingStrategy: "routing_strategy",
+	StickyKey:       "sticky_key",
 }
 
 // NewAppsDao creates and returns a new DAO object for table data access.

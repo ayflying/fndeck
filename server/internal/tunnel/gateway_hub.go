@@ -55,6 +55,7 @@ func (gs *gatewaySession) getMeta() AssignedGateway {
 func (gs *gatewaySession) recomputeMetaLocked() bool {
 	next, source := ResolveEffectiveGatewayMeta(gs.manualMeta, gs.advertised, gs.clientIP)
 	changed := gs.meta.AgentWSURL != next.AgentWSURL ||
+		gs.meta.QuicAddr != next.QuicAddr ||
 		gs.meta.PeerURL != next.PeerURL ||
 		gs.meta.Weight != next.Weight ||
 		gs.meta.MaxAgents != next.MaxAgents
@@ -74,7 +75,7 @@ func (gs *gatewaySession) setManualMeta(m AssignedGateway) bool {
 func (gs *gatewaySession) updateAdvertised(adv GatewayAdvertisedEndpoint) (AssignedGateway, string, bool) {
 	gs.mu.Lock()
 	// 仅在心跳显式携带了编排地址、端口或本机网卡探测信息时覆盖，兼容未升级旧版边缘网关。
-	if adv.PublicURL != "" || adv.AgentWSURL != "" || adv.PeerURL != "" || adv.ListenPort > 0 || len(adv.HostIPs) > 0 {
+	if adv.PublicURL != "" || adv.AgentWSURL != "" || adv.QuicAddr != "" || adv.PeerURL != "" || adv.ListenPort > 0 || len(adv.HostIPs) > 0 {
 		gs.advertised = adv
 	}
 	changed := gs.recomputeMetaLocked()
@@ -374,6 +375,7 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		effMeta, effSource, endpointChanged := gs.updateAdvertised(GatewayAdvertisedEndpoint{
 			PublicURL:  strings.TrimRight(strings.TrimSpace(hb.AdvertisedPublicURL), "/"),
 			AgentWSURL: strings.TrimSpace(hb.AdvertisedAgentWSURL),
+			QuicAddr:   strings.TrimSpace(hb.AdvertisedQuicAddr),
 			PeerURL:    strings.TrimRight(strings.TrimSpace(hb.AdvertisedPeerURL), "/"),
 			ListenPort: hb.ListenPort,
 			HostIPs:    hb.HostIPs,
@@ -384,6 +386,9 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		if effMeta.AgentWSURL != "" {
 			hb.Metrics["effective_agent_ws_url"] = effMeta.AgentWSURL
 		}
+		if effMeta.QuicAddr != "" {
+			hb.Metrics["effective_quic_addr"] = effMeta.QuicAddr
+		}
 		if effSource != "" {
 			hb.Metrics["agent_ws_source"] = effSource
 		}
@@ -393,6 +398,10 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		if pub := strings.TrimRight(strings.TrimSpace(hb.AdvertisedPublicURL), "/"); pub != "" {
 			hb.Metrics["reported_public_url"] = pub
 		}
+		if rng := strings.TrimSpace(hb.L4PortRange); rng != "" {
+			hb.Metrics["l4_port_range"] = rng
+		}
+		hb.Metrics["active_long_conns"] = hb.ActiveLongConns
 		if len(hb.HostIPs) > 0 {
 			hb.Metrics["host_ips"] = hb.HostIPs
 		}

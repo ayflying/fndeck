@@ -44,6 +44,9 @@ const dockerComposeSnippet = computed(() => {
       FNDECK_LISTEN_ADDR: ":8000"
       # 推荐直接配置本网关的外网 IP/域名入口，连上 Hub 后会自动上报并推导 Agent 数据隧道与 Peer 地址
       FNDECK_PUBLIC_URL: "${publicUrl}"
+      # 可选：开启四层裸 TCP / UDP(KCP) 游戏服端口池与 NAT 穿透 QUIC UDP 隧道（需放行对应宿主机端口）
+      # FNDECK_L4_PORT_RANGE: "30000-39999"
+      # FNDECK_QUIC_ADDR: ":18443"
       # 可选：若 Agent 需走独立内网/组网 IP 连接本网关，可显式取消注释覆盖
       # FNDECK_AGENT_WS_URL: "ws://<内网或组网IP>:8000/agent/connect"`;
 });

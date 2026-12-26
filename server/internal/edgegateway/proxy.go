@@ -18,34 +18,64 @@ import (
 // dispatchUpstream 按“节点直连 Ingress → 本地 Agent 数据隧道 → 相邻健康边缘网关一跳兜底”顺序分发上游流量。
 // 返回 0 表示未能分发且已直接向客户端写回 502/503 错误响应。
 func (s *Server) dispatchUpstream(
+	w http.ResponseWriter,
 	cw *gateway.CountingResponseWriter,
 	r *http.Request,
 	route *tunnel.EdgeAppRoute,
+	targetNodeUID string,
 	nodeInfo tunnel.EdgeNodeInfo,
 	clientIP string,
 	peerVerified bool,
+	isWS bool,
 	onFirstResponse func(),
-) int {
+) (status int, wsEgress int64) {
 	if strings.TrimSpace(nodeInfo.DirectIngressURL) != "" {
-		return s.proxyDirect(cw, r, nodeInfo.DirectIngressURL, route, onFirstResponse)
-	}
-	if s.agentHub.HasLocalSession(route.AssignedNodeUID) {
-		if nodeInfo.DriverType == consts.DriverDocker {
-			if healErr := s.ensureDockerHosted(r.Context(), route.AppID, route.AssignedNodeUID); healErr != nil {
-				writeEdgeJSON(cw, http.StatusBadGateway, "节点重连自愈恢复应用失败："+healErr.Error())
-				return 0
+		if isWS {
+			targetHost := route.AppSlug + "-" + route.WorkspaceSlug + "." + s.store.BaseDomain()
+			if st, eg, ok := proxyWebSocketHijack(w, r, r.Host, targetHost, nil, func(ctx context.Context) (net.Conn, error) {
+				return dialDirectURL(ctx, nodeInfo.DirectIngressURL)
+			}, onFirstResponse); ok {
+				return st, eg
 			}
 		}
-		return s.proxyLocalTunnel(cw, r, route, clientIP, onFirstResponse)
+		return s.proxyDirect(cw, r, nodeInfo.DirectIngressURL, route, onFirstResponse), 0
+	}
+	if s.agentHub.HasLocalSession(targetNodeUID) {
+		if nodeInfo.DriverType == consts.DriverDocker {
+			if healErr := s.ensureDockerHosted(r.Context(), route.AppID, targetNodeUID); healErr != nil {
+				writeEdgeJSON(cw, http.StatusBadGateway, "节点重连自愈恢复应用失败："+healErr.Error())
+				return 0, 0
+			}
+		}
+		if isWS {
+			hdr := tunnel.ProxyHeader{
+				AppID:         route.AppID,
+				WorkspaceSlug: route.WorkspaceSlug,
+				AppSlug:       route.AppSlug,
+				ClientIP:      clientIP,
+			}
+			extra := map[string]string{
+				"X-Fndeck-Workspace": route.WorkspaceSlug,
+				"X-Fndeck-App":       route.AppSlug,
+				"X-Fndeck-Client-IP": clientIP,
+			}
+			targetHost := route.AppSlug + "." + route.WorkspaceSlug + ".internal"
+			if st, eg, ok := proxyWebSocketHijack(w, r, r.Host, targetHost, extra, func(ctx context.Context) (net.Conn, error) {
+				return s.agentHub.DialProxy(ctx, targetNodeUID, hdr)
+			}, onFirstResponse); ok {
+				return st, eg
+			}
+		}
+		return s.proxyLocalTunnel(cw, r, route, targetNodeUID, clientIP, onFirstResponse), 0
 	}
 	// 仅在尚未经过受信任跨网关跳转时允许一跳兜底转发，彻底杜绝环路。
 	if !peerVerified {
-		if peerURL := s.store.LookupPeerGateway(route.AssignedNodeUID); peerURL != "" {
-			return s.proxyPeerGateway(cw, r, peerURL, route.AssignedNodeUID, clientIP, onFirstResponse)
+		if peerURL := s.store.LookupPeerGateway(targetNodeUID); peerURL != "" {
+			return s.proxyPeerGateway(cw, r, peerURL, targetNodeUID, clientIP, onFirstResponse), 0
 		}
 	}
 	writeEdgeJSON(cw, http.StatusServiceUnavailable, "目标算力节点尚未连入边缘网关，请稍后重试")
-	return 0
+	return 0, 0
 }
 
 func (s *Server) clearNodeHosted(nodeUID string) {
@@ -123,43 +153,42 @@ func (s *Server) proxyDirect(cw *gateway.CountingResponseWriter, r *http.Request
 	}
 	origHost := r.Host
 	proxyStatus := http.StatusOK
-	proxy := httputil.NewSingleHostReverseProxy(parsed)
-	origDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		origDirector(req)
-		req.Host = route.AppSlug + "-" + route.WorkspaceSlug + "." + s.store.BaseDomain()
-	}
-	proxy.FlushInterval = -1
-	proxy.ModifyResponse = func(resp *http.Response) error {
+	proxy := newPooledReverseProxy(parsed, sharedDirectTransport, nil, func(resp *http.Response) error {
 		if onFirstResponse != nil {
 			onFirstResponse()
 		}
 		proxyStatus = resp.StatusCode
 		gateway.SanitizeTenantResponseHeaders(resp.StatusCode, resp.Header, origHost)
 		return nil
-	}
-	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+	}, func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
 		proxyStatus = http.StatusBadGateway
 		writeEdgeJSON(rw, http.StatusBadGateway, "直连入口响应失败")
+	})
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		origDirector(req)
+		req.Host = route.AppSlug + "-" + route.WorkspaceSlug + "." + s.store.BaseDomain()
 	}
 	proxy.ServeHTTP(cw, r)
 	return proxyStatus
 }
 
-func (s *Server) proxyLocalTunnel(cw *gateway.CountingResponseWriter, r *http.Request, route *tunnel.EdgeAppRoute, clientIP string, onFirstResponse func()) int {
+func (s *Server) proxyLocalTunnel(cw *gateway.CountingResponseWriter, r *http.Request, route *tunnel.EdgeAppRoute, targetNodeUID, clientIP string, onFirstResponse func()) int {
 	hdr := tunnel.ProxyHeader{
 		AppID:         route.AppID,
 		WorkspaceSlug: route.WorkspaceSlug,
 		AppSlug:       route.AppSlug,
 		ClientIP:      clientIP,
 	}
-	transport := &http.Transport{
-		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
-			return s.agentHub.DialProxy(dialCtx, route.AssignedNodeUID, hdr)
-		},
-		ResponseHeaderTimeout: 30 * time.Second,
-		DisableKeepAlives:     true, // 单代理流绑定单次 HTTP/WebSocket 会话，严禁复用错配应用
-	}
+	trKey := fmt.Sprintf("%s:%d", targetNodeUID, route.AppID)
+	transport := s.tunnelTrPool.get(trKey, func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		// 每次拨号使用外层上下文携带的实时 clientIP（短请求复用 Transport 结构但按需封装 ProxyHeader）
+		curHdr := hdr
+		if ip, ok := dialCtx.Value(ctxKeyClientIP{}).(string); ok && ip != "" {
+			curHdr.ClientIP = ip
+		}
+		return s.agentHub.DialProxy(dialCtx, targetNodeUID, curHdr)
+	})
 	origHost := r.Host
 	proxyStatus := http.StatusOK
 	proxy := &httputil.ReverseProxy{
@@ -173,6 +202,7 @@ func (s *Server) proxyLocalTunnel(cw *gateway.CountingResponseWriter, r *http.Re
 			}
 		},
 		Transport:     transport,
+		BufferPool:    edgeBufferPool,
 		FlushInterval: -1, // 立即刷新，原生兼容 SSE 大模型流式输出
 		ModifyResponse: func(resp *http.Response) error {
 			if onFirstResponse != nil {
@@ -187,9 +217,12 @@ func (s *Server) proxyLocalTunnel(cw *gateway.CountingResponseWriter, r *http.Re
 			writeEdgeJSON(rw, http.StatusBadGateway, "上游应用实例唤醒或响应失败")
 		},
 	}
-	proxy.ServeHTTP(cw, r)
+	reqWithIP := r.WithContext(context.WithValue(r.Context(), ctxKeyClientIP{}, clientIP))
+	proxy.ServeHTTP(cw, reqWithIP)
 	return proxyStatus
 }
+
+type ctxKeyClientIP struct{}
 
 func (s *Server) proxyPeerGateway(cw *gateway.CountingResponseWriter, r *http.Request, peerURL, nodeUID, clientIP string, onFirstResponse func()) int {
 	parsed, err := url.Parse(peerURL)
@@ -200,7 +233,17 @@ func (s *Server) proxyPeerGateway(cw *gateway.CountingResponseWriter, r *http.Re
 	origHost := r.Host
 	peerSecret := s.store.PeerSecret()
 	proxyStatus := http.StatusOK
-	proxy := httputil.NewSingleHostReverseProxy(parsed)
+	proxy := newPooledReverseProxy(parsed, sharedDirectTransport, nil, func(resp *http.Response) error {
+		if onFirstResponse != nil {
+			onFirstResponse()
+		}
+		proxyStatus = resp.StatusCode
+		gateway.SanitizeTenantResponseHeaders(resp.StatusCode, resp.Header, origHost)
+		return nil
+	}, func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+		proxyStatus = http.StatusBadGateway
+		writeEdgeJSON(rw, http.StatusBadGateway, "跨边缘网关兜底转发失败")
+	})
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		origDirector(req)
@@ -214,19 +257,6 @@ func (s *Server) proxyPeerGateway(cw *gateway.CountingResponseWriter, r *http.Re
 		if clientIP != "" {
 			req.Header.Set("X-Fndeck-Client-IP", clientIP)
 		}
-	}
-	proxy.FlushInterval = -1
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		if onFirstResponse != nil {
-			onFirstResponse()
-		}
-		proxyStatus = resp.StatusCode
-		gateway.SanitizeTenantResponseHeaders(resp.StatusCode, resp.Header, origHost)
-		return nil
-	}
-	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
-		proxyStatus = http.StatusBadGateway
-		writeEdgeJSON(rw, http.StatusBadGateway, "跨边缘网关兜底转发失败")
 	}
 	proxy.ServeHTTP(cw, r)
 	return proxyStatus
