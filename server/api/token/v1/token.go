@@ -4,15 +4,17 @@ import "github.com/gogf/gf/v2/frame/g"
 
 // TokenItem 个人访问令牌（PAT）脱敏展示结构。
 type TokenItem struct {
-	Id          int64    `json:"id"           dc:"令牌主键 ID"`
-	Name        string   `json:"name"         dc:"令牌备注名称"`
-	TokenPrefix string   `json:"token_prefix" dc:"令牌前缀（用于识别）"`
-	WorkspaceId int64    `json:"workspace_id" dc:"限定工作空间 ID（0 表示不限）"`
-	Scopes      []string `json:"scopes"       dc:"授权范围列表"`
-	ExpiresAt   string   `json:"expires_at"   dc:"过期时间（RFC3339，空表示永不过期）"`
-	LastUsedAt  string   `json:"last_used_at" dc:"最近使用时间"`
-	Revoked     bool     `json:"revoked"      dc:"是否已吊销"`
-	CreatedAt   string   `json:"created_at"   dc:"创建时间"`
+	Id            int64    `json:"id"             dc:"令牌主键 ID"`
+	Name          string   `json:"name"           dc:"令牌备注名称"`
+	TokenPrefix   string   `json:"token_prefix"   dc:"令牌前缀（用于识别）"`
+	WorkspaceId   int64    `json:"workspace_id"   dc:"限定工作空间 ID（0 表示全部有权访问的工作空间）"`
+	WorkspaceSlug string   `json:"workspace_slug" dc:"限定工作空间标识（空表示全部空间）"`
+	WorkspaceName string   `json:"workspace_name" dc:"限定工作空间名称（空表示全部空间）"`
+	Scopes        []string `json:"scopes"         dc:"授权范围列表"`
+	ExpiresAt     string   `json:"expires_at"     dc:"过期时间（RFC3339，空表示永不过期）"`
+	LastUsedAt    string   `json:"last_used_at"   dc:"最近使用时间"`
+	Revoked       bool     `json:"revoked"        dc:"是否已吊销"`
+	CreatedAt     string   `json:"created_at"     dc:"创建时间"`
 }
 
 // CreateReq 创建个人访问令牌（PAT）请求。
@@ -49,4 +51,16 @@ type RevokeReq struct {
 // RevokeRes 吊销令牌响应。
 type RevokeRes struct {
 	Revoked bool `json:"revoked" dc:"是否吊销成功"`
+}
+
+// UpdateReq 更新个人访问令牌作用工作空间范围（仅限登录态 JWT，本人或超管可操作；传空 workspace_slug 表示解除单空间绑定、改为全部有权访问的空间）。
+type UpdateReq struct {
+	g.Meta        `path:"/tokens/{id}" method:"patch" tags:"访问令牌" summary:"更新个人访问令牌作用空间"`
+	Id            int64  `in:"path" v:"required|min:1" dc:"令牌主键 ID"`
+	WorkspaceSlug string `json:"workspace_slug" v:"max-length:64" dc:"限定工作空间 slug；留空表示允许访问名下全部有权访问的空间"`
+}
+
+// UpdateRes 更新个人访问令牌响应。
+type UpdateRes struct {
+	Token TokenItem `json:"token" dc:"更新后的令牌元信息"`
 }

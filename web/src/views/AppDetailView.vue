@@ -22,6 +22,7 @@ import AppKVTab from '@/components/app/AppKVTab.vue';
 import AppSQLTab from '@/components/app/AppSQLTab.vue';
 import AppFilesTab from '@/components/app/AppFilesTab.vue';
 import AppStaticTab from '@/components/app/AppStaticTab.vue';
+import AppMembersTab from '@/components/app/AppMembersTab.vue';
 import AppMigrateModal from '@/components/app/AppMigrateModal.vue';
 
 const route = useRoute();
@@ -79,6 +80,7 @@ const tabs: ReadonlyArray<{ key: AppDetailTabKey; label: string }> = [
   { key: 'files', label: '云存储 · 文件' },
   { key: 'kv', label: '数据 · KV' },
   { key: 'sql', label: '数据 · SQL' },
+  { key: 'members', label: '协作者' },
 ];
 
 // 点击应用内部菜单时同步更新地址栏为 /apps/:id/:tab，浏览器刷新即可停留在当前菜单页
@@ -382,6 +384,11 @@ onUnmounted(() => stopMigrationPolling());
         :workspace="appWorkspace"
         :app="detail.app"
         @updated="loadDetail()"
+      />
+      <AppMembersTab
+        v-else-if="activeTab === 'members'"
+        :workspace="appWorkspace"
+        :app="detail.app"
       />
     </template>
 

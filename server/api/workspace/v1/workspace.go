@@ -54,14 +54,49 @@ type ListMembersRes struct {
 }
 
 // UpsertMemberReq 添加或更新工作空间成员角色（仅 workspace_owner 或 super_admin 可操作）。
+// 支持优先按搜索选中的 user_id 添加，兼容按用户名/邮箱/昵称（account）匹配。
 type UpsertMemberReq struct {
 	g.Meta  `path:"/workspaces/{ws}/members" method:"post" tags:"工作空间" summary:"添加或更新空间成员角色"`
 	Ws      string `in:"path" v:"required"                                 dc:"工作空间 slug"`
-	Account string `json:"account" v:"required|max-length:128"             dc:"被邀请用户的用户名或邮箱"`
+	UserId  int64  `json:"user_id" v:"min:0"                               dc:"被邀请用户 ID（推荐从搜索列表选中后传入）"`
+	Account string `json:"account" v:"max-length:128"                      dc:"被邀请用户的用户名、邮箱或昵称（未传 user_id 时使用）"`
 	Role    string `json:"role"    v:"required|in:workspace_owner,developer,viewer" dc:"分配的空间角色"`
 }
 
 // UpsertMemberRes 添加或更新空间成员响应。
 type UpsertMemberRes struct {
 	Member MemberItem `json:"member" dc:"生效后的成员信息"`
+}
+
+// RemoveMemberReq 移除工作空间成员（仅 workspace_owner 或 super_admin 可操作，禁止移除空间原始所有者）。
+type RemoveMemberReq struct {
+	g.Meta `path:"/workspaces/{ws}/members/{userId}" method:"delete" tags:"工作空间" summary:"移除空间成员"`
+	Ws     string `in:"path" v:"required"        dc:"工作空间 slug"`
+	UserId int64  `in:"path" v:"required|min:1"  dc:"目标用户 ID"`
+}
+
+// RemoveMemberRes 移除空间成员响应。
+type RemoveMemberRes struct {
+	Removed bool `json:"removed" dc:"是否已移除"`
+}
+
+// UserCandidateItem 协作者搜索候选用户信息（邮箱已脱敏防全量泄露）。
+type UserCandidateItem struct {
+	UserId      int64  `json:"user_id"      dc:"用户 ID"`
+	Username    string `json:"username"     dc:"用户名"`
+	DisplayName string `json:"display_name" dc:"用户昵称"`
+	EmailMasked string `json:"email_masked" dc:"脱敏邮箱"`
+	AvatarUrl   string `json:"avatar_url"   dc:"用户头像地址"`
+}
+
+// SearchUsersReq 按昵称、用户名或邮箱模糊搜索可添加的协作者用户。
+type SearchUsersReq struct {
+	g.Meta `path:"/users/search" method:"get" tags:"工作空间" summary:"搜索可添加的协作者用户"`
+	Q      string `in:"query" v:"required|length:1,64" dc:"搜索关键字（支持昵称、用户名或邮箱片段）"`
+	Limit  int    `in:"query" v:"min:0|max:20"         dc:"最大返回数量（默认 10，最高 20）"`
+}
+
+// SearchUsersRes 协作者搜索结果响应。
+type SearchUsersRes struct {
+	Items []UserCandidateItem `json:"items" dc:"匹配的用户候选列表"`
 }

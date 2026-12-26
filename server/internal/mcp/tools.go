@@ -12,10 +12,22 @@ import (
 	datav1 "github.com/ayflying/fndeck/server/api/data/v1"
 	nodev1 "github.com/ayflying/fndeck/server/api/node/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 )
 
 func toolDefinitions() []map[string]any {
 	return []map[string]any{
+		{
+			"name":        "list_workspaces",
+			"description": "列出当前令牌有权访问的全部工作空间（含空间成员与应用级协作空间），并提示当前令牌是否被限定于单个空间",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
 		{
 			"name":        "list_nodes",
 			"description": "查看当前空间有权调度的在线节点池（k3s-knative / docker）与节点健康状态",
@@ -28,11 +40,11 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "list_apps",
-			"description": "列出工作空间内已有应用、公网地址、当前状态与运行副本数",
+			"description": "列出工作空间内已有应用、公网地址、当前状态与运行副本数；全局令牌省略 workspace 或传 \"*\" 时可跨全部有权访问的工作空间（含单应用协作）汇总列出",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"workspace": map[string]any{"type": "string"},
+					"workspace": map[string]any{"type": "string", "description": "可选工作空间 slug；传 \"*\" 或全局令牌留空时聚合列出全部有权访问的应用"},
 				},
 			},
 		},
@@ -188,6 +200,26 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 	}
 
 	switch name {
+	case "list_workspaces":
+		listRes, err := s.wsSvc.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{
+			"items": listRes.Items,
+		}
+		if authUser := bizctx.GetAuthUser(ctx); authUser != nil && authUser.AuthType == consts.AuthTypePAT && authUser.PATWorkspaceId > 0 {
+			var boundWS *entity.Workspaces
+			_ = dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: authUser.PATWorkspaceId}).Scan(&boundWS)
+			boundSlug := ""
+			if boundWS != nil {
+				boundSlug = boundWS.Slug
+			}
+			out["pat_bound_workspace"] = boundSlug
+			out["note"] = "当前 MCP 令牌仅限定作用于工作空间「" + boundSlug + "」；若需操作新建空间或其他空间，请在控制台「空间与访问令牌」中将令牌作用范围切换为「全部空间」或新建跨空间令牌"
+		}
+		return out, nil
+
 	case "list_nodes":
 		var args struct {
 			Workspace string `json:"workspace"`
@@ -204,7 +236,13 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			Workspace string `json:"workspace"`
 		}
 		_ = json.Unmarshal(rawArgs, &args)
-		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		wsArg := strings.TrimSpace(args.Workspace)
+		if wsArg == "" {
+			if authUser := bizctx.GetAuthUser(ctx); authUser != nil && (authUser.AuthType != consts.AuthTypePAT || authUser.PATWorkspaceId <= 0) {
+				return s.appSvc.List(ctx, &appv1.ListReq{Ws: "*"})
+			}
+		}
+		ws, err := s.resolveWorkspaceSlug(ctx, wsArg)
 		if err != nil {
 			return nil, err
 		}

@@ -4,6 +4,8 @@ import type {
   AppDomainItem,
   AppEndpointsRes,
   AppItem,
+  AppMemberItem,
+  AppMembersRes,
   AppMigrationItem,
   AppPortItem,
   AppAccessStats,
@@ -28,6 +30,30 @@ export function getAppDetailApi(ws: string, app: string) {
 
 export function getAppDetailByIdApi(id: number | string) {
   return requestApi<AppDetailRes>(`/api/v1/apps/${encodeURIComponent(String(id))}`);
+}
+
+export function listAppMembersApi(ws: string, app: string) {
+  return requestApi<AppMembersRes>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/members`,
+  );
+}
+
+export function upsertAppMemberApi(
+  ws: string,
+  app: string,
+  payload: { user_id?: number; account?: string; role: string },
+) {
+  return requestApi<{ member: AppMemberItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/members`,
+    { method: 'POST', body: payload },
+  );
+}
+
+export function removeAppMemberApi(ws: string, app: string, userId: number) {
+  return requestApi<{ removed: boolean }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/members/${encodeURIComponent(String(userId))}`,
+    { method: 'DELETE' },
+  );
 }
 
 export function getAppUsageOverviewApi(ws: string, app: string) {

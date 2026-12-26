@@ -57,8 +57,9 @@ func (s *Service) purgeAppAllResources(ctx context.Context, ws *entity.Workspace
 	_, _ = dao.AppPorts.Ctx(ctx).Where(do.AppPorts{AppId: appID}).Delete()
 	_, _ = dao.AppMigrations.Ctx(ctx).Where(do.AppMigrations{AppId: appID}).Delete()
 
-	// 5. 清理加密环境变量（含 FNDECK_DATA_TOKEN）
+	// 5. 清理加密环境变量（含 FNDECK_DATA_TOKEN）与应用级直邀协作者关系
 	_, _ = dao.AppEnvs.Ctx(ctx).Where(do.AppEnvs{AppId: appID}).Delete()
+	_, _ = dao.AppMembers.Ctx(ctx).Where(do.AppMembers{AppId: appID}).Delete()
 
 	// 6. 清理自定义域名、关联 TLS 证书并广播失效多副本网关路由/SNI 缓存
 	var domains []*entity.AppDomains

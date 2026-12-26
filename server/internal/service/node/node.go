@@ -259,7 +259,7 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 
 	var filterWorkspaceId int64
 	if wsSlug := strings.TrimSpace(req.WorkspaceSlug); wsSlug != "" {
-		ws, _, wsErr := s.wsSvc.RequireWorkspaceRole(ctx, wsSlug, consts.WorkspaceRoleViewer, "")
+		ws, _, _, wsErr := s.wsSvc.ResolveWorkspaceAccess(ctx, wsSlug, "")
 		if wsErr != nil {
 			return nil, wsErr
 		}

@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { KeyRound, Plus, RefreshCw, Trash2, UserPlus } from 'lucide-vue-next';
-import type { TokenItem, WorkspaceMemberItem } from '@/types/api';
+import { Globe, KeyRound, Plus, RefreshCw, SlidersHorizontal, Trash2, UserPlus } from 'lucide-vue-next';
+import type { TokenItem, UserCandidateItem, WorkspaceMemberItem } from '@/types/api';
 import {
   createTokenApi,
   createWorkspaceApi,
   listTokensApi,
   listWorkspaceMembersApi,
   listWorkspacesApi,
+  removeWorkspaceMemberApi,
   revokeTokenApi,
+  updateTokenWorkspaceApi,
   upsertWorkspaceMemberApi,
 } from '@/api/access';
 import { useSession } from '@/composables/useSession';
@@ -19,6 +21,7 @@ import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
+import UserSearchPicker from '@/components/ui/UserSearchPicker.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -27,8 +30,15 @@ const props = withDefaults(
   { embedded: false },
 );
 
-const { currentWorkspace, isSuperAdmin, syncWorkspaceSelection, setCurrentWorkspace } = useSession();
+const { currentWorkspace, workspaces, isSuperAdmin, syncWorkspaceSelection, setCurrentWorkspace } = useSession();
 const toast = useToast();
+
+const currentWorkspaceObj = computed(() =>
+  workspaces.value.find((w) => w.slug === currentWorkspace.value) || null,
+);
+const canManageCurrentWsMembers = computed(
+  () => isSuperAdmin.value || currentWorkspaceObj.value?.role === 'workspace_owner',
+);
 
 const members = ref<WorkspaceMemberItem[]>([]);
 const tokens = ref<TokenItem[]>([]);
@@ -39,21 +49,36 @@ const wsOpen = ref(false);
 const wsSaving = ref(false);
 const wsForm = reactive({ slug: '', name: '' });
 
-// 邀请成员弹框
+// 邀请成员弹框（先搜索昵称/用户名/邮箱，再从候选列表选择）
 const memberOpen = ref(false);
 const memberSaving = ref(false);
-const memberForm = reactive({ account: '', role: 'developer' });
+const selectedMemberUser = ref<UserCandidateItem | null>(null);
+const memberForm = reactive({ role: 'developer' });
 
-// 创建 PAT 弹框
+const existingMemberRoleMap = computed<Record<number, string>>(() => {
+  const map: Record<number, string> = {};
+  for (const m of members.value) {
+    map[m.user_id] = m.role;
+  }
+  return map;
+});
+
+// 创建 PAT 弹框（默认「全部有权访问的工作空间」，新建工作空间后 MCP 自动可用）
 const patOpen = ref(false);
 const patSaving = ref(false);
 const createdPlainPAT = ref('');
 const patForm = reactive({
   name: '',
-  bindCurrentWs: true,
+  workspace_slug: '',
   expires_days: 90,
   scopes: ['*'] as string[],
 });
+
+// 修改已有 PAT 作用空间范围弹框
+const patScopeOpen = ref(false);
+const patScopeSaving = ref(false);
+const patScopeTarget = ref<TokenItem | null>(null);
+const patScopeWorkspace = ref('');
 
 const allScopeOptions = [
   { value: '*', label: '全部权限 (*)' },
@@ -88,9 +113,13 @@ const mcpConfigSnippet = computed(() => {
 async function loadData() {
   loading.value = true;
   try {
+    const canListWsMembers =
+      Boolean(currentWorkspace.value) && currentWorkspaceObj.value?.role !== 'app_collaborator';
     const [tokRes, memRes] = await Promise.all([
       listTokensApi(),
-      currentWorkspace.value ? listWorkspaceMembersApi(currentWorkspace.value) : Promise.resolve({ items: [] }),
+      canListWsMembers
+        ? listWorkspaceMembersApi(currentWorkspace.value)
+        : Promise.resolve({ items: [] }),
     ]);
     tokens.value = tokRes.items || [];
     members.value = memRes.items || [];
@@ -119,14 +148,27 @@ async function handleCreateWorkspace() {
   }
 }
 
+function openMemberModal() {
+  selectedMemberUser.value = null;
+  memberForm.role = 'developer';
+  memberOpen.value = true;
+}
+
 async function handleInviteMember() {
   if (!currentWorkspace.value) return;
+  if (!selectedMemberUser.value) {
+    toast.error('请先输入昵称或用户名搜索，并从搜索列表中选择目标用户');
+    return;
+  }
   memberSaving.value = true;
   try {
-    await upsertWorkspaceMemberApi(currentWorkspace.value, memberForm.account.trim(), memberForm.role);
+    await upsertWorkspaceMemberApi(currentWorkspace.value, {
+      user_id: selectedMemberUser.value.user_id,
+      role: memberForm.role,
+    });
     toast.success('空间成员权限已更新');
     memberOpen.value = false;
-    memberForm.account = '';
+    selectedMemberUser.value = null;
     await loadData();
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '添加成员失败');
@@ -135,13 +177,49 @@ async function handleInviteMember() {
   }
 }
 
+async function handleRemoveMember(m: WorkspaceMemberItem) {
+  if (!currentWorkspace.value) return;
+  try {
+    await removeWorkspaceMemberApi(currentWorkspace.value, m.user_id);
+    toast.success(`已将 ${m.display_name || m.username} 移出空间 ${currentWorkspace.value}`);
+    await loadData();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '移除成员失败');
+  }
+}
+
 function openPatModal() {
   createdPlainPAT.value = '';
   patForm.name = '';
-  patForm.bindCurrentWs = true;
+  patForm.workspace_slug = '';
   patForm.expires_days = 90;
   patForm.scopes = ['*'];
   patOpen.value = true;
+}
+
+function openPatScopeModal(tok: TokenItem) {
+  patScopeTarget.value = tok;
+  patScopeWorkspace.value = tok.workspace_slug || '';
+  patScopeOpen.value = true;
+}
+
+async function handleSavePatScope() {
+  if (!patScopeTarget.value) return;
+  patScopeSaving.value = true;
+  try {
+    await updateTokenWorkspaceApi(patScopeTarget.value.id, patScopeWorkspace.value);
+    toast.success(
+      patScopeWorkspace.value
+        ? `令牌已限定为空间 ${patScopeWorkspace.value}`
+        : '令牌已切换为「全部有权访问的空间」，新建空间与协作应用立即可通过 MCP 操作',
+    );
+    patScopeOpen.value = false;
+    await loadData();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '修改令牌作用空间失败');
+  } finally {
+    patScopeSaving.value = false;
+  }
 }
 
 function toggleScope(val: string) {
@@ -166,7 +244,7 @@ async function handleCreatePAT() {
   try {
     const res = await createTokenApi({
       name: patForm.name.trim(),
-      workspace_slug: patForm.bindCurrentWs ? currentWorkspace.value : undefined,
+      workspace_slug: patForm.workspace_slug || undefined,
       scopes: patForm.scopes,
       expires_days: Number(patForm.expires_days) || 0,
     });
@@ -243,12 +321,20 @@ onMounted(() => void loadData());
         style="border-color: var(--border-line)"
       >
         <h2 class="text-sm font-semibold">空间成员（{{ currentWorkspace }}）</h2>
-        <button type="button" class="deck-btn deck-btn-sm" @click="memberOpen = true">
+        <button
+          v-if="canManageCurrentWsMembers"
+          type="button"
+          class="deck-btn deck-btn-sm"
+          @click="openMemberModal"
+        >
           <UserPlus class="w-3.5 h-3.5" />
           添加 / 修改成员
         </button>
       </div>
-      <EmptyState v-if="members.length === 0" title="暂无空间成员记录" />
+      <EmptyState
+        v-if="members.length === 0"
+        :title="currentWorkspaceObj?.role === 'app_collaborator' ? '当前仅以单应用协作者身份访问该空间' : '暂无空间成员记录'"
+      />
       <div v-else class="deck-table-wrap">
         <table class="deck-table">
           <thead>
@@ -257,6 +343,7 @@ onMounted(() => void loadData());
               <th>昵称</th>
               <th>邮箱</th>
               <th>空间角色</th>
+              <th v-if="canManageCurrentWsMembers">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -265,6 +352,18 @@ onMounted(() => void loadData());
               <td>{{ m.display_name }}</td>
               <td class="font-mono-num text-xs" style="color: var(--text-muted)">{{ m.email }}</td>
               <td><StatusBadge :value="m.role" /></td>
+              <td v-if="canManageCurrentWsMembers">
+                <button
+                  v-if="m.user_id !== currentWorkspaceObj?.owner_user_id"
+                  type="button"
+                  class="deck-btn deck-btn-sm deck-btn-danger"
+                  @click="handleRemoveMember(m)"
+                >
+                  <Trash2 class="w-3 h-3" />
+                  移除
+                </button>
+                <span v-else class="text-xs" style="color: var(--text-muted)">原始所有者</span>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -287,6 +386,7 @@ onMounted(() => void loadData());
             <tr>
               <th>备注名</th>
               <th>令牌前缀</th>
+              <th>作用空间</th>
               <th>授权范围</th>
               <th>过期时间</th>
               <th>状态</th>
@@ -297,6 +397,24 @@ onMounted(() => void loadData());
             <tr v-for="t in tokens" :key="t.id">
               <td class="font-medium">{{ t.name }}</td>
               <td class="font-mono-num text-xs">{{ t.token_prefix }}...</td>
+              <td>
+                <span
+                  v-if="!t.workspace_id"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium"
+                  style="background: var(--ok-soft, rgba(16, 185, 129, 0.12)); color: var(--ok)"
+                >
+                  <Globe class="w-3 h-3" />
+                  全部空间
+                </span>
+                <span
+                  v-else
+                  class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono-num"
+                  style="background: var(--warn-soft, rgba(245, 158, 11, 0.14)); color: var(--warn)"
+                  :title="`该令牌被限定仅作用于 ${t.workspace_slug || t.workspace_id}，如需操作新建空间请点击右侧「作用空间」切换为全部空间`"
+                >
+                  仅限 {{ t.workspace_slug || `#${t.workspace_id}` }}
+                </span>
+              </td>
               <td>
                 <div class="flex flex-wrap gap-1">
                   <span
@@ -316,15 +434,25 @@ onMounted(() => void loadData());
                 <StatusBadge :value="t.revoked ? 'revoked' : 'active'" :label="t.revoked ? '已吊销' : '有效'" />
               </td>
               <td>
-                <button
-                  v-if="!t.revoked"
-                  type="button"
-                  class="deck-btn deck-btn-sm deck-btn-danger"
-                  @click="handleRevoke(t.id)"
-                >
-                  <Trash2 class="w-3 h-3" />
-                  吊销
-                </button>
+                <div v-if="!t.revoked" class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="deck-btn deck-btn-sm"
+                    title="调整该令牌可访问的工作空间范围（改后立即生效，无需重新配置 MCP）"
+                    @click="openPatScopeModal(t)"
+                  >
+                    <SlidersHorizontal class="w-3 h-3" />
+                    作用空间
+                  </button>
+                  <button
+                    type="button"
+                    class="deck-btn deck-btn-sm deck-btn-danger"
+                    @click="handleRevoke(t.id)"
+                  >
+                    <Trash2 class="w-3 h-3" />
+                    吊销
+                  </button>
+                </div>
                 <span v-else class="text-xs" style="color: var(--text-muted)">-</span>
               </td>
             </tr>
@@ -351,11 +479,17 @@ onMounted(() => void loadData());
       </template>
     </BaseModal>
 
-    <!-- 邀请成员弹框 -->
-    <BaseModal :open="memberOpen" title="添加或更新空间成员" width="sm" @close="memberOpen = false">
-      <div class="flex flex-col gap-3.5">
-        <FormField label="用户名或邮箱" required>
-          <input v-model="memberForm.account" class="deck-input" placeholder="输入已注册的用户名或邮箱" />
+    <!-- 邀请成员弹框（先按昵称/用户名/邮箱搜索，再从搜索列表选择） -->
+    <BaseModal
+      :open="memberOpen"
+      title="添加或更新空间成员"
+      :subtitle="`为空间 ${currentWorkspace} 搜索并添加协作者`"
+      width="md"
+      @close="memberOpen = false"
+    >
+      <div class="flex flex-col gap-4">
+        <FormField label="搜索并选择用户" required hint="支持输入昵称、用户名或邮箱搜索，再从结果列表点击选中">
+          <UserSearchPicker v-model="selectedMemberUser" :existing-roles="existingMemberRoleMap" />
         </FormField>
         <FormField label="空间角色" required>
           <select v-model="memberForm.role" class="deck-select">
@@ -367,8 +501,44 @@ onMounted(() => void loadData());
       </div>
       <template #footer>
         <button type="button" class="deck-btn" @click="memberOpen = false">取消</button>
-        <button type="button" class="deck-btn deck-btn-primary" :disabled="memberSaving" @click="handleInviteMember">
+        <button
+          type="button"
+          class="deck-btn deck-btn-primary"
+          :disabled="memberSaving || !selectedMemberUser"
+          @click="handleInviteMember"
+        >
           {{ memberSaving ? '保存中...' : '确认添加' }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <!-- 调整已有 PAT 作用空间范围弹框 -->
+    <BaseModal
+      :open="patScopeOpen"
+      title="修改令牌作用空间"
+      :subtitle="patScopeTarget ? `令牌 ${patScopeTarget.name} (${patScopeTarget.token_prefix}...) · 修改后立即生效，无需重新配置 MCP` : ''"
+      width="sm"
+      @close="patScopeOpen = false"
+    >
+      <div class="flex flex-col gap-3.5">
+        <FormField label="作用工作空间范围" hint="选择「全部空间」后，新建的工作空间及单应用协作项目均可通过 MCP 直接操作">
+          <select v-model="patScopeWorkspace" class="deck-select">
+            <option value="">全部有权访问的工作空间（推荐）</option>
+            <option v-for="w in workspaces" :key="w.id" :value="w.slug">
+              仅限：{{ w.name }} ({{ w.slug }})
+            </option>
+          </select>
+        </FormField>
+      </div>
+      <template #footer>
+        <button type="button" class="deck-btn" @click="patScopeOpen = false">取消</button>
+        <button
+          type="button"
+          class="deck-btn deck-btn-primary"
+          :disabled="patScopeSaving"
+          @click="handleSavePatScope"
+        >
+          {{ patScopeSaving ? '保存中...' : '保存生效' }}
         </button>
       </template>
     </BaseModal>
@@ -399,10 +569,14 @@ onMounted(() => void loadData());
           </FormField>
         </div>
 
-        <label class="flex items-center gap-2 text-xs cursor-pointer">
-          <input v-model="patForm.bindCurrentWs" type="checkbox" />
-          <span>限定仅作用于当前工作空间（{{ currentWorkspace }}）</span>
-        </label>
+        <FormField label="作用工作空间范围" hint="默认允许访问你名下全部空间（含后续新建空间与单应用协作）；若仅用于单个项目可限定单空间">
+          <select v-model="patForm.workspace_slug" class="deck-select">
+            <option value="">全部有权访问的工作空间（推荐）</option>
+            <option v-for="w in workspaces" :key="w.id" :value="w.slug">
+              仅限：{{ w.name }} ({{ w.slug }})
+            </option>
+          </select>
+        </FormField>
 
         <FormField label="授权范围 (Scopes)" required>
           <div class="flex flex-wrap gap-2 mt-1">

@@ -315,21 +315,67 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	}, nil
 }
 
-// List 列出工作空间内全部应用。
+// List 列出工作空间内当前用户有权访问的应用：
+// - 工作空间成员/超管返回该空间全部应用；
+// - 仅受邀为单应用协作者（app_members）时仅返回其被授权的应用子集；
+// - 当 req.Ws == "*" 时跨全部有权访问的工作空间聚合返回（供 MCP 发现新建空间与跨空间协作应用）。
 func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error) {
-	ws, _, err := s.wsSvc.RequireWorkspaceRole(ctx, req.Ws, consts.WorkspaceRoleViewer, consts.ScopeAppsRead)
+	if strings.TrimSpace(req.Ws) == "*" {
+		return s.listAllAccessibleApps(ctx)
+	}
+	ws, _, allowedAppIDs, err := s.wsSvc.ResolveWorkspaceAccess(ctx, req.Ws, consts.ScopeAppsRead)
 	if err != nil {
 		return nil, err
 	}
 	var apps []*entity.Apps
-	err = dao.Apps.Ctx(ctx).
-		Where(do.Apps{WorkspaceId: ws.Id}).
-		OrderDesc(dao.Apps.Columns().Id).
-		Scan(&apps)
+	q := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: ws.Id})
+	if allowedAppIDs != nil {
+		if len(allowedAppIDs) == 0 {
+			return &v1.ListRes{Items: []v1.AppItem{}}, nil
+		}
+		q = q.WhereIn(dao.Apps.Columns().Id, allowedAppIDs)
+	}
+	err = q.OrderDesc(dao.Apps.Columns().Id).Scan(&apps)
 	if err != nil {
 		return nil, gerror.Wrap(err, "查询应用列表失败")
 	}
+	return s.buildAppListItems(ctx, apps, map[int64]string{ws.Id: ws.Slug}), nil
+}
 
+func (s *Service) listAllAccessibleApps(ctx context.Context) (*v1.ListRes, error) {
+	wsList, err := s.wsSvc.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(wsList.Items) == 0 {
+		return &v1.ListRes{Items: []v1.AppItem{}}, nil
+	}
+	var (
+		allApps []*entity.Apps
+		wsSlugs = make(map[int64]string, len(wsList.Items))
+	)
+	for _, w := range wsList.Items {
+		wsSlugs[w.Id] = w.Slug
+		_, _, allowedIDs, accErr := s.wsSvc.ResolveWorkspaceAccess(ctx, w.Slug, consts.ScopeAppsRead)
+		if accErr != nil {
+			continue
+		}
+		var sub []*entity.Apps
+		q := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: w.Id})
+		if allowedIDs != nil {
+			if len(allowedIDs) == 0 {
+				continue
+			}
+			q = q.WhereIn(dao.Apps.Columns().Id, allowedIDs)
+		}
+		if scanErr := q.OrderDesc(dao.Apps.Columns().Id).Scan(&sub); scanErr == nil {
+			allApps = append(allApps, sub...)
+		}
+	}
+	return s.buildAppListItems(ctx, allApps, wsSlugs), nil
+}
+
+func (s *Service) buildAppListItems(ctx context.Context, apps []*entity.Apps, wsSlugs map[int64]string) *v1.ListRes {
 	poolMap := s.loadPoolMap(ctx)
 	appIDs := make([]int64, 0, len(apps))
 	for _, a := range apps {
@@ -344,11 +390,11 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 		if p != nil {
 			pSlug, driverType = p.Slug, p.DriverType
 		}
-		item := s.toAppItem(a, ws.Slug, pSlug, driverType)
+		item := s.toAppItem(a, wsSlugs[a.WorkspaceId], pSlug, driverType)
 		item.ActivePlan = planBriefMap[a.Id]
 		items = append(items, item)
 	}
-	return &v1.ListRes{Items: items}, nil
+	return &v1.ListRes{Items: items}
 }
 
 // Detail 查看应用详情、版本历史与环境变量键名列表（不回显密文）。
@@ -360,23 +406,10 @@ func (s *Service) Detail(ctx context.Context, req *v1.DetailReq) (*v1.DetailRes,
 	return s.buildDetailRes(ctx, ws, appRec, pool)
 }
 
-// DetailById 按应用唯一 ID 查看应用详情，先定位归属工作空间再执行标准工作空间 RBAC 与 PAT 隔离校验。
+// DetailById 按应用唯一 ID 查看应用详情，统一复用应用级与工作空间级 RBAC 及 PAT 隔离校验。
 func (s *Service) DetailById(ctx context.Context, req *v1.DetailByIdReq) (*v1.DetailByIdRes, error) {
-	var appRec *entity.Apps
-	if err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: req.Id}).Scan(&appRec); err != nil {
-		return nil, gerror.Wrap(err, "查询应用记录失败")
-	}
-	if appRec == nil {
-		return nil, gerror.NewCode(gcode.CodeNotFound, "应用不存在")
-	}
-	var ws *entity.Workspaces
-	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws); err != nil {
-		return nil, gerror.Wrap(err, "查询应用所属工作空间失败")
-	}
-	if ws == nil {
-		return nil, gerror.NewCode(gcode.CodeNotFound, "应用所属工作空间不存在")
-	}
-	if _, _, err := s.wsSvc.RequireWorkspaceRole(ctx, ws.Slug, consts.WorkspaceRoleViewer, consts.ScopeAppsRead); err != nil {
+	ws, appRec, _, err := s.wsSvc.RequireAppRoleByID(ctx, req.Id, consts.WorkspaceRoleViewer, consts.ScopeAppsRead)
+	if err != nil {
 		return nil, err
 	}
 	var pool *entity.NodePools
@@ -705,19 +738,9 @@ func (s *Service) ResolveAppForInternal(ctx context.Context, wsSlug, appSlug, mi
 }
 
 func (s *Service) resolveApp(ctx context.Context, wsSlug, appSlug, minRole, scope string) (*entity.Workspaces, *entity.Apps, *entity.NodePools, error) {
-	ws, _, err := s.wsSvc.RequireWorkspaceRole(ctx, wsSlug, minRole, scope)
+	ws, appRec, _, err := s.wsSvc.RequireAppRole(ctx, wsSlug, appSlug, minRole, scope)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	var appRec *entity.Apps
-	err = dao.Apps.Ctx(ctx).
-		Where(do.Apps{WorkspaceId: ws.Id, Slug: strings.ToLower(strings.TrimSpace(appSlug))}).
-		Scan(&appRec)
-	if err != nil {
-		return nil, nil, nil, gerror.Wrap(err, "查询应用失败")
-	}
-	if appRec == nil {
-		return nil, nil, nil, gerror.NewCode(gcode.CodeNotFound, "应用不存在")
 	}
 	// 跨节点池迁移锁定保护：迁移期间放行只读查询（Viewer），统一拦截所有控制面写操作（Developer/Owner）
 	if migrationguard.IsAppMigratingStatus(appRec.Status) && consts.WorkspaceRoleRank(minRole) >= consts.WorkspaceRoleRank(consts.WorkspaceRoleDev) {

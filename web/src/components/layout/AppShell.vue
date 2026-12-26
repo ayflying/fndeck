@@ -203,7 +203,7 @@ function handleLogout() {
             @change="handleWorkspaceChange"
           >
             <option v-for="ws in workspaces" :key="ws.id" :value="ws.slug">
-              {{ ws.name }} ({{ ws.slug }})
+              {{ ws.name }} ({{ ws.slug }}){{ ws.role === 'app_collaborator' ? ' · 应用协作' : '' }}
             </option>
           </select>
         </label>

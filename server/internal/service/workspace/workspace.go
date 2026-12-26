@@ -51,11 +51,8 @@ func (s *Service) RequireWorkspaceRole(
 		return nil, "", gerror.NewCode(gcode.CodeNotFound, "工作空间不存在")
 	}
 
-	if !authUser.AllowsWorkspace(ws.Id) {
-		return nil, "", gerror.NewCode(gcode.CodeNotAuthorized, "当前访问令牌无权访问该工作空间")
-	}
-	if !authUser.HasScope(requiredScope) {
-		return nil, "", gerror.NewCode(gcode.CodeNotAuthorized, "当前访问令牌缺少所需权限范围："+requiredScope)
+	if err = s.checkPATBoundaries(ctx, authUser, ws, requiredScope); err != nil {
+		return nil, "", err
 	}
 
 	if authUser.IsSuperAdmin() {
@@ -98,6 +95,7 @@ func (s *Service) List(ctx context.Context) (*v1.ListRes, error) {
 		return nil, gerror.Wrap(err, "查询用户工作空间列表失败")
 	}
 
+	seenWS := make(map[int64]bool, len(members))
 	for _, m := range members {
 		if !authUser.AllowsWorkspace(m.WorkspaceId) {
 			continue
@@ -109,6 +107,7 @@ func (s *Service) List(ctx context.Context) (*v1.ListRes, error) {
 		if ws == nil {
 			continue
 		}
+		seenWS[ws.Id] = true
 		items = append(items, v1.WorkspaceItem{
 			Id:          ws.Id,
 			Slug:        ws.Slug,
@@ -116,6 +115,39 @@ func (s *Service) List(ctx context.Context) (*v1.ListRes, error) {
 			Role:        m.Role,
 			OwnerUserId: ws.OwnerUserId,
 		})
+	}
+
+	// 补充用户仅作为单应用直邀协作者（app_members）可访问的工作空间，便于 Web 空间切换与 MCP 发现跨空间协作应用
+	var appMembers []*entity.AppMembers
+	if amErr := dao.AppMembers.Ctx(ctx).Where(do.AppMembers{UserId: authUser.UserId}).Scan(&appMembers); amErr == nil && len(appMembers) > 0 {
+		appIDs := make([]int64, 0, len(appMembers))
+		for _, am := range appMembers {
+			appIDs = append(appIDs, am.AppId)
+		}
+		var sharedApps []*entity.Apps
+		if appErr := dao.Apps.Ctx(ctx).WhereIn(dao.Apps.Columns().Id, appIDs).Scan(&sharedApps); appErr == nil {
+			extraWSIDs := make([]int64, 0)
+			for _, a := range sharedApps {
+				if !seenWS[a.WorkspaceId] && authUser.AllowsWorkspace(a.WorkspaceId) {
+					seenWS[a.WorkspaceId] = true
+					extraWSIDs = append(extraWSIDs, a.WorkspaceId)
+				}
+			}
+			if len(extraWSIDs) > 0 {
+				var extraWS []*entity.Workspaces
+				if wsErr := dao.Workspaces.Ctx(ctx).WhereIn(dao.Workspaces.Columns().Id, extraWSIDs).OrderAsc(dao.Workspaces.Columns().Id).Scan(&extraWS); wsErr == nil {
+					for _, ws := range extraWS {
+						items = append(items, v1.WorkspaceItem{
+							Id:          ws.Id,
+							Slug:        ws.Slug,
+							Name:        ws.Name,
+							Role:        RoleAppCollaborator,
+							OwnerUserId: ws.OwnerUserId,
+						})
+					}
+				}
+			}
+		}
 	}
 	return &v1.ListRes{Items: items}, nil
 }
@@ -238,17 +270,9 @@ func (s *Service) UpsertMember(ctx context.Context, req *v1.UpsertMemberReq) (*v
 		return nil, err
 	}
 
-	account := strings.TrimSpace(req.Account)
-	var target *entity.Users
-	err = dao.Users.Ctx(ctx).
-		Where(do.Users{Username: account}).
-		WhereOr(do.Users{Email: strings.ToLower(account)}).
-		Scan(&target)
+	target, err := s.ResolveActiveUser(ctx, req.UserId, req.Account)
 	if err != nil {
-		return nil, gerror.Wrap(err, "查询目标用户失败")
-	}
-	if target == nil || target.Status != consts.UserStatusActive {
-		return nil, gerror.NewCode(gcode.CodeNotFound, "目标用户不存在或未启用")
+		return nil, err
 	}
 
 	// 禁止降级空间原始所有者自身权限，防止空间无人管理

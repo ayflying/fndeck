@@ -1,6 +1,6 @@
 # fndeck REST API、内置数据接口与 MCP 契约
 
-> 文档状态：已同步当前生产实现（迁移 `000016`；含纯边缘网关自上报、纯 Docker 跨机多实例与粘性路由、四层 TCP/UDP 端口池、运行期 `/data/v1/endpoints` 自发现、SQL 代理安全护栏与完整 MCP 工具集）  
+> 文档状态：已同步当前生产实现（迁移 `000019`；含纯边缘网关自上报、纯 Docker 跨机多实例与粘性路由、四层 TCP/UDP 端口池、运行期 `/data/v1/endpoints` 自发现、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 MCP 工具集）  
 > 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向项目代码的内置数据与服务发现 API 契约。  
 > 实现约定：全部 REST 接口按 GoFrame v2 规范在 `server/api/*/v1/*.go` 定义请求/响应结构体（含 `g.Meta` 路由、HTTP 方法与 `v:` 校验规则），通过 `gf gen ctrl` 生成接口与控制器骨架，并使用 GoFrame 标准响应中间件统一包装返回。
 
@@ -34,10 +34,13 @@
 | `PATCH` | `/api/v1/auth/me` | 修改当前登录用户个人资料（用户名、显示昵称、邮箱、头像地址与登录密码，用户名变更自动下发新 JWT） | 已登录（仅 Web JWT） |
 | `POST` | `/api/v1/auth/me/avatar` | 上传当前登录用户头像图片（支持 PNG/JPEG/WebP/GIF，最大 1MB，写入统一对象存储/本地卷） | 已登录（仅 Web JWT） |
 | `GET` | `/api/v1/auth/avatars/{filename}` | 读取站内上传的用户头像图片（严格文件名白名单与强缓存） | 公开 |
-| `GET` | `/api/v1/workspaces` | 列出当前用户所属工作空间与角色 | 已登录 |
-| `POST` | `/api/v1/workspaces/{ws}/members` | 邀请成员并分配角色（`developer` / `viewer`） | `workspace_owner` |
-| `POST` | `/api/v1/tokens` | 创建受限 PAT（明文仅创建时返回一次） | 已登录 |
-| `DELETE` | `/api/v1/tokens/{id}` | 吊销指定 PAT | 本人或超管 |
+| `GET` | `/api/v1/workspaces` | 列出当前用户所属工作空间与角色（含仅以单应用直邀协作者身份访问的空间，角色标记为 `app_collaborator`） | 已登录 |
+| `GET` | `/api/v1/users/search` | 按昵称（`display_name`）、用户名或邮箱模糊搜索可添加的已启用协作者用户（返回脱敏邮箱，单次最多 20 条） | 已登录 |
+| `POST` | `/api/v1/workspaces/{ws}/members` | 邀请成员或更新角色（支持优先传搜索选中的 `user_id` 或 `account`，角色：`workspace_owner` / `developer` / `viewer`） | `workspace_owner` |
+| `DELETE` | `/api/v1/workspaces/{ws}/members/{userId}` | 移除指定工作空间成员（禁止移除空间原始所有者） | `workspace_owner` |
+| `POST` | `/api/v1/tokens` | 创建 PAT（默认作用域为全部有权访问的空间，可选限定单空间；明文仅创建时返回一次） | 已登录（仅 Web JWT） |
+| `PATCH` | `/api/v1/tokens/{id}` | 动态修改已有 PAT 的作用空间范围（传空 `workspace_slug` 即切换为全部空间，免重新生成配置） | 本人或超管（仅 Web JWT） |
+| `DELETE` | `/api/v1/tokens/{id}` | 吊销指定 PAT | 本人或超管（仅 Web JWT） |
 
 ---
 
@@ -92,6 +95,7 @@
 | `POST/DELETE` | `/apps/{app}/ports[/{portId}]` | 为应用新增或移除四层裸 `tcp` / `udp`（KCP）公网端口映射（支持自动从平台端口池 `30000~39999` 分配并秒级同步边缘网关） | `developer+` |
 | `POST` | `/apps/{app}/migrate` | 发起应用跨节点池异步一键迁移（仅需传 `target_pool_slug`，系统自动匹配目标 PG/Redis 数据节点，迁移中锁定写操作，出错自动重试最多 3 次，重试耗尽自动回退且不丢失源数据） | `developer+` |
 | `GET` | `/apps/{app}/migrations` | 查询应用当前进行中的迁移任务实时进度/阶段日志以及历史迁移审计记录 | `viewer+` |
+| `GET/POST/DELETE` | `/apps/{app}/members[/{userId}]` | 查询、添加/更新或移除单个应用的直接协作者（`developer` / `viewer`），仅授予当前应用访问权限且不暴露同空间其他应用 | `viewer+` / `workspace_owner` |
 | `DELETE` | `/apps/{app}` | 彻底销毁应用并自动回收容器、代码包、KV、独立 PG Schema/角色、云存储、静态托管、环境变量、域名证书、定时任务与残留锁/缓存 | `workspace_owner` |
 | `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单触发热加载发版（支持 `files` 内联映射或通过短效直传通道获得的 `upload_id`） | `developer+` |
 | `PUT/POST` | `/internal/deploy-uploads/{uploadId}` | 短效一次性部署归档直传入口（HMAC 签名校验、支持 `.tar.gz` / `.zip`、单包最大 64MB、无需长期 PAT、发布后即焚；支持整包直传或按分片上传：`?part=1..N` 单片上限 8MB、推荐 512KB，支持乱序与重试幂等覆盖，完成后调用 `?complete=1&total_parts=N[&sha256=...]` 服务端校验合并并自动清理分片） | 签名直链 |
@@ -196,12 +200,13 @@
 
 Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PAT 鉴权；同时 CLI 提供 `fndeckctl mcp stdio` 桥接本地 Stdio 模式）。
 
-### 5.1 11 个核心工具定义
+### 5.1 12 个核心工具定义
 
 | 工具名 | 必填参数 | 可选参数 | 返回关键字段 |
 | :--- | :--- | :--- | :--- |
+| `list_workspaces` | 无 | 无 | 当前令牌有权访问的全部工作空间列表（含空间角色与单应用协作空间），以及当前 PAT 是否限定于单个空间的提示 |
 | `list_nodes` | 无 | `workspace` | 有权使用的节点池列表、驱动类型、在线节点数、剩余配额 |
-| `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`, `active_plan`） |
+| `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`, `active_plan`）；全局 PAT 省略 `workspace` 或传 `"*"` 时跨全部有权访问的工作空间（含单应用协作）聚合列出 |
 | `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `chunked_upload`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，支持大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 整包直传或分片上传） |
 | `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码兼容主流无服务器函数、FastAPI / Flask 与原生 WebSocket `export default { fetch(req, envOrServer, ctx), websocket }` 标准写法，支持通过 `ctx.upgrade(req, { data })` 或 `server.upgrade(req, { data })` 在升级阶段鉴权与注入初始上下文） |
 | `deploy_image` | `app`, `image` | `port`(默认 `8080`), `command`, `note` | `release_id`, `status`, `url` |

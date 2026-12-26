@@ -59,6 +59,30 @@ export interface WorkspaceMemberItem {
   role: string;
 }
 
+export interface UserCandidateItem {
+  user_id: number;
+  username: string;
+  display_name: string;
+  email_masked: string;
+  avatar_url?: string;
+}
+
+export interface AppMemberItem {
+  user_id: number;
+  username: string;
+  display_name: string;
+  email: string;
+  avatar_url?: string;
+  role: string;
+  source: 'app' | 'workspace' | string;
+}
+
+export interface AppMembersRes {
+  items: AppMemberItem[];
+  workspace_members: AppMemberItem[];
+  can_manage: boolean;
+}
+
 export interface NodePoolItem {
   id: number;
   slug: string;
@@ -419,6 +443,8 @@ export interface TokenItem {
   name: string;
   token_prefix: string;
   workspace_id: number;
+  workspace_slug?: string;
+  workspace_name?: string;
   scopes: string[];
   expires_at: string;
   last_used_at: string;

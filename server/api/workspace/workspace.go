@@ -15,4 +15,6 @@ type IWorkspaceV1 interface {
 	Create(ctx context.Context, req *v1.CreateReq) (res *v1.CreateRes, err error)
 	ListMembers(ctx context.Context, req *v1.ListMembersReq) (res *v1.ListMembersRes, err error)
 	UpsertMember(ctx context.Context, req *v1.UpsertMemberReq) (res *v1.UpsertMemberRes, err error)
+	RemoveMember(ctx context.Context, req *v1.RemoveMemberReq) (res *v1.RemoveMemberRes, err error)
+	SearchUsers(ctx context.Context, req *v1.SearchUsersReq) (res *v1.SearchUsersRes, err error)
 }

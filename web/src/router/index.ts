@@ -31,6 +31,7 @@ export const APP_DETAIL_TABS = [
   'logs',
   'kv',
   'sql',
+  'members',
 ] as const;
 
 export type AppDetailTabKey = (typeof APP_DETAIL_TABS)[number];
@@ -80,7 +81,7 @@ const router = createRouter({
         { path: 'apps/create', name: 'app-create', component: AppCreateView },
         { path: 'apps/:id(\\d+)/releases/editor', name: 'app-release-editor', component: AppReleaseEditorView },
         {
-          path: 'apps/:id(\\d+)/:tab(overview|releases|static|files|env|domains|crons|logs|kv|sql)?',
+          path: 'apps/:id(\\d+)/:tab(overview|releases|static|files|env|domains|crons|logs|kv|sql|members)?',
           name: 'app-detail',
           component: AppDetailView,
         },

@@ -1,4 +1,4 @@
-import type { TokenItem, WorkspaceItem, WorkspaceMemberItem } from '@/types/api';
+import type { TokenItem, UserCandidateItem, WorkspaceItem, WorkspaceMemberItem } from '@/types/api';
 import { requestApi } from './http';
 
 export function listWorkspacesApi() {
@@ -12,16 +12,31 @@ export function createWorkspaceApi(slug: string, name: string) {
   });
 }
 
+export function searchUsersApi(q: string, limit = 10) {
+  const params = new URLSearchParams({ q: q.trim(), limit: String(limit) });
+  return requestApi<{ items: UserCandidateItem[] }>(`/api/v1/users/search?${params.toString()}`);
+}
+
 export function listWorkspaceMembersApi(ws: string) {
   return requestApi<{ items: WorkspaceMemberItem[] }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/members`,
   );
 }
 
-export function upsertWorkspaceMemberApi(ws: string, account: string, role: string) {
+export function upsertWorkspaceMemberApi(
+  ws: string,
+  payload: { user_id?: number; account?: string; role: string },
+) {
   return requestApi<{ member: WorkspaceMemberItem }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/members`,
-    { method: 'POST', body: { account, role } },
+    { method: 'POST', body: payload },
+  );
+}
+
+export function removeWorkspaceMemberApi(ws: string, userId: number) {
+  return requestApi<{ removed: boolean }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/members/${encodeURIComponent(String(userId))}`,
+    { method: 'DELETE' },
   );
 }
 
@@ -38,6 +53,13 @@ export function createTokenApi(payload: {
   return requestApi<{ token: TokenItem; plain_token: string }>('/api/v1/tokens', {
     method: 'POST',
     body: payload,
+  });
+}
+
+export function updateTokenWorkspaceApi(id: number, workspaceSlug: string) {
+  return requestApi<{ token: TokenItem }>(`/api/v1/tokens/${id}`, {
+    method: 'PATCH',
+    body: { workspace_slug: workspaceSlug },
   });
 }
 

@@ -2,15 +2,9 @@ package cloud
 
 import (
 	"context"
-	"strings"
-
-	"github.com/gogf/gf/v2/errors/gcode"
-	"github.com/gogf/gf/v2/errors/gerror"
 
 	"github.com/ayflying/fndeck/server/api/cloud"
 	"github.com/ayflying/fndeck/server/internal/consts"
-	"github.com/ayflying/fndeck/server/internal/dao"
-	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/appstorage"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
@@ -36,19 +30,9 @@ func NewV1() cloud.ICloudV1 {
 }
 
 func (c *ControllerV1) resolveApp(ctx context.Context, wsSlug, appSlug, minRole, scope string) (*entity.Workspaces, *entity.Apps, error) {
-	ws, _, err := c.wsSvc.RequireWorkspaceRole(ctx, wsSlug, minRole, scope)
+	ws, appRec, _, err := c.wsSvc.RequireAppRole(ctx, wsSlug, appSlug, minRole, scope)
 	if err != nil {
 		return nil, nil, err
-	}
-	var appRec *entity.Apps
-	if err = dao.Apps.Ctx(ctx).Where(do.Apps{
-		WorkspaceId: ws.Id,
-		Slug:        strings.ToLower(strings.TrimSpace(appSlug)),
-	}).Scan(&appRec); err != nil {
-		return nil, nil, gerror.Wrap(err, "查询目标应用失败")
-	}
-	if appRec == nil {
-		return nil, nil, gerror.NewCode(gcode.CodeNotFound, "目标应用不存在")
 	}
 	// 跨节点池迁移期间拦截云存储与静态托管的变更操作，只读查询正常放行
 	if migrationguard.IsAppMigratingStatus(appRec.Status) && consts.WorkspaceRoleRank(minRole) >= consts.WorkspaceRoleRank(consts.WorkspaceRoleDev) {

@@ -62,6 +62,18 @@
 
 - **索引**：`UNIQUE(workspace_id, user_id) WHERE deleted_at IS NULL`、`INDEX(user_id)`。
 
+#### 3.5 `app_members`（应用级协作者表，迁移 `000019`）
+| 字段 | 类型 | 约束 | 中文注释 |
+| :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | PK | 主键 ID |
+| `app_id` | `BIGINT` | NOT NULL, FK -> `apps.id` | 关联应用 ID |
+| `user_id` | `BIGINT` | NOT NULL, FK -> `users.id` | 协作者用户 ID |
+| `role` | `VARCHAR(32)` | NOT NULL DEFAULT 'developer' | 应用协作角色：`developer`（开发与发版）/ `viewer`（只读查看） |
+| `created_by` | `BIGINT` | NOT NULL DEFAULT 0 | 添加该协作者的操作人用户 ID |
+| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
+
+- **索引**：`UNIQUE(app_id, user_id) WHERE deleted_at IS NULL`、`INDEX(user_id) WHERE deleted_at IS NULL`。
+
 #### 4. `api_tokens`（个人访问令牌 PAT 表）
 | 字段 | 类型 | 约束 | 中文注释 |
 | :--- | :--- | :--- | :--- |

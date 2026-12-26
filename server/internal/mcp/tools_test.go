@@ -7,11 +7,12 @@ import (
 	"testing"
 )
 
-// TestToolDefinitionsPreciselyEleven 验证 MCP 工具清单保持精简的 11 个核心工具（含大包短效直传 prepare_deploy_upload），
+// TestToolDefinitionsPreciselyTwelve 验证 MCP 工具清单保持精简的 12 个核心工具（含 list_workspaces 与大包短效直传 prepare_deploy_upload），
 // 且已移除的创建/高危/低频工具（create_app / delete_app / rollback_app / manage_domain / manage_files）不再暴露。
-func TestToolDefinitionsPreciselyEleven(t *testing.T) {
+func TestToolDefinitionsPreciselyTwelve(t *testing.T) {
 	defs := toolDefinitions()
 	wantNames := []string{
+		"list_workspaces",
 		"list_nodes",
 		"list_apps",
 		"prepare_deploy_upload",

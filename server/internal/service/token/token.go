@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gogf/gf/v2/database/gdb"
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/os/gtime"
@@ -64,6 +65,7 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 
 	var workspaceId any
 	var boundWorkspaceId int64
+	var boundWorkspaceSlug, boundWorkspaceName string
 	if wsSlug := strings.TrimSpace(req.WorkspaceSlug); wsSlug != "" {
 		ws, _, wsErr := s.wsSvc.RequireWorkspaceRole(ctx, wsSlug, consts.WorkspaceRoleViewer, "")
 		if wsErr != nil {
@@ -71,6 +73,8 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		}
 		workspaceId = ws.Id
 		boundWorkspaceId = ws.Id
+		boundWorkspaceSlug = ws.Slug
+		boundWorkspaceName = ws.Name
 	}
 
 	plainToken, err := crypto.GenerateRandomToken(consts.PATPrefix, 32)
@@ -104,14 +108,16 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	}
 
 	item := v1.TokenItem{
-		Id:          tokenId,
-		Name:        strings.TrimSpace(req.Name),
-		TokenPrefix: tokenPrefix,
-		WorkspaceId: boundWorkspaceId,
-		Scopes:      scopes,
-		ExpiresAt:   formatOptionalTime(expiresAt),
-		Revoked:     false,
-		CreatedAt:   time.Now().Format(time.RFC3339),
+		Id:            tokenId,
+		Name:          strings.TrimSpace(req.Name),
+		TokenPrefix:   tokenPrefix,
+		WorkspaceId:   boundWorkspaceId,
+		WorkspaceSlug: boundWorkspaceSlug,
+		WorkspaceName: boundWorkspaceName,
+		Scopes:        scopes,
+		ExpiresAt:     formatOptionalTime(expiresAt),
+		Revoked:       false,
+		CreatedAt:     time.Now().Format(time.RFC3339),
 	}
 	return &v1.CreateRes{
 		Token:      item,
@@ -135,28 +141,126 @@ func (s *Service) List(ctx context.Context) (*v1.ListRes, error) {
 		return nil, gerror.Wrap(err, "查询个人访问令牌列表失败")
 	}
 
+	wsMap := loadWorkspaceBriefMap(ctx, records)
 	items := make([]v1.TokenItem, 0, len(records))
 	for _, r := range records {
-		var scopes []string
-		if r.Scopes != "" {
-			_ = json.Unmarshal([]byte(r.Scopes), &scopes)
-		}
-		if scopes == nil {
-			scopes = []string{}
-		}
-		items = append(items, v1.TokenItem{
-			Id:          r.Id,
-			Name:        r.Name,
-			TokenPrefix: r.TokenPrefix,
-			WorkspaceId: r.WorkspaceId,
-			Scopes:      scopes,
-			ExpiresAt:   formatOptionalTime(r.ExpiresAt),
-			LastUsedAt:  formatOptionalTime(r.LastUsedAt),
-			Revoked:     r.RevokedAt != nil && !r.RevokedAt.IsZero(),
-			CreatedAt:   formatOptionalTime(r.CreatedAt),
-		})
+		items = append(items, toTokenItem(r, wsMap))
 	}
 	return &v1.ListRes{Items: items}, nil
+}
+
+// Update 修改已有 PAT 的工作空间绑定范围（仅限登录会话 JWT，本人或超管可操作）。
+// 传入空 workspace_slug 可直接解除单空间绑定，无需重新签发或修改 MCP 客户端配置即可操作新建空间。
+func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes, error) {
+	authUser, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if authUser.AuthType != consts.AuthTypeJWT {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "仅允许通过登录会话修改个人访问令牌范围")
+	}
+
+	var pat *entity.ApiTokens
+	if err = dao.ApiTokens.Ctx(ctx).Where(do.ApiTokens{Id: req.Id}).Scan(&pat); err != nil {
+		return nil, gerror.Wrap(err, "查询个人访问令牌失败")
+	}
+	if pat == nil {
+		return nil, gerror.NewCode(gcode.CodeNotFound, "访问令牌不存在")
+	}
+	if pat.UserId != authUser.UserId && !authUser.IsSuperAdmin() {
+		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "无权修改其他用户的访问令牌")
+	}
+	if pat.RevokedAt != nil && !pat.RevokedAt.IsZero() {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "已吊销的访问令牌不可修改")
+	}
+
+	var (
+		newWSID   any
+		boundID   int64
+		boundSlug string
+		boundName string
+	)
+	if wsSlug := strings.TrimSpace(req.WorkspaceSlug); wsSlug != "" {
+		ws, _, wsErr := s.wsSvc.RequireWorkspaceRole(ctx, wsSlug, consts.WorkspaceRoleViewer, "")
+		if wsErr != nil {
+			return nil, wsErr
+		}
+		newWSID = ws.Id
+		boundID = ws.Id
+		boundSlug = ws.Slug
+		boundName = ws.Name
+	}
+
+	// 使用 gdb.Raw("NULL") 仅显式清空 workspace_id 列，避免覆盖 do.ApiTokens 中其他 nil 字段
+	var wsVal any = gdb.Raw("NULL")
+	if newWSID != nil {
+		wsVal = newWSID
+	}
+	if _, err = dao.ApiTokens.Ctx(ctx).
+		Where(do.ApiTokens{Id: pat.Id}).
+		Data(do.ApiTokens{WorkspaceId: wsVal}).
+		Update(); err != nil {
+		return nil, gerror.Wrap(err, "更新访问令牌作用空间失败")
+	}
+
+	pat.WorkspaceId = boundID
+	wsMap := map[int64]*entity.Workspaces{}
+	if boundID > 0 {
+		wsMap[boundID] = &entity.Workspaces{Id: boundID, Slug: boundSlug, Name: boundName}
+	}
+	return &v1.UpdateRes{
+		Token: toTokenItem(pat, wsMap),
+	}, nil
+}
+
+func loadWorkspaceBriefMap(ctx context.Context, records []*entity.ApiTokens) map[int64]*entity.Workspaces {
+	ids := make([]int64, 0, len(records))
+	seen := make(map[int64]bool)
+	for _, r := range records {
+		if r.WorkspaceId > 0 && !seen[r.WorkspaceId] {
+			seen[r.WorkspaceId] = true
+			ids = append(ids, r.WorkspaceId)
+		}
+	}
+	res := make(map[int64]*entity.Workspaces, len(ids))
+	if len(ids) == 0 {
+		return res
+	}
+	var wsList []*entity.Workspaces
+	if err := dao.Workspaces.Ctx(ctx).WhereIn(dao.Workspaces.Columns().Id, ids).Scan(&wsList); err == nil {
+		for _, w := range wsList {
+			res[w.Id] = w
+		}
+	}
+	return res
+}
+
+func toTokenItem(r *entity.ApiTokens, wsMap map[int64]*entity.Workspaces) v1.TokenItem {
+	var scopes []string
+	if r.Scopes != "" {
+		_ = json.Unmarshal([]byte(r.Scopes), &scopes)
+	}
+	if scopes == nil {
+		scopes = []string{}
+	}
+	wsSlug, wsName := "", ""
+	if w := wsMap[r.WorkspaceId]; w != nil {
+		wsSlug = w.Slug
+		wsName = w.Name
+	}
+	return v1.TokenItem{
+		Id:            r.Id,
+		Name:          r.Name,
+		TokenPrefix:   r.TokenPrefix,
+		WorkspaceId:   r.WorkspaceId,
+		WorkspaceSlug: wsSlug,
+		WorkspaceName: wsName,
+		Scopes:        scopes,
+		ExpiresAt:     formatOptionalTime(r.ExpiresAt),
+		LastUsedAt:    formatOptionalTime(r.LastUsedAt),
+		Revoked:       r.RevokedAt != nil && !r.RevokedAt.IsZero(),
+		CreatedAt:     formatOptionalTime(r.CreatedAt),
+	}
 }
 
 // Revoke 吊销指定 PAT（仅本人或 super_admin 可操作）。
