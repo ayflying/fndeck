@@ -121,6 +121,7 @@ func (s *Server) proxyDirect(cw *gateway.CountingResponseWriter, r *http.Request
 		writeEdgeJSON(cw, http.StatusBadGateway, "节点直连入口配置不合法")
 		return http.StatusBadGateway
 	}
+	origHost := r.Host
 	proxyStatus := http.StatusOK
 	proxy := httputil.NewSingleHostReverseProxy(parsed)
 	origDirector := proxy.Director
@@ -134,7 +135,7 @@ func (s *Server) proxyDirect(cw *gateway.CountingResponseWriter, r *http.Request
 			onFirstResponse()
 		}
 		proxyStatus = resp.StatusCode
-		gateway.SanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
+		gateway.SanitizeTenantResponseHeaders(resp.StatusCode, resp.Header, origHost)
 		return nil
 	}
 	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
@@ -159,6 +160,7 @@ func (s *Server) proxyLocalTunnel(cw *gateway.CountingResponseWriter, r *http.Re
 		ResponseHeaderTimeout: 30 * time.Second,
 		DisableKeepAlives:     true, // 单代理流绑定单次 HTTP/WebSocket 会话，严禁复用错配应用
 	}
+	origHost := r.Host
 	proxyStatus := http.StatusOK
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
@@ -177,7 +179,7 @@ func (s *Server) proxyLocalTunnel(cw *gateway.CountingResponseWriter, r *http.Re
 				onFirstResponse()
 			}
 			proxyStatus = resp.StatusCode
-			gateway.SanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
+			gateway.SanitizeTenantResponseHeaders(resp.StatusCode, resp.Header, origHost)
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
@@ -219,7 +221,7 @@ func (s *Server) proxyPeerGateway(cw *gateway.CountingResponseWriter, r *http.Re
 			onFirstResponse()
 		}
 		proxyStatus = resp.StatusCode
-		gateway.SanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
+		gateway.SanitizeTenantResponseHeaders(resp.StatusCode, resp.Header, origHost)
 		return nil
 	}
 	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, proxyErr error) {

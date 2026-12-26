@@ -32,16 +32,20 @@ const (
 )
 
 var (
-	// 禁止在代理事务中切换/重置角色、篡改超时/搜索路径、执行服务端外部程序或修改全局实例参数，
-	// 与底层独立低权限租户角色连接池构成双层纵深防御。
+	// 禁止在代理事务中切换/重置角色、篡改超时/搜索路径、通过 set_config 或 DO 匿名块绕过限制、
+	// 执行服务端文件读写/外部程序/跨库连接或修改全局实例参数，与底层独立低权限租户角色连接池构成双层纵深防御。
 	forbiddenSQLPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bRESET\s+(ROLE|ALL|STATEMENT_TIMEOUT|LOCK_TIMEOUT|SEARCH_PATH)\b`),
 		regexp.MustCompile(`(?i)\bSET\s+(LOCAL\s+|SESSION\s+)?ROLE\b`),
 		regexp.MustCompile(`(?i)\bSET\s+(LOCAL\s+|SESSION\s+)?SESSION\s+AUTHORIZATION\b`),
 		regexp.MustCompile(`(?i)\bSET\s+(LOCAL\s+|SESSION\s+)?(STATEMENT_TIMEOUT|LOCK_TIMEOUT|IDLE_IN_TRANSACTION_SESSION_TIMEOUT|SEARCH_PATH)\b`),
+		regexp.MustCompile(`(?i)\bSET_CONFIG\s*\(`),
+		regexp.MustCompile(`(?i)^\s*DO\b`),
 		regexp.MustCompile(`(?i)\bCOPY\b[\s\S]*\bPROGRAM\b`),
 		regexp.MustCompile(`(?i)\bALTER\s+SYSTEM\b`),
 		regexp.MustCompile(`(?i)\bDISCARD\s+ALL\b`),
+		regexp.MustCompile(`(?i)\bCREATE\s+EXTENSION\b`),
+		regexp.MustCompile(`(?i)\b(PG_READ_FILE|PG_READ_BINARY_FILE|PG_LS_DIR|PG_STAT_FILE|LO_IMPORT|LO_EXPORT|DBLINK|DBLINK_EXEC|DBLINK_CONNECT|PG_TERMINATE_BACKEND|PG_CANCEL_BACKEND|PG_SLEEP)\s*\(`),
 	}
 	returningClauseRe = regexp.MustCompile(`(?i)\bRETURNING\b`)
 	writeKeywordRe    = regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|LOCK|FOR\s+UPDATE|FOR\s+SHARE|NEXTVAl|SETVAL)\b`)

@@ -24,14 +24,16 @@ import (
 
 func main() {
 	var (
-		hubWSURL       string
-		gatewayUID     string
-		gatewayToken   string
-		listenAddr     string
-		httpsAddr      string
-		defaultCert    string
-		defaultKey     string
-		staticCacheMB  int
+		hubWSURL      string
+		gatewayUID    string
+		gatewayToken  string
+		listenAddr    string
+		httpsAddr     string
+		defaultCert   string
+		defaultKey    string
+		staticCacheMB int
+		maxConns      int
+		maxConnsPerIP int
 	)
 
 	flag.StringVar(&hubWSURL, "hub", envOr("FNDECK_HUB_WS_URL", ""), "Hub 边缘网关控制入口地址（如 wss://hub.example.com/gateway/connect）")
@@ -42,6 +44,8 @@ func main() {
 	flag.StringVar(&defaultCert, "tls-cert", envOr("FNDECK_TLS_CERT_FILE", ""), "可选：默认泛域名 TLS 证书路径")
 	flag.StringVar(&defaultKey, "tls-key", envOr("FNDECK_TLS_KEY_FILE", ""), "可选：默认泛域名 TLS 私钥路径")
 	flag.IntVar(&staticCacheMB, "static-cache-mb", envInt("FNDECK_STATIC_CACHE_MB", 128), "静态站点本地内存 LRU 缓存上限（MB）")
+	flag.IntVar(&maxConns, "max-conns", envInt("FNDECK_MAX_CONNS", 4096), "单网关全局最大并发连接上限（过载保护）")
+	flag.IntVar(&maxConnsPerIP, "max-conns-per-ip", envInt("FNDECK_MAX_CONNS_PER_IP", 120), "单 IP 最大并发连接上限（防慢连接占坑）")
 	flag.Parse()
 
 	if strings.TrimSpace(hubWSURL) == "" || strings.TrimSpace(gatewayUID) == "" || strings.TrimSpace(gatewayToken) == "" {
@@ -57,6 +61,7 @@ func main() {
 	hubClient := edgegateway.NewHubClient(hubWSURL, gatewayUID, gatewayToken, store, agentHub)
 	reporter := edgegateway.NewReporter(gatewayUID, hubClient)
 	srvHandler := edgegateway.NewServer(gatewayUID, store, agentHub, hubClient, reporter)
+	srvHandler.SetConnLimits(int64(maxConns), maxConnsPerIP)
 
 	hubClient.ActiveConns = srvHandler.ActiveConns
 	hubClient.QueueStats = reporter.Stats
@@ -64,10 +69,14 @@ func main() {
 	go hubClient.RunForever(ctx)
 	go reporter.Run(ctx)
 
+	// 严格收紧 HTTP 头读取超时（防 Slowloris）、请求头字节上限（64KB）与空闲连接回收超时，避免不设上限导致连接耗尽；
+	// 不强设短 WriteTimeout 以原生兼容大模型 SSE 流式输出与 WebSocket 长连接。
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           srvHandler,
-		ReadHeaderTimeout: 15 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	var httpsSrv *http.Server
@@ -75,7 +84,9 @@ func main() {
 		httpsSrv = &http.Server{
 			Addr:              httpsAddr,
 			Handler:           srvHandler,
-			ReadHeaderTimeout: 15 * time.Second,
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 			TLSConfig: &tls.Config{
 				MinVersion:     tls.VersionTLS12,
 				GetCertificate: store.GetCertificate,

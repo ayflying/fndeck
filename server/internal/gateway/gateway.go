@@ -102,6 +102,8 @@ func (g *Gateway) HookBeforeServe(r *ghttp.Request) {
 	if g.applyBaselineSecurity(r) {
 		return
 	}
+	// 剥离外部客户端可能伪造的平台内部头（X-Fndeck-Workspace / X-Fndeck-Custom-Domain 等），再由网关权威写入。
+	StripExternalInternalHeaders(r.Request)
 	if prefix, matched := ExtractSubdomainPrefix(r.Host, BaseDomain()); matched && len(SplitSubdomainCandidates(prefix)) > 0 {
 		g.serveSubdomainPrefix(r, prefix)
 		r.ExitAll()
@@ -121,13 +123,13 @@ func (g *Gateway) serveAppRequest(r *ghttp.Request, wsSlug, appSlug string) {
 
 	var ws *entity.Workspaces
 	if err := dao.Workspaces.Ctx(ctx).Where(do.Workspaces{Slug: wsSlug}).Scan(&ws); err != nil || ws == nil {
-		secguard.RecordAnomaly(ctx, secguard.ExtractRealClientIP(r.Request), "subdomain_404", 1)
+		secguard.RecordAnomaly(ctx, secguard.ExtractRealClientIP(r.Request), "subdomain_404", 2)
 		writeGatewayErr(r, http.StatusNotFound, "工作空间不存在")
 		return
 	}
 	var appRec *entity.Apps
 	if err := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: ws.Id, Slug: appSlug}).Scan(&appRec); err != nil || appRec == nil {
-		secguard.RecordAnomaly(ctx, secguard.ExtractRealClientIP(r.Request), "subdomain_404", 1)
+		secguard.RecordAnomaly(ctx, secguard.ExtractRealClientIP(r.Request), "subdomain_404", 2)
 		writeGatewayErr(r, http.StatusNotFound, "目标应用不存在")
 		return
 	}

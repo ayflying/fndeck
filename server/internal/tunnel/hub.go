@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
+	"github.com/ayflying/fndeck/server/internal/service/secguard"
 )
 
 // AgentAuthFunc 用于校验接入 Agent 的节点标识与持久令牌。
@@ -203,11 +204,21 @@ func (h *Hub) OfflineSince(nodeUID string) (time.Time, bool) {
 
 // HandleAgentConnect 处理 Agent 主动发起的 WebSocket 长连接握手。
 func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
+	// 防爆破前置门禁：黑名单与联防封禁 IP 直接 403 秒拒，不穿透查库
+	if _, dec := secguard.CheckTunnelAuthPrecheck(r.Context(), r.Request); dec != nil {
+		r.Response.WriteHeader(dec.HTTPStatus)
+		r.Response.WriteJson(ghttp.DefaultHandlerResponse{
+			Code:    gcode.CodeNotAuthorized.Code(),
+			Message: dec.Message,
+		})
+		return
+	}
 	var (
 		nodeUID    = strings.TrimSpace(r.Header.Get("X-Agent-ID"))
 		agentToken = strings.TrimSpace(r.Header.Get("X-Agent-Token"))
 	)
 	if nodeUID == "" || agentToken == "" {
+		secguard.RecordAuthFailure(r.Context(), r.Request, "agent_missing_auth")
 		r.Response.WriteHeader(http.StatusUnauthorized)
 		r.Response.WriteJson(ghttp.DefaultHandlerResponse{
 			Code:    gcode.CodeNotAuthorized.Code(),
@@ -221,6 +232,7 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 	h.mu.RUnlock()
 	if authFn != nil {
 		if err := authFn(r.Context(), nodeUID, agentToken); err != nil {
+			secguard.RecordAuthFailure(r.Context(), r.Request, "agent_bad_token")
 			r.Response.WriteHeader(http.StatusUnauthorized)
 			r.Response.WriteJson(ghttp.DefaultHandlerResponse{
 				Code:    gcode.CodeNotAuthorized.Code(),

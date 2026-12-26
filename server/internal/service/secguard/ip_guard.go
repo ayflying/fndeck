@@ -61,59 +61,8 @@ type localBanEntry struct {
 	expiresAt time.Time
 }
 
-// suspiciousExactPaths 命中即判为漏洞探测的精确敏感路径（小写比较）。
-var suspiciousExactPaths = map[string]struct{}{
-	"/.env":                  {},
-	"/.env.local":            {},
-	"/.env.production":       {},
-	"/.env.bak":              {},
-	"/.git/config":           {},
-	"/.git/head":             {},
-	"/.svn/entries":          {},
-	"/.ds_store":             {},
-	"/.aws/credentials":      {},
-	"/wp-login.php":          {},
-	"/xmlrpc.php":            {},
-	"/phpmyadmin":            {},
-	"/pma":                   {},
-	"/server-status":         {},
-	"/actuator/env":          {},
-	"/actuator/heapdump":     {},
-	"/config.php":            {},
-	"/boaform/admin/formlogin": {},
-}
-
-// suspiciousPathPrefixes 命中即判为漏洞探测的路径前缀（小写比较）。
-var suspiciousPathPrefixes = []string{
-	"/.git/",
-	"/.svn/",
-	"/.hg/",
-	"/.aws/",
-	"/wp-admin/",
-	"/wp-includes/",
-	"/wp-content/",
-	"/phpmyadmin/",
-	"/cgi-bin/",
-}
-
-// IsSuspiciousScanPath 判断请求路径是否为互联网常见的恶意扫描/敏感文件探测路径。
-func IsSuspiciousScanPath(rawPath string) bool {
-	p := strings.ToLower(strings.TrimSpace(rawPath))
-	if p == "" || p == "/" {
-		return false
-	}
-	if _, ok := suspiciousExactPaths[p]; ok {
-		return true
-	}
-	for _, pref := range suspiciousPathPrefixes {
-		if strings.HasPrefix(p, pref) {
-			return true
-		}
-	}
-	return false
-}
-
-// IsBypassPath 判断是否为绝不能被安全限流/自动封禁阻断的内部或探活路径。
+// IsBypassPath 判断是否为绝不能被普通业务 QPS 限流阻断的内部或探活路径。
+// 注意：/agent/connect 与 /gateway/connect 虽然跳过普通业务限流，但仍由 CheckTunnelAuthPrecheck 与 RecordAuthFailure 防爆破保护。
 func IsBypassPath(rawPath string) bool {
 	p := strings.TrimSpace(rawPath)
 	switch {
@@ -164,7 +113,16 @@ func CheckRequest(ctx context.Context, req *http.Request) (clientIP string, deci
 			Message:    fmt.Sprintf("来源 IP 因异常访问已被临时封禁（剩余约 %d 秒）", ban.RemainingSec),
 		}
 	}
-	if cfg.BlockSuspiciousScan && IsSuspiciousScanPath(req.URL.Path) {
+	if !ValidateRequestHost(req.Host) {
+		RecordAnomaly(ctx, clientIP, "malformed_host", 5)
+		return clientIP, &BlockDecision{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       "SEC_MALFORMED_HOST",
+			Message:    "请求 Host 头格式不合法",
+		}
+	}
+	// 使用 EscapedPath 保留路径段中的原始双斜杠与编码点号（如 //、%2e），同时不误伤合法 Query 参数。
+	if cfg.BlockSuspiciousScan && (IsSuspiciousScanPath(req.URL.EscapedPath()) || IsSuspiciousScanPath(req.URL.Path)) {
 		RecordAnomaly(ctx, clientIP, "scan:"+req.URL.Path, 5)
 		return clientIP, &BlockDecision{
 			HTTPStatus: http.StatusNotFound,
@@ -461,6 +419,10 @@ func ResetLocalStateForTest() {
 	poolWakingApps = make(map[int64]map[int64]int)
 	localColdIPMin = make(map[string]localCounter)
 	coldStartMu.Unlock()
+
+	ipConnMu.Lock()
+	ipConnCount = make(map[string]int)
+	ipConnMu.Unlock()
 }
 
 func banKey(ip string) string {

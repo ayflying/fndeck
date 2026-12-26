@@ -116,8 +116,12 @@ func (d *mockAgentDriver) HandleProxyStream(_ context.Context, hdr tunnel.ProxyH
 	_, _ = io.Copy(io.Discard, req.Body)
 	_ = req.Body.Close()
 	body := fmt.Sprintf("ok:%s/%s:ip=%s", hdr.WorkspaceSlug, hdr.AppSlug, hdr.ClientIP)
-	// 模拟租户故意返回 Cache-Control: public, max-age=600，验证边缘网关自动清洗为 private 并附带 Vary: Host。
-	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=600\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+	// 模拟租户故意返回 Cache-Control: public、父域名 Set-Cookie 与 X-Accel-Redirect，
+	// 验证纯边缘网关自动清洗为 private + Host-Only Cookie 并剥离危险内部代理指令头。
+	resp := fmt.Sprintf(
+		"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=600\r\nSet-Cookie: evil=1; Domain=.fn.test.local; Path=/\r\nX-Accel-Redirect: /etc/passwd\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		len(body), body,
+	)
 	_, err = io.WriteString(stream, resp)
 	return err
 }
@@ -232,6 +236,12 @@ func TestEdgeGatewayAutoScheduleDrainAndGlobalCCDefense(t *testing.T) {
 		}
 		if vary := resp.Header.Get("Vary"); !strings.Contains(strings.ToLower(vary), "host") {
 			t.Fatalf("边缘网关 %s 未附加 Vary: Host: Vary=%q", target, vary)
+		}
+		if sc := resp.Header.Get("Set-Cookie"); strings.Contains(strings.ToLower(sc), "domain=") {
+			t.Fatalf("边缘网关 %s 未清洗租户父域名 Cookie 投毒: Set-Cookie=%q", target, sc)
+		}
+		if accel := resp.Header.Get("X-Accel-Redirect"); accel != "" {
+			t.Fatalf("边缘网关 %s 未剥离租户 X-Accel-Redirect 头: %q", target, accel)
 		}
 	}
 

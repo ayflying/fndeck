@@ -177,9 +177,19 @@ func (gh *GatewayHub) PeerGatewayMap(excludeGatewayUID string) map[string]string
 
 // HandleGatewayConnect 处理纯边缘 Gateway 主动发起的 WebSocket + yamux 控制长连接握手。
 func (gh *GatewayHub) HandleGatewayConnect(r *ghttp.Request) {
+	// 防爆破前置门禁：黑名单与联防封禁 IP 直接 403 拒绝，禁止穿透查询数据库
+	if _, dec := secguard.CheckTunnelAuthPrecheck(r.Context(), r.Request); dec != nil {
+		r.Response.WriteHeader(dec.HTTPStatus)
+		r.Response.WriteJson(ghttp.DefaultHandlerResponse{
+			Code:    gcode.CodeNotAuthorized.Code(),
+			Message: dec.Message,
+		})
+		return
+	}
 	gwUID := strings.TrimSpace(r.Header.Get("X-Gateway-ID"))
 	gwToken := strings.TrimSpace(r.Header.Get("X-Gateway-Token"))
 	if gwUID == "" || gwToken == "" {
+		secguard.RecordAuthFailure(r.Context(), r.Request, "gateway_missing_auth")
 		r.Response.WriteHeader(http.StatusUnauthorized)
 		r.Response.WriteJson(ghttp.DefaultHandlerResponse{
 			Code:    gcode.CodeNotAuthorized.Code(),
@@ -197,6 +207,7 @@ func (gh *GatewayHub) HandleGatewayConnect(r *ghttp.Request) {
 	if provider != nil {
 		verifiedMeta, isDraining, err := provider.VerifyGatewayCredentials(r.Context(), gwUID, gwToken)
 		if err != nil {
+			secguard.RecordAuthFailure(r.Context(), r.Request, "gateway_bad_token")
 			r.Response.WriteHeader(http.StatusUnauthorized)
 			r.Response.WriteJson(ghttp.DefaultHandlerResponse{
 				Code:    gcode.CodeNotAuthorized.Code(),

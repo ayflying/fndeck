@@ -40,6 +40,7 @@ func (g *Gateway) proxyLocalTunnel(
 		ResponseHeaderTimeout: 30 * time.Second,
 		DisableKeepAlives:     true, // 单代理流对应单次请求/WebSocket 会话，避免复用流错配目标应用
 	}
+	origHost := r.Host
 	proxyStatus := http.StatusOK
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
@@ -47,6 +48,9 @@ func (g *Gateway) proxyLocalTunnel(
 			req.URL.Host = appRec.Slug + "." + ws.Slug + ".internal"
 			req.Header.Set("X-Fndeck-Workspace", ws.Slug)
 			req.Header.Set("X-Fndeck-App", appRec.Slug)
+			if clientIP != "" {
+				req.Header.Set("X-Fndeck-Client-IP", clientIP)
+			}
 		},
 		Transport:     transport,
 		FlushInterval: -1, // 立即刷新，原生支持大模型 SSE 流式输出
@@ -55,7 +59,7 @@ func (g *Gateway) proxyLocalTunnel(
 				onFirstResponse()
 			}
 			proxyStatus = resp.StatusCode
-			SanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
+			SanitizeTenantResponseHeaders(resp.StatusCode, resp.Header, origHost)
 			// 上游成功响应（含 HTTP 200 与 WebSocket 101 升级）即表明实例已唤醒运行，立即刷新副本数提示供 list_apps 实时反映 running 状态
 			if resp.StatusCode < http.StatusInternalServerError {
 				g.hub.SetAppReplicasHint(appRec.Id, 1)
@@ -96,6 +100,7 @@ func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw *CountingResponseWrite
 		return
 	}
 	wsSlug, appSlug := ws.Slug, appRec.Slug
+	origHost := r.Host
 	proxyStatus := http.StatusOK
 	proxy := httputil.NewSingleHostReverseProxy(parsed)
 	origDirector := proxy.Director
@@ -109,7 +114,7 @@ func (g *Gateway) proxyDirectIngress(r *ghttp.Request, rw *CountingResponseWrite
 			onFirstResponse()
 		}
 		proxyStatus = resp.StatusCode
-		SanitizeMultiTenantCacheHeaders(resp.StatusCode, resp.Header)
+		SanitizeTenantResponseHeaders(resp.StatusCode, resp.Header, origHost)
 		return nil
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, proxyErr error) {

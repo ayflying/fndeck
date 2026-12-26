@@ -20,6 +20,7 @@ import (
 
 const (
 	fndeckEgressChain = "FNDECK-APP-EGRESS"
+	fndeckInputChain  = "FNDECK-APP-INPUT"
 	runtimeNonRootUID = 10001
 	runtimeNonRootGID = 10001
 	maxDepsDirBytes   = 256 << 20 // 单份依赖缓存目录上限 256MB，防装包写爆宿主机磁盘
@@ -279,9 +280,42 @@ func applyIptablesEgressRules(subnet string, allowed []egressEndpoint) error {
 	if err := run("-A", fndeckEgressChain, "-j", "RETURN"); err != nil {
 		return err
 	}
-	// 6. 幂等挂载到 DOCKER-USER 首位
+	// 6. 幂等挂载到 DOCKER-USER 首位（拦住容器 -> 局域网/P2P 其他机器与跨网段探测）
 	if err := run("-C", "DOCKER-USER", "-s", subnet, "-j", fndeckEgressChain); err != nil {
 		if insErr := run("-I", "DOCKER-USER", "1", "-s", subnet, "-j", fndeckEgressChain); insErr != nil {
+			return insErr
+		}
+	}
+
+	// 7. 同步加固 Linux INPUT 链（FNDECK-APP-INPUT）：
+	// DOCKER-USER 仅作用于 FORWARD 转发流量，无法拦住容器直接访问宿主机自身 IP（如网桥网关 172.x.0.1 或宿主机 0.0.0.0 监听端口，
+	// 如宿主机 SSH、托管 PG/Redis 映射端口、NAS 管理后台等）。通过 INPUT 链仅放行回包、宿主机 DNS(53) 与显式白名单端点，
+	// 其余所有容器直连宿主机本地端口的探测一律 DROP，彻底封死横向探测宿主机服务。
+	_ = run("-N", fndeckInputChain)
+	if err := run("-F", fndeckInputChain); err != nil {
+		return err
+	}
+	if err := run("-A", fndeckInputChain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"); err != nil {
+		return err
+	}
+	// 放行 Docker 内嵌 DNS 与宿主机本地 DNS 解析端口（UDP/TCP 53），保证外网域名解析正常
+	if err := run("-A", fndeckInputChain, "-p", "udp", "--dport", "53", "-j", "RETURN"); err != nil {
+		return err
+	}
+	if err := run("-A", fndeckInputChain, "-p", "tcp", "--dport", "53", "-j", "RETURN"); err != nil {
+		return err
+	}
+	// 精确放行与宿主机同机的白名单端点（例如 Hub 数据面接口或显式授权的独立 PG 端口）
+	for _, ep := range allowed {
+		if err := run("-A", fndeckInputChain, "-d", ep.IP, "-p", "tcp", "--dport", strconv.Itoa(ep.Port), "-j", "RETURN"); err != nil {
+			return err
+		}
+	}
+	if err := run("-A", fndeckInputChain, "-j", "DROP"); err != nil {
+		return err
+	}
+	if err := run("-C", "INPUT", "-s", subnet, "-j", fndeckInputChain); err != nil {
+		if insErr := run("-I", "INPUT", "1", "-s", subnet, "-j", fndeckInputChain); insErr != nil {
 			return insErr
 		}
 	}

@@ -21,8 +21,13 @@ import (
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
+const (
+	// defaultEdgeMaxConns 纯边缘网关单实例全局并发连接硬上限（防止 CC/慢连接打垮进程，可通过 FNDECK_MAX_CONNS 调整）。
+	defaultEdgeMaxConns = 4096
+)
+
 // Server 为纯边缘零主库入口 HTTP/HTTPS 服务，与 proxy.go 按职责拆分：
-// - server.go：入口鉴权、/health 探针、/agent/connect 隧道接管、域名路由、静态站点直出；
+// - server.go：入口鉴权、防火墙/并发闸门、/health 探针、/agent/connect 防爆破隧道接管、域名路由、静态站点直出；
 // - proxy.go：直连 Ingress、本地 Agent 数据隧道代理、重启自愈 singleflight 与跨网关兜底转发。
 type Server struct {
 	gatewayUID  string
@@ -32,6 +37,8 @@ type Server struct {
 	reporter    *Reporter
 	upgrader    websocket.Upgrader
 	activeConns atomic.Int64
+	maxConns    int64
+	maxPerIP    int
 
 	// hostedApps 记录本会话期间已确认托管的 "<node_uid>:<app_id>"，节点重连时清空以触发首包自愈。
 	hostedMu    sync.RWMutex
@@ -51,6 +58,7 @@ func NewServer(gatewayUID string, store *Store, agentHub *tunnel.Hub, hubClient 
 		agentHub:   agentHub,
 		hubClient:  hubClient,
 		reporter:   reporter,
+		maxConns:   defaultEdgeMaxConns,
 		hostedApps: make(map[string]struct{}),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
@@ -63,6 +71,16 @@ func NewServer(gatewayUID string, store *Store, agentHub *tunnel.Hub, hubClient 
 		}, nil)
 	}
 	return s
+}
+
+// SetConnLimits 配置全局最大并发连接数与单 IP 最大并发连接数（<=0 保持安全基线默认值）。
+func (s *Server) SetConnLimits(maxTotal int64, maxPerIP int) {
+	if maxTotal > 0 {
+		s.maxConns = maxTotal
+	}
+	if maxPerIP > 0 {
+		s.maxPerIP = maxPerIP
+	}
 }
 
 // ActiveConns 返回当前边缘网关正在处理的并发请求数。
@@ -81,24 +99,41 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.activeConns.Add(1)
+	// 全局过载保护：超出单实例最大并发连接硬上限直接 503 快速拒收，保住网关进程与管理隧道存活。
+	cur := s.activeConns.Add(1)
 	defer s.activeConns.Add(-1)
+	if s.maxConns > 0 && cur > s.maxConns {
+		w.Header().Set("Retry-After", "2")
+		writeEdgeJSON(w, http.StatusServiceUnavailable, "边缘网关当前并发已达保护上限，请稍后重试")
+		return
+	}
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	w.Header().Set("X-Fndeck-Gateway", s.gatewayUID)
 
-	// 1. 最外层安全防护：白名单、全网联防封禁 IP、漏洞扫描探测拦截、单 IP 秒级限流与 CC 自动清洗。
+	// 1. 最外层安全防护：白名单、全网联防封禁 IP、畸形 Host、规范化漏洞扫描拦截、单 IP 秒级限流与 CC 自动清洗。
 	clientIP, dec := secguard.CheckRequest(r.Context(), r)
 	if dec != nil {
 		writeEdgeJSON(w, dec.HTTPStatus, dec.Message)
 		return
 	}
+	// 1.5 单 IP 并发连接闸门：防单 IP 慢连接/长连接占坑打爆网关。
+	releaseIPConn, connDec := secguard.AcquireIPConnSlot(r.Context(), clientIP, s.maxPerIP)
+	if connDec != nil {
+		w.Header().Set("Retry-After", "2")
+		writeEdgeJSON(w, connDec.HTTPStatus, connDec.Message)
+		return
+	}
+	defer releaseIPConn()
+
+	// 1.8 剥离外部客户端伪造的内部请求头，防止欺骗后端应用绕过自定义域名或来源 IP 校验。
+	gateway.StripExternalInternalHeaders(r)
 
 	// 2. 纯内存匹配泛域名或自定义独立域名（0 次访问数据库、0 次穿透 Hub）。
 	route, customHost, ok := s.resolveRoute(r)
 	if !ok {
-		secguard.RecordAnomaly(r.Context(), clientIP, "subdomain_404", 1)
+		secguard.RecordAnomaly(r.Context(), clientIP, "subdomain_404", 2)
 		writeEdgeJSON(w, http.StatusNotFound, "目标应用不存在")
 		return
 	}
@@ -136,13 +171,20 @@ func (s *Server) handleHealth(w http.ResponseWriter) {
 }
 
 func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
+	// 防爆破前置门禁：已被黑名单或全网联防封禁的攻击者 IP 直接 403 秒拒
+	if _, dec := secguard.CheckTunnelAuthPrecheck(r.Context(), r); dec != nil {
+		writeEdgeJSON(w, dec.HTTPStatus, dec.Message)
+		return
+	}
 	nodeUID := strings.TrimSpace(r.Header.Get("X-Agent-ID"))
 	agentToken := strings.TrimSpace(r.Header.Get("X-Agent-Token"))
 	if nodeUID == "" || agentToken == "" {
+		secguard.RecordAuthFailure(r.Context(), r, "edge_agent_missing_auth")
 		writeEdgeJSON(w, http.StatusUnauthorized, "缺少 X-Agent-ID 或 X-Agent-Token 节点认证头")
 		return
 	}
 	if !s.store.VerifyAgentToken(nodeUID, agentToken) {
+		secguard.RecordAuthFailure(r.Context(), r, "edge_agent_bad_token")
 		writeEdgeJSON(w, http.StatusUnauthorized, "节点认证令牌无效或节点尚未同步至边缘网关")
 		return
 	}

@@ -140,12 +140,18 @@ func RegisterRoutes(s *ghttp.Server) {
 	// 多副本 Hub 内部跨节点控制指令转发入口（HMAC 签名校验）
 	s.BindHandler("POST:/internal/peer/control", tunnelHub.HandlePeerControl)
 
-	// Agent 短期签名代码包下载接口（仅校验 HMAC 签名与有效期）
+	// Agent 短期签名代码包下载接口（防爆破前置拦截 + HMAC 签名与有效期校验）
 	s.BindHandler("GET:/internal/artifacts/download", func(r *ghttp.Request) {
+		if _, dec := secguard.CheckTunnelAuthPrecheck(r.Context(), r.Request); dec != nil {
+			r.Response.WriteHeader(dec.HTTPStatus)
+			r.Response.WriteJson(g.Map{"code": dec.HTTPStatus, "message": dec.Message})
+			return
+		}
 		relPath := strings.TrimSpace(r.Get("path").String())
 		expires, _ := strconv.ParseInt(r.Get("expires").String(), 10, 64)
 		sig := strings.TrimSpace(r.Get("sig").String())
 		if !artifact.VerifyDownloadSignature(relPath, expires, sig) {
+			secguard.RecordAuthFailure(r.Context(), r.Request, "artifact_bad_sig")
 			r.Response.WriteHeader(http.StatusForbidden)
 			r.Response.WriteJson(g.Map{"code": 403, "message": "代码包下载签名无效或已过期"})
 			return
