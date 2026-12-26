@@ -1,6 +1,6 @@
 # fndeck REST API、内置数据接口与 MCP 契约
 
-> 文档状态：一期（M1~M3）已实现并验收，二期（M4 云关系数据库 HTTP SQL + Redis KV）契约补齐待确认  
+> 文档状态：已同步当前生产实现（含纯边缘入口网关自上报管理接口、SQL 代理安全护栏与完整 MCP 工具集）  
 > 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向迷你项目代码的内置数据 API 契约。  
 > 实现约定：全部 REST 接口按 GoFrame v2 规范在 `server/api/*/v1/*.go` 定义请求/响应结构体（含 `g.Meta` 路由、HTTP 方法与 `v:` 校验规则），通过 `gf gen ctrl` 生成接口与控制器骨架，并使用 GoFrame 标准响应中间件统一包装返回。
 
@@ -49,8 +49,8 @@
 | `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发 Agent 接入令牌并登记新节点（指定归属节点池、名称、架构与直连地址） | `super_admin` |
 | `POST` | `/api/v1/admin/nodes/{id}/bootstrap-token` | 再次获取尚未连接成功节点的接入令牌与编排（支持主动重置；首次连接成功后自动焚毁密文并禁止回显） | `super_admin` |
 | `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、归属节点池、CPU 架构、直连入口地址；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
-| `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关，或注册新边缘网关并一次性签发 `fng_` 接入令牌 | `super_admin` |
-| `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关地址/区域/权重/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
+| `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关（实时融合内存中枢生效地址与来源），或注册新边缘网关并一次性签发 `fng_` 接入令牌（仅 `name` 必填，`agent_ws_url`/`public_url`/`peer_url` 均可留空以自动采用网关容器编排上报或网卡自动发现地址） | `super_admin` |
+| `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关名称/区域/权重/可选覆盖地址/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/drain` | 一键切换边缘网关排空维护状态（网关 `/health` 即时返回 `503` 且通知 Agent 摘除隧道） | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/reset-token` | 重置边缘网关接入令牌并主动断开旧会话 | `super_admin` |
 | `GET` | `/api/v1/admin/settings` | 读取系统动态配置快照（平台基础策略 / 防刷保护 / OTLP / S3 / Casdoor，敏感密钥脱敏，附平台今日防刷消耗汇总） | `super_admin` |
@@ -134,7 +134,7 @@
    - `POST /data/v1/sql/batch` — 在**同一个 PostgreSQL 事务**内按顺序原子执行多条参数化 SQL（任一条失败整体回滚，适合建表迁移、扣库存/记账等强一致场景）：
      - 请求体：`{"statements": [{"sql": "UPDATE accounts SET balance = balance - $1 WHERE id = $2", "params": [10, 1]}, {"sql": "INSERT INTO logs(msg) VALUES ($1)", "params": ["ok"]}]}`
      - 响应体：`{"results": [{"rows_affected": 1}, {"rows_affected": 1}]}`
-   - **安全与限流护栏**：服务端共享连接池 + 事务内 `SET LOCAL ROLE` & `SET LOCAL search_path` 强制租户隔离；单条超时默认 `5s`；单次返回行数上限默认 `1000` 行；按 `app_id` 限制在途 SQL 并发度。
+   - **安全与限流护栏**：服务端共享连接池 + 事务内 `SET LOCAL ROLE` & `SET LOCAL search_path` 强制租户隔离；静态拦截 `set_config`、`DO`、`pg_sleep`、`dblink`、`pg_read_file`、`COPY ... PROGRAM` 等越权与 DoS 语句；单条超时默认 `5s`；单次返回行数上限默认 `1000` 行；按 `app_id` 限制在途 SQL 并发度。
 2. **兼容传统 ORM（同内网/直连场景）：标准 `DATABASE_URL` 环境变量**
    - Hub 仍自动向容器注入隔离后的标准 PostgreSQL `DATABASE_URL`，兼容 `pg` / `Prisma` / `Drizzle` / `psycopg` / `SQLAlchemy` 等原生驱动。
 

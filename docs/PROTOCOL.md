@@ -1,7 +1,7 @@
 # fndeck 通信协议、双驱动与通用运行时规范
 
-> 文档状态：讨论定稿（未进入编码）  
-> 目标：定义 Hub 与 Agent 的加密隧道协议、`docker` 与 `k3s-knative` 两种底层驱动的行为契约，以及免构建热加载运行时规范。
+> 文档状态：已同步当前生产实现（含纯边缘入口网关自上报调度、全网 CC 联防与 Docker 双链防火墙隔离）  
+> 目标：定义 Hub、纯边缘网关与 Agent 的加密隧道协议、`docker` 与 `k3s-knative` 两种底层驱动的行为契约，以及免构建热加载运行时规范。
 
 ---
 
@@ -74,10 +74,14 @@
 4. **常驻模式（`always-on`）**：若应用配置 `min_scale = 1`（如内网节点上的定时轮询或常驻小工具），跳过空闲休眠逻辑，并在异常退出时按重启策略自动拉起。
 
 ### 3.2 容器安全与资源隔离参数
-Agent 创建容器时强制写入：
+Agent 创建租户容器时强制写入：
 - 资源限额：`NanoCPUs`、`Memory`、`MemorySwap`（禁止无限吃 swap）、`PidsLimit`（防 Fork 炸弹，默认 `128`）。
 - 文件系统：`ReadonlyRootfs = true`（根文件系统只读），仅挂载受限大小的 `/tmp`（如 `64MB`）及只读代码包目录。
-- 网络与权限：使用专用隔离 Bridge 网络，`CapDrop = ["ALL"]`，禁止 `privileged`，并注入防访问宿主机敏感网段的网络策略。
+- 网络与权限：使用专用隔离 Bridge 网络（默认禁用容器间 ICC 互通），`CapDrop = ["ALL"]`，禁止 `privileged` 与 `hostNetwork`。
+- **双链 `iptables` 宿主机与出站防护**：Agent 容器按最小权限授予 `cap_add: [NET_ADMIN]`（无需 `privileged`），镜像同时内置 `iptables`（nftables）与 `iptables-legacy` 并自动探测与宿主机 Docker 匹配的表后端；启动时幂等维护两条专用链：
+  - `FNDECK-APP-EGRESS`（挂载至 `DOCKER-USER`，若宿主机无该链则自动兜底挂载至 `FORWARD`）：拦截租户容器访问私网网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`）、链路本地与云元数据段（`169.254.0.0/16`），仅按需放行必要公网与显式注入的数据通道；
+  - `FNDECK-APP-INPUT`（挂载至 `INPUT`）：按租户子网拦截容器直接探测宿主机本机管理端口（如 SSH、数据库、宿主机面板、Agent/Hub 内网口），仅放行已建连接回包、DNS 与显式允许的本机代理端口。
+- **依赖装包安全守卫**：解析 `package.json` / `requirements.txt` 时强制拦截本地文件路径、`git+`/`http(s)` 任意源与危险命令行参数，Node/Bun 装包默认附带 `--ignore-scripts` 阻断恶意安装钩子执行。
 
 ---
 

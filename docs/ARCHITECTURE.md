@@ -1,6 +1,6 @@
 # fndeck 系统架构总览
 
-> 文档状态：一期（M1~M3）已实现并验收，二期（M4 数据层与扩容增强）设计定稿待确认  
+> 文档状态：已同步当前生产实现（含 Hub 中枢调度、纯边缘零主库网关、CC 全网联防、多租户安全加固与分级数据池）  
 > 目标：为 AI 碎片化开发的迷你项目与小工具，提供一套可自托管、支持多用户隔离、统一纳管 K3s 与纯 Docker 设备的轻量云函数与弹性服务底座。
 
 ---
@@ -22,34 +22,37 @@
                 公网用户 / 迷你项目前端 / AI 客户端
                                │
                  ┌─────────────▼─────────────┐
-                 │  前置反向代理 (Nginx/Caddy) │
-                 │  • 泛域名 TLS 证书终止     │
-                 │  • *.fn.<domain> 转发      │
+                 │ 前置反代/LB (Nginx/Caddy) │  (可选，亦支持网关原生 SNI HTTPS)
                  └─────────────┬─────────────┘
-                               │ 纯 HTTP + WebSocket
+                               │ 公网泛域名/自定义域名流量
                  ┌─────────────▼─────────────┐
-                 │        fndeck Hub         │  (GoFrame v2 服务端)
-                 │  • 多用户 / RBAC / PAT鉴权 │
-                 │  • 泛域名流量网关与限流    │
-                 │  • REST API / MCP / CLI   │
-                 │  • 内置轻量数据 API (KV/表)│
-                 │  • PG 主库迁移 & Schema管理│
-                 │  • Vue 3 极简只读状态页    │
+                 │  纯边缘入口网关 1..N 台     │  (fndeck-gateway，零主库/零 Redis)
+                 │ • 全内存路由/SNI/静态 LRU  │
+                 │ • WAF/CC 清洗与全网联防    │
+                 │ • 日志队列削峰 & 预聚合上报 │
                  └──────┬─────────────┬──────┘
-         TLS 加密长连接  │             │  TLS 加密长连接
-       (控制信令+流量隧道)│             │ (控制信令+流量隧道)
-                 ┌──────▼──────┐ ┌────▼────────────┐
-                 │  Agent      │ │  Agent          │
-                 │ (Docker驱动)│ │ (K3s-Knative驱动)│
-                 │ NAS/纯Docker│ │ Linux K3s 集群  │
-                 │ 0↔1 唤醒休眠│ │ 0→N 弹性扩容    │
-                 └──────┬──────┘ └────┬────────────┘
-                        │             │
-                 ┌──────▼─────────────▼──────┐
-                 │     统一运行载体（双轨）    │
-                 │ • 热加载通用镜像(Node/Py)  │
-                 │ • 自定义 OCI 容器镜像      │
-                 └───────────────────────────┘
+         WSS+yamux 控制面│             │ Agent 并行数据隧道 (Hub 自动调度)
+         (快照/联防/上报)│             │
+        ┌───────────────▼───────┐     │
+        │     fndeck Hub 总控    │     │   (GoFrame v2 + PG + Redis)
+        │ • FNDECK_ROLE=all|ctrl│     │   • 单一总控，支持控数分离
+        │ • REST / MCP / Web台   │     │   • 自动下发 sync_gateways / 联防黑名单
+        │ • /data/v1/* 内置数据层│     │   • 网关容器编排自上报/自动发现地址
+        └───────┬───────────────┘     │
+                │ 单 Hub 控制长连接    │
+                ├─────────────────────┴──────────────┐
+         ┌──────▼──────┐                      ┌──────▼──────────┐
+         │  Agent      │                      │  Agent          │
+         │ (Docker驱动)│                      │ (K3s-Knative驱动)│
+         │ NAS/纯Docker│                      │ Linux K3s 集群  │
+         │ 0↔1 唤醒休眠│                      │ 0→N 弹性扩容    │
+         │ 双链防火墙  │                      │ NetworkPolicy   │
+         └──────┬──────┘                      └──────┬──────────┘
+                │                                    │
+         ┌──────▼────────────────────────────────────▼──────┐
+         │               统一运行载体（三轨）                 │
+         │ • 热加载通用镜像(Node/Bun/Py) • 自定义镜像 • 静态 │
+         └──────────────────────────────────────────────────┘
 ```
 
 ### 2.1 设备纳管红线
@@ -87,8 +90,9 @@
 
 | 模块 | 技术选型 | 选型理由 |
 | :--- | :--- | :--- |
-| **Hub 中心控制面** | **Go + GoFrame v2（`gf`）** | 严格遵守 GoFrame 脚手架与分层规范，内置 HTTP Server、参数校验、ORM、配置与日志体系，开发维护一致高效 |
-| **Agent 节点代理** | Go（Docker Official SDK / Kubernetes `client-go`） | 轻量单二进制，支持 `linux/amd64` 与 `linux/arm64` 跨架构编译，可直接跑在纯 Docker/NAS 设备或 K3s Pod 中，不依赖本地数据库 |
+| **Hub 中心控制面** | **Go + GoFrame v2（`gf`）** | 严格遵守 GoFrame 脚手架与分层规范，支持 `FNDECK_ROLE=all|control` 控数分离，统一承担控制面、数据层、计费与边缘调度 |
+| **纯边缘入口网关** | Go（`fndeck-gateway`，零 PG / 零 Redis） | 仅凭 Hub 地址与令牌启动，容器编排配 `FNDECK_PUBLIC_URL` 自动上报（未配自动探测本机 IP+端口），纯内存热路径路由、SNI 证书与 WAF/CC 联防 |
+| **Agent 节点代理** | Go（Docker Official SDK / Kubernetes `client-go`） | 轻量单二进制，仅需配置单个 Hub 地址即可自动并行挂载多台边缘网关隧道，支持 `linux/amd64` 与 `linux/arm64` |
 | **长连接复用隧道** | WebSocket over TLS + `yamux` 多路复用 | 穿透前置 Nginx/Caddy 零障碍，单条加密连接同时承载控制指令与多路并发 HTTP 流量 |
 | **主数据库与内置数据层** | **PostgreSQL（主库/SQL/集合）+ Redis（可选/推荐 KV 与分布式协调）** + `golang-migrate` 迁移 | PG 承载 Hub 元数据、轻量集合与应用独立 Schema；KV 抽象可插拔驱动，接入 Redis（兼容 Valkey / Redis Cluster）卸载高并发缓存压力并支持横向扩容，未配置 Redis 时自动降级回 PG |
 | **K3s 弹性引擎** | K3s + Knative Serving + Kourier（轻量网关） | CNCF 成熟方案，提供标准并发驱动的 `0 → N` 扩缩容与请求队列唤醒 |
@@ -144,6 +148,7 @@
 | **标准默认档（推荐）** | `docker compose up -d` | `hub` + `postgres` + `redis` | **一条命令全部拉起**，仅 3 个轻量容器（合计约 300MB 内存），共享内网、自动健康检查，开箱即享完整 Redis KV + PG 独立关系库 + `/data/v1/sql`。 |
 | **极简降级档** | 去掉 `redis` 且留空 `FNDECK_REDIS_URL` | `hub` + `postgres` | 极低配机器仅需 2 个容器，KV 自动透明降级回 PG `app_kv`，无需改任何代码。 |
 | **扩展对象存储档（可选）** | `docker compose --profile s3 up -d` | `hub` + `postgres` + `redis` + `minio/rustfs` | 需要本地自托管 S3 存储代码包或文件时按需开启；若直接使用外部 S3 兼容对象存储，只填 `.env` 环境变量，**无需多起容器**。 |
+| **扩展纯边缘网关档（可选）** | `docker compose --profile gateway up -d` 或独立服务器运行 `fndeck-gateway` | 仅 `gateway`（零主库依赖） | 配合 `FNDECK_ROLE=control` 实现控数分离；仅需配置 `FNDECK_HUB_WS_URL`、令牌与 `FNDECK_PUBLIC_URL`，连上 Hub 后自动上报并调度全网 Agent 建连。 |
 | **外接托管/集群档** | 修改 `.env` 连接串 | 仅 `hub`（可多副本） | 将 `FNDECK_DB_DSN` / `FNDECK_REDIS_URL` 指向外部高可用 PostgreSQL 集群与 Redis Cluster，编排与业务代码零改动平滑扩容。 |
 
 ---
@@ -177,49 +182,58 @@
 3. **节点与镜像权限隔离**：
    - 普通用户禁止挂载宿主机路径、禁止开启特权容器（`privileged`）、禁止绑定宿主机网络（`hostNetwork`）。
    - 自定义镜像轨道默认仅允许管理员或指定白名单镜像仓库，防止恶意容器提权。
-4. **内网防护（防 SSRF 穿透）**：
-   - 运行时容器默认放入隔离网段，禁止访问宿主机内网敏感地址（如本地 Docker Socket、云厂商 Metadata、宿主机管理后台端口），只允许访问公网及 Hub 显式注入的 `FNDECK_DATA_URL` / `DATABASE_URL`。
-5. **凭据与密钥保护**：
+4. **网关防火墙与全网联防**：
+   - 入口层内置轻量 WAF 与 CC 清洗引擎（阻断高危探测路径、SQLi/XSS/路径穿越/命令注入/可疑扫描器特征、隧道认证防爆破、全局/单 IP 并发连接上限及防 Slowloris 请求头超时）。
+   - 任一边缘网关触发恶意 IP 封禁后自动去重上报 Hub，Hub 防抖合批广播至全部在线边缘网关与全部在线 Agent 实现秒级全网联防。
+5. **跨应用租户隔离与内网防火墙（防横向穿透与 SSRF）**：
+   - **HTTP 响应清洗与信任头剥离**：网关入口强制剥离外部伪造的内部代理头，出口自动剥离租户返回的父域名 `Set-Cookie`（防跨子域 Cookie 投毒）、`X-Accel-Redirect` / `X-Sendfile` 等内部反代指令头，并将租户 `Cache-Control: public` 收紧为 `private` 且附加 `Vary: Host`。
+   - **Docker 双链主机与出站隔离**：Agent 为租户创建隔离 Bridge 网络并自动注入 `iptables` 规则（自动适配 `nft` / `legacy` 后端及 `DOCKER-USER` / `FORWARD` 兜底）：`FNDECK-APP-EGRESS` 阻断容器访问私有网段、Metadata 及其他租户容器，`FNDECK-APP-INPUT` 阻断容器访问宿主机自身全部非显式放行端口（需为 Agent 授予最小化 `cap_add: [NET_ADMIN]`，严禁使用 `privileged`）。
+   - **SQL 代理防逃逸与装包防注入**：`/data/v1/sql` 事务内强制 `SET LOCAL ROLE` + `SET LOCAL search_path` + 超时保护，并静态拦截 `set_config`、`DO`、`pg_sleep`、`dblink`、`pg_read_file` 等越权/DoS 原语；依赖安装严格校验依赖清单并禁用危险生命周期脚本与本地路径/命令行参数注入。
+6. **凭据与密钥保护**：
    - 应用环境变量（如大模型 API Key）在 Hub 数据库中采用对称加密（AES-256-GCM）落盘，接口与日志永不回显明文。
-   - 节点注册使用一次性签发令牌交换独立节点凭据，支持单节点随时吊销。
+   - 节点注册使用一次性签发令牌交换独立节点凭据（首次连接后即焚密文）；边缘网关跨机兜底转发使用独立派生的短期 HMAC 签名密钥校验，支持单节点/单网关随时吊销。
 
 ---
 
-## 7. 建议代码目录规划（遵循 GoFrame v2 脚手架 + Vue 3 分离规范，暂不生成代码）
+## 7. 当前代码目录结构（GoFrame v2 + Vue 3 分层规范）
 
 遵循“按职责拆成短小、独立模块，严格对齐 GoFrame v2 脚手架”的原则：
 
 ```text
 fndeck/
-├── server/                          # Hub 后端（标准 GoFrame v2 脚手架工程）
+├── server/                          # 后端（标准 GoFrame v2 脚手架工程）
 │   ├── main.go                      # Hub 主程序入口
 │   ├── api/                         # 接口契约定义（v1 手写契约，接口文件由 gf gen ctrl 生成）
 │   ├── cmd/
 │   │   ├── migrate/                 # PostgreSQL 主数据库版本迁移命令入口
 │   │   ├── agent/                   # 节点 Agent 轻量二进制入口（Docker / K3s 双驱动）
+│   │   ├── gateway/                 # 纯边缘零主库入口网关二进制入口（fndeck-gateway）
 │   │   └── cli/                     # 开发者命令行工具 fndeckctl 入口
 │   ├── hack/                        # GoFrame CLI 代码生成配置（config.yaml）
 │   ├── internal/
 │   │   ├── cmd/                     # Hub 启动命令、路由注册与中间件装配
 │   │   ├── consts/                  # 全局常量与错误码定义
 │   │   ├── controller/              # 薄控制器层（由 gf gen ctrl 生成骨架）
-│   │   ├── service/                 # 核心业务层（auth/workspace/node/app/data/mcp 等按模块拆分）
+│   │   ├── service/                 # 核心业务层（auth/app/appdata/gatewaymgr/secguard/telemetry 等按域拆分）
 │   │   ├── dao/                     # 数据访问层（由 gf gen dao 生成，严禁手改）
 │   │   ├── model/
 │   │   │   ├── do/                  # 数据操作对象（由 gf gen dao 生成，严禁手改）
 │   │   │   └── entity/              # 数据表实体模型（由 gf gen dao 生成，严禁手改）
-│   │   ├── gateway/                 # 泛域名流量网关、限流、访问控制与隧道转发
-│   │   ├── tunnel/                  # Hub ↔ Agent 加密长连接与 yamux 多路复用协议
-│   │   └── driver/                  # Agent 侧统一驱动接口与 docker / knative 双实现
+│   │   ├── gateway/                 # Hub 内置泛域名网关、响应安全清洗、限流与隧道转发
+│   │   ├── edgegateway/             # 纯边缘零主库网关引擎（内存快照、自上报发现、排队上报）
+│   │   ├── tunnel/                  # Hub ↔ Agent / Gateway 加密长连接、yamux 复用与自动调度
+│   │   ├── hostmetrics/             # 宿主机 CPU/内存/磁盘/网络与可达 IP 探测公共模块
+│   │   └── driver/                  # Agent 侧统一驱动接口与 docker（含双链防火墙与装包守卫）/ knative 双实现
 │   └── manifest/
 │       ├── config/                  # 基础配置模板（不含敏感凭据）
 │       ├── migrations/              # PostgreSQL 版本化迁移脚本（*.up.sql / *.down.sql）
-│       └── docker/                  # Hub / Agent 容器构建清单
-├── web/                             # Vue 3 前端工程（一期极简只读状态页，TypeScript + Vite）
-│   ├── src/                         # 组件、视图、API 封装与状态管理
+│       └── docker/                  # Hub / Agent / Gateway 容器构建与编排清单
+├── web/                             # Vue 3 前端管理台工程（TypeScript + Vite）
+│   ├── src/                         # 组件、视图、API 封装、工具与状态管理
 │   └── package.json
 ├── runtimes/
-│   ├── node/                        # 通用 Node/Bun 热加载运行时镜像与入口脚本
+│   ├── node/                        # 通用 Node 热加载运行时镜像与入口脚本
+│   ├── bun/                         # 通用 Bun 热加载运行时镜像与入口脚本
 │   └── python/                      # 通用 Python 热加载运行时镜像与入口脚本
-└── docs/                            # 架构、协议、API/MCP 与实施计划文档
+└── docs/                            # 架构、协议、数据库、API/MCP 与实施路线文档
 ```

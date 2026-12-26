@@ -8,7 +8,7 @@
 
 - 全程使用中文（简体）进行交流、编写代码注释、文档和 Git 提交信息；必要英文技术术语可保留，但应清晰表达业务含义。
 - 先对齐边界与设计再改代码，拒绝私自添加未约定功能。
-- 文档与代码修改涉及接口、表结构或部署方式时，需同步更新 `docs/` 对应文档；**文档中严禁附带具体商业产品或商业云厂商名称**，统一使用通用技术术语与开源协议名称。
+- **每次功能改动较大时，自动同步更新 `README.md` 与 `docs/` 对应文档**（涉及架构拓扑、接口契约、表结构、安全策略或部署方式时无需额外提醒）；**文档中严禁附带具体商业产品或商业云厂商名称**，统一使用通用技术术语与开源协议名称。
 
 ---
 
@@ -16,7 +16,8 @@
 
 - **后端（`server/`）**：Go + **GoFrame v2（`gf`）**，严格遵循 GoFrame 脚手架与分层规范。
 - **主数据库**：优先使用 **PostgreSQL**，通过 `golang-migrate` 管理版本化迁移脚本（`server/manifest/migrations/*.up.sql` / `*.down.sql`）。
-- **节点代理（`server/cmd/agent`）**：轻量 Go 二进制，统一支持 `docker`（纯 Docker / NAS 设备）与 `k3s-knative`（K3s + Knative Serving）双驱动。
+- **节点代理（`server/cmd/agent`）**：轻量 Go 二进制，统一支持 `docker`（纯 Docker / NAS 设备，按需授予 `NET_ADMIN` 维护租户隔离防火墙）与 `k3s-knative`（K3s + Knative Serving）双驱动。
+- **纯边缘入口网关（`server/cmd/gateway`）**：零主库/零 Redis 依赖的独立公网入口进程，支持容器编排自上报地址、全内存路由与 SNI 证书、WAF/CC 全网联防及排队削峰上报。
 - **前端（`web/`）**：**Vue 3（Composition API + `<script setup>`）+ TypeScript + Vite**。
 - **通用运行时（`runtimes/`）**：Node/Bun 与 Python 热加载运行时镜像。
 
