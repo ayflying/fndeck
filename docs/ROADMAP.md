@@ -133,6 +133,8 @@
 - [x] Agent ↔ 边缘网关升级为并行多通道 `yamux` 数据池（默认 4 通道）；边缘网关 WebSocket 采用原生 `Hijack()` 零拷贝直通、普通 HTTP 复用共享 `Transport` 与 32KB 缓冲池，长连接并发配额独立（默认 `50000`）。
 - [x] 边缘网关落地 Jump Consistent Hash 粘性路由（`query:*` / `header:*` / `cookie:*` / `client_ip`）与四层裸 TCP/UDP(KCP) 端口池（`FNDECK_L4_PORT_RANGE`），NAT 节点基于 `quic-go` RFC 9221 Unreliable Datagrams（`FNDECK_QUIC_ADDR`）实现无队头阻塞穿透；同步上线 `/apps/{app}/endpoints`、`/apps/{app}/ports`、`/data/v1/endpoints` 与前端多实例管理面板，完成生产发布与实测核验。
 - [x] **高并发实时联机收口增强（`000017` 迁移）**：补齐边缘网关→Agent 实例级精准路由（`X-Fndeck-Instance` / `?instance_id=` 跨应用归属校验 + `ProxyHeader.sticky_key` 同机多副本 Jump Consistent Hash + HTTP Keep-Alive 连接池防串容器隔离）、单实例 `concurrency` 上限放开至 `50000`、容器自动注入 `FNDECK_NODE_UID` / `FNDECK_INSTANCE_ID` 与可配优雅排空（`drain_grace_sec` + `/__drain` 提前通知）、容器显式 `nofile=65535` 与自适应 `PidsLimit`、边缘网关与算力节点 `region` 同区亲和调度（跨区自动回退且 `consistent_hash` 保持全局防脑裂）、超管受控数据节点与 `FNDECK_EGRESS_ALLOW_ENDPOINTS` 内网白名单以及 `secguard` 可信代理 + 标准 CDN 源 IP 头防伪造识别。
+- [x] **运行时依赖与自定义 OCI 镜像收口（`000018` 迁移）**：新增 `app_releases.command_json` 持久化镜像覆盖启动命令；修复纯 Docker 节点上 Node.js ESM 第三方 npm 依赖加载问题（`node_modules` 双挂载 + Node 22 `module.registerHooks` 兜底）；区分 `code` 与 `image` 轨道沙箱策略（`image` 轨道提供可写根文件系统与最小必需 Linux Capability，不破坏常规基础镜像初始化脚本），同时补齐无 tag 镜像默认 `:latest` 补全、容器秒退快速感知与跨池迁移部署记录同步。
+- [x] **细粒度应用协作与 PAT/MCP 跨空间体验补齐（`000019` 迁移）**：新增 `app_members` 表支持单应用级直接协作者（`developer` / `viewer`，不暴露同空间其他应用）；新增 `/api/v1/users/search` 按昵称/用户名/邮箱模糊搜索选人与移除工作空间成员接口；新增 `PATCH /api/v1/tokens/{id}` 支持既有 PAT 在「全部有权访问的工作空间」与「单空间限定」间原地切换，新建 PAT 默认全空间生效，并新增 MCP 工具 `list_workspaces`（共 12 个核心工具）打通多工作空间 AI 协作闭环。
 
 ---
 
