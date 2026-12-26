@@ -99,10 +99,12 @@ type ReleaseSpec struct {
 	MaxScale       int               `json:"max_scale"`
 	Concurrency    int               `json:"concurrency"`
 	IdleTimeoutSec int               `json:"idle_timeout_sec"`
-	CPUCores       float64           `json:"cpu_cores"`
-	MemoryMB       int               `json:"memory_mb"`
-	TimeoutSec     int               `json:"timeout_sec"`
-	L4Ports        []AppL4PortSpec   `json:"l4_ports,omitempty"`
+	CPUCores               float64           `json:"cpu_cores"`
+	MemoryMB               int               `json:"memory_mb"`
+	TimeoutSec             int               `json:"timeout_sec"`
+	DrainGraceSec          int               `json:"drain_grace_sec,omitempty"`          // 缩容/发版优雅排空宽限秒数（默认 30，范围 5~300）
+	AllowedEgressEndpoints []string          `json:"allowed_egress_endpoints,omitempty"` // 平台超管受控数据节点直连放行白名单（IP:Port，非用户自定义）
+	L4Ports                []AppL4PortSpec   `json:"l4_ports,omitempty"`
 }
 
 // ApplyReleaseResult 为 Agent 执行部署后的回执。
@@ -176,7 +178,8 @@ type ProxyHeader struct {
 	ClientIP      string `json:"client_ip,omitempty"`
 	Protocol      string `json:"protocol,omitempty"`       // 空或 http 为七层 HTTP/WS；tcp 为四层裸 TCP
 	ContainerPort int    `json:"container_port,omitempty"` // 四层裸 TCP 转发时的目标容器端口
-	InstanceID    string `json:"instance_id,omitempty"`    // 可选：指定宿主机上的目标副本标识
+	InstanceID    string `json:"instance_id,omitempty"`    // 可选：指定宿主机上的目标副本标识（如 r0）
+	StickyKey     string `json:"sticky_key,omitempty"`     // 可选：透传一致性哈希粘性键（如 room_id），供 Agent 在同机多副本间做确定性路由
 }
 
 // AssignedGateway 表示 Hub 自动调度分配给某个算力节点 Agent 的边缘入口网关信息。

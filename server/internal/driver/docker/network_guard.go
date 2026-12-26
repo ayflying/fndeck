@@ -115,15 +115,58 @@ func (d *Driver) inspectAppNetwork(ctx context.Context) (subnet string, needRecr
 }
 
 // syncEgressForSpec 在下发或重建应用容器前，将其声明的受控数据面地址（FNDECK_DATA_URL / DATABASE_URL）
-// 精确放行至宿主机 DOCKER-USER 白名单，确保封禁整个内网段的同时不影响应用调用内置数据 API 与独立 PG。
+// 以及超管托管数据节点（含 PG 只读从库、外部托管 Redis）精确放行至宿主机 DOCKER-USER 白名单，
+// 确保封禁整个内网段的同时不影响应用调用内置数据 API 与托管数据服务。
 func (d *Driver) syncEgressForSpec(ctx context.Context, spec tunnel.ReleaseSpec) {
 	d.registerAllowedEndpointsFromEnvAndURLs(
 		spec.EnvVars["FNDECK_DATA_URL"],
 		spec.EnvVars["DATABASE_URL"],
 	)
+	if len(spec.AllowedEgressEndpoints) > 0 {
+		d.registerAllowedHostPorts(spec.AllowedEgressEndpoints...)
+	}
 	subnet, _, err := d.inspectAppNetwork(ctx)
 	if err == nil && subnet != "" {
 		d.syncDockerEgressFirewall(subnet)
+	}
+}
+
+// registerAllowedHostPorts 将受控的 host:port（支持 IPv4 与内网域名解析）加入 DOCKER-USER 放行集合。
+func (d *Driver) registerAllowedHostPorts(items ...string) {
+	egressMu.Lock()
+	defer egressMu.Unlock()
+	for _, raw := range items {
+		addHostPortLocked(raw)
+	}
+}
+
+func addHostPortLocked(raw string) {
+	item := strings.TrimSpace(raw)
+	if item == "" {
+		return
+	}
+	host, portStr, err := net.SplitHostPort(item)
+	if err != nil {
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			key := fmt.Sprintf("%s:%d", ip4.String(), port)
+			egressAllowMap[key] = egressEndpoint{IP: ip4.String(), Port: port}
+		}
+		return
+	}
+	if ips, err := net.LookupIP(host); err == nil {
+		for _, ip := range ips {
+			if ip4 := ip.To4(); ip4 != nil && isPrivateOrLocalIPv4(ip4) {
+				key := fmt.Sprintf("%s:%d", ip4.String(), port)
+				egressAllowMap[key] = egressEndpoint{IP: ip4.String(), Port: port}
+			}
+		}
 	}
 }
 
@@ -180,27 +223,11 @@ func (d *Driver) registerAllowedEndpointsFromEnvAndURLs(urls ...string) {
 		addURL(u)
 	}
 
-	// 支持管理员通过 FNDECK_EGRESS_ALLOW_ENDPOINTS="10.7.122.184:18000,10.7.122.243:15435" 显式追加内网放行白名单
+	// 支持节点管理员通过 FNDECK_EGRESS_ALLOW_ENDPOINTS="10.7.122.184:18000,10.7.122.243:15435,pg-ro.internal:5432"
+	// 显式追加内网放行白名单（同时支持 IP:Port 与内网域名:Port，仅限宿主机管理员通过 Agent 环境变量配置，严禁普通租户越权修改）
 	if rawExtra := strings.TrimSpace(os.Getenv("FNDECK_EGRESS_ALLOW_ENDPOINTS")); rawExtra != "" {
 		for _, item := range strings.Split(rawExtra, ",") {
-			item = strings.TrimSpace(item)
-			if item == "" {
-				continue
-			}
-			host, portStr, err := net.SplitHostPort(item)
-			if err != nil {
-				continue
-			}
-			port, err := strconv.Atoi(portStr)
-			if err != nil || port <= 0 || port > 65535 {
-				continue
-			}
-			if ip := net.ParseIP(host); ip != nil {
-				if ip4 := ip.To4(); ip4 != nil {
-					key := fmt.Sprintf("%s:%d", ip4.String(), port)
-					egressAllowMap[key] = egressEndpoint{IP: ip4.String(), Port: port}
-				}
-			}
+			addHostPortLocked(item)
 		}
 	}
 }

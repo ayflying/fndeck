@@ -27,11 +27,18 @@ func (g *Gateway) proxyLocalTunnel(
 	startedAt time.Time,
 	onFirstResponse func(),
 ) {
+	_, explicitInst := ExtractTargetInstance(r.Request)
+	stickyVal := ""
+	if appRec.RoutingStrategy == "consistent_hash" {
+		stickyVal = ExtractStickyKey(appRec.StickyKey, r.Request, clientIP)
+	}
 	hdr := tunnel.ProxyHeader{
 		AppID:         appRec.Id,
 		WorkspaceSlug: ws.Slug,
 		AppSlug:       appRec.Slug,
 		ClientIP:      clientIP,
+		InstanceID:    explicitInst,
+		StickyKey:     stickyVal,
 	}
 	transport := &http.Transport{
 		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {

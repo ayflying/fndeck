@@ -1,7 +1,6 @@
 package edgegateway
 
 import (
-	"hash/fnv"
 	"net/http"
 	"sort"
 	"strings"
@@ -9,11 +8,22 @@ import (
 	"sync/atomic"
 
 	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/gateway"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
+// RouteTarget 表示边缘网关为单次请求/长连接计算出的完整路由目标，
+// 包含目标算力节点、可选指定副本标识（InstanceID）以及透传给 Agent 做同机多副本一致性哈希的粘性键（StickyKey）。
+type RouteTarget struct {
+	NodeUID    string
+	InstanceID string
+	StickyKey  string
+	Backend    *tunnel.EdgeAppBackend
+}
+
 // BackendSelector 负责边缘网关多实例跨节点路由选型：
-// 支持 least_conn（最少连接，默认）、round_robin（轮询）与 consistent_hash（按 room_id 等键粘性一致性哈希）。
+// 支持 least_conn（最少连接，默认）、round_robin（轮询）与 consistent_hash（按 room_id 等键粘性一致性哈希），
+// 并在非粘性策略下支持同地域（region）节点亲和优先 + 跨区自动兜底。
 type BackendSelector struct {
 	mu       sync.Mutex
 	rrCursor map[int64]*atomic.Uint64
@@ -25,44 +35,98 @@ func NewBackendSelector() *BackendSelector {
 	}
 }
 
-// SelectBackend 从应用的跨节点后端列表中选出最合适的一台健康算力节点。
-// 自动优先过滤已排空（Draining）与当前不可达的节点；若全不可达则回退全部候选以便触发自愈/兜底转发。
+// SelectBackend 兼容旧调用签名，返回最优目标算力节点与后端快照。
 func (b *BackendSelector) SelectBackend(
 	route *tunnel.EdgeAppRoute,
 	r *http.Request,
 	clientIP string,
 	isReachable func(nodeUID string) bool,
 ) (string, *tunnel.EdgeAppBackend) {
+	tgt := b.SelectRouteTarget(route, r, clientIP, "", isReachable)
+	return tgt.NodeUID, tgt.Backend
+}
+
+// SelectRouteTarget 综合显式实例定向、同区亲和、一致性哈希粘性键与负载均衡，计算目标节点与副本路由参数。
+// 安全与一致性设计边界：
+//  1. 若请求携带 X-Fndeck-Instance / ?instance_id=<node_uid>/<instance_id>，仅当 node_uid 属于当前应用合法后端时生效，严防跨应用越权路由；
+//  2. consistent_hash 故意不做 gatewayRegion 过滤，确保从华东/香港不同边缘网关接入同一 room_id 的玩家 100% 落到同一台节点与同一副本，彻底防跨区房间脑裂；
+//  3. least_conn / round_robin 在配置了 gatewayRegion 且同区存在健康可达节点时优先本区就近转发，同区无健康节点时自动回退全局节点。
+func (b *BackendSelector) SelectRouteTarget(
+	route *tunnel.EdgeAppRoute,
+	r *http.Request,
+	clientIP string,
+	gatewayRegion string,
+	isReachable func(nodeUID string) bool,
+) RouteTarget {
 	if route == nil {
-		return "", nil
+		return RouteTarget{}
 	}
+
+	explicitNode, explicitInst := gateway.ExtractTargetInstance(r)
+	strategy := strings.ToLower(strings.TrimSpace(route.RoutingStrategy))
+	stickyVal := ""
+	if strategy == consts.RoutingConsistentHash {
+		stickyVal = gateway.ExtractStickyKey(route.StickyKey, r, clientIP)
+	}
+
+	// 1. 显式定向到当前应用的某台合法算力节点（如 X-Fndeck-Instance: node-abc/r1）
+	if explicitNode != "" {
+		if bk, ok := findAuthorizedBackend(route, explicitNode); ok {
+			cp := bk
+			return RouteTarget{
+				NodeUID:    cp.NodeUID,
+				InstanceID: explicitInst,
+				StickyKey:  stickyVal,
+				Backend:    &cp,
+			}
+		}
+	}
+
 	candidates := collectHealthyBackends(route, isReachable)
 	if len(candidates) == 0 {
 		uid := strings.TrimSpace(route.AssignedNodeUID)
-		return uid, nil
+		return RouteTarget{
+			NodeUID:    uid,
+			InstanceID: explicitInst,
+			StickyKey:  stickyVal,
+		}
 	}
 	if len(candidates) == 1 {
 		cp := candidates[0]
-		return cp.NodeUID, &cp
+		return RouteTarget{
+			NodeUID:    cp.NodeUID,
+			InstanceID: explicitInst,
+			StickyKey:  stickyVal,
+			Backend:    &cp,
+		}
 	}
 
-	strategy := strings.ToLower(strings.TrimSpace(route.RoutingStrategy))
 	switch strategy {
 	case consts.RoutingConsistentHash:
-		key := ExtractStickyKey(route.StickyKey, r, clientIP)
-		idx := jumpConsistentHash(hashString64(key), len(candidates))
+		idx := gateway.JumpConsistentHash(gateway.HashString64(stickyVal), len(candidates))
 		cp := candidates[idx]
-		return cp.NodeUID, &cp
+		return RouteTarget{
+			NodeUID:    cp.NodeUID,
+			InstanceID: explicitInst,
+			StickyKey:  stickyVal,
+			Backend:    &cp,
+		}
 
 	case consts.RoutingRoundRobin:
+		pool := preferSameRegionBackends(candidates, gatewayRegion)
 		cur := b.nextRR(route.AppID)
-		cp := candidates[cur%uint64(len(candidates))]
-		return cp.NodeUID, &cp
+		cp := pool[cur%uint64(len(pool))]
+		return RouteTarget{
+			NodeUID:    cp.NodeUID,
+			InstanceID: explicitInst,
+			Backend:    &cp,
+		}
 
 	default: // consts.RoutingLeastConn
-		best := candidates[0]
+		pool := preferSameRegionBackends(candidates, gatewayRegion)
+		best := pool[0]
 		bestScore := weightedLoadScore(best)
-		for _, cand := range candidates[1:] {
+		for _, cand := range pool[1:] {
 			sc := weightedLoadScore(cand)
 			if sc < bestScore || (sc == bestScore && cand.NodeUID < best.NodeUID) {
 				best = cand
@@ -70,38 +134,52 @@ func (b *BackendSelector) SelectBackend(
 			}
 		}
 		cp := best
-		return cp.NodeUID, &cp
+		return RouteTarget{
+			NodeUID:    cp.NodeUID,
+			InstanceID: explicitInst,
+			Backend:    &cp,
+		}
 	}
 }
 
-// ExtractStickyKey 根据应用配置的粘性键规则提取哈希键：
-// 支持 query:<参数名>、header:<请求头名>、cookie:<Cookie名>、client_ip（兜底）。
+// ExtractStickyKey 复用公共粘性键提取实现（保持对外导出兼容）。
 func ExtractStickyKey(rule string, r *http.Request, clientIP string) string {
-	trimmed := strings.TrimSpace(rule)
-	if r != nil && trimmed != "" {
-		lower := strings.ToLower(trimmed)
-		switch {
-		case strings.HasPrefix(lower, "query:"):
-			if v := strings.TrimSpace(r.URL.Query().Get(strings.TrimSpace(trimmed[6:]))); v != "" {
-				return v
-			}
-		case strings.HasPrefix(lower, "header:"):
-			if v := strings.TrimSpace(r.Header.Get(strings.TrimSpace(trimmed[7:]))); v != "" {
-				return v
-			}
-		case strings.HasPrefix(lower, "cookie:"):
-			if c, err := r.Cookie(strings.TrimSpace(trimmed[7:])); err == nil && strings.TrimSpace(c.Value) != "" {
-				return strings.TrimSpace(c.Value)
-			}
+	return gateway.ExtractStickyKey(rule, r, clientIP)
+}
+
+func findAuthorizedBackend(route *tunnel.EdgeAppRoute, nodeUID string) (tunnel.EdgeAppBackend, bool) {
+	target := strings.TrimSpace(nodeUID)
+	if target == "" || route == nil {
+		return tunnel.EdgeAppBackend{}, false
+	}
+	for _, bk := range route.Backends {
+		if strings.TrimSpace(bk.NodeUID) == target {
+			return bk, true
 		}
 	}
-	if ip := strings.TrimSpace(clientIP); ip != "" {
-		return ip
+	if strings.TrimSpace(route.AssignedNodeUID) == target {
+		return tunnel.EdgeAppBackend{NodeUID: target, Weight: 100}, true
 	}
-	if r != nil {
-		return r.RemoteAddr
+	return tunnel.EdgeAppBackend{}, false
+}
+
+// preferSameRegionBackends 在非粘性负载策略下优先筛选与当前边缘网关同地域的健康节点；
+// 若网关未配置 region 或同地域无健康候选，原样返回全局健康集合作为兜底。
+func preferSameRegionBackends(candidates []tunnel.EdgeAppBackend, gatewayRegion string) []tunnel.EdgeAppBackend {
+	gwReg := strings.ToLower(strings.TrimSpace(gatewayRegion))
+	if gwReg == "" || len(candidates) <= 1 {
+		return candidates
 	}
-	return "default"
+	same := make([]tunnel.EdgeAppBackend, 0, len(candidates))
+	for _, bk := range candidates {
+		if strings.ToLower(strings.TrimSpace(bk.Region)) == gwReg {
+			same = append(same, bk)
+		}
+	}
+	if len(same) > 0 {
+		return same
+	}
+	return candidates
 }
 
 func collectHealthyBackends(route *tunnel.EdgeAppRoute, isReachable func(string) bool) []tunnel.EdgeAppBackend {
@@ -155,26 +233,4 @@ func (b *BackendSelector) nextRR(appID int64) uint64 {
 	}
 	b.mu.Unlock()
 	return ctr.Add(1) - 1
-}
-
-func hashString64(s string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(s))
-	return h.Sum64()
-}
-
-// jumpConsistentHash 实现 Google Jump Consistent Hash 算法：
-// O(ln N) 时间、零额外内存、节点增删时仅迁移 1/N 的房间键，保证跨机游戏房间/会话极高命中稳定性。
-func jumpConsistentHash(key uint64, numBuckets int) int {
-	if numBuckets <= 1 {
-		return 0
-	}
-	var b int64 = -1
-	var j int64
-	for j < int64(numBuckets) {
-		b = j
-		key = key*2862933555777941757 + 1
-		j = int64(float64(b+1) * (float64(int64(1)<<31) / float64((key>>33)+1)))
-	}
-	return int(b)
 }

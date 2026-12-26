@@ -50,7 +50,7 @@ func TestDockerReplicaSelectionAndIdleReapMinScale(t *testing.T) {
 	}
 
 	// 1. selectOrScaleReplica 应优先选活跃连接最少的 r1
-	picked, err := drv.selectOrScaleReplica(context.Background(), 88, "")
+	picked, err := drv.selectOrScaleReplica(context.Background(), 88, "", "")
 	if err != nil || picked.instanceID != "r1" {
 		t.Fatalf("应选中连接最少的副本 r1，实际 err=%v picked=%+v", err, picked)
 	}

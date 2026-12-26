@@ -44,6 +44,7 @@ export function deletePoolApi(id: number) {
 export function issueBootstrapTokenApi(payload: {
   pool_slug: string;
   node_name: string;
+  region?: string;
   arch?: string;
   direct_ingress_url?: string;
 }) {
@@ -65,6 +66,7 @@ export function updateNodeApi(
   payload: {
     pool_slug?: string;
     node_name: string;
+    region?: string;
     arch?: string;
     direct_ingress_url?: string;
   },

@@ -436,6 +436,7 @@ func (s *Service) dispatchReleaseToSpecificNodeWithScale(
 ) (*tunnel.ApplyReleaseResult, error) {
 	scaleCfg := parseScaleConfig(appRec.ScaleConfigJson, targetNode.DriverType)
 	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel)
+	allowedEgress := s.collectControlledEgressEndpoints(ctx, appRec)
 	l4Ports := s.loadAppL4PortSpecs(ctx, appRec.Id)
 
 	artifactURL := ""
@@ -466,10 +467,12 @@ func (s *Service) dispatchReleaseToSpecificNodeWithScale(
 		MaxScale:       maxScale,
 		Concurrency:    scaleCfg.Concurrency,
 		IdleTimeoutSec: scaleCfg.IdleTimeout,
-		CPUCores:       scaleCfg.CPUCores,
-		MemoryMB:       scaleCfg.MemoryMB,
-		TimeoutSec:     scaleCfg.TimeoutSec,
-		L4Ports:        l4Ports,
+		CPUCores:               scaleCfg.CPUCores,
+		MemoryMB:               scaleCfg.MemoryMB,
+		TimeoutSec:             scaleCfg.TimeoutSec,
+		DrainGraceSec:          scaleCfg.DrainGraceSec,
+		AllowedEgressEndpoints: allowedEgress,
+		L4Ports:                l4Ports,
 	}
 
 	// 首次发布可能触发运行时镜像自动拉取与依赖安装，放宽控制流超时至 4 分钟避免 30 秒默认超时中断
@@ -511,6 +514,61 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 		}
 	}
 	return res
+}
+
+// collectControlledEgressEndpoints 从超管托管的 data_nodes 中提取该应用绑定 PG（含只读从库）与 Redis 的 host:port，
+// 供 Docker Agent 精确写入 DOCKER-USER 白名单；仅使用平台受控数据节点，严禁放行普通租户任意自填内网地址。
+func (s *Service) collectControlledEgressEndpoints(ctx context.Context, appRec *entity.Apps) []string {
+	if appRec == nil || (appRec.PgNodeId <= 0 && appRec.RedisNodeId <= 0) {
+		return nil
+	}
+	ids := make([]int64, 0, 2)
+	if appRec.PgNodeId > 0 {
+		ids = append(ids, appRec.PgNodeId)
+	}
+	if appRec.RedisNodeId > 0 && appRec.RedisNodeId != appRec.PgNodeId {
+		ids = append(ids, appRec.RedisNodeId)
+	}
+	var nodes []*entity.DataNodes
+	if err := dao.DataNodes.Ctx(ctx).WhereIn(dao.DataNodes.Columns().Id, ids).Scan(&nodes); err != nil || len(nodes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(nodes)*2)
+	out := make([]string, 0, len(nodes)*2)
+	appendDSNHostPort := func(cipher string, defaultPort int) {
+		if strings.TrimSpace(cipher) == "" {
+			return
+		}
+		plain, err := crypto.DecryptSecret(cipher)
+		if err != nil || strings.TrimSpace(plain) == "" {
+			return
+		}
+		u, err := url.Parse(strings.TrimSpace(plain))
+		if err != nil || u.Hostname() == "" {
+			return
+		}
+		port := u.Port()
+		if port == "" && defaultPort > 0 {
+			port = fmt.Sprintf("%d", defaultPort)
+		}
+		if port == "" {
+			return
+		}
+		ep := u.Hostname() + ":" + port
+		if _, dup := seen[ep]; !dup {
+			seen[ep] = struct{}{}
+			out = append(out, ep)
+		}
+	}
+	for _, dn := range nodes {
+		defPort := 5432
+		if strings.EqualFold(dn.EngineType, "redis") {
+			defPort = 6379
+		}
+		appendDSNHostPort(dn.DsnCipher, defPort)
+		appendDSNHostPort(dn.ReadDsnCipher, defPort)
+	}
+	return out
 }
 
 // artifactDownloadBaseURL 返回 Agent、Knative 与应用容器访问 Hub 的基准 HTTP 地址。

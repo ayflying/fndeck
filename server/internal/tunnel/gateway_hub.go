@@ -59,6 +59,7 @@ func (gs *gatewaySession) recomputeMetaLocked() bool {
 	changed := gs.meta.AgentWSURL != next.AgentWSURL ||
 		gs.meta.QuicAddr != next.QuicAddr ||
 		gs.meta.PeerURL != next.PeerURL ||
+		gs.meta.Region != next.Region ||
 		gs.meta.Weight != next.Weight ||
 		gs.meta.MaxAgents != next.MaxAgents
 	gs.meta = next
@@ -121,6 +122,7 @@ type GatewayHub struct {
 	sessions     map[string]*gatewaySession
 	agentHub     *Hub
 	provider     GatewaySnapshotProvider
+	nodeRegionFn func(nodeUID string) string // 可选地域查询覆盖钩子（便于测试与扩展）
 	upgrader     websocket.Upgrader
 	schedVersion atomic.Int64
 
@@ -172,6 +174,27 @@ func (gh *GatewayHub) SetProvider(p GatewaySnapshotProvider) {
 	gh.mu.Lock()
 	gh.provider = p
 	gh.mu.Unlock()
+}
+
+// SetNodeRegionResolver 注入可选的算力节点地域查询函数（优先于 provider 的 NodeRegionResolver 实现）。
+func (gh *GatewayHub) SetNodeRegionResolver(fn func(nodeUID string) string) {
+	gh.mu.Lock()
+	gh.nodeRegionFn = fn
+	gh.mu.Unlock()
+}
+
+func (gh *GatewayHub) resolveNodeRegion(nodeUID string) string {
+	gh.mu.RLock()
+	fn := gh.nodeRegionFn
+	p := gh.provider
+	gh.mu.RUnlock()
+	if fn != nil {
+		return strings.ToLower(strings.TrimSpace(fn(nodeUID)))
+	}
+	if nr, ok := p.(NodeRegionResolver); ok {
+		return strings.ToLower(strings.TrimSpace(nr.ResolveNodeRegion(nodeUID)))
+	}
+	return ""
 }
 
 // OnlineGatewayUIDs 返回当前在线的边缘网关 UID 列表（升序稳定输出）。

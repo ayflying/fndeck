@@ -62,6 +62,7 @@ type managedApp struct {
 
 // Driver 为纯 Docker 节点驱动实现。
 type Driver struct {
+	nodeUID     string
 	socketPath  string
 	workDir     string
 	hostWorkDir string // 供宿主机 Docker 挂载给函数容器的真实源路径（自动适配命名储存卷与宿主机绑定目录）
@@ -79,6 +80,7 @@ type Driver struct {
 
 // Config 定义 Docker 驱动初始化参数。
 type Config struct {
+	NodeUID    string // 算力节点唯一标识（自动注入容器环境变量 FNDECK_NODE_UID）
 	SocketPath string // Unix socket 路径（如 /var/run/docker.sock）或 http://127.0.0.1:2375
 	WorkDir    string // 代码包与依赖缓存宿主机目录（如 /var/lib/fndeck）
 	HubWSURL   string // 可选：Agent 连接 Hub 的 WebSocket 地址（优先走 P2P/本机 HTTP 直连拉包）
@@ -113,6 +115,7 @@ func New(cfg Config) *Driver {
 	}
 
 	return &Driver{
+		nodeUID:     strings.TrimSpace(cfg.NodeUID),
 		socketPath:  sock,
 		workDir:     workDir,
 		hostWorkDir: workDir,
@@ -380,8 +383,8 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 		}
 	}
 
-	// 新副本已全部就绪，平滑排空并清理旧版本副本（保护在线长连接不瞬间断流）
-	d.drainAndRemoveReplicas(spec.AppID, oldReplicas)
+	// 新副本已全部就绪，平滑排空并清理旧版本副本（支持自定义宽限期与 /__drain 提前通知，保护在线长连接不瞬间断流）
+	d.drainAndRemoveReplicas(spec.AppID, oldReplicas, spec.DrainGraceSec)
 
 	// 容器重建成功后清理该应用超出上限的旧版本解压目录，避免宿主机磁盘持续增长
 	if spec.Mode == consts.AppModeCode {
@@ -560,9 +563,9 @@ func (d *Driver) resolveLogTargets(appID int64, filterInstance string) []logTarg
 }
 
 // HandleProxyStream 承接隧道转发的七层 HTTP/WebSocket 与四层裸 TCP 流量：
-// 自动按最少连接选取健康副本并在高并发时触发单机 0→N 扩容，同时维护精确活跃连接计数保护在线长连接不被回收。
+// 支持显式 InstanceID 定向、StickyKey 同机一致性哈希与默认最少连接副本选择，同时维护精确活跃连接计数保护在线长连接不被回收。
 func (d *Driver) HandleProxyStream(ctx context.Context, hdr tunnel.ProxyHeader, stream net.Conn, buffered io.Reader) error {
-	rep, err := d.selectOrScaleReplica(ctx, hdr.AppID, strings.TrimSpace(hdr.InstanceID))
+	rep, err := d.selectOrScaleReplica(ctx, hdr.AppID, strings.TrimSpace(hdr.InstanceID), strings.TrimSpace(hdr.StickyKey))
 	if err != nil {
 		return err
 	}
@@ -705,19 +708,26 @@ func (d *Driver) ensureNetwork(ctx context.Context) error {
 
 func (d *Driver) createContainerWithL4(
 	ctx context.Context,
-	name, image string,
+	name, instanceID, image string,
 	spec tunnel.ReleaseSpec,
 	codeDir, depsDir string,
 	hostPort int,
 	l4BindIP string,
 	l4Bindings map[string]int,
 ) error {
-	envs := make([]string, 0, len(spec.EnvVars)+3)
+	envs := make([]string, 0, len(spec.EnvVars)+5)
 	for k, v := range spec.EnvVars {
 		envs = append(envs, k+"="+v)
 	}
 	if spec.EntryPoint != "" {
 		envs = append(envs, "FNDECK_ENTRY_POINT="+spec.EntryPoint)
+	}
+	// 自动注入节点与实例唯一身份，便于有状态房间服、分布式锁、指标标签与 /__drain 优雅迁移识别自身位置
+	if d.nodeUID != "" {
+		envs = append(envs, "FNDECK_NODE_UID="+d.nodeUID)
+	}
+	if instanceID != "" {
+		envs = append(envs, "FNDECK_INSTANCE_ID="+instanceID)
 	}
 
 	binds := make([]string, 0, 2)
@@ -772,17 +782,18 @@ func (d *Driver) createContainerWithL4(
 	if nanoCPUs <= 0 {
 		nanoCPUs = 500_000_000
 	}
-	pidsLimit := int64(128)
+	pidsLimit := calcContainerPidsLimit(spec.MemoryMB, spec.CPUCores)
 
 	payload := map[string]any{
 		"Image":        image,
 		"Env":          envs,
 		"ExposedPorts": exposedPorts,
 		"Labels": map[string]string{
-			"fndeck.managed":   "true",
-			"fndeck.app_id":    fmt.Sprintf("%d", spec.AppID),
-			"fndeck.workspace": spec.WorkspaceSlug,
-			"fndeck.app":       spec.AppSlug,
+			"fndeck.managed":     "true",
+			"fndeck.app_id":      fmt.Sprintf("%d", spec.AppID),
+			"fndeck.workspace":   spec.WorkspaceSlug,
+			"fndeck.app":         spec.AppSlug,
+			"fndeck.instance_id": instanceID,
 		},
 		"HostConfig": map[string]any{
 			"Binds":          binds,
@@ -795,7 +806,11 @@ func (d *Driver) createContainerWithL4(
 			"Memory":         memBytes,
 			"MemorySwap":     memBytes,
 			"PidsLimit":      pidsLimit,
-			"PortBindings":   portBindings,
+			// 显式放开容器文件句柄上限至 65535，避免高并发 WSS/TCP/UDP 长连接撞上宿主机默认 1024 限制
+			"Ulimits": []map[string]any{
+				{"Name": "nofile", "Soft": 65535, "Hard": 65535},
+			},
+			"PortBindings": portBindings,
 		},
 	}
 	// 代码热加载模式强制以非 root 固定 UID/GID 运行，进一步收窄内核与容器逃逸面

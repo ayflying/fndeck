@@ -48,6 +48,8 @@ export function buildNodeJoinManifest(
         `      # FNDECK_HEARTBEAT_INTERVAL_SEC: "20"`,
         `      # 可选：同内网/组网直通四层 TCP/UDP(KCP) 时绑定宿主机内网 IP（默认 127.0.0.1 经隧道/QUIC 穿透）`,
         `      # FNDECK_AGENT_L4_BIND_IP: "127.0.0.1"`,
+        `      # 可选：管理员受控内网出站白名单（逗号分隔 IP:Port 或内网域名:Port，用于放行外部私有 Redis / PG 从库）`,
+        `      # FNDECK_EGRESS_ALLOW_ENDPOINTS: "10.0.0.5:6379,10.0.0.6:5432"`,
         ``,
         `volumes:`,
         `  fndeck_work:`,

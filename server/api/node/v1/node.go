@@ -23,6 +23,7 @@ type NodeItem struct {
 	PoolId           int64   `json:"pool_id"            dc:"归属节点池 ID"`
 	PoolSlug         string  `json:"pool_slug"          dc:"归属节点池标识"`
 	Name             string  `json:"name"               dc:"节点名称"`
+	Region           string  `json:"region"             dc:"所属地域/机房分组（如 cn-east / hk，用于同区网关亲和调度）"`
 	DriverType       string  `json:"driver_type"        dc:"驱动类型"`
 	DirectIngressUrl string  `json:"direct_ingress_url" dc:"可选直连入口地址"`
 	Status           string  `json:"status"             dc:"在线状态（online / offline / draining）"`
@@ -70,6 +71,7 @@ type IssueBootstrapTokenReq struct {
 	g.Meta           `path:"/admin/nodes/bootstrap-token" method:"post" tags:"节点管理" summary:"签发 Agent 接入令牌"`
 	PoolSlug         string `json:"pool_slug"          v:"required|max-length:64"    dc:"目标节点池 slug"`
 	NodeName         string `json:"node_name"          v:"required|length:1,64"      dc:"节点名称"`
+	Region           string `json:"region"             v:"max-length:64"             dc:"可选：所属地域/机房分组（如 cn-east / hk，用于与同区边缘网关亲和调度）"`
 	Arch             string `json:"arch"               v:"in:,amd64,arm64"           dc:"可选：预设 CPU 架构（amd64 / arm64）"`
 	DirectIngressUrl string `json:"direct_ingress_url" v:"max-length:255"            dc:"可选：K3s 直连入口地址"`
 }
@@ -89,6 +91,7 @@ type UpdateNodeReq struct {
 	Id               int64  `in:"path"                v:"required|min:1"         dc:"节点主键 ID"`
 	PoolSlug         string `json:"pool_slug"         v:"max-length:64"          dc:"可选：调整归属节点池 slug"`
 	NodeName         string `json:"node_name"         v:"required|length:1,64"   dc:"节点名称"`
+	Region           string `json:"region"            v:"max-length:64"          dc:"可选：所属地域/机房分组（如 cn-east / hk，用于同区亲和调度）"`
 	Arch             string `json:"arch"              v:"in:,amd64,arm64"        dc:"可选：CPU 架构（amd64 / arm64）"`
 	DirectIngressUrl string `json:"direct_ingress_url" v:"max-length:255"        dc:"可选：直连入口地址（留空表示走加密隧道）"`
 }

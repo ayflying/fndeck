@@ -40,6 +40,7 @@ type Store struct {
 	mu            sync.RWMutex
 	version       int64
 	baseDomain    string
+	gatewayRegion string
 	draining      atomic.Bool
 	appsByID      map[int64]*tunnel.EdgeAppRoute
 	appsByKey     map[string]*tunnel.EdgeAppRoute // "<ws_slug>/<app_slug>" -> route
@@ -151,6 +152,7 @@ func (s *Store) ApplySnapshot(snap *tunnel.EdgeSnapshot) {
 	if strings.TrimSpace(snap.BaseDomain) != "" {
 		s.baseDomain = strings.ToLower(strings.TrimSpace(snap.BaseDomain))
 	}
+	s.gatewayRegion = strings.TrimSpace(snap.GatewayRegion)
 	s.appsByID = appsByID
 	s.appsByKey = appsByKey
 	s.customDomains = customDomains
@@ -198,6 +200,13 @@ func (s *Store) BaseDomain() string {
 		return "fn.local.test"
 	}
 	return s.baseDomain
+}
+
+// GatewayRegion 返回当前边缘网关所属地域/分组标识（供非粘性路由做同区节点亲和调度）。
+func (s *Store) GatewayRegion() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gatewayRegion
 }
 
 // SnapshotVersion 返回当前内存快照版本号（0 表示尚未完成首次同步）。

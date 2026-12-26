@@ -16,6 +16,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/audit"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
 const pendingBootstrapKeyPrefix = "node_boot:"
@@ -147,11 +148,14 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 	}
 
 	newName := strings.TrimSpace(req.NodeName)
+	newRegion := strings.TrimSpace(req.Region)
 	newArch := strings.TrimSpace(req.Arch)
 	newDirectURL := strings.TrimSpace(req.DirectIngressUrl)
+	regionChanged := !strings.EqualFold(strings.TrimSpace(target.Region), newRegion)
 
 	updateData := do.Nodes{
 		Name:             newName,
+		Region:           newRegion,
 		PoolId:           targetPool.Id,
 		DriverType:       targetPool.DriverType,
 		DirectIngressUrl: newDirectURL,
@@ -170,11 +174,17 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 	audit.Record(ctx, "node.update", "node", target.NodeUid, map[string]any{
 		"node_id":            target.Id,
 		"node_name":          newName,
+		"region":             newRegion,
 		"pool_slug":          targetPool.Slug,
 		"driver_type":        targetPool.DriverType,
 		"arch":               newArch,
 		"direct_ingress_url": newDirectURL,
 	})
+	if regionChanged {
+		// 节点地域分组变更时，立即重新调度该节点的同区边缘网关分配并广播最新路由快照
+		go tunnel.DefaultGatewayHub().ReconcileAllAgents(context.Background())
+		tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
+	}
 
 	status := target.Status
 	if s.hub.IsOnline(target.NodeUid) {
@@ -192,6 +202,7 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 			PoolId:           targetPool.Id,
 			PoolSlug:         targetPool.Slug,
 			Name:             newName,
+			Region:           newRegion,
 			DriverType:       targetPool.DriverType,
 			DirectIngressUrl: newDirectURL,
 			Status:           status,

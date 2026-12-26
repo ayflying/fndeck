@@ -148,7 +148,7 @@
   - 边缘网关 WebSocket 走原生 `Hijack()` 零拷贝直通、普通 HTTP 复用共享 `Transport` 与缓冲池，HTTP 与长连接使用独立并发配额（单网关默认支持 5 万长连接）；
   - Agent ↔ 边缘网关默认维护多条并行 `yamux` 数据通道消除单 TCP 队头阻塞；
   - 边缘网关支持可配四层端口池（`FNDECK_L4_PORT_RANGE`，默认 `30000-39999`）暴露裸 TCP 与 UDP（含 KCP 游戏服），直连/组网节点走原生 UDP→UDP 透传，NAT 节点经 **QUIC Unreliable Datagrams（`quic-go`）** 实现零队头阻塞穿透；
-  - 应用级支持 `least_conn` / `round_robin` / `consistent_hash`（按 `query:room_id` / `header:X-Room-ID` / `client_ip` 粘性一致性哈希），并提供运行期 `/data/v1/endpoints` 实例自发现入口。
+  - 应用级支持 `least_conn` / `round_robin` / `consistent_hash`（按 `query:room_id` / `header:X-Room-ID` / `client_ip` 实现跨机与同机多副本实例级 Jump Consistent Hash，支持 `X-Fndeck-Instance` 定向与 `min_scale == max_scale` 锁定固定副本防脑裂），单实例并发上限放开至 `50000`，容器显式注入 `FNDECK_NODE_UID` / `FNDECK_INSTANCE_ID`、配置 `nofile=65535` 与可配排空宽限期 + `/__drain` 提前通知，并支持边缘网关与算力节点按 `region` 同区亲和调度及可信代理/标准 CDN 源 IP 头防伪造提取。
 - **Hub 多副本水平扩容（已落地）**：多副本部署时通过共享 Redis 承担 **Agent 归属路由、分布式 Lua QPS 限流、分布式任务/结算防重锁、网关 60 分钟流量指标全局聚合、以及 Pub/Sub 热配置与缓存失效跨副本广播**，配合共享 S3 兼容对象存储存放代码包、云存储文件与静态站点产物，彻底消除控制面与网关进程内单点状态。
 - **Hub 中枢总控 + 纯边缘零主库 Gateway 架构（已落地）**：
   - **Hub 角色隔离（`FNDECK_ROLE=all | control`）**：单机或小规模默认 `all`（兼容既有部署）；大规模可切为 `control` 中枢模式，Hub 关闭泛域名公网业务流量，仅暴露带鉴权的控制面入口（控制台、API、MCP、`/agent/connect`、`/gateway/connect`、`/data/v1/*`），确保单台低配总控不被公网业务洪峰或泛域名攻击拖垮。

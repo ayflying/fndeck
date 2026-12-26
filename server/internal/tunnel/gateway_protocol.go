@@ -51,6 +51,7 @@ type EdgeStaticSite struct {
 // EdgeAppBackend 描述单个应用在某台算力节点上的多实例后端快照，供边缘网关做负载均衡、一致性哈希与直连 L4 转发。
 type EdgeAppBackend struct {
 	NodeUID       string         `json:"node_uid"`
+	Region        string         `json:"region,omitempty"` // 算力节点所属地域/分组（用于非粘性策略下的同区亲和转发）
 	Weight        int            `json:"weight"`
 	MaxReplicas   int            `json:"max_replicas"`
 	ReadyReplicas int            `json:"ready_replicas"`
@@ -99,9 +100,10 @@ type EdgeAppRoute struct {
 
 // EdgeNodeInfo 描述边缘网关校验 Agent 身份与路由转发所需的节点元信息（仅含令牌哈希，不传明文）。
 type EdgeNodeInfo struct {
-	NodeID           int64  `json:"node_id"`
-	NodeUID          string `json:"node_uid"`
-	PoolID           int64  `json:"pool_id"`
+	NodeID           int64    `json:"node_id"`
+	NodeUID          string   `json:"node_uid"`
+	Region           string   `json:"region,omitempty"`
+	PoolID           int64    `json:"pool_id"`
 	DriverType       string `json:"driver_type"`
 	DirectIngressURL string   `json:"direct_ingress_url,omitempty"`
 	HostIPs          []string `json:"host_ips,omitempty"`
@@ -120,6 +122,7 @@ type EdgeDomainCert struct {
 type EdgeSnapshot struct {
 	Version        int64                   `json:"version"`
 	BaseDomain     string                  `json:"base_domain"`
+	GatewayRegion  string                  `json:"gateway_region,omitempty"` // 接收快照的边缘网关所属地域/分组
 	Draining       bool                    `json:"draining"`
 	SecurityConfig secguard.SecurityConfig `json:"security_config"`
 	Apps           []EdgeAppRoute          `json:"apps"`
@@ -231,6 +234,11 @@ type GatewaySnapshotProvider interface {
 	OnEdgeUsageReport(gatewayUID string, payload GatewayReportUsagePayload)
 	FetchStaticAsset(appID int64, storageKey string) ([]byte, error)
 	EnsureDockerNodeHosted(appID int64, nodeUID string) error
+}
+
+// NodeRegionResolver 为可选扩展接口：供 GatewayHub 查询算力节点所属地域，实现同区网关亲和调度。
+type NodeRegionResolver interface {
+	ResolveNodeRegion(nodeUID string) string
 }
 
 // ParseRawJSON 辅助函数，统一解包控制流载荷。

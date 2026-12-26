@@ -36,6 +36,7 @@ const (
 
 // Config 定义 K3s Knative 驱动初始化参数。
 type Config struct {
+	NodeUID     string // 算力节点唯一标识（自动注入容器环境变量 FNDECK_NODE_UID）
 	APIServer   string // 如 https://kubernetes.default.svc
 	BearerToken string // 若留空则自动读取 InCluster ServiceAccount Token
 	CACertPath  string // CA 证书路径（集群内默认自动加载）
@@ -45,6 +46,7 @@ type Config struct {
 
 // Driver 为 K3s + Knative Serving 驱动实现。
 type Driver struct {
+	nodeUID     string
 	apiServer   string
 	token       string
 	kourierAddr string
@@ -89,6 +91,7 @@ func New(cfg Config) (*Driver, error) {
 	}
 
 	return &Driver{
+		nodeUID:     strings.TrimSpace(cfg.NodeUID),
 		apiServer:   apiServer,
 		token:       token,
 		kourierAddr: kourier,
@@ -114,6 +117,14 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 		imageRef = resolveCodeRuntimeImage(spec.Runtime)
 	}
 
+	if d.nodeUID != "" {
+		envCopy := make(map[string]string, len(spec.EnvVars)+1)
+		for k, v := range spec.EnvVars {
+			envCopy[k] = v
+		}
+		envCopy["FNDECK_NODE_UID"] = d.nodeUID
+		spec.EnvVars = envCopy
+	}
 	ksvc := BuildKnativeServiceManifest(ns, spec, imageRef)
 	svcName := knativeServiceName(spec.AppSlug)
 
@@ -257,19 +268,26 @@ var knativeReservedEnv = map[string]struct{}{
 
 // BuildKnativeServiceManifest 构造符合 Knative Serving v1 规范的 Service 清单（独立函数便于单测核验）。
 func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef string) map[string]any {
-	envList := make([]map[string]string, 0, len(spec.EnvVars)+4)
+	envList := make([]map[string]any, 0, len(spec.EnvVars)+6)
 	for k, v := range spec.EnvVars {
 		if _, reserved := knativeReservedEnv[strings.ToUpper(strings.TrimSpace(k))]; reserved {
 			continue
 		}
-		envList = append(envList, map[string]string{"name": k, "value": v})
+		envList = append(envList, map[string]any{"name": k, "value": v})
 	}
+	// 通过 Kubernetes Downward API 注入 Pod 名称作为 FNDECK_INSTANCE_ID，与纯 Docker 驱动契约保持一致
+	envList = append(envList, map[string]any{
+		"name": "FNDECK_INSTANCE_ID",
+		"valueFrom": map[string]any{
+			"fieldRef": map[string]string{"fieldPath": "metadata.name"},
+		},
+	})
 	if spec.ArtifactURL != "" {
 		envList = append(envList,
-			map[string]string{"name": "FNDECK_ARTIFACT_URL", "value": spec.ArtifactURL},
-			map[string]string{"name": "FNDECK_ARTIFACT_SHA256", "value": spec.ArtifactSHA256},
-			map[string]string{"name": "FNDECK_DEPS_HASH", "value": spec.DepsHash},
-			map[string]string{"name": "FNDECK_ENTRY_POINT", "value": spec.EntryPoint},
+			map[string]any{"name": "FNDECK_ARTIFACT_URL", "value": spec.ArtifactURL},
+			map[string]any{"name": "FNDECK_ARTIFACT_SHA256", "value": spec.ArtifactSHA256},
+			map[string]any{"name": "FNDECK_DEPS_HASH", "value": spec.DepsHash},
+			map[string]any{"name": "FNDECK_ENTRY_POINT", "value": spec.EntryPoint},
 		)
 	}
 
@@ -296,6 +314,13 @@ func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef st
 	timeoutSec := spec.TimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = 30
+	}
+	drainGraceSec := spec.DrainGraceSec
+	if drainGraceSec < 5 {
+		drainGraceSec = 30
+	}
+	if drainGraceSec > 300 {
+		drainGraceSec = 300
 	}
 
 	containerSecCtx := map[string]any{
@@ -363,8 +388,9 @@ func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef st
 							"type": "RuntimeDefault",
 						},
 					},
-					"timeoutSeconds":       timeoutSec,
-					"containerConcurrency": concurrency,
+					"timeoutSeconds":                timeoutSec,
+					"terminationGracePeriodSeconds": drainGraceSec,
+					"containerConcurrency":          concurrency,
 					"containers":           []map[string]any{container},
 				},
 			},

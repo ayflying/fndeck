@@ -22,13 +22,14 @@ func (s *Server) dispatchUpstream(
 	cw *gateway.CountingResponseWriter,
 	r *http.Request,
 	route *tunnel.EdgeAppRoute,
-	targetNodeUID string,
+	target RouteTarget,
 	nodeInfo tunnel.EdgeNodeInfo,
 	clientIP string,
 	peerVerified bool,
 	isWS bool,
 	onFirstResponse func(),
 ) (status int, wsEgress int64) {
+	targetNodeUID := target.NodeUID
 	if strings.TrimSpace(nodeInfo.DirectIngressURL) != "" {
 		if isWS {
 			targetHost := route.AppSlug + "-" + route.WorkspaceSlug + "." + s.store.BaseDomain()
@@ -53,6 +54,8 @@ func (s *Server) dispatchUpstream(
 				WorkspaceSlug: route.WorkspaceSlug,
 				AppSlug:       route.AppSlug,
 				ClientIP:      clientIP,
+				InstanceID:    target.InstanceID,
+				StickyKey:     target.StickyKey,
 			}
 			extra := map[string]string{
 				"X-Fndeck-Workspace": route.WorkspaceSlug,
@@ -66,7 +69,7 @@ func (s *Server) dispatchUpstream(
 				return st, eg
 			}
 		}
-		return s.proxyLocalTunnel(cw, r, route, targetNodeUID, clientIP, onFirstResponse), 0
+		return s.proxyLocalTunnel(cw, r, route, target, clientIP, onFirstResponse), 0
 	}
 	// 仅在尚未经过受信任跨网关跳转时允许一跳兜底转发，彻底杜绝环路。
 	if !peerVerified {
@@ -173,22 +176,45 @@ func (s *Server) proxyDirect(cw *gateway.CountingResponseWriter, r *http.Request
 	return proxyStatus
 }
 
-func (s *Server) proxyLocalTunnel(cw *gateway.CountingResponseWriter, r *http.Request, route *tunnel.EdgeAppRoute, targetNodeUID, clientIP string, onFirstResponse func()) int {
+func (s *Server) proxyLocalTunnel(cw *gateway.CountingResponseWriter, r *http.Request, route *tunnel.EdgeAppRoute, target RouteTarget, clientIP string, onFirstResponse func()) int {
+	targetNodeUID := target.NodeUID
 	hdr := tunnel.ProxyHeader{
 		AppID:         route.AppID,
 		WorkspaceSlug: route.WorkspaceSlug,
 		AppSlug:       route.AppSlug,
 		ClientIP:      clientIP,
+		InstanceID:    target.InstanceID,
+		StickyKey:     target.StickyKey,
 	}
-	trKey := fmt.Sprintf("%s:%d", targetNodeUID, route.AppID)
-	transport := s.tunnelTrPool.get(trKey, func(dialCtx context.Context, _, _ string) (net.Conn, error) {
-		// 每次拨号使用外层上下文携带的实时 clientIP（短请求复用 Transport 结构但按需封装 ProxyHeader）
-		curHdr := hdr
-		if ip, ok := dialCtx.Value(ctxKeyClientIP{}).(string); ok && ip != "" {
-			curHdr.ClientIP = ip
+	var transport *http.Transport
+	// 防止 HTTP Keep-Alive 连接池导致不同房间/粘性键串容器：
+	// - 显式指定 InstanceID 时按 (node, app, instance) 隔离连接池；
+	// - 多副本应用带 StickyKey 粘性路由时为本次请求使用轻量无复用 yamux 流（内存级建流，确保 100% 精准路由）；
+	// - 普通无粘性或单副本应用继续复用全局连接池以压低延迟与 GC。
+	multiReplicaSticky := hdr.StickyKey != "" && hdr.InstanceID == "" &&
+		(target.Backend == nil || target.Backend.MaxReplicas > 1 || target.Backend.ReadyReplicas > 1)
+	if multiReplicaSticky {
+		transport = &http.Transport{
+			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+				return s.agentHub.DialProxy(dialCtx, targetNodeUID, hdr)
+			},
+			ResponseHeaderTimeout: 30 * time.Second,
+			DisableKeepAlives:     true,
 		}
-		return s.agentHub.DialProxy(dialCtx, targetNodeUID, curHdr)
-	})
+	} else {
+		trKey := fmt.Sprintf("%s:%d", targetNodeUID, route.AppID)
+		if hdr.InstanceID != "" {
+			trKey = fmt.Sprintf("%s:%d:inst:%s", targetNodeUID, route.AppID, hdr.InstanceID)
+		}
+		transport = s.tunnelTrPool.get(trKey, func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			// 每次拨号使用外层上下文携带的实时 clientIP（短请求复用 Transport 结构但按需封装 ProxyHeader）
+			curHdr := hdr
+			if ip, ok := dialCtx.Value(ctxKeyClientIP{}).(string); ok && ip != "" {
+				curHdr.ClientIP = ip
+			}
+			return s.agentHub.DialProxy(dialCtx, targetNodeUID, curHdr)
+		})
+	}
 	origHost := r.Host
 	proxyStatus := http.StatusOK
 	proxy := &httputil.ReverseProxy{

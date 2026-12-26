@@ -61,12 +61,14 @@ func main() {
 	switch driverType {
 	case consts.DriverDocker:
 		drv = dockerDriver.New(dockerDriver.Config{
+			NodeUID:    nodeUID,
 			SocketPath: dockerSock,
 			WorkDir:    workDir,
 			HubWSURL:   hubWSURL,
 		})
 	case consts.DriverK3sKnative:
 		drv, err = knativeDriver.New(knativeDriver.Config{
+			NodeUID:     nodeUID,
 			APIServer:   kubeAPI,
 			BearerToken: kubeToken,
 			InsecureTLS: kubeInsec,

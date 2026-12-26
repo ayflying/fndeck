@@ -18,6 +18,7 @@ func (s *Service) SaveSecurity(ctx context.Context, req *v1.SaveSecurityReq) (*v
 	view, err := s.cfgSvc.SaveSecurity(ctx, actor.UserId, secguard.SecurityConfig{
 		Enabled:                 req.Enabled,
 		TrustedProxies:          req.TrustedProxies,
+		TrustCDNHeaders:         req.TrustCDNHeaders,
 		IPPerSecQPS:             req.IPPerSecQPS,
 		AutoBanEnabled:          req.AutoBanEnabled,
 		AutoBanWindowSec:        req.AutoBanWindowSec,

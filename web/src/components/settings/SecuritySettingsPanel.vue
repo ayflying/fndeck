@@ -31,6 +31,7 @@ const form = reactive({
   subdomain_not_found_ttl_sec: 30,
   cold_start_max_concurrent: 8,
   cold_start_ip_per_min: 12,
+  trust_cdn_headers: false,
   trusted_proxies_text: '',
   whitelist_text: '',
   blacklist_text: '',
@@ -58,6 +59,7 @@ function syncFromProps(val: SecurityConfig) {
   form.subdomain_not_found_ttl_sec = Number(val.subdomain_not_found_ttl_sec ?? 30);
   form.cold_start_max_concurrent = Number(val.cold_start_max_concurrent ?? 8);
   form.cold_start_ip_per_min = Number(val.cold_start_ip_per_min ?? 12);
+  form.trust_cdn_headers = Boolean(val.trust_cdn_headers);
   form.trusted_proxies_text = listToText(val.trusted_proxies);
   form.whitelist_text = listToText(val.whitelist_ips);
   form.blacklist_text = listToText(val.blacklist_ips);
@@ -111,6 +113,7 @@ function handleSave() {
   emit('save', {
     enabled: form.enabled,
     trusted_proxies: textToList(form.trusted_proxies_text),
+    trust_cdn_headers: form.trust_cdn_headers,
     ip_per_sec_qps: Number(form.ip_per_sec_qps || 0),
     auto_ban_enabled: form.auto_ban_enabled,
     auto_ban_window_sec: Number(form.auto_ban_window_sec || 60),
@@ -239,7 +242,7 @@ onMounted(() => void loadBans());
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
       <FormField
         label="可信反代网段（TrustedProxies）"
-        hint="每行一个 IP 或 CIDR（如 172.16.0.0/12）；仅信任这些代理传入的 X-Forwarded-For"
+        hint="每行一个 IP 或 CIDR（如 172.16.0.0/12）；仅信任这些代理传入的转发头"
       >
         <textarea
           v-model="form.trusted_proxies_text"
@@ -247,6 +250,10 @@ onMounted(() => void loadBans());
           class="deck-input font-mono text-xs"
           placeholder="127.0.0.1/32&#10;10.0.0.0/8&#10;172.16.0.0/12&#10;192.168.0.0/16"
         />
+        <label class="mt-2 inline-flex items-center gap-2 text-xs cursor-pointer select-none">
+          <input v-model="form.trust_cdn_headers" type="checkbox" class="rounded" />
+          <span>命中可信代理时优先识别 CDN 源 IP 头（CF-Connecting-IP / True-Client-IP）</span>
+        </label>
       </FormField>
 
       <FormField

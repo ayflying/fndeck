@@ -46,9 +46,9 @@
 | 方法 | 路径 | 说明 | 权限要求 |
 | :--- | :--- | :--- | :--- |
 | `POST/DELETE` | `/api/v1/admin/node-pools[/{id}]` | 创建/更新（传入 `id` 支持原地修改 `slug` 不新增）或删除空计算节点池（池下仍有节点或应用时拒绝） | `super_admin` |
-| `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发 Agent 接入令牌并登记新节点（指定归属节点池、名称、架构与直连地址） | `super_admin` |
+| `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发 Agent 接入令牌并登记新节点（指定归属节点池、名称、所属地域 `region`、架构与直连地址） | `super_admin` |
 | `POST` | `/api/v1/admin/nodes/{id}/bootstrap-token` | 再次获取尚未连接成功节点的接入令牌与编排（支持主动重置；首次连接成功后自动焚毁密文并禁止回显） | `super_admin` |
-| `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、归属节点池、CPU 架构、直连入口地址；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
+| `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、所属地域 `region`、归属节点池、CPU 架构、直连入口地址；修改 `region` 即时触发边缘网关亲和重调度；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
 | `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关（实时返回生效地址与来源、`quic_addr`、`l4_port_range`、`active_conns`、`active_long_conns`、`connected_agents`），或注册新边缘网关并一次性签发 `fng_` 接入令牌（仅 `name` 必填，`agent_ws_url`/`public_url`/`peer_url` 均可留空以自动采用网关容器编排上报或网卡自动发现地址） | `super_admin` |
 | `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关名称/区域/权重/可选覆盖地址/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/drain` | 一键切换边缘网关排空维护状态（网关 `/health` 即时返回 `503` 且通知 Agent 摘除隧道） | `super_admin` |
@@ -116,11 +116,11 @@
      {
        "routing_strategy": "consistent_hash",
        "sticky_key": "query:room_id",
-       "scale_config": { "min_scale": 1, "max_scale": 8, "concurrency": 500, "idle_timeout_sec": 300 }
+       "scale_config": { "min_scale": 2, "max_scale": 2, "concurrency": 5000, "idle_timeout": 300, "drain_grace_sec": 60 }
      }
      ```
-   - `routing_strategy` 支持 `least_conn`（默认最少连接）、`round_robin`（轮询）、`consistent_hash`（Jump Consistent Hash 粘性路由）；
-   - `sticky_key` 支持 `query:<参数名>`、`header:<请求头名>`、`cookie:<Cookie名>`、`client_ip`。
+   - `routing_strategy` 支持 `least_conn`（默认最少连接）、`round_robin`（轮询）、`consistent_hash`（跨机+同机实例级 Jump Consistent Hash 粘性路由）；支持通过 `X-Fndeck-Instance` 或 `?instance_id=` 精准定向 `r0` / `<node_uid>/r0`；
+   - `sticky_key` 支持 `query:<参数名>`、`header:<请求头名>`、`cookie:<Cookie名>`、`client_ip`；`concurrency` 上限 `50000`，`drain_grace_sec` 范围 `5~300`（发版排空先推送 `POST /__drain`）。
 2. **新增/删除四层裸 TCP / UDP(KCP) 端口（`POST /apps/{app}/ports`、`DELETE /apps/{app}/ports/{portId}`）**：
    - 请求示例（`public_port` 传 `0` 或省略时自动从 `30000-39999` 端口池分配）：
      ```json

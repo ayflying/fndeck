@@ -100,6 +100,7 @@ const loadingToken = ref(false);
 const joinForm = reactive({
   pool_slug: '',
   name: '',
+  region: '',
   arch: 'amd64',
   direct_ingress_url: '',
 });
@@ -112,6 +113,7 @@ const editingNode = ref<NodeItem | null>(null);
 const editNodeForm = reactive({
   pool_slug: '',
   name: '',
+  region: '',
   arch: '',
   direct_ingress_url: '',
 });
@@ -230,6 +232,7 @@ function openJoinModal() {
   viewingNode.value = null;
   issuedResult.value = null;
   joinForm.name = '';
+  joinForm.region = '';
   joinForm.arch = 'amd64';
   joinForm.direct_ingress_url = '';
   if (!joinForm.pool_slug && pools.value.length > 0) {
@@ -244,6 +247,7 @@ async function issueJoinToken() {
     issuedResult.value = await issueBootstrapTokenApi({
       pool_slug: joinForm.pool_slug,
       node_name: joinForm.name.trim(),
+      region: joinForm.region.trim() || undefined,
       arch: joinForm.arch || undefined,
       direct_ingress_url: joinForm.direct_ingress_url.trim() || undefined,
     });
@@ -285,6 +289,7 @@ function openEditNodeModal(n: NodeItem) {
   editingNode.value = n;
   editNodeForm.pool_slug = n.pool_slug;
   editNodeForm.name = n.name;
+  editNodeForm.region = n.region || '';
   editNodeForm.arch = n.arch || '';
   editNodeForm.direct_ingress_url = n.direct_ingress_url || '';
   editNodeOpen.value = true;
@@ -297,6 +302,7 @@ async function saveNodeConfig() {
     await updateNodeApi(editingNode.value.id, {
       pool_slug: editNodeForm.pool_slug,
       node_name: editNodeForm.name.trim(),
+      region: editNodeForm.region.trim(),
       arch: editNodeForm.arch,
       direct_ingress_url: editNodeForm.direct_ingress_url.trim(),
     });
@@ -477,6 +483,7 @@ onMounted(() => void loadData());
               <tr>
                 <th>节点名称</th>
                 <th>节点 UID</th>
+                <th>所属地域</th>
                 <th>所属节点池</th>
                 <th>驱动类型</th>
                 <th>CPU / 内存</th>
@@ -498,6 +505,7 @@ onMounted(() => void loadData());
                   </RouterLink>
                 </td>
                 <td class="font-mono-num text-xs" style="color: var(--text-muted)">{{ n.node_uid }}</td>
+                <td class="font-mono-num text-xs">{{ n.region || '-' }}</td>
                 <td class="font-mono-num text-xs">{{ n.pool_slug }}</td>
                 <td><StatusBadge :value="n.driver_type" /></td>
                 <td class="font-mono-num text-xs" style="color: var(--text-secondary)">
@@ -683,7 +691,10 @@ onMounted(() => void loadData());
             <input v-model="joinForm.name" class="deck-input" placeholder="如 shanghai-k3s-01" />
           </FormField>
         </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+          <FormField label="所属地域/机房" hint="与边缘网关同区亲和（如 cn-east / hk）">
+            <input v-model="joinForm.region" class="deck-input font-mono-num" placeholder="如 cn-east" />
+          </FormField>
           <FormField label="CPU 架构">
             <select v-model="joinForm.arch" class="deck-select">
               <option value="amd64">amd64 (x86_64)</option>
@@ -741,7 +752,10 @@ onMounted(() => void loadData());
             </select>
           </FormField>
         </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+          <FormField label="所属地域/机房" hint="与边缘网关同区亲和（如 cn-east / hk）">
+            <input v-model="editNodeForm.region" class="deck-input font-mono-num" placeholder="如 cn-east" />
+          </FormField>
           <FormField label="CPU 架构">
             <select v-model="editNodeForm.arch" class="deck-select">
               <option value="">自动（由 Agent 心跳上报）</option>

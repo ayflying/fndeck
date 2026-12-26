@@ -104,6 +104,7 @@
 | `node_uid` | `VARCHAR(64)` | NOT NULL UNIQUE | 节点全局唯一标识（Agent 握手 `X-Agent-ID`） |
 | `pool_id` | `BIGINT` | NOT NULL, FK -> `node_pools.id` | 归属节点池 ID |
 | `name` | `VARCHAR(64)` | NOT NULL | 节点备注名 |
+| `region` | `VARCHAR(64)` | NOT NULL DEFAULT '' | 所属地域/机房分组标识（迁移 `000017`，如 `cn-east` / `hk`，用于边缘网关与算力节点同区亲和调度） |
 | `driver_type` | `VARCHAR(32)` | NOT NULL | 驱动类型：`k3s-knative` / `docker`（与所属池一致） |
 | `agent_token_hash` | `CHAR(64)` | NOT NULL | Agent 持久认证令牌 SHA-256 哈希 |
 | `direct_ingress_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 可选直连入口地址（K3s 有同网段/公网 Ingress 时使用，空则走隧道） |
@@ -113,7 +114,7 @@
 | `last_heartbeat_at` | `TIMESTAMPTZ` | NULL | 最近心跳时间 |
 | `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
 
-- **索引**：`UNIQUE(node_uid)`、`INDEX(pool_id, status)`。
+- **索引**：`UNIQUE(node_uid)`、`INDEX(pool_id, status)`、`INDEX(region) WHERE deleted_at IS NULL`。
 
 #### 6.5 `edge_gateways`（独立边缘入口网关表，迁移 `000015`）
 | 字段 | 类型 | 约束 | 中文注释 |

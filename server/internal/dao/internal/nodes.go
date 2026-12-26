@@ -35,6 +35,7 @@ type NodesColumns struct {
 	CreatedAt        string // 创建时间
 	UpdatedAt        string // 更新时间
 	DeletedAt        string // 软删除时间
+	Region           string // 算力节点所属地域/机房分组标识（如 cn-east / hk / us-west，用于边缘网关与同区算力节点亲和调度）
 }
 
 // nodesColumns holds the columns for the table nodes.
@@ -53,6 +54,7 @@ var nodesColumns = NodesColumns{
 	CreatedAt:        "created_at",
 	UpdatedAt:        "updated_at",
 	DeletedAt:        "deleted_at",
+	Region:           "region",
 }
 
 // NewNodesDao creates and returns a new DAO object for table data access.

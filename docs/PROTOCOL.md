@@ -59,10 +59,12 @@
   - 边缘网关检测 `Upgrade: websocket` 后直接调用原生 `http.Hijacker.Hijack()` 接管底层 TCP，向目标 Agent 隧道写入原始升级请求并双向执行 32KB `sync.Pool` 零拷贝转发，彻底绕开 `httputil.ReverseProxy` 的缓冲与 GC 抖动；
   - 普通 HTTP 短请求按目标后端复用共享 `http.Transport` 连接池；
   - 短请求并发（`FNDECK_MAX_CONNS`，默认 `8192`）与 WebSocket / L4 长连接并发（`FNDECK_MAX_LONG_CONNS`，默认 `50000`）拆分为独立配额互不挤占，单 IP 长连接上限自动放宽至 HTTP 上限的 8 倍。
-- **应用级多后端负载均衡与粘性一致性哈希**：
-  - 路由快照为每个应用下发全部健康节点后端 `Backends[]`（含 `node_uid`、`weight`、`active_conns`、`direct_ingress_url`、`draining`）；
+- **应用级多后端负载均衡、实例级精准路由与同区亲和**：
+  - 路由快照为每个应用下发全部健康节点后端 `Backends[]`（含 `node_uid`、`region`、`weight`、`active_conns`、`direct_ingress_url`、`draining`）；
   - 边缘网关 `BackendSelector` 支持 `least_conn`（最少活跃连接）、`round_robin`（平滑轮询）与 `consistent_hash`（Jump Consistent Hash 粘性路由）；
-  - `sticky_key` 支持 `query:<param>`（如 `query:room_id`）、`header:<name>`（如 `header:X-Room-ID`）、`cookie:<name>` 与 `client_ip`，确保同房间/同会话流量始终命中同一台节点实例。
+  - **实例级精准路由**：支持通过 `X-Fndeck-Instance` 请求头或 `?instance_id=` 查询参数精准定向到具体副本（`r0` 或 `<node_uid>/r0`，自动校验 `node_uid` 归属当前应用防跨应用越权）；在 `consistent_hash` 模式下网关同时将粘性键写入 `ProxyHeader.sticky_key` 透传至 Agent，由 Agent 在按序号稳定排序的本地多副本上执行 Jump Consistent Hash（设置 `min_scale == max_scale` 锁定固定副本即可彻底消除同机多副本房间脑裂），且对带实例/粘性键的 HTTP 请求自动隔离 Keep-Alive 连接池防止串容器；
+  - **地域亲和调度（`region`）**：Hub 调度器（`ComputeAssignedGatewaysForNode`）优先为算力节点分配同 `region` 边缘网关并在无同区网关时平滑回退全局；边缘网关在 `least_conn` / `round_robin` 下优先转发到同 `region` 健康节点，而在 `consistent_hash` 下保持全局一致排序，避免跨区入口接入同一房间发生脑裂；
+  - `sticky_key` 支持 `query:<param>`（如 `query:room_id`）、`header:<name>`（如 `header:X-Room-ID`）、`cookie:<name>` 与 `client_ip`。
 - **四层裸 TCP / UDP（KCP）代理与 QUIC Datagram 二进制帧格式**：
   - 边缘网关配置 `FNDECK_L4_PORT_RANGE`（如 `30000-39999`）后，自动随路由快照增量监听和释放公网 TCP/UDP 端口；
   - **裸 TCP**：公网连接直接经多通道 `yamux` 隧道开流并携带目标 `container_port` 双向零拷贝透传至目标容器；
@@ -79,10 +81,13 @@
 | Gateway | `FNDECK_MAX_LONG_CONNS` | `50000` | 单网关 WebSocket + L4 长连接独立并发上限 |
 | Gateway | `FNDECK_L4_PORT_RANGE` | 空（关闭） | 四层裸 TCP / UDP(KCP) 公网端口池范围（如 `30000-39999`） |
 | Gateway | `FNDECK_QUIC_ADDR` | 空（关闭） | QUIC Datagram UDP 隧道监听地址（如 `:18443`） |
+| Gateway / Hub | `FNDECK_TRUSTED_PROXIES` | 内网默认段 | 可选：追加可信反向代理网段/IP（逗号分隔），亦可在控制台安全防护页热配置 |
+| Gateway / Hub | `FNDECK_TRUST_CDN_HEADERS` | `false` | 可选：命中可信代理时优先识别标准 CDN 源 IP 头（`CF-Connecting-IP` / `True-Client-IP`） |
 | Agent | `FNDECK_AGENT_TUNNEL_LANES` | `4` | 单网关最大并行 `yamux` 数据通道上限（按需懒扩，有效范围 `1~16`） |
 | Agent | `FNDECK_AGENT_TUNNEL_MIN_LANES` | `1` | 单网关空闲最小保活通道数（默认 `1` 节省保活包，高并发游戏服可预热设为 `4`） |
 | Agent / Gateway | `FNDECK_HEARTBEAT_INTERVAL_SEC` | `20` | 差量心跳间隔秒数（范围 `5~60`，默认 `20s`） |
 | Agent | `FNDECK_AGENT_L4_BIND_IP` | `127.0.0.1` | Docker 容器四层端口宿主机绑定 IP（直连/组网节点可填内网组网 IP 实现 UDP 旁路） |
+| Agent | `FNDECK_EGRESS_ALLOW_ENDPOINTS` | 空 | 可选：宿主机管理员级内网出站白名单（逗号分隔 `IP:Port` 或内网域名`:Port`，用于放行外部私有 Redis / PG 从库；严禁普通租户越权修改） |
 
 ---
 
@@ -91,20 +96,20 @@
 面向纯 Docker 节点，目标是**极简、低内存占用、不丢首包**：
 
 ### 3.1 `0 → N` 单机/跨机自动弹缩、零停机滚动更新与四层端口映射
-1. **单机副本池与按需扩容**：纯 Docker 驱动支持与 K3s 一致的 `min_scale` / `max_scale`（`1~20`）/ `concurrency` 配置；每次请求到达时按最少活跃连接选中健康副本，若所有运行副本均达到 `concurrency` 阈值且未达本机上限，经 `singleflight` 自动拉起新容器副本（`fndeck-app-<id>-v<ver>-r<seq>`）。
+1. **单机副本池与按需扩容**：纯 Docker 驱动支持与 K3s 一致的 `min_scale` / `max_scale`（`1~20`）/ `concurrency`（上限放开至 `50000`，适配万级轻量长连接）配置；每次请求支持按 `InstanceID` 定向、`StickyKey` 一致性哈希或默认最少活跃连接选择健康副本，若所有运行副本均达到 `concurrency` 阈值且未达本机上限，经 `singleflight` 自动拉起新容器副本（`fndeck-app-<id>-v<ver>-r<seq>`）；当 `min_scale == max_scale` 时锁定固定副本数，防止有状态房间服扩缩抖动。
 2. **跨多台纯 Docker 服务器自动扩缩节点**：当应用所在纯 Docker 节点池存在多台在线主机且 `max_scale > 1` 时，Hub 后台巡检结合各节点心跳回报的 `active_conns` 与副本数评估负载水位：连续高压超过 `15s` 自动挑选同池空闲节点扩出新 `app_deployments` 并同步发版与更新边缘网关快照；连续低载超过 `5min` 先标记多余节点 `draining` 排空流量后再回收容器，杜绝抖动震荡。
 3. **首包挂起与防并发雪崩**：`min_scale = 0` 时预建冷备容器壳，首包到达经 `singleflight` 合并唤醒并等待 `/__health` 就绪（最长 `15s`）。
-4. **零停机滚动更新与长连接排空**：发版时先拉起新版本副本通过健康探针，切入新流量后将旧副本标记 `draining`，等待在途长连接宽限退出（最长 `30s`）再清理旧容器；查询日志时自动汇总全部活跃副本并附带 `[node/instance]` 前缀。
+4. **零停机滚动更新与长连接优雅排空**：发版时先拉起新版本副本通过健康探针，切入新流量后将旧副本标记 `draining` 并向旧副本非阻塞推送 `POST /__drain`（附带 `node_uid`、`instance_id`、`grace_sec` 与头 `X-Fndeck-Drain: 1`，未实现该接口的普通应用自动忽略），在应用可配置的 `drain_grace_sec`（默认 `30s`，范围 `5~300s`）宽限期内等待在途连接自然退出，归零或超时后再发送 `SIGTERM` 停止并清理旧容器；查询日志时自动汇总全部活跃副本并附带 `[node/instance]` 前缀。
 5. **四层 TCP / UDP 端口绑定安全默认**：应用配置 `app_ports` 后，Agent 为每个副本自动分配本地宿主映射端口，默认仅绑定 `127.0.0.1`（避免宿主机公网直接裸露容器端口），经多通道隧道或 QUIC Datagram 对外转发；受控内网/组网主机可显式配置 `FNDECK_AGENT_L4_BIND_IP` 开启原生直通。
 6. **空闲自动缩容**：空闲超过 `idle_timeout` 且活跃连接归零的多余副本自动停删回收，直至回到 `min_scale`。
 
 ### 3.2 容器安全与资源隔离参数
 Agent 创建租户容器时强制写入：
-- 资源限额：`NanoCPUs`、`Memory`、`MemorySwap`（禁止无限吃 swap）、`PidsLimit`（防 Fork 炸弹，默认 `128`）。
+- 资源限额：`NanoCPUs`、`Memory`、`MemorySwap`（禁止无限吃 swap）、`Ulimits` 显式放开 `nofile=65535`（防止万级 WSS/TCP 长连接撞上宿主机默认 `1024` 句柄上限）、按内存/CPU 档位自适应的 `PidsLimit`（`256`～`2048`，兼顾防 Fork 炸弹与高配多线程容器）。
 - 文件系统：`ReadonlyRootfs = true`（根文件系统只读），仅挂载受限大小的 `/tmp`（如 `64MB`）及只读代码包目录。
 - 网络与权限：使用专用隔离 Bridge 网络（默认禁用容器间 ICC 互通），`CapDrop = ["ALL"]`，禁止 `privileged` 与 `hostNetwork`。
 - **双链 `iptables` 宿主机与出站防护**：Agent 容器按最小权限授予 `cap_add: [NET_ADMIN]`（无需 `privileged`），镜像同时内置 `iptables`（nftables）与 `iptables-legacy` 并自动探测与宿主机 Docker 匹配的表后端；启动时幂等维护两条专用链：
-  - `FNDECK-APP-EGRESS`（挂载至 `DOCKER-USER`，若宿主机无该链则自动兜底挂载至 `FORWARD`）：拦截租户容器访问私网网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`）、链路本地与云元数据段（`169.254.0.0/16`），仅按需放行必要公网与显式注入的数据通道；
+  - `FNDECK-APP-EGRESS`（挂载至 `DOCKER-USER`，若宿主机无该链则自动兜底挂载至 `FORWARD`）：拦截租户容器访问私网网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`）、链路本地与云元数据段（`169.254.0.0/16`），自动精确放行受控数据面与超管托管数据节点（含 PG 只读从库、托管 Redis），并支持节点管理员通过 `FNDECK_EGRESS_ALLOW_ENDPOINTS` 追加受控内网白名单；
   - `FNDECK-APP-INPUT`（挂载至 `INPUT`）：按租户子网拦截容器直接探测宿主机本机管理端口（如 SSH、数据库、宿主机面板、Agent/Hub 内网口），仅放行已建连接回包、DNS 与显式允许的本机代理端口。
 - **依赖装包安全守卫**：解析 `package.json` / `requirements.txt` 时强制拦截本地文件路径、`git+`/`http(s)` 任意源与危险命令行参数，Node/Bun 装包默认附带 `--ignore-scripts` 阻断恶意安装钩子执行。
 
@@ -161,6 +166,7 @@ Agent 创建租户容器时强制写入：
 容器启动时由驱动自动注入以下标准环境变量（应用无需硬编码配置）：
 - `PORT=8080`（统一监听端口）
 - `FNDECK_APP_ID` / `FNDECK_RELEASE_ID` / `FNDECK_WORKSPACE_ID`
+- `FNDECK_NODE_UID` / `FNDECK_INSTANCE_ID`（所属算力节点 UID 与当前容器副本标识，如 `r0` 或 K8s Pod 名，供房间服注册、排空迁移与日志观测使用）
 - `FNDECK_DATA_URL`（内置轻量数据 HTTP API 基地址）
 - `FNDECK_DATA_TOKEN`（仅对该应用命名空间有效的受限数据令牌）
 - `DATABASE_URL`（仅当应用显式开启进阶 PostgreSQL Schema 时注入）

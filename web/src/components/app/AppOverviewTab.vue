@@ -40,6 +40,7 @@ const form = reactive({
   max_scale: 5,
   concurrency: 20,
   idle_timeout: 600,
+  drain_grace_sec: 30,
   cpu_cores: 0.5,
   memory_mb: 256,
   timeout_sec: 30,
@@ -54,6 +55,7 @@ function syncFromApp(a: AppItem) {
   form.max_scale = a.scale_config?.max_scale ?? 5;
   form.concurrency = a.scale_config?.concurrency ?? 20;
   form.idle_timeout = a.scale_config?.idle_timeout ?? 600;
+  form.drain_grace_sec = a.scale_config?.drain_grace_sec ?? 30;
   form.cpu_cores = a.scale_config?.cpu_cores ?? 0.5;
   form.memory_mb = a.scale_config?.memory_mb ?? 256;
   form.timeout_sec = a.scale_config?.timeout_sec ?? 30;
@@ -81,6 +83,7 @@ async function saveConfig() {
         max_scale: Number(form.max_scale),
         concurrency: Number(form.concurrency),
         idle_timeout: Number(form.idle_timeout),
+        drain_grace_sec: Number(form.drain_grace_sec),
         cpu_cores: Number(form.cpu_cores),
         memory_mb: Number(form.memory_mb),
         timeout_sec: Number(form.timeout_sec),
@@ -172,21 +175,21 @@ async function enablePostgresNow() {
       </div>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
-        <FormField label="最小实例数">
+        <FormField label="最小实例数" hint="等于最大实例数时锁定固定副本防脑裂">
           <input v-model.number="form.min_scale" type="number" min="0" max="20" class="deck-input font-mono-num" />
         </FormField>
         <FormField label="最大实例数">
           <input v-model.number="form.max_scale" type="number" min="1" max="20" class="deck-input font-mono-num" />
         </FormField>
-        <FormField label="单实例并发阈值">
-          <input v-model.number="form.concurrency" type="number" min="1" max="500" class="deck-input font-mono-num" />
+        <FormField label="单实例并发阈值" hint="WSS 长连接最高可配 50000">
+          <input v-model.number="form.concurrency" type="number" min="1" max="50000" class="deck-input font-mono-num" />
         </FormField>
         <FormField label="空闲休眠秒数">
           <input v-model.number="form.idle_timeout" type="number" min="30" max="86400" class="deck-input font-mono-num" />
         </FormField>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
         <FormField label="CPU 核数上限">
           <input v-model.number="form.cpu_cores" type="number" step="0.1" min="0.1" max="8" class="deck-input font-mono-num" />
         </FormField>
@@ -195,6 +198,9 @@ async function enablePostgresNow() {
         </FormField>
         <FormField label="单请求超时 (秒)">
           <input v-model.number="form.timeout_sec" type="number" min="1" max="300" class="deck-input font-mono-num" />
+        </FormField>
+        <FormField label="优雅排空宽限 (秒)" hint="发版前推送 /__drain 后等待老连接退出">
+          <input v-model.number="form.drain_grace_sec" type="number" min="5" max="300" class="deck-input font-mono-num" />
         </FormField>
       </div>
 

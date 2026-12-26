@@ -237,6 +237,7 @@ export interface NodeItem {
   pool_id: number;
   pool_slug: string;
   name: string;
+  region?: string;
   driver_type: string;
   direct_ingress_url?: string;
   status: string;
@@ -278,6 +279,7 @@ export interface ScaleConfig {
   max_scale: number;
   concurrency: number;
   idle_timeout: number;
+  drain_grace_sec?: number;
   cpu_cores: number;
   memory_mb: number;
   timeout_sec: number;
@@ -694,6 +696,7 @@ export interface AntiAbuseTodayStats {
 export interface SecurityConfig {
   enabled: boolean;
   trusted_proxies: string[];
+  trust_cdn_headers?: boolean;
   ip_per_sec_qps: number;
   auto_ban_enabled: boolean;
   auto_ban_window_sec: number;

@@ -53,7 +53,10 @@ const dockerComposeSnippet = computed(() => {
       # FNDECK_L4_PORT_RANGE: "30000-39999"
       # FNDECK_QUIC_ADDR: ":18443"
       # 可选：若 Agent 需走独立内网/组网 IP 连接本网关，可显式取消注释覆盖
-      # FNDECK_AGENT_WS_URL: "ws://<内网或组网IP>:8000/agent/connect"`;
+      # FNDECK_AGENT_WS_URL: "ws://<内网或组网IP>:8000/agent/connect"
+      # 可选：前置反代/CDN 可信网段与标准 CDN 源 IP 头（CF-Connecting-IP / True-Client-IP）识别开关
+      # FNDECK_TRUSTED_PROXIES: "10.0.0.0/8,172.16.0.0/12"
+      # FNDECK_TRUST_CDN_HEADERS: "false"`;
 });
 
 const dockerRunSnippet = computed(() => {

@@ -379,6 +379,7 @@ type SaveSecurityReq struct {
 	g.Meta                  `path:"/admin/settings/security" method:"put" tags:"系统管理" summary:"保存平台安全防护配置"`
 	Enabled                 bool     `json:"enabled"`
 	TrustedProxies          []string `json:"trusted_proxies"`
+	TrustCDNHeaders         bool     `json:"trust_cdn_headers"`
 	IPPerSecQPS             int      `json:"ip_per_sec_qps"`
 	AutoBanEnabled          bool     `json:"auto_ban_enabled"`
 	AutoBanWindowSec        int      `json:"auto_ban_window_sec"`

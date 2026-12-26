@@ -117,10 +117,13 @@ func (gh *GatewayHub) DisconnectGateway(gatewayUID string) {
 	go gh.ReconcileAllAgents(context.Background())
 }
 
-// ComputeAssignedGatewaysForNode 按权重降序、活跃连接升序与 MaxAgents 容量上限，
+// ComputeAssignedGatewaysForNode 按“同地域亲和优先 → 权重降序 → 活跃连接升序”与 MaxAgents 容量上限，
 // 为目标算力节点计算当前应接入的健康边缘网关清单（默认最多分配 4 台实现多活直连）。
+// 若目标节点未配置 region 或同地域暂无在线网关，自动平滑回退到全局健康网关，确保单区/跨区容灾均不断流。
 // 若目标节点已在某满载网关的连接清单中，则允许保留其既有席位，避免扩缩容抖动踢掉老连接。
 func (gh *GatewayHub) ComputeAssignedGatewaysForNode(nodeUID string) []AssignedGateway {
+	nodeRegion := gh.resolveNodeRegion(nodeUID)
+
 	gh.mu.RLock()
 	candidates := make([]*gatewaySession, 0, len(gh.sessions))
 	for _, gs := range gh.sessions {
@@ -141,6 +144,15 @@ func (gh *GatewayHub) ComputeAssignedGatewaysForNode(nodeUID string) []AssignedG
 
 	sort.Slice(candidates, func(i, j int) bool {
 		mi, mj := candidates[i].getMeta(), candidates[j].getMeta()
+		if nodeRegion != "" {
+			ri := strings.ToLower(strings.TrimSpace(mi.Region))
+			rj := strings.ToLower(strings.TrimSpace(mj.Region))
+			sameI := ri == nodeRegion
+			sameJ := rj == nodeRegion
+			if sameI != sameJ {
+				return sameI
+			}
+		}
 		if mi.Weight != mj.Weight {
 			return mi.Weight > mj.Weight
 		}

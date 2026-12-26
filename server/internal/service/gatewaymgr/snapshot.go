@@ -30,6 +30,10 @@ func (s *Service) BuildEdgeSnapshot(gatewayUID string) (*tunnel.EdgeSnapshot, er
 	var gwRec *entity.EdgeGateways
 	_ = dao.EdgeGateways.Ctx(ctx).Where(do.EdgeGateways{GatewayUid: gatewayUID}).Scan(&gwRec)
 	draining := gwRec != nil && gwRec.Draining
+	gwRegion := ""
+	if gwRec != nil {
+		gwRegion = strings.TrimSpace(gwRec.Region)
+	}
 
 	wsMap, err := loadWorkspaceMap(ctx)
 	if err != nil {
@@ -51,6 +55,7 @@ func (s *Service) BuildEdgeSnapshot(gatewayUID string) (*tunnel.EdgeSnapshot, er
 	return &tunnel.EdgeSnapshot{
 		Version:        s.snapshotVersion.Add(1),
 		BaseDomain:     sysconfig.DefaultDomain(),
+		GatewayRegion:  gwRegion,
 		Draining:       draining,
 		SecurityConfig: secguard.CurrentConfig(),
 		Apps:           edgeApps,
@@ -112,6 +117,21 @@ func (s *Service) EnsureDockerNodeHosted(appID int64, nodeUID string) error {
 	return err
 }
 
+// ResolveNodeRegion 实现 tunnel.NodeRegionResolver，供 Hub 调度器按算力节点地域亲和分配同区边缘网关。
+func (s *Service) ResolveNodeRegion(nodeUID string) string {
+	uid := strings.TrimSpace(nodeUID)
+	if uid == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var n *entity.Nodes
+	if err := dao.Nodes.Ctx(ctx).Fields(dao.Nodes.Columns().Region).Where(do.Nodes{NodeUid: uid}).Scan(&n); err != nil || n == nil {
+		return ""
+	}
+	return strings.TrimSpace(n.Region)
+}
+
 func loadWorkspaceMap(ctx context.Context) (map[int64]*entity.Workspaces, error) {
 	var rows []*entity.Workspaces
 	if err := dao.Workspaces.Ctx(ctx).Scan(&rows); err != nil {
@@ -136,6 +156,7 @@ func loadNodeMaps(ctx context.Context) (map[int64]*entity.Nodes, map[string]tunn
 		byUID[n.NodeUid] = tunnel.EdgeNodeInfo{
 			NodeID:           n.Id,
 			NodeUID:          n.NodeUid,
+			Region:           strings.TrimSpace(n.Region),
 			PoolID:           n.PoolId,
 			DriverType:       n.DriverType,
 			DirectIngressURL: strings.TrimSpace(n.DirectIngressUrl),
@@ -203,6 +224,7 @@ func loadAppDeploymentsMap(ctx context.Context, nodeByID map[int64]*entity.Nodes
 		}
 		out[r.AppId] = append(out[r.AppId], tunnel.EdgeAppBackend{
 			NodeUID:       n.NodeUid,
+			Region:        strings.TrimSpace(n.Region),
 			Weight:        r.Weight,
 			MaxReplicas:   r.MaxReplicas,
 			ReadyReplicas: r.ReadyReplicas,

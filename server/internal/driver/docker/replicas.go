@@ -1,10 +1,15 @@
 package docker
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -16,8 +21,33 @@ import (
 )
 
 const (
-	replicaDrainGracePeriod = 30 * time.Second
+	defaultDrainGraceSec = 30
+	minDrainGraceSec     = 5
+	maxDrainGraceSec     = 300
 )
+
+// calcContainerPidsLimit 按应用内存与 CPU 档位自适应计算 PidsLimit，兼顾防 Fork 炸弹与高配多线程/多进程容器需求。
+func calcContainerPidsLimit(memoryMB int, cpuCores float64) int64 {
+	switch {
+	case memoryMB >= 4096:
+		return 2048
+	case memoryMB >= 2048 || cpuCores >= 4.0:
+		return 1024
+	case memoryMB >= 1024 || cpuCores >= 2.0:
+		return 512
+	default:
+		return 256
+	}
+}
+
+func instanceOrderKey(id string) int {
+	if strings.HasPrefix(id, "r") {
+		if n, err := strconv.Atoi(id[1:]); err == nil {
+			return n
+		}
+	}
+	return 1<<30 - 1
+}
 
 // managedReplica 表示纯 Docker 节点上单个应用容器副本的运行态，支撑单机 0→N 自动弹缩、滚动更新与四层端口映射。
 type managedReplica struct {
@@ -130,7 +160,7 @@ func (d *Driver) spawnReplica(
 	containerName := fmt.Sprintf("fndeck-app-%d-v%d-%s", spec.AppID, spec.VersionNo, instanceID)
 	_ = d.removeContainer(ctx, containerName)
 
-	if err = d.createContainerWithL4(ctx, containerName, imageRef, spec, codeDir, depsDir, hostPort, bindIP, l4Bindings); err != nil {
+	if err = d.createContainerWithL4(ctx, containerName, instanceID, imageRef, spec, codeDir, depsDir, hostPort, bindIP, l4Bindings); err != nil {
 		return nil, err
 	}
 
@@ -168,9 +198,11 @@ func (d *Driver) spawnReplica(
 	return rep, nil
 }
 
-// selectOrScaleReplica 按最少活跃连接选择健康副本；无运行副本时经 singleflight 唤醒 0→1；
-// 当全部在跑副本均已触及 Concurrency 并发阈值且未超 MaxScale 时，自动单机扩容新副本（N→N+1）。
-func (d *Driver) selectOrScaleReplica(ctx context.Context, appID int64, preferredInstance string) (*managedReplica, error) {
+// selectOrScaleReplica 按“显式 InstanceID 定向 → StickyKey 同机一致性哈希 → 最少活跃连接”选择健康副本；
+// 无运行副本时经 singleflight 唤醒 0→1；
+// 当全部在跑副本均已触及 Concurrency 并发阈值且未超 MaxScale 时，自动单机扩容新副本（N→N+1）；
+// 若应用配置了 MinScale == MaxScale（锁定固定副本），runningCount 恒等于 MaxScale，绝不触发扩缩容抖动，彻底消除同机多副本房间脑裂。
+func (d *Driver) selectOrScaleReplica(ctx context.Context, appID int64, preferredInstance, stickyKey string) (*managedReplica, error) {
 	d.mu.RLock()
 	st, ok := d.apps[appID]
 	if !ok || st == nil {
@@ -180,8 +212,7 @@ func (d *Driver) selectOrScaleReplica(ctx context.Context, appID int64, preferre
 	var (
 		best         *managedReplica
 		bestConns    int64 = 1<<62 - 1
-		runningCount int
-		activeTotal  int
+		runningList  []*managedReplica
 		allSaturated = true
 		concurrency  = st.spec.Concurrency
 		maxScale     = st.spec.MaxScale
@@ -193,14 +224,10 @@ func (d *Driver) selectOrScaleReplica(ctx context.Context, appID int64, preferre
 		maxScale = 1
 	}
 	for _, r := range st.replicas {
-		if r.draining {
+		if r.draining || !r.running {
 			continue
 		}
-		activeTotal++
-		if !r.running {
-			continue
-		}
-		runningCount++
+		runningList = append(runningList, r)
 		c := r.activeConns.Load()
 		if preferredInstance != "" && r.instanceID == preferredInstance {
 			r.lastActiveAt = time.Now()
@@ -217,12 +244,30 @@ func (d *Driver) selectOrScaleReplica(ctx context.Context, appID int64, preferre
 	}
 	d.mu.RUnlock()
 
-	// 1. 已有健康运行副本：若全部触及并发阈值且还有扩容余量，异步拉起新副本承接后续并发（不阻塞当前请求）
-	if best != nil {
-		if allSaturated && runningCount < maxScale {
+	// 1. 已有健康运行副本：
+	// 若携带 StickyKey，则在按序号稳定排序的在跑副本上执行 Jump Consistent Hash，保证同房间/同玩家 100% 落入同一容器。
+	if len(runningList) > 0 {
+		chosen := best
+		if stickyKey != "" && len(runningList) > 1 {
+			sort.Slice(runningList, func(i, j int) bool {
+				oi, oj := instanceOrderKey(runningList[i].instanceID), instanceOrderKey(runningList[j].instanceID)
+				if oi != oj {
+					return oi < oj
+				}
+				return runningList[i].instanceID < runningList[j].instanceID
+			})
+			idx := tunnel.JumpConsistentHash(tunnel.HashString64(stickyKey), len(runningList))
+			chosen = runningList[idx]
+		}
+		if allSaturated && len(runningList) < maxScale {
 			go d.scaleOutOneAsync(appID)
 		}
-		return best, nil
+		if chosen != nil {
+			d.mu.Lock()
+			chosen.lastActiveAt = time.Now()
+			d.mu.Unlock()
+			return chosen, nil
+		}
 	}
 
 	// 2. 当前全部副本处于休眠（0 副本运行）：通过 singleflight 合并并发冷启动，保证 0→1 仅唤醒一次
@@ -321,16 +366,28 @@ func (d *Driver) scaleOutOneAsync(appID int64) {
 	})
 }
 
-// drainAndRemoveReplicas 异步优雅排空旧版本副本：等待在线长连接在宽限期内退出后再停删旧容器，实现零停机滚动更新。
-func (d *Driver) drainAndRemoveReplicas(appID int64, oldReplicas []*managedReplica) {
+// drainAndRemoveReplicas 异步优雅排空旧版本副本：
+//  1. 立即标记 draining=true 挡住新流量与新长连接；
+//  2. 非阻塞向每个在跑副本发送 POST /__drain 通知，便于房间服/长连服务主动迁移房间、落盘并温和断开客户端（未实现 /__drain 的普通应用自动静默忽略）；
+//  3. 在可配置的 graceSec 宽限期内等待 activeConns 归零，归零或超时后再发 SIGTERM 停止并删除容器。
+func (d *Driver) drainAndRemoveReplicas(appID int64, oldReplicas []*managedReplica, graceSec int) {
 	if len(oldReplicas) == 0 {
 		return
 	}
+	if graceSec < minDrainGraceSec {
+		graceSec = defaultDrainGraceSec
+	}
+	if graceSec > maxDrainGraceSec {
+		graceSec = maxDrainGraceSec
+	}
 	for _, r := range oldReplicas {
 		r.draining = true
+		if r.running && r.hostPort > 0 {
+			go d.notifyReplicaDrain(appID, r, graceSec)
+		}
 	}
 	go func() {
-		deadline := time.Now().Add(replicaDrainGracePeriod)
+		deadline := time.Now().Add(time.Duration(graceSec) * time.Second)
 		for time.Now().Before(deadline) {
 			allZero := true
 			for _, r := range oldReplicas {
@@ -369,9 +426,36 @@ func (d *Driver) drainAndRemoveReplicas(appID int64, oldReplicas []*managedRepli
 	}()
 }
 
+// notifyReplicaDrain 尽力向即将下线的容器副本发送 POST /__drain 通知（3 秒超时，失败静默忽略）。
+// 业务进程可借此感知排空宽限期，在收到真正 SIGTERM 之前完成游戏房间平滑迁移与状态刷盘。
+func (d *Driver) notifyReplicaDrain(appID int64, r *managedReplica, graceSec int) {
+	if r == nil || r.hostPort <= 0 {
+		return
+	}
+	body, _ := json.Marshal(map[string]any{
+		"app_id":      appID,
+		"node_uid":    d.nodeUID,
+		"instance_id": r.instanceID,
+		"grace_sec":   graceSec,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/__drain", r.hostPort), bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Fndeck-Drain", "1")
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err == nil && resp != nil {
+		_ = resp.Body.Close()
+	}
+}
+
 // ResolveLocalUDPTarget 实现 tunnel.UDPProxyHandler：供 QUIC Datagram 隧道定位目标应用本地 UDP 容器端口。
 func (d *Driver) ResolveLocalUDPTarget(ctx context.Context, appID int64, containerPort int) (string, error) {
-	rep, err := d.selectOrScaleReplica(ctx, appID, "")
+	rep, err := d.selectOrScaleReplica(ctx, appID, "", "")
 	if err != nil {
 		return "", err
 	}

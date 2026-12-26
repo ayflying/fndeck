@@ -214,6 +214,7 @@ func (s *Server) handleHealth(w http.ResponseWriter) {
 		"status":            statusText,
 		"role":              consts.HubRoleGateway,
 		"gateway_uid":       s.gatewayUID,
+		"region":            s.store.GatewayRegion(),
 		"version":           consts.CurrentVersion(),
 		"snapshot_version":  s.store.SnapshotVersion(),
 		"connected_agents":  len(s.agentHub.OnlineLocalNodeUIDs()),
@@ -287,16 +288,18 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 		return
 	}
 
-	// 0. 按应用路由策略（最少连接 / 轮询 / 按 room_id 等一致性哈希粘性路由）选出目标算力节点
+	// 0. 按应用路由策略（最少连接 / 轮询 / 按 room_id 等一致性哈希粘性路由 + 显式实例定向 + 同区亲和）选出目标算力节点与实例参数
 	isReachable := func(uid string) bool {
 		if info, ok := s.store.LookupNode(uid); ok && strings.TrimSpace(info.DirectIngressURL) != "" {
 			return true
 		}
 		return s.agentHub.HasLocalSession(uid) || s.store.LookupPeerGateway(uid) != ""
 	}
-	targetNodeUID, _ := s.selector.SelectBackend(route, r, clientIP, isReachable)
+	target := s.selector.SelectRouteTarget(route, r, clientIP, s.store.GatewayRegion(), isReachable)
+	targetNodeUID := target.NodeUID
 	if targetNodeUID == "" {
 		targetNodeUID = route.AssignedNodeUID
+		target.NodeUID = targetNodeUID
 	}
 
 	// 校验是否来自受信任相邻边缘网关的内部一跳兜底转发（须通过派生 HMAC 签名校验）：
@@ -373,7 +376,7 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 		})
 	}
 	cw := &gateway.CountingResponseWriter{ResponseWriter: w}
-	proxyStatus, wsEgress := s.dispatchUpstream(w, cw, r, route, targetNodeUID, nodeInfo, clientIP, peerVerified, isWS, markFirstResp)
+	proxyStatus, wsEgress := s.dispatchUpstream(w, cw, r, route, target, nodeInfo, clientIP, peerVerified, isWS, markFirstResp)
 	if proxyStatus == 0 {
 		return
 	}

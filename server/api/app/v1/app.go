@@ -11,13 +11,14 @@ import (
 
 // ScaleConfig 应用扩缩容与资源硬上限配置。
 type ScaleConfig struct {
-	MinScale    int     `json:"min_scale"    dc:"最小实例数（0 表示缩容到零）"`
-	MaxScale    int     `json:"max_scale"    dc:"最大实例数（支持纯 Docker 与 K3s 自动多实例，上限 20）"`
-	Concurrency int     `json:"concurrency"  dc:"单实例并发请求阈值"`
-	IdleTimeout int     `json:"idle_timeout" dc:"空闲自动休眠秒数"`
-	CPUCores    float64 `json:"cpu_cores"    dc:"单实例 CPU 核数上限"`
-	MemoryMB    int     `json:"memory_mb"    dc:"单实例内存上限（MB）"`
-	TimeoutSec  int     `json:"timeout_sec"  dc:"单请求最大超时秒数"`
+	MinScale      int     `json:"min_scale"                 dc:"最小实例数（0 表示缩容到零；与最大实例数相等时锁定固定副本防脑裂）"`
+	MaxScale      int     `json:"max_scale"                 dc:"最大实例数（支持纯 Docker 与 K3s 自动多实例，上限 20）"`
+	Concurrency   int     `json:"concurrency"               dc:"单实例并发请求/长连接阈值（1~50000）"`
+	IdleTimeout   int     `json:"idle_timeout"              dc:"空闲自动休眠秒数"`
+	DrainGraceSec int     `json:"drain_grace_sec,omitempty" dc:"缩容/发版优雅排空宽限秒数（默认 30，范围 5~300）"`
+	CPUCores      float64 `json:"cpu_cores"                 dc:"单实例 CPU 核数上限"`
+	MemoryMB      int     `json:"memory_mb"                 dc:"单实例内存上限（MB）"`
+	TimeoutSec    int     `json:"timeout_sec"               dc:"单请求最大超时秒数"`
 }
 
 // AppReplicaEndpoint 描述单个运行容器实例的实时状态与本地端口摘要。

@@ -221,6 +221,7 @@ func (s *Service) IssueBootstrapToken(ctx context.Context, req *v1.IssueBootstra
 		NodeUid:          nodeUID,
 		PoolId:           pool.Id,
 		Name:             strings.TrimSpace(req.NodeName),
+		Region:           strings.TrimSpace(req.Region),
 		DriverType:       pool.DriverType,
 		Arch:             strings.TrimSpace(req.Arch),
 		AgentTokenHash:   crypto.SHA256Hex(agentToken),

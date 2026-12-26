@@ -854,13 +854,14 @@ func workspaceAllowsCustomImage(quotaJSON string) bool {
 // 纯 Docker 驱动与 K3s-Knative 驱动统一支持多实例自动扩缩容（1~20 副本）。
 func normalizeScaleConfig(in *v1.ScaleConfig, _ string) v1.ScaleConfig {
 	cfg := v1.ScaleConfig{
-		MinScale:    0,
-		MaxScale:    5,
-		Concurrency: 20,
-		IdleTimeout: 600,
-		CPUCores:    0.5,
-		MemoryMB:    256,
-		TimeoutSec:  30,
+		MinScale:      0,
+		MaxScale:      5,
+		Concurrency:   20,
+		IdleTimeout:   600,
+		DrainGraceSec: 30,
+		CPUCores:      0.5,
+		MemoryMB:      256,
+		TimeoutSec:    30,
 	}
 	if in != nil {
 		if in.MinScale >= 0 && in.MinScale <= 20 {
@@ -869,11 +870,15 @@ func normalizeScaleConfig(in *v1.ScaleConfig, _ string) v1.ScaleConfig {
 		if in.MaxScale >= 1 && in.MaxScale <= 20 {
 			cfg.MaxScale = in.MaxScale
 		}
-		if in.Concurrency >= 1 && in.Concurrency <= 500 {
+		// 高并发 WebSocket / 联机房间单实例可承载万级轻量长连接，上限放开至 50000
+		if in.Concurrency >= 1 && in.Concurrency <= 50000 {
 			cfg.Concurrency = in.Concurrency
 		}
 		if in.IdleTimeout >= 30 && in.IdleTimeout <= 86400 {
 			cfg.IdleTimeout = in.IdleTimeout
+		}
+		if in.DrainGraceSec >= 5 && in.DrainGraceSec <= 300 {
+			cfg.DrainGraceSec = in.DrainGraceSec
 		}
 		if in.CPUCores > 0 && in.CPUCores <= 8 {
 			cfg.CPUCores = in.CPUCores

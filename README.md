@@ -27,8 +27,8 @@
 ## 设计文档索引
 
 - [系统架构总览](docs/ARCHITECTURE.md) — Hub 中枢 + 独立边缘入口网关总体拓扑、纯 Docker/K3s 双引擎 `0→N` 多实例、万级长连接、四层 TCP/UDP(KCP) 与多层安全护栏
-- [主库表结构设计](docs/DATABASE.md) — PostgreSQL 版本化迁移表结构（`000001`~`000016`，含边缘网关、跨节点多实例、四层端口池、数据池、计费与审计）、索引与迁移工作流
-- [通信协议与驱动规范](docs/PROTOCOL.md) — Hub/Edge Gateway/Agent 多通道 `yamux` 与 QUIC Datagram 隧道协议、粘性一致性哈希、WS 零拷贝直通、纯 Docker `0→N` 弹缩与双链防火墙
+- [主库表结构设计](docs/DATABASE.md) — PostgreSQL 版本化迁移表结构（`000001`~`000017`，含边缘网关、节点地域亲和、跨节点多实例、四层端口池、数据池、计费与审计）、索引与迁移工作流
+- [通信协议与驱动规范](docs/PROTOCOL.md) — Hub/Edge Gateway/Agent 多通道 `yamux` 与 QUIC Datagram 隧道协议、跨机/同机实例级粘性一致性哈希、WS 零拷贝直通、优雅排空 `/__drain`、纯 Docker `0→N` 弹缩与双链防火墙
 - [API 与 MCP 契约](docs/API-AND-MCP.md) — REST API、多实例与四层端口接口、运行期 `/data/v1/endpoints` 自发现、PG Schema 代理与核心 MCP 工具定义
 - [计费与商业化设计](docs/BILLING.md) — 个人账号按量计费、每日资源上限防刷（一期）与应用级包月套餐（二期）
 - [云开发核心扩展规范](docs/CLOUD-DEV.md) — 应用级云存储、前端静态网页托管（含同域一体）与监控计费主动告警设计

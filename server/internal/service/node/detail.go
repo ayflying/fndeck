@@ -159,6 +159,7 @@ func (s *Service) buildNodeItem(n *entity.Nodes, poolSlug, status string) v1.Nod
 		PoolId:           n.PoolId,
 		PoolSlug:         poolSlug,
 		Name:             n.Name,
+		Region:           n.Region,
 		DriverType:       n.DriverType,
 		DirectIngressUrl: n.DirectIngressUrl,
 		Status:           status,

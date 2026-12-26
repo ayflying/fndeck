@@ -48,16 +48,26 @@ func TestBuildKnativeServiceManifest(t *testing.T) {
 	if podSpec["automountServiceAccountToken"] != false {
 		t.Fatalf("Knative Pod 必须禁用 automountServiceAccountToken，实际=%v", podSpec["automountServiceAccountToken"])
 	}
+	if podSpec["terminationGracePeriodSeconds"] != 30 {
+		t.Fatalf("默认 terminationGracePeriodSeconds 应为 30，实际=%v", podSpec["terminationGracePeriodSeconds"])
+	}
 	containers := podSpec["containers"].([]map[string]any)
 	secCtx := containers[0]["securityContext"].(map[string]any)
 	if secCtx["runAsNonRoot"] != true || secCtx["runAsUser"] != 10001 {
 		t.Fatalf("code 模式容器必须以非 root UID 10001 运行，实际=%+v", secCtx)
 	}
-	envs := containers[0]["env"].([]map[string]string)
+	envs := containers[0]["env"].([]map[string]any)
+	hasInstanceID := false
 	for _, e := range envs {
 		if e["name"] == "PORT" {
 			t.Fatalf("Knative 保留变量 PORT 不应出现在容器 env 列表中")
 		}
+		if e["name"] == "FNDECK_INSTANCE_ID" {
+			hasInstanceID = true
+		}
+	}
+	if !hasInstanceID {
+		t.Fatalf("Knative 容器 env 缺少自动注入的 FNDECK_INSTANCE_ID")
 	}
 }
 

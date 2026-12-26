@@ -9,6 +9,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 
@@ -18,7 +19,8 @@ import (
 // SecurityConfig 定义系统管理中的安全防护动态配置（保存在 system_settings 并通过 clusterbus 热同步）。
 type SecurityConfig struct {
 	Enabled                 bool     `json:"enabled"`                     // 安全防护总开关
-	TrustedProxies          []string `json:"trusted_proxies"`             // 可信反向代理网段/IP（仅当直连来源命中此列表时才解析 X-Forwarded-For / X-Real-IP）
+	TrustedProxies          []string `json:"trusted_proxies"`             // 可信反向代理网段/IP（仅当直连来源命中此列表时才解析转发头）
+	TrustCDNHeaders         bool     `json:"trust_cdn_headers"`           // 是否在命中可信代理时优先信任 CDN 源 IP 头（CF-Connecting-IP / True-Client-IP）
 	IPPerSecQPS             int      `json:"ip_per_sec_qps"`              // 单 IP 全局每秒最大请求数（瞬时允许 2 倍突刺，0 不限）
 	AutoBanEnabled          bool     `json:"auto_ban_enabled"`            // 是否开启异常高频自动临时封禁
 	AutoBanWindowSec        int      `json:"auto_ban_window_sec"`         // 异常累计统计窗口（秒）
@@ -164,10 +166,30 @@ func NormalizeConfig(in SecurityConfig) SecurityConfig {
 	if in.ColdStartIPPerMin < 0 {
 		in.ColdStartIPPerMin = 0
 	}
-	in.TrustedProxies = cleanIPList(in.TrustedProxies)
+	in.TrustedProxies = cleanIPList(appendExtraEnvTrustedProxies(in.TrustedProxies))
 	in.WhitelistIPs = cleanIPList(in.WhitelistIPs)
 	in.BlacklistIPs = cleanIPList(in.BlacklistIPs)
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("FNDECK_TRUST_CDN_HEADERS")), "true") {
+		in.TrustCDNHeaders = true
+	}
 	return in
+}
+
+func appendExtraEnvTrustedProxies(base []string) []string {
+	raw := strings.TrimSpace(os.Getenv("FNDECK_TRUSTED_PROXIES"))
+	if raw == "" {
+		return base
+	}
+	out := make([]string, 0, len(base)+4)
+	out = append(out, base...)
+	for _, item := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r' || r == ' '
+	}) {
+		if s := strings.TrimSpace(item); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 type runtimeState struct {
@@ -227,12 +249,12 @@ func IsBlacklisted(ip string) bool {
 	return m.Match(ip)
 }
 
-// ExtractRealClientIP 根据 TrustedProxies 严格提取真实客户端 IP，防止直连客户端伪造 X-Forwarded-For 绕过封禁与限流。
+// ExtractRealClientIP 根据 TrustedProxies 严格提取真实客户端 IP，防止直连客户端伪造转发头绕过封禁与限流。
 // 算法：
 //  1. 先解析 TCP RemoteAddr；
-//  2. 若 RemoteAddr 不属于可信代理网段，直接返回 RemoteAddr（完全忽略外部伪造的转发头）；
-//  3. 若 RemoteAddr 属于可信代理，则从右向左扫描 X-Forwarded-For，取第一个非可信代理的合法 IP；
-//     若无有效 XFF，再尝试 X-Real-IP，最后回落 RemoteAddr。
+//  2. 若 RemoteAddr 不属于可信代理网段，直接返回 RemoteAddr（完全忽略外部伪造的所有转发头与 CDN 头）；
+//  3. 若 RemoteAddr 属于可信代理且开启了 TrustCDNHeaders，优先解析 CF-Connecting-IP / True-Client-IP（要求合法 IP 且不在可信代理内）；
+//  4. 否则从右向左扫描 X-Forwarded-For，取第一个非可信代理的合法 IP；若无有效 XFF，再尝试 X-Real-IP，最后回落 RemoteAddr。
 func ExtractRealClientIP(req *http.Request) string {
 	if req == nil {
 		return ""
@@ -241,10 +263,24 @@ func ExtractRealClientIP(req *http.Request) string {
 
 	cfgMu.RLock()
 	trusted := state.trusted
+	trustCDN := state.cfg.TrustCDNHeaders
 	cfgMu.RUnlock()
 
 	if remoteIP != "" && !trusted.Match(remoteIP) {
 		return remoteIP
+	}
+
+	if trustCDN {
+		for _, hdr := range []string{"CF-Connecting-IP", "True-Client-IP"} {
+			if raw := stripPort(req.Header.Get(hdr)); raw != "" {
+				if parsed := net.ParseIP(raw); parsed != nil {
+					norm := parsed.String()
+					if !trusted.Match(norm) {
+						return norm
+					}
+				}
+			}
+		}
 	}
 
 	if xff := strings.TrimSpace(req.Header.Get("X-Forwarded-For")); xff != "" {
