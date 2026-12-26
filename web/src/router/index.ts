@@ -4,6 +4,7 @@ import AppShell from '@/components/layout/AppShell.vue';
 import LoginView from '@/views/LoginView.vue';
 import DashboardView from '@/views/DashboardView.vue';
 import AppsView from '@/views/AppsView.vue';
+import AppCreateView from '@/views/AppCreateView.vue';
 import AppDetailView from '@/views/AppDetailView.vue';
 import NodesView from '@/views/NodesView.vue';
 import DataNodeDetailView from '@/views/DataNodeDetailView.vue';
@@ -76,6 +77,7 @@ const router = createRouter({
       children: [
         { path: 'dashboard', name: 'dashboard', component: DashboardView },
         { path: 'apps', name: 'apps', component: AppsView },
+        { path: 'apps/create', name: 'app-create', component: AppCreateView },
         { path: 'apps/:id(\\d+)/releases/editor', name: 'app-release-editor', component: AppReleaseEditorView },
         {
           path: 'apps/:id(\\d+)/:tab(overview|releases|static|files|env|domains|crons|logs|kv|sql)?',

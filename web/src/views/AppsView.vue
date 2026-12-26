@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
 import { appDetailPath } from '@/router';
 import { Crown, Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
 import type { AppItem, NodePoolItem } from '@/types/api';
@@ -13,9 +12,7 @@ import StatusBadge from '@/components/ui/StatusBadge.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
-import AppCreateModal from '@/components/app/AppCreateModal.vue';
 
-const router = useRouter();
 const { currentWorkspace } = useSession();
 const toast = useToast();
 
@@ -25,9 +22,6 @@ const loading = ref(false);
 const keyword = ref('');
 const statusFilter = ref('');
 const poolFilter = ref('');
-
-// 创建应用弹窗（须先选择应用套餐）
-const createOpen = ref(false);
 
 // 删除确认弹框
 const deleteTarget = ref<AppItem | null>(null);
@@ -57,14 +51,6 @@ async function loadData() {
     toast.error(err instanceof Error ? err.message : '加载应用列表失败');
   } finally {
     loading.value = false;
-  }
-}
-
-async function handleAppCreated(app: AppItem, hasToken: boolean) {
-  await loadData();
-  if (!hasToken) {
-    createOpen.value = false;
-    void router.push(appDetailPath(app.id));
   }
 }
 
@@ -103,10 +89,10 @@ onMounted(() => {
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
         </button>
-        <button type="button" class="deck-btn deck-btn-primary" @click="createOpen = true">
+        <RouterLink to="/apps/create" class="deck-btn deck-btn-primary">
           <Plus class="w-3.5 h-3.5" />
           创建应用
-        </button>
+        </RouterLink>
       </template>
     </PageHeader>
 
@@ -136,10 +122,10 @@ onMounted(() => {
         title="暂无符合条件的应用"
         description="点击右上角「创建应用」选择套餐并上线一个新云函数或容器服务"
       >
-        <button type="button" class="deck-btn deck-btn-primary" @click="createOpen = true">
+        <RouterLink to="/apps/create" class="deck-btn deck-btn-primary">
           <Plus class="w-3.5 h-3.5" />
           立即创建应用
-        </button>
+        </RouterLink>
       </EmptyState>
 
       <div v-else class="deck-table-wrap">
@@ -221,16 +207,6 @@ onMounted(() => {
         </table>
       </div>
     </div>
-
-    <!-- 网站端创建应用弹窗（必选套餐 + 超额转按量开关） -->
-    <AppCreateModal
-      :open="createOpen"
-      :workspace="currentWorkspace"
-      :pools="pools"
-      @close="createOpen = false"
-      @created="handleAppCreated"
-      @enter="(appId) => router.push(appDetailPath(appId))"
-    />
 
     <!-- 删除确认弹框 -->
     <ConfirmModal
