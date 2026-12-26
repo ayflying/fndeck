@@ -34,11 +34,12 @@ function handleBackdropClick(ev: MouseEvent) {
   }
 }
 
+// 移动端默认占满可用宽度，桌面端（>=640px）严格按档位定宽，避免 sm:w-auto 导致表单弹框被压窄
 const widthClassMap: Record<string, string> = {
-  sm: 'w-[420px]',
-  md: 'w-[560px]',
-  lg: 'w-[720px]',
-  xl: 'w-[880px]',
+  sm: 'sm:w-[460px]',
+  md: 'sm:w-[580px]',
+  lg: 'sm:w-[740px]',
+  xl: 'sm:w-[900px]',
 };
 
 function handleKeydown(ev: KeyboardEvent) {
@@ -62,7 +63,7 @@ onUnmounted(() => window.removeEventListener('keydown', handleKeydown));
       <div
         :class="[
           widthClassMap[width],
-          'max-w-full w-full sm:w-auto max-h-[calc(100dvh-2rem)] sm:max-h-[88vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden',
+          'max-w-full w-full max-h-[calc(100dvh-2rem)] sm:max-h-[88vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden',
         ]"
         style="background: var(--bg-surface); border-color: var(--border-strong)"
       >

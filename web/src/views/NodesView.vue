@@ -596,45 +596,52 @@ onMounted(() => void loadData());
     <BaseModal
       :open="poolOpen"
       :title="editingPoolId ? '编辑计算节点池' : '新建计算节点池'"
-      width="sm"
+      subtitle="配置算力池驱动类型、空间访问权限与默认就近亲和的数据资源池"
+      width="md"
       @close="poolOpen = false"
     >
-      <div class="flex flex-col gap-3.5">
-        <FormField label="节点池标识 (slug)" required>
-          <input v-model="poolForm.slug" class="deck-input font-mono-num" placeholder="k3s-pool" />
-        </FormField>
-        <FormField label="显示名称" required>
-          <input v-model="poolForm.name" class="deck-input" placeholder="公共 K3s 弹性池" />
-        </FormField>
-        <FormField label="底层驱动类型" required>
-          <select v-model="poolForm.driver_type" class="deck-select">
-            <option value="k3s-knative">K3s + Knative（0→N 自动扩容）</option>
-            <option value="docker">纯 Docker（0↔1 按需唤醒/休眠）</option>
-          </select>
-        </FormField>
-        <FormField label="空间可见策略" required>
-          <select v-model="poolForm.visibility" class="deck-select">
-            <option value="public">全部空间可见 (public)</option>
-            <option value="whitelist">白名单空间 (whitelist)</option>
-            <option value="admin_only">仅平台超管可见 (admin_only)</option>
-          </select>
-        </FormField>
-        <FormField label="默认亲和 PG 数据池" hint="此计算池内新建应用开 PG 时优先就近落入所选 PG 池">
-          <select v-model.number="poolForm.default_pg_pool_id" class="deck-select">
-            <option :value="0">跟随平台默认 PG 池</option>
-            <option v-for="dp in pgPools" :key="dp.id" :value="dp.id">
-              {{ dp.name }} ({{ dp.slug }})
-            </option>
-          </select>
-        </FormField>
-        <FormField label="默认亲和 Redis 数据池" hint="此计算池内新建应用的 KV 缓存优先落入所选 Redis 池">
-          <select v-model.number="poolForm.default_redis_pool_id" class="deck-select">
-            <option :value="0">跟随平台默认 Redis 池</option>
-            <option v-for="dp in redisPools" :key="dp.id" :value="dp.id">
-              {{ dp.name }} ({{ dp.slug }})
-            </option>
-          </select>
-        </FormField>
+      <div class="flex flex-col gap-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <FormField label="节点池标识 (slug)" required>
+            <input v-model="poolForm.slug" class="deck-input font-mono-num" placeholder="k3s-pool" />
+          </FormField>
+          <FormField label="显示名称" required>
+            <input v-model="poolForm.name" class="deck-input" placeholder="公共 K3s 弹性池" />
+          </FormField>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <FormField label="底层驱动类型" required>
+            <select v-model="poolForm.driver_type" class="deck-select">
+              <option value="k3s-knative">K3s + Knative（0→N 容器自动扩缩）</option>
+              <option value="docker">纯 Docker（0→N 自动扩缩 · 支持跨机多实例）</option>
+            </select>
+          </FormField>
+          <FormField label="空间可见策略" required>
+            <select v-model="poolForm.visibility" class="deck-select">
+              <option value="public">全部空间可见 (public)</option>
+              <option value="whitelist">白名单空间 (whitelist)</option>
+              <option value="admin_only">仅平台超管可见 (admin_only)</option>
+            </select>
+          </FormField>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <FormField label="默认亲和 PG 数据池" hint="此计算池内新建应用开 PG 时优先就近落入所选 PG 池">
+            <select v-model.number="poolForm.default_pg_pool_id" class="deck-select">
+              <option :value="0">跟随平台默认 PG 池</option>
+              <option v-for="dp in pgPools" :key="dp.id" :value="dp.id">
+                {{ dp.name }} ({{ dp.slug }})
+              </option>
+            </select>
+          </FormField>
+          <FormField label="默认亲和 Redis 数据池" hint="此计算池内新建应用的 KV 缓存优先落入所选 Redis 池">
+            <select v-model.number="poolForm.default_redis_pool_id" class="deck-select">
+              <option :value="0">跟随平台默认 Redis 池</option>
+              <option v-for="dp in redisPools" :key="dp.id" :value="dp.id">
+                {{ dp.name }} ({{ dp.slug }})
+              </option>
+            </select>
+          </FormField>
+        </div>
       </div>
       <template #footer>
         <button type="button" class="deck-btn" @click="poolOpen = false">取消</button>

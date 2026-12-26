@@ -164,7 +164,7 @@ onMounted(async () => {
           异构云函数与弹性容器控制甲板
         </h1>
         <p class="mt-4 text-sm text-slate-300 leading-relaxed max-w-md">
-          统一纳管 K3s Knative（0→N 弹性扩容）与纯 Docker 设备（0↔1 按需休眠），内置 Redis KV、PostgreSQL 独立关系库、OTLP 可观测与标准 MCP AI 接入。
+          统一纳管 K3s Knative 与纯 Docker 算力池（双引擎均支持 0→N 自动扩缩与跨机多实例），内置 Redis KV、PostgreSQL 独立关系库、四层 TCP/UDP、OTLP 可观测与标准 MCP AI 接入。
         </p>
       </div>
 
