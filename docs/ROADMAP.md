@@ -135,6 +135,7 @@
 - [x] **高并发实时联机收口增强（`000017` 迁移）**：补齐边缘网关→Agent 实例级精准路由（`X-Fndeck-Instance` / `?instance_id=` 跨应用归属校验 + `ProxyHeader.sticky_key` 同机多副本 Jump Consistent Hash + HTTP Keep-Alive 连接池防串容器隔离）、单实例 `concurrency` 上限放开至 `50000`、容器自动注入 `FNDECK_NODE_UID` / `FNDECK_INSTANCE_ID` 与可配优雅排空（`drain_grace_sec` + `/__drain` 提前通知）、容器显式 `nofile=65535` 与自适应 `PidsLimit`、边缘网关与算力节点 `region` 同区亲和调度（跨区自动回退且 `consistent_hash` 保持全局防脑裂）、超管受控数据节点与 `FNDECK_EGRESS_ALLOW_ENDPOINTS` 内网白名单以及 `secguard` 可信代理 + 标准 CDN 源 IP 头防伪造识别。
 - [x] **运行时依赖与自定义 OCI 镜像收口（`000018` 迁移）**：新增 `app_releases.command_json` 持久化镜像覆盖启动命令；修复纯 Docker 节点上 Node.js ESM 第三方 npm 依赖加载问题（`node_modules` 双挂载 + Node 22 `module.registerHooks` 兜底）；区分 `code` 与 `image` 轨道沙箱策略（`image` 轨道提供可写根文件系统与最小必需 Linux Capability，不破坏常规基础镜像初始化脚本），同时补齐无 tag 镜像默认 `:latest` 补全、容器秒退快速感知与跨池迁移部署记录同步。
 - [x] **细粒度应用协作与 PAT/MCP 跨空间体验补齐（`000019` 迁移）**：新增 `app_members` 表支持单应用级直接协作者（`developer` / `viewer`，不暴露同空间其他应用）；新增 `/api/v1/users/search` 按昵称/用户名/邮箱模糊搜索选人与移除工作空间成员接口；新增 `PATCH /api/v1/tokens/{id}` 支持既有 PAT 在「全部有权访问的工作空间」与「单空间限定」间原地切换，新建 PAT 默认全空间生效，并新增 MCP 工具 `list_workspaces`（共 12 个核心工具）打通多工作空间 AI 协作闭环。
+- [x] **容器版本不停机多实例滚动更新加固**：纯 Docker 驱动落地严格「先启新、健康就绪再停旧」逐个滚动替换（`maxSurge=1, maxUnavailable=0`、串行发版防重、`MinScale=0` 在跑旧容器热接管、首副本失败零污染回滚与 `deploy_image` 同标签 `PullAlways` 强制拉取）；Hub 升级跨节点「首节点金丝雀验证 → 逐批滚动推进」并在旧版本在线时保护 `apps.status` 不被失败发版误覆写；K3s/Knative 驱动补齐 `readinessProbe`、`imagePullPolicy` 与新 Revision `observedGeneration`/`Ready` 轮询校验。
 
 ---
 

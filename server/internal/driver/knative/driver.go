@@ -152,15 +152,105 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 		return nil, gerror.Newf("下发 Knative Service 失败 (status=%d): %s", writeCode, string(raw))
 	}
 
+	// 解析本次提交后的目标 generation，轮询等待新 Revision 通过 readinessProbe 且 Ready=True 后再回报成功；
+	// 在新 Revision 就绪前，Knative Serving 自动将 100% 流量保留在旧 Revision 上实现零停机切换。
+	var writtenMeta struct {
+		Metadata struct {
+			Generation int64 `json:"generation"`
+		} `json:"metadata"`
+	}
+	_ = json.Unmarshal(raw, &writtenMeta)
+	readyRev, waitErr := d.waitServiceRevisionReady(ctx, ns, svcName, writtenMeta.Metadata.Generation, 90*time.Second)
+	if waitErr != nil {
+		return nil, waitErr
+	}
+
 	appStatus := consts.AppStatusSleeping
 	if spec.MinScale >= 1 {
 		appStatus = consts.AppStatusRunning
 	}
 	return &tunnel.ApplyReleaseResult{
-		Status:    appStatus,
-		Replicas:  spec.MinScale,
-		BuildLogs: fmt.Sprintf("已同步 Knative Service %s/%s（minScale=%d, maxScale=%d, concurrency=%d）", ns, svcName, spec.MinScale, spec.MaxScale, spec.Concurrency),
+		Status:   appStatus,
+		Replicas: spec.MinScale,
+		BuildLogs: fmt.Sprintf(
+			"已同步 Knative Service %s/%s（revision=%s, minScale=%d, maxScale=%d, concurrency=%d）",
+			ns, svcName, readyRev, spec.MinScale, spec.MaxScale, spec.Concurrency,
+		),
 	}, nil
+}
+
+// waitServiceRevisionReady 轮询 Knative Service 状态，直到 observedGeneration >= targetGeneration
+// 且 Ready 条件为 True（新 Pod 已启动并通过 readinessProbe，流量已平滑切至新 Revision）；
+// 若新 Revision 明确失败（如镜像拉取失败/容器崩溃），立即中止并保留旧 Revision 继续对外服务。
+func (d *Driver) waitServiceRevisionReady(
+	ctx context.Context,
+	ns, svcName string,
+	targetGen int64,
+	timeout time.Duration,
+) (string, error) {
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	getURL := fmt.Sprintf("%s/apis/serving.knative.dev/v1/namespaces/%s/services/%s", d.apiServer, ns, svcName)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		code, raw, err := d.k8sRequest(ctx, http.MethodGet, getURL, nil, "")
+		if err == nil && code == http.StatusOK {
+			var svc struct {
+				Status struct {
+					ObservedGeneration      int64  `json:"observedGeneration"`
+					LatestCreatedRevision   string `json:"latestCreatedRevisionName"`
+					LatestReadyRevisionName string `json:"latestReadyRevisionName"`
+					Conditions              []struct {
+						Type    string `json:"type"`
+						Status  string `json:"status"`
+						Reason  string `json:"reason"`
+						Message string `json:"message"`
+					} `json:"conditions"`
+				} `json:"status"`
+			}
+			if json.Unmarshal(raw, &svc) == nil && (targetGen == 0 || svc.Status.ObservedGeneration >= targetGen) {
+				for _, cond := range svc.Status.Conditions {
+					if cond.Type != "Ready" {
+						continue
+					}
+					switch cond.Status {
+					case "True":
+						if svc.Status.LatestCreatedRevision == "" || svc.Status.LatestReadyRevisionName == svc.Status.LatestCreatedRevision {
+							return svc.Status.LatestReadyRevisionName, nil
+						}
+					case "False":
+						// 排除仍在创建/探活中的瞬态 Reason，遇到明确致命错误立即失败（旧 Revision 保持承接 100% 流量）
+						if isKnativeTerminalFailureReason(cond.Reason) {
+							msg := strings.TrimSpace(cond.Message)
+							if msg == "" {
+								msg = cond.Reason
+							}
+							return "", gerror.Newf("Knative 新版本启动失败（旧版本已保留在线服务）：%s", msg)
+						}
+					}
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(1 * time.Second):
+		}
+	}
+	return "", gerror.Newf("等待 Knative 新版本就绪超时（旧版本仍在线服务）：%s/%s", ns, svcName)
+}
+
+func isKnativeTerminalFailureReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case "RevisionFailed", "ContainerMissing", "ProgressDeadlineExceeded", "ExitCodeNonZero", "CrashLoopBackOff", "ImagePullBackOff":
+		return true
+	default:
+		return false
+	}
 }
 
 // HandleDeleteApp 删除对应命名空间中的 Knative Service。
@@ -341,12 +431,41 @@ func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef st
 		containerSecCtx["runAsGroup"] = 10001
 	}
 
+	pullPolicy := "IfNotPresent"
+	if spec.PullAlways || (spec.Mode == consts.AppModeImage && strings.HasSuffix(strings.TrimSpace(imageRef), ":latest")) {
+		pullPolicy = "Always"
+	}
+
+	// 为容器配置标准就绪探针，保证 Knative 仅在新 Pod 真正开始服务后才切流并优雅回收旧 Revision
+	var readinessProbe map[string]any
+	if spec.Mode == consts.AppModeCode {
+		readinessProbe = map[string]any{
+			"httpGet": map[string]any{
+				"path": "/__health",
+				"port": port,
+			},
+			"periodSeconds":    2,
+			"timeoutSeconds":   2,
+			"failureThreshold": 15,
+		}
+	} else {
+		readinessProbe = map[string]any{
+			"tcpSocket": map[string]any{
+				"port": port,
+			},
+			"periodSeconds":    2,
+			"timeoutSeconds":   2,
+			"failureThreshold": 15,
+		}
+	}
+
 	container := map[string]any{
 		"name":            "user-container",
 		"image":           imageRef,
-		"imagePullPolicy": "IfNotPresent",
+		"imagePullPolicy": pullPolicy,
 		"ports":           []map[string]any{{"containerPort": port}},
 		"env":             envList,
+		"readinessProbe":  readinessProbe,
 		"resources": map[string]any{
 			"limits": map[string]string{
 				"cpu":    fmt.Sprintf("%dm", cpuMilli),

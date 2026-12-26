@@ -1,7 +1,13 @@
 package knative
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -104,5 +110,55 @@ func TestBuildKnativeServiceManifestImageModeCapabilities(t *testing.T) {
 	added, ok := caps["add"].([]string)
 	if !ok || len(added) == 0 {
 		t.Fatalf("image 模式应授予最小运行能力集，实际=%+v", caps)
+	}
+	probe, ok := containers[0]["readinessProbe"].(map[string]any)
+	if !ok || probe["tcpSocket"] == nil {
+		t.Fatalf("image 模式应配置 tcpSocket readinessProbe，实际=%+v", containers[0]["readinessProbe"])
+	}
+	if containers[0]["imagePullPolicy"] != "IfNotPresent" {
+		t.Fatalf("固定 tag 非 PullAlways 时应为 IfNotPresent，实际=%v", containers[0]["imagePullPolicy"])
+	}
+
+	// PullAlways=true 或 :latest 镜像应使用 Always 拉取策略
+	spec.PullAlways = true
+	manifestAlways := BuildKnativeServiceManifest("fndeck-ws-alice", spec, "nginx:latest")
+	cAlways := manifestAlways["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]map[string]any)[0]
+	if cAlways["imagePullPolicy"] != "Always" {
+		t.Fatalf("PullAlways=true 时 imagePullPolicy 必须为 Always，实际=%v", cAlways["imagePullPolicy"])
+	}
+}
+
+func TestWaitServiceRevisionReadyAndFailure(t *testing.T) {
+	ctx := context.Background()
+
+	// 场景 1：首次查询 observedGeneration 未追上，第 2 次追上且 Ready=True
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"status":{"observedGeneration":1,"latestCreatedRevisionName":"fn-app-00001","latestReadyRevisionName":"fn-app-00001","conditions":[{"type":"Ready","status":"True"}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":{"observedGeneration":2,"latestCreatedRevisionName":"fn-app-00002","latestReadyRevisionName":"fn-app-00002","conditions":[{"type":"Ready","status":"True"}]}}`))
+	}))
+	defer srv.Close()
+
+	drv := &Driver{apiServer: srv.URL, httpClient: srv.Client()}
+	rev, err := drv.waitServiceRevisionReady(ctx, "fndeck-ws-a", "fn-app", 2, 5*time.Second)
+	if err != nil || rev != "fn-app-00002" {
+		t.Fatalf("应等到 generation=2 且返回 fn-app-00002，实际 rev=%q err=%v", rev, err)
+	}
+
+	// 场景 2：新 Revision 发生 RevisionFailed -> 立即报错（旧 Revision 保持承接流量）
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":{"observedGeneration":3,"latestCreatedRevisionName":"fn-app-00003","latestReadyRevisionName":"fn-app-00002","conditions":[{"type":"Ready","status":"False","reason":"RevisionFailed","message":"container exited with code 1"}]}}`))
+	}))
+	defer failSrv.Close()
+
+	failDrv := &Driver{apiServer: failSrv.URL, httpClient: failSrv.Client()}
+	if _, err := failDrv.waitServiceRevisionReady(ctx, "fndeck-ws-a", "fn-app", 3, 5*time.Second); err == nil || !strings.Contains(err.Error(), "旧版本已保留在线服务") {
+		t.Fatalf("新 Revision 失败应立即报错并提示旧版本保留，实际=%v", err)
 	}
 }

@@ -178,14 +178,111 @@ func (s *Service) loadAppL4PortSpecs(ctx context.Context, appID int64) []tunnel.
 	return out
 }
 
-// dispatchReleaseToDeployments 将发布版本并发扇出下发至该应用的全部活跃部署节点，
-// 并按总 MinScale/MaxScale 均衡拆分各节点副本配额，实现纯 Docker 跨多台机多实例同步发版。
+// dispatchReleaseToDeployments 将发布版本按「首节点金丝雀验证 → 逐批滚动推进」顺序下发至该应用的全部活跃部署节点。
 func (s *Service) dispatchReleaseToDeployments(
 	ctx context.Context,
 	ws *entity.Workspaces,
 	appRec *entity.Apps,
 	rel *entity.AppReleases,
 	command []string,
+) (*tunnel.ApplyReleaseResult, error) {
+	return s.dispatchReleaseToDeploymentsWithOpts(ctx, ws, appRec, rel, command, false)
+}
+
+// rolloutNodeTarget 描述单个待滚动更新节点的副本配额分配。
+type rolloutNodeTarget struct {
+	node     *entity.Nodes
+	minScale int
+	maxScale int
+}
+
+// rolloutNodesOrdered 执行「先第 1 台金丝雀节点探路、通过后再按批次滚动推进其余节点」的跨节点滚动编排：
+//   - 若第 1 台节点启动/探针失败，立即短路中止，其余节点完全不受影响（零停机、零扩大故障面）；
+//   - 第 1 台节点验证成功后，按 batchSize 逐批滚动剩余节点，保证全局随时有健康节点承接线上流量。
+func rolloutNodesOrdered(
+	targets []rolloutNodeTarget,
+	batchSize int,
+	applyFn func(t rolloutNodeTarget) (*tunnel.ApplyReleaseResult, error),
+) (firstRes *tunnel.ApplyReleaseResult, succCount int, failCount int, firstErr error, logs string) {
+	if len(targets) == 0 {
+		return nil, 0, 0, nil, ""
+	}
+	if batchSize <= 0 {
+		batchSize = 1
+	}
+
+	var (
+		resMu   sync.Mutex
+		logsBuf strings.Builder
+	)
+	record := func(t rolloutNodeTarget, res *tunnel.ApplyReleaseResult, err error) {
+		resMu.Lock()
+		defer resMu.Unlock()
+		if err != nil {
+			failCount++
+			if firstErr == nil {
+				firstErr = err
+			}
+			logsBuf.WriteString(fmt.Sprintf("[%s] 滚动失败: %v\n", t.node.Name, err))
+			return
+		}
+		succCount++
+		if firstRes == nil && res != nil {
+			cp := *res
+			firstRes = &cp
+		}
+		if res != nil && strings.TrimSpace(res.BuildLogs) != "" {
+			logsBuf.WriteString(fmt.Sprintf("[%s] %s\n", t.node.Name, strings.TrimSpace(res.BuildLogs)))
+		}
+	}
+
+	// 第 1 波（金丝雀首节点）：先单独验证第 1 台节点能完整拉起新容器并通过健康检查
+	canary := targets[0]
+	cRes, cErr := applyFn(canary)
+	record(canary, cRes, cErr)
+	if cErr != nil {
+		if len(targets) > 1 {
+			logsBuf.WriteString(fmt.Sprintf("首节点 [%s] 验证失败，已中止其余 %d 台节点的滚动更新，旧版本保持在线\n", canary.node.Name, len(targets)-1))
+		}
+		return firstRes, succCount, failCount, firstErr, strings.TrimSpace(logsBuf.String())
+	}
+
+	// 后续波次：按 batchSize 逐批滚动更新剩余节点
+	for start := 1; start < len(targets); start += batchSize {
+		end := start + batchSize
+		if end > len(targets) {
+			end = len(targets)
+		}
+		batch := targets[start:end]
+		if len(batch) == 1 {
+			r, err := applyFn(batch[0])
+			record(batch[0], r, err)
+			continue
+		}
+		var wg sync.WaitGroup
+		for _, item := range batch {
+			wg.Add(1)
+			go func(t rolloutNodeTarget) {
+				defer wg.Done()
+				r, err := applyFn(t)
+				record(t, r, err)
+			}(item)
+		}
+		wg.Wait()
+	}
+
+	return firstRes, succCount, failCount, firstErr, strings.TrimSpace(logsBuf.String())
+}
+
+// dispatchReleaseToDeploymentsWithOpts 将发布版本有序滚动下发至该应用的全部活跃部署节点，
+// 并按总 MinScale/MaxScale 均衡拆分各节点副本配额，实现纯 Docker 跨多台机不停机滚动发版。
+func (s *Service) dispatchReleaseToDeploymentsWithOpts(
+	ctx context.Context,
+	ws *entity.Workspaces,
+	appRec *entity.Apps,
+	rel *entity.AppReleases,
+	command []string,
+	pullAlways bool,
 ) (*tunnel.ApplyReleaseResult, error) {
 	var pool *entity.NodePools
 	_ = dao.NodePools.Ctx(ctx).Where(do.NodePools{Id: appRec.PoolId}).Scan(&pool)
@@ -215,7 +312,7 @@ func (s *Service) dispatchReleaseToDeployments(
 
 	// 若现有部署节点全部离线，回退单节点自动漂移挑选逻辑
 	if len(onlineTargets) == 0 {
-		res, err := s.dispatchReleaseToNodeWithCmd(ctx, ws, appRec, rel, command)
+		res, err := s.dispatchReleaseToNodeWithOpts(ctx, ws, appRec, rel, command, pullAlways)
 		if err == nil && appRec.AssignedNodeId > 0 {
 			st := consts.AppStatusRunning
 			if res != nil && res.Status != "" {
@@ -232,15 +329,7 @@ func (s *Service) dispatchReleaseToDeployments(
 	}
 
 	nodeCount := len(onlineTargets)
-	var (
-		wg        sync.WaitGroup
-		resMu     sync.Mutex
-		firstRes  *tunnel.ApplyReleaseResult
-		firstErr  error
-		succCount int
-		logsBuf   strings.Builder
-	)
-
+	targets := make([]rolloutNodeTarget, 0, nodeCount)
 	for idx, targetNode := range onlineTargets {
 		// 按节点索引均分 MinScale / MaxScale 配额（确保总和严格等于用户配置且每个节点 Max>=1）
 		perMin := splitQuotaForIndex(scaleCfg.MinScale, nodeCount, idx)
@@ -251,52 +340,54 @@ func (s *Service) dispatchReleaseToDeployments(
 		if perMin > perMax {
 			perMin = perMax
 		}
-		wg.Add(1)
-		go func(node *entity.Nodes, minS, maxS int) {
-			defer wg.Done()
-			res, err := s.dispatchReleaseToSpecificNodeWithScale(ctx, ws, appRec, rel, node, command, minS, maxS)
-			resMu.Lock()
-			defer resMu.Unlock()
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				logsBuf.WriteString(fmt.Sprintf("[%s] 失败: %v\n", node.Name, err))
-				return
-			}
-			succCount++
-			if firstRes == nil {
-				cp := *res
-				firstRes = &cp
-			}
-			if res.BuildLogs != "" {
-				logsBuf.WriteString(fmt.Sprintf("[%s] %s\n", node.Name, strings.TrimSpace(res.BuildLogs)))
-			}
-			// 同步更新 app_deployments 期望副本与状态
-			status := res.Status
-			if status == "" {
-				status = consts.AppStatusRunning
-			}
-			if dep := depByNodeID[node.Id]; dep != nil {
-				_, _ = dao.AppDeployments.Ctx(ctx).Where(do.AppDeployments{Id: dep.Id}).Data(do.AppDeployments{
-					DesiredReplicas: minS,
-					MaxReplicas:     maxS,
-					ReadyReplicas:   res.Replicas,
-					Status:          status,
-					LastSyncAt:      gtime.Now(),
-				}).Update()
-			}
-		}(targetNode, perMin, perMax)
+		targets = append(targets, rolloutNodeTarget{
+			node:     targetNode,
+			minScale: perMin,
+			maxScale: perMax,
+		})
 	}
-	wg.Wait()
+
+	// 4 台及以下节点严格逐台滚动（batchSize=1），更大规模节点按每批 2 台滚动，始终保证线上高可用
+	batchSize := 1
+	if nodeCount > 4 {
+		batchSize = 2
+	}
+
+	firstRes, succCount, failCount, firstErr, combinedLogs := rolloutNodesOrdered(targets, batchSize, func(t rolloutNodeTarget) (*tunnel.ApplyReleaseResult, error) {
+		res, err := s.dispatchReleaseToSpecificNodeWithOpts(ctx, ws, appRec, rel, t.node, command, t.minScale, t.maxScale, pullAlways)
+		if err != nil {
+			return nil, err
+		}
+		status := res.Status
+		if status == "" {
+			status = consts.AppStatusRunning
+		}
+		if dep := depByNodeID[t.node.Id]; dep != nil {
+			_, _ = dao.AppDeployments.Ctx(ctx).Where(do.AppDeployments{Id: dep.Id}).Data(do.AppDeployments{
+				DesiredReplicas: t.minScale,
+				MaxReplicas:     t.maxScale,
+				ReadyReplicas:   res.Replicas,
+				Status:          status,
+				LastSyncAt:      gtime.Now(),
+			}).Update()
+		}
+		// 每完成一台节点滚动即通知边缘网关刷新路由与实例快照
+		tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
+		return res, nil
+	})
 
 	if succCount == 0 {
-		return nil, firstErr
+		return &tunnel.ApplyReleaseResult{BuildLogs: combinedLogs}, firstErr
+	}
+	if failCount > 0 {
+		return &tunnel.ApplyReleaseResult{BuildLogs: combinedLogs}, fmt.Errorf(
+			"多节点滚动更新未全部完成（成功 %d/%d 台，失败 %d 台）：%w",
+			succCount, nodeCount, failCount, firstErr,
+		)
 	}
 	if firstRes != nil && nodeCount > 1 {
-		firstRes.BuildLogs = strings.TrimSpace(logsBuf.String())
+		firstRes.BuildLogs = combinedLogs
 	}
-	tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
 	return firstRes, nil
 }
 

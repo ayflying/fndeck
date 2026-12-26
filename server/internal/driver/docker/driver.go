@@ -70,12 +70,14 @@ type Driver struct {
 	httpClient  *http.Client
 	apiBase     string
 
-	mu         sync.RWMutex
-	apps       map[int64]*managedApp
-	wakeGroup  singleflight.Group
-	scaleGroup singleflight.Group // 合并并发单机自动扩容请求，防止瞬时并发洪峰过度拉起容器
-	depsGroup  singleflight.Group // 合并相同依赖哈希的并发装包请求，消除多应用同时发版的缓存目录竞态
-	stopCh     chan struct{}
+	mu            sync.RWMutex
+	apps          map[int64]*managedApp
+	deployLocksMu sync.Mutex
+	deployLocks   map[int64]*sync.Mutex
+	wakeGroup     singleflight.Group
+	scaleGroup    singleflight.Group // 合并并发单机自动扩容请求，防止瞬时并发洪峰过度拉起容器
+	depsGroup     singleflight.Group // 合并相同依赖哈希的并发装包请求，消除多应用同时发版的缓存目录竞态
+	stopCh        chan struct{}
 }
 
 // Config 定义 Docker 驱动初始化参数。
@@ -299,13 +301,13 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 	} else {
 		imageRef = normalizeImageRef(imageRef)
 	}
-	// 创建容器或构建依赖层前确保目标运行时/自定义镜像已在本地就绪（缺失时自动拉取）
-	pulled, err := d.ensureImage(ctx, imageRef)
+	// 创建容器或构建依赖层前确保目标运行时/自定义镜像已在本地就绪（缺失时自动拉取；自定义镜像版本更新按 PullAlways 拉取最新清单）
+	pulled, err := d.ensureImageWithPolicy(ctx, imageRef, spec.PullAlways)
 	if err != nil {
 		return nil, err
 	}
 	if pulled {
-		buildLogs.WriteString("已自动拉取镜像：" + imageRef + "\n")
+		buildLogs.WriteString("已拉取目标镜像：" + imageRef + "\n")
 	}
 
 	if spec.Mode == consts.AppModeCode {
@@ -332,62 +334,15 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 
 	d.syncEgressForSpec(ctx, spec)
 
-	// 兼容从单容器旧版平滑升级：清理历史单容器名 fndeck-app-<id>
-	_ = d.removeContainer(ctx, fmt.Sprintf("fndeck-app-%d", spec.AppID))
-
-	// 零停机滚动更新：保留旧版本运行副本承接在途长连接，先创建并拉起新版本副本通过健康探针后再优雅排空旧副本
-	d.mu.Lock()
-	existing := d.apps[spec.AppID]
-	var oldReplicas []*managedReplica
-	nextSeq := 0
-	if existing != nil {
-		oldReplicas = append(oldReplicas, existing.replicas...)
-		nextSeq = existing.nextSeq
-		existing.spec = spec
-		existing.imageRef = imageRef
-		existing.codeDir = codeDir
-		existing.depsDir = depsDir
-	} else {
-		existing = &managedApp{
-			spec:     spec,
-			imageRef: imageRef,
-			codeDir:  codeDir,
-			depsDir:  depsDir,
-			nextSeq:  nextSeq,
-		}
-		d.apps[spec.AppID] = existing
+	// 严格“先启新、健康就绪再停旧”的多实例逐个滚动更新（maxSurge=1, maxUnavailable=0）
+	status, replicas, rollSummary, rollErr := d.rollingUpdateApp(ctx, spec, imageRef, codeDir, depsDir)
+	if rollErr != nil {
+		return nil, rollErr
 	}
-	d.mu.Unlock()
-
-	maxScale := spec.MaxScale
-	if maxScale <= 0 {
-		maxScale = 1
+	if rollSummary != "" {
+		buildLogs.WriteString(rollSummary + "\n")
 	}
-	desiredStart := spec.MinScale
-	if desiredStart > maxScale {
-		desiredStart = maxScale
-	}
-
-	status := consts.AppStatusSleeping
-	replicas := 0
-	if desiredStart >= 1 {
-		for i := 0; i < desiredStart; i++ {
-			if _, spawnErr := d.spawnReplica(ctx, existing, true); spawnErr != nil {
-				return nil, spawnErr
-			}
-			replicas++
-		}
-		status = consts.AppStatusRunning
-	} else {
-		// MinScale=0 时预建 1 个冷备容器壳，确保首包到来时毫秒级启动唤醒
-		if _, spawnErr := d.spawnReplica(ctx, existing, false); spawnErr != nil {
-			return nil, spawnErr
-		}
-	}
-
-	// 新副本已全部就绪，平滑排空并清理旧版本副本（支持自定义宽限期与 /__drain 提前通知，保护在线长连接不瞬间断流）
-	d.drainAndRemoveReplicas(spec.AppID, oldReplicas, spec.DrainGraceSec)
-	// 清理 Agent 重启后残留的同应用孤儿历史容器（避免退出态容器长期堆积占用端口元数据与磁盘）
+	// 清理 Agent 重启后残留的同应用孤儿历史容器（st.replicas 仍追踪正在排空的旧副本，绝不会误杀排空中容器）
 	d.cleanupOrphanAppContainers(ctx, spec.AppID)
 
 	// 容器重建成功后清理该应用超出上限的旧版本解压目录，避免宿主机磁盘持续增长

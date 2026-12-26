@@ -99,7 +99,11 @@
 1. **单机副本池与按需扩容**：纯 Docker 驱动支持与 K3s 一致的 `min_scale` / `max_scale`（`1~20`）/ `concurrency`（上限放开至 `50000`，适配万级轻量长连接）配置；每次请求支持按 `InstanceID` 定向、`StickyKey` 一致性哈希或默认最少活跃连接选择健康副本，若所有运行副本均达到 `concurrency` 阈值且未达本机上限，经 `singleflight` 自动拉起新容器副本（`fndeck-app-<id>-v<ver>-r<seq>`）；当 `min_scale == max_scale` 时锁定固定副本数，防止有状态房间服扩缩抖动。
 2. **跨多台纯 Docker 服务器自动扩缩节点**：当应用所在纯 Docker 节点池存在多台在线主机且 `max_scale > 1` 时，Hub 后台巡检结合各节点心跳回报的 `active_conns` 与副本数评估负载水位：连续高压超过 `15s` 自动挑选同池空闲节点扩出新 `app_deployments` 并同步发版与更新边缘网关快照；连续低载超过 `5min` 先标记多余节点 `draining` 排空流量后再回收容器，杜绝抖动震荡。
 3. **首包挂起与防并发雪崩**：`min_scale = 0` 时预建冷备容器壳，首包到达经 `singleflight` 合并唤醒并等待 `/__health` 就绪（最长 `15s`）。
-4. **零停机滚动更新与长连接优雅排空**：发版时先拉起新版本副本通过健康探针，切入新流量后将旧副本标记 `draining` 并向旧副本非阻塞推送 `POST /__drain`（附带 `node_uid`、`instance_id`、`grace_sec` 与头 `X-Fndeck-Drain: 1`，未实现该接口的普通应用自动忽略），在应用可配置的 `drain_grace_sec`（默认 `30s`，范围 `5~300s`）宽限期内等待在途连接自然退出，归零或超时后再发送 `SIGTERM` 停止并清理旧容器；查询日志时自动汇总全部活跃副本并附带 `[node/instance]` 前缀。
+4. **多实例零停机滚动更新与长连接优雅排空**：
+   - **单机逐个滚动替换（`maxSurge = 1, maxUnavailable = 0`）**：每应用加串行发版锁防止并发踩踏；若当前已有旧副本在跑（哪怕 `min_scale = 0`），更新时按 `min(max_scale, max(min_scale, 当前在跑旧副本数))` 逐个拉起新副本并等待健康探针通过（新副本就绪前绝不覆写旧 `spec`），每就绪 1 个新副本即原子切入活跃池并立即配对下线 1 个旧副本——若该旧副本无活跃连接则先发 `/__drain` 后同步停机释放内存再滚下一个（防止单机内存翻倍 OOM），若仍有在途长连接则转后台按 `drain_grace_sec`（默认 `30s`，范围 `5~300s`）宽限排空；若第 1 个（金丝雀）新副本启动失败，自动销毁该失败容器并 100% 保留全部旧副本与旧版本状态继续对外服务。
+   - **跨节点金丝雀逐批滚动**：当应用分布在多台算力节点时，Hub 先单独向第 1 台节点滚动并等待其新版本全部就绪，首节点失败立即短路中止且不触碰其余节点；首节点验证通过后再按小批次（`4` 台及以下严格逐台串行，`>4` 台每批 `2` 台）推进其余节点，并同步刷新边缘网关路由快照。
+   - **同标签自定义镜像强制刷新**：`deploy_image` 发布新版本时自动下发 `pull_always = true`（非固定 `@sha256:` digest 的镜像会向仓库校验拉取最新清单，避免 `:latest` 等可变标签沿用旧本地镜像；拉取失败时旧容器纹丝不动）。
+   - **日志聚合**：查询日志时自动汇总全部活跃副本并附带 `[node/instance]` 前缀。
 5. **四层 TCP / UDP 端口绑定安全默认**：应用配置 `app_ports` 后，Agent 为每个副本自动分配本地宿主映射端口，默认仅绑定 `127.0.0.1`（避免宿主机公网直接裸露容器端口），经多通道隧道或 QUIC Datagram 对外转发；受控内网/组网主机可显式配置 `FNDECK_AGENT_L4_BIND_IP` 开启原生直通。
 6. **空闲自动缩容**：空闲超过 `idle_timeout` 且活跃连接归零的多余副本自动停删回收，直至回到 `min_scale`。
 
@@ -130,8 +134,8 @@ Agent 创建租户容器时强制写入：
   - `autoscaling.knative.dev/scale-to-zero-pod-retention-period`：空闲缩容等待窗口（默认 `5m`）。
 
 ### 4.2 零停机发布与一键回滚
-- 每次调用 `deploy_code` 或 `deploy_image`，生成新的代码包版本哈希并写入 `Knative Service` 环境变量 `FNDECK_RELEASE_ID`，触发 Knative 自动创建新 `Revision`。
-- 新 Revision 就绪后自动切流；调用 `rollback_app` 时直接将 Knative `traffic` 切回上一个历史 Revision，**秒级完成回滚**。
+- 每次调用 `deploy_code` 或 `deploy_image`，生成新的版本元数据并写入 `Knative Service` 注解 `fndeck.release-id`，触发 Knative 自动创建新 `Revision`；其中容器默认配置 `readinessProbe`（`code` 轨道探测 HTTP `/__health`，`image` 轨道探测 TCP `containerPort`），`deploy_image` 与 `:latest` 自定义镜像自动设置 `imagePullPolicy: Always`。
+- Agent 下发后会轮询 `Knative Service` 的 `status.observedGeneration` 与 `Ready` 条件，确认新 Revision 真正通过就绪探针且完成切流后才回报成功；若新 Revision 崩溃或拉镜像失败立即报错返回，Knative 底层自动保持旧 Revision 承接 100% 流量零停机。调用 `rollback_app` 时切回历史版本，**秒级完成回滚**。
 
 ### 4.3 多租户安全隔离
 - 每个 Workspace 对应独立的 Kubernetes `Namespace`，强制绑定 `ResourceQuota`（总 CPU/内存上限）、`LimitRange`（单 Pod 默认上限）和 `NetworkPolicy`（默认禁止跨命名空间互通、禁止访问集群内控制面与宿主机私网）。

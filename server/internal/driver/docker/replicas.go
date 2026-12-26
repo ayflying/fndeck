@@ -118,19 +118,34 @@ func pickFreeLocalTCPPortOn(bindIP string) (int, error) {
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
-// spawnReplica 创建单个新副本容器（按需启动并探针就绪），同时绑定主端口与可选四层 TCP/UDP 端口。
+// spawnReplica 使用应用当前已提交的 spec 创建单个新副本容器（供冷启动唤醒与并发自动扩容复用）。
 func (d *Driver) spawnReplica(
 	ctx context.Context,
 	st *managedApp,
 	startNow bool,
 ) (*managedReplica, error) {
-	d.mu.Lock()
-	seq := st.nextSeq
-	st.nextSeq++
+	d.mu.RLock()
 	spec := st.spec
 	imageRef := st.imageRef
 	codeDir := st.codeDir
 	depsDir := st.depsDir
+	d.mu.RUnlock()
+	return d.spawnReplicaForSpec(ctx, st, spec, imageRef, codeDir, depsDir, startNow, true)
+}
+
+// spawnReplicaForSpec 使用显式传入的目标版本规格创建并可选启动单个副本容器，
+// 允许滚动更新在「新版本完全通过健康探针之前」不覆写旧版本的 st.spec，彻底杜绝发版失败污染旧状态。
+func (d *Driver) spawnReplicaForSpec(
+	ctx context.Context,
+	st *managedApp,
+	spec tunnel.ReleaseSpec,
+	imageRef, codeDir, depsDir string,
+	startNow bool,
+	attachNow bool,
+) (*managedReplica, error) {
+	d.mu.Lock()
+	seq := st.nextSeq
+	st.nextSeq++
 	d.mu.Unlock()
 
 	hostPort, err := pickFreeLocalPort()
@@ -189,16 +204,26 @@ func (d *Driver) spawnReplica(
 				_ = d.removeContainer(ctx, containerName)
 				return nil, err
 			}
-			// 自定义镜像纯 L4 服务在短暂等待后若容器处于运行态即放行
+			// 自定义镜像纯 L4 服务在短暂等待后复核容器未异常退出才放行，防止崩溃镜像被误判为就绪
 			time.Sleep(500 * time.Millisecond)
+			if exited, exitCode, oomKilled := d.inspectContainerExited(ctx, containerName); exited {
+				_ = d.removeContainer(ctx, containerName)
+				reason := fmt.Sprintf("应用容器启动后异常退出（exit_code=%d", exitCode)
+				if oomKilled {
+					reason += ", OOMKilled"
+				}
+				return nil, gerror.New(reason + "）")
+			}
 		}
 		rep.running = true
 		rep.lastActiveAt = time.Now()
 	}
 
-	d.mu.Lock()
-	st.replicas = append(st.replicas, rep)
-	d.mu.Unlock()
+	if attachNow {
+		d.mu.Lock()
+		st.replicas = append(st.replicas, rep)
+		d.mu.Unlock()
+	}
 	return rep, nil
 }
 
@@ -378,6 +403,16 @@ func (d *Driver) scaleOutOneAsync(appID int64) {
 	})
 }
 
+func normalizeDrainGraceSec(graceSec int) int {
+	if graceSec < minDrainGraceSec {
+		return defaultDrainGraceSec
+	}
+	if graceSec > maxDrainGraceSec {
+		return maxDrainGraceSec
+	}
+	return graceSec
+}
+
 // drainAndRemoveReplicas 异步优雅排空旧版本副本：
 //  1. 立即标记 draining=true 挡住新流量与新长连接；
 //  2. 非阻塞向每个在跑副本发送 POST /__drain 通知，便于房间服/长连服务主动迁移房间、落盘并温和断开客户端（未实现 /__drain 的普通应用自动静默忽略）；
@@ -386,56 +421,98 @@ func (d *Driver) drainAndRemoveReplicas(appID int64, oldReplicas []*managedRepli
 	if len(oldReplicas) == 0 {
 		return
 	}
-	if graceSec < minDrainGraceSec {
-		graceSec = defaultDrainGraceSec
-	}
-	if graceSec > maxDrainGraceSec {
-		graceSec = maxDrainGraceSec
-	}
+	graceSec = normalizeDrainGraceSec(graceSec)
+	d.mu.Lock()
 	for _, r := range oldReplicas {
+		if r == nil {
+			continue
+		}
 		r.draining = true
 		if r.running && r.hostPort > 0 {
 			go d.notifyReplicaDrain(appID, r, graceSec)
 		}
 	}
-	go func() {
-		deadline := time.Now().Add(time.Duration(graceSec) * time.Second)
-		for time.Now().Before(deadline) {
-			allZero := true
-			for _, r := range oldReplicas {
-				if r.activeConns.Load() > 0 {
-					allZero = false
-					break
-				}
-			}
-			if allZero {
+	d.mu.Unlock()
+	go d.finishDrainReplicas(appID, oldReplicas, graceSec)
+}
+
+// drainOneReplica 在逐个滚动更新中下线单个旧副本：
+// 先原子标记 draining=true 切走新流量并发 /__drain 通知；
+// - 若该旧副本当前无在途连接（activeConns == 0），立即同步停机并移除以释放宿主机内存与端口（确保多实例滚动峰值严格维持 maxSurge=1）；
+// - 若仍有活跃长连接，转入后台协程按 graceSec 宽限期优雅排空，不阻塞后续滚动且绝不强制断连。
+func (d *Driver) drainOneReplica(appID int64, rep *managedReplica, graceSec int) {
+	if rep == nil {
+		return
+	}
+	graceSec = normalizeDrainGraceSec(graceSec)
+	d.mu.Lock()
+	rep.draining = true
+	wasRunning := rep.running
+	hostPort := rep.hostPort
+	d.mu.Unlock()
+
+	if wasRunning && hostPort > 0 {
+		if rep.activeConns.Load() == 0 {
+			// 无在途连接：先尽力发一次短超时 /__drain 通知（便于应用刷盘），随后立即同步停止删除释放内存
+			d.notifyReplicaDrain(appID, rep, graceSec)
+			d.destroyReplicasAndDetach(appID, []*managedReplica{rep})
+			return
+		}
+		go d.notifyReplicaDrain(appID, rep, graceSec)
+	}
+	if !wasRunning || rep.activeConns.Load() == 0 {
+		d.destroyReplicasAndDetach(appID, []*managedReplica{rep})
+		return
+	}
+	go d.finishDrainReplicas(appID, []*managedReplica{rep}, graceSec)
+}
+
+func (d *Driver) finishDrainReplicas(appID int64, targets []*managedReplica, graceSec int) {
+	deadline := time.Now().Add(time.Duration(graceSec) * time.Second)
+	for time.Now().Before(deadline) {
+		allZero := true
+		for _, r := range targets {
+			if r != nil && r.activeConns.Load() > 0 {
+				allZero = false
 				break
 			}
-			time.Sleep(500 * time.Millisecond)
 		}
-		rmCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		for _, r := range oldReplicas {
+		if allZero {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	d.destroyReplicasAndDetach(appID, targets)
+}
+
+func (d *Driver) destroyReplicasAndDetach(appID int64, targets []*managedReplica) {
+	if len(targets) == 0 {
+		return
+	}
+	rmCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	removed := make(map[*managedReplica]struct{}, len(targets))
+	for _, r := range targets {
+		if r == nil {
+			continue
+		}
+		removed[r] = struct{}{}
+		if r.running {
 			_ = d.stopContainer(rmCtx, r.containerName)
-			_ = d.removeContainer(rmCtx, r.containerName)
 		}
-		// 从内存副本列表中彻底移除已销毁的旧副本引用
-		removed := make(map[*managedReplica]struct{}, len(oldReplicas))
-		for _, r := range oldReplicas {
-			removed[r] = struct{}{}
-		}
-		d.mu.Lock()
-		if st := d.apps[appID]; st != nil {
-			kept := make([]*managedReplica, 0, len(st.replicas))
-			for _, cur := range st.replicas {
-				if _, gone := removed[cur]; !gone {
-					kept = append(kept, cur)
-				}
+		_ = d.removeContainer(rmCtx, r.containerName)
+	}
+	d.mu.Lock()
+	if st := d.apps[appID]; st != nil {
+		kept := make([]*managedReplica, 0, len(st.replicas))
+		for _, cur := range st.replicas {
+			if _, gone := removed[cur]; !gone {
+				kept = append(kept, cur)
 			}
-			st.replicas = kept
 		}
-		d.mu.Unlock()
-	}()
+		st.replicas = kept
+	}
+	d.mu.Unlock()
 }
 
 // notifyReplicaDrain 尽力向即将下线的容器副本发送 POST /__drain 通知（3 秒超时，失败静默忽略）。

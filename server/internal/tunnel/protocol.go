@@ -92,6 +92,7 @@ type ReleaseSpec struct {
 	DepsHash       string            `json:"deps_hash"`
 	EntryPoint     string            `json:"entry_point"`
 	ImageRef       string            `json:"image_ref"`
+	PullAlways     bool              `json:"pull_always,omitempty"` // 自定义镜像版本更新时强制拉取最新镜像（跳过本地同名 tag 缓存）
 	ContainerPort  int               `json:"container_port"`
 	Command        []string          `json:"command,omitempty"`
 	EnvVars        map[string]string `json:"env_vars"`

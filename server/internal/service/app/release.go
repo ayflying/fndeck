@@ -86,7 +86,7 @@ func (s *Service) DeployCode(ctx context.Context, req *v1.DeployCodeReq) (*v1.De
 		return nil, gerror.Wrap(err, "创建代码发布版本记录失败")
 	}
 
-	return s.activateRelease(ctx, ws, appRec, releaseID, nil)
+	return s.activateRelease(ctx, ws, appRec, releaseID, nil, false)
 }
 
 // DeployImage 提交自定义 OCI 容器镜像发布。
@@ -129,7 +129,7 @@ func (s *Service) DeployImage(ctx context.Context, req *v1.DeployImageReq) (*v1.
 		return nil, gerror.Wrap(err, "创建镜像发布版本记录失败")
 	}
 
-	return s.activateRelease(ctx, ws, appRec, releaseID, req.Command)
+	return s.activateRelease(ctx, ws, appRec, releaseID, req.Command, true)
 }
 
 // Rollback 将应用回滚至指定版本或上一个历史版本。
@@ -163,7 +163,7 @@ func (s *Service) Rollback(ctx context.Context, req *v1.RollbackReq) (*v1.Rollba
 		return nil, gerror.NewCode(gcode.CodeNotFound, "未找到可回滚的历史版本")
 	}
 
-	res, err := s.activateRelease(ctx, ws, appRec, target.Id, nil)
+	res, err := s.activateRelease(ctx, ws, appRec, target.Id, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +321,7 @@ func (s *Service) AccessLogs(ctx context.Context, req *v1.AccessLogsReq) (*v1.Ac
 	return &v1.AccessLogsRes{Items: out}, nil
 }
 
-func (s *Service) activateRelease(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, releaseID int64, command []string) (*v1.DeployRes, error) {
+func (s *Service) activateRelease(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, releaseID int64, command []string, pullAlways bool) (*v1.DeployRes, error) {
 	var rel *entity.AppReleases
 	if err := dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: releaseID}).Scan(&rel); err != nil || rel == nil {
 		return nil, gerror.New("加载发布版本记录失败")
@@ -335,7 +335,7 @@ func (s *Service) activateRelease(ctx context.Context, ws *entity.Workspaces, ap
 		}
 	}
 
-	applyRes, dispatchErr := s.dispatchReleaseToDeployments(ctx, ws, appRec, rel, command)
+	applyRes, dispatchErr := s.dispatchReleaseToDeploymentsWithOpts(ctx, ws, appRec, rel, command, pullAlways)
 	var (
 		relStatus    = consts.ReleaseStatusActive
 		appStatus    = consts.AppStatusRunning
@@ -344,8 +344,18 @@ func (s *Service) activateRelease(ctx context.Context, ws *entity.Workspaces, ap
 	)
 	if dispatchErr != nil {
 		relStatus = consts.ReleaseStatusFailed
-		appStatus = consts.AppStatusError
-		buildLogs = dispatchErr.Error()
+		// 零停机状态保护：若应用已有正在服务的旧版本（ActiveReleaseId > 0），本次滚动更新失败时旧容器并未停机，
+		// 必须保留应用原有正常状态（running/sleeping），仅在首次发布失败时才将应用标记为 error。
+		if appRec.ActiveReleaseId > 0 && (appRec.Status == consts.AppStatusRunning || appRec.Status == consts.AppStatusSleeping) {
+			appStatus = appRec.Status
+		} else {
+			appStatus = consts.AppStatusError
+		}
+		if applyRes != nil && strings.TrimSpace(applyRes.BuildLogs) != "" {
+			buildLogs = applyRes.BuildLogs + "\n" + dispatchErr.Error()
+		} else {
+			buildLogs = dispatchErr.Error()
+		}
 	} else if applyRes != nil {
 		depsCacheHit = applyRes.DepsCacheHit
 		buildLogs = applyRes.BuildLogs
@@ -396,6 +406,10 @@ func (s *Service) dispatchReleaseToNode(ctx context.Context, ws *entity.Workspac
 }
 
 func (s *Service) dispatchReleaseToNodeWithCmd(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases, command []string) (*tunnel.ApplyReleaseResult, error) {
+	return s.dispatchReleaseToNodeWithOpts(ctx, ws, appRec, rel, command, false)
+}
+
+func (s *Service) dispatchReleaseToNodeWithOpts(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases, command []string, pullAlways bool) (*tunnel.ApplyReleaseResult, error) {
 	targetNode := s.getNodeByID(ctx, appRec.AssignedNodeId)
 	// 若尚未分配节点或当前绑定节点已离线，自动切往同节点池内负载最低的在线节点，确保发版不因单节点掉线卡死
 	if targetNode == nil || !s.hub.IsOnline(targetNode.NodeUid) {
@@ -425,7 +439,8 @@ func (s *Service) dispatchReleaseToNodeWithCmd(ctx context.Context, ws *entity.W
 			BuildLogs: "节点池当前无在线节点，版本已保存等待节点上线后自动恢复",
 		}, nil
 	}
-	return s.dispatchReleaseToSpecificNode(ctx, ws, appRec, rel, targetNode, command)
+	scaleCfg := parseScaleConfig(appRec.ScaleConfigJson, targetNode.DriverType)
+	return s.dispatchReleaseToSpecificNodeWithOpts(ctx, ws, appRec, rel, targetNode, command, scaleCfg.MinScale, scaleCfg.MaxScale, pullAlways)
 }
 
 func (s *Service) dispatchReleaseToSpecificNode(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases, targetNode *entity.Nodes, command []string) (*tunnel.ApplyReleaseResult, error) {
@@ -442,6 +457,20 @@ func (s *Service) dispatchReleaseToSpecificNodeWithScale(
 	command []string,
 	minScale int,
 	maxScale int,
+) (*tunnel.ApplyReleaseResult, error) {
+	return s.dispatchReleaseToSpecificNodeWithOpts(ctx, ws, appRec, rel, targetNode, command, minScale, maxScale, false)
+}
+
+func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
+	ctx context.Context,
+	ws *entity.Workspaces,
+	appRec *entity.Apps,
+	rel *entity.AppReleases,
+	targetNode *entity.Nodes,
+	command []string,
+	minScale int,
+	maxScale int,
+	pullAlways bool,
 ) (*tunnel.ApplyReleaseResult, error) {
 	scaleCfg := parseScaleConfig(appRec.ScaleConfigJson, targetNode.DriverType)
 	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel)
@@ -476,6 +505,7 @@ func (s *Service) dispatchReleaseToSpecificNodeWithScale(
 		DepsHash:       strings.TrimSpace(rel.DepsHash),
 		EntryPoint:     rel.EntryPoint,
 		ImageRef:       rel.ImageRef,
+		PullAlways:     pullAlways && rel.Mode == consts.AppModeImage,
 		ContainerPort:  rel.ContainerPort,
 		Command:        command,
 		EnvVars:        envVars,

@@ -31,20 +31,29 @@ func normalizeImageRef(raw string) string {
 }
 
 // ensureImage 检查宿主机本地是否已存在目标镜像；若不存在则自动向 Docker Engine 发起拉取并完整消费进度流。
-// 设计原因：
+func (d *Driver) ensureImage(ctx context.Context, imageRef string) (bool, error) {
+	return d.ensureImageWithPolicy(ctx, imageRef, false)
+}
+
+// ensureImageWithPolicy 根据拉取策略确保目标镜像就绪：
 //  1. 统一服务于云函数运行时镜像（node/bun/python）、自定义 OCI 镜像与托管数据容器镜像，避免新接入算力节点首推报 "No such image"；
 //  2. 自动规范化未带标签的镜像名（补齐 :latest），防止 Docker API 拉取全量历史标签导致超时；
-//  3. Docker Engine /images/create 接口以 NDJSON 流式返回进度，必须完整读到 EOF 且逐行检查 error/errorDetail，
+//  3. 当 pullAlways=true 且镜像引用非固定 digest（@sha256:...）时，主动向仓库拉取最新镜像清单，
+//     避免同名标签（如 :latest）更新时沿用本地旧缓存而未真正升级；
+//  4. Docker Engine /images/create 接口以 NDJSON 流式返回进度，必须完整读到 EOF 且逐行检查 error/errorDetail，
 //     避免因提前截断连接导致拉取中断，或把 HTTP 200 流内错误误判为拉取成功。
-func (d *Driver) ensureImage(ctx context.Context, imageRef string) (bool, error) {
+func (d *Driver) ensureImageWithPolicy(ctx context.Context, imageRef string, pullAlways bool) (bool, error) {
 	ref := normalizeImageRef(imageRef)
 	if ref == "" {
 		return false, gerror.New("目标容器镜像地址不能为空")
 	}
 
-	code, _, err := d.dockerJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(ref)+"/json", nil)
-	if err == nil && code == http.StatusOK {
-		return false, nil
+	// 非强制拉取模式（或固定不可变 digest 镜像）：优先命中本地缓存，加速热加载与回滚
+	if !pullAlways || strings.Contains(ref, "@") {
+		code, _, err := d.dockerJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(ref)+"/json", nil)
+		if err == nil && code == http.StatusOK {
+			return false, nil
+		}
 	}
 
 	pullCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
@@ -75,9 +84,9 @@ func (d *Driver) ensureImage(ctx context.Context, imageRef string) (bool, error)
 	}
 
 	// 复核镜像已真实落盘到本地 Docker 存储
-	code, _, err = d.dockerJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(ref)+"/json", nil)
-	if err != nil || code != http.StatusOK {
-		return false, gerror.Newf("拉取镜像 %s 后本地校验未就绪（HTTP %d）", ref, code)
+	checkCode, _, err := d.dockerJSON(ctx, http.MethodGet, "/images/"+url.PathEscape(ref)+"/json", nil)
+	if err != nil || checkCode != http.StatusOK {
+		return false, gerror.Newf("拉取镜像 %s 后本地校验未就绪（HTTP %d）", ref, checkCode)
 	}
 	return true, nil
 }
