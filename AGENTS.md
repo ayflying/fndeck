@@ -9,6 +9,7 @@
 - 全程使用中文（简体）进行交流、编写代码注释、文档和 Git 提交信息；必要英文技术术语可保留，但应清晰表达业务含义。
 - 先对齐边界与设计再改代码，拒绝私自添加未约定功能。
 - **每次功能改动较大时，自动同步更新 `README.md` 与 `docs/` 对应文档**（涉及架构拓扑、接口契约、表结构、安全策略或部署方式时无需额外提醒）；**文档中严禁附带具体商业产品或商业云厂商名称**，统一使用通用技术术语与开源协议名称。
+- **每次修改 Agent 或边缘网关的容器编排参数、权限或环境变量时，必须同步更新新建节点/边缘网关的编排生成器与参考清单**（`web/src/utils/nodeManifest.ts`、`web/src/components/nodes/EdgeGatewayDeployModal.vue`、`server/manifest/deploy/k3s-agent.yaml`、`server/manifest/docker/docker-compose.example.yaml`），确保用户创建新节点时拿到的是最新编排与说明。
 
 ---
 

@@ -74,6 +74,13 @@ spec:
                   key: agent_token
             - name: FNDECK_KOURIER_ADDR
               value: "kourier-internal.kourier-system.svc.cluster.local:80"
+            # 可选：并行数据隧道按需懒扩范围（空闲保活 1 条，高并发自动扩至 4 条）与差量心跳秒数（默认 20）
+            # - name: FNDECK_AGENT_TUNNEL_MIN_LANES
+            #   value: "1"
+            # - name: FNDECK_AGENT_TUNNEL_LANES
+            #   value: "4"
+            # - name: FNDECK_HEARTBEAT_INTERVAL_SEC
+            #   value: "20"
           resources:
             limits:
               cpu: "200m"
