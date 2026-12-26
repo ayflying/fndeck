@@ -90,6 +90,14 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 	}
 }
 
+// ResetVersion 在 Agent 与 Hub 重新建立控制会话时重置调度版本号，
+// 防止 Hub 重启或跨版本切换后发生旧版本号屏蔽新 SyncGateways 指令。
+func (p *edgeGatewayPool) ResetVersion() {
+	p.mu.Lock()
+	p.version = 0
+	p.mu.Unlock()
+}
+
 // CloseAll 在主控连接终止或 Agent 退出时关闭全部边缘数据隧道。
 func (p *edgeGatewayPool) CloseAll() {
 	p.mu.Lock()
@@ -151,10 +159,7 @@ func (p *edgeGatewayPool) connectOnce(ctx context.Context, gwUID, wsURL string) 
 		return err
 	}
 
-	cfg := yamux.DefaultConfig()
-	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.ConnectionWriteTimeout = 15 * time.Second
-	session, err := yamux.Server(WrapWebSocketConn(ws), cfg)
+	session, err := yamux.Server(WrapWebSocketConn(ws), NewYamuxConfig())
 	if err != nil {
 		_ = ws.Close()
 		return err

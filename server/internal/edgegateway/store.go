@@ -6,6 +6,7 @@ package edgegateway
 
 import (
 	"crypto/tls"
+	"fmt"
 	"path"
 	"strings"
 	"sync"
@@ -45,6 +46,7 @@ type Store struct {
 	customDomains map[string]int64                // lower host -> appID
 	nodesByUID    map[string]tunnel.EdgeNodeInfo
 	peerGateways  map[string]string
+	peerSecret    string // Hub 下发的边缘间一跳兜底专用派生 HMAC 密钥
 	certs         map[string]*tls.Certificate
 	fallbackCert  *tls.Certificate
 
@@ -89,11 +91,20 @@ func (s *Store) ApplySnapshot(snap *tunnel.EdgeSnapshot) {
 	}
 	appsByID := make(map[int64]*tunnel.EdgeAppRoute, len(snap.Apps))
 	appsByKey := make(map[string]*tunnel.EdgeAppRoute, len(snap.Apps))
+	// 记录新快照中仍被引用的静态存储键，清理已下线/换版应用的陈旧静态内存缓存，防长期发版内存无效占用。
+	validStaticKeys := make(map[string]struct{})
 	for i := range snap.Apps {
 		cp := snap.Apps[i]
 		appsByID[cp.AppID] = &cp
 		key := strings.ToLower(strings.TrimSpace(cp.WorkspaceSlug)) + "/" + strings.ToLower(strings.TrimSpace(cp.AppSlug))
 		appsByKey[key] = &cp
+		if cp.StaticSite != nil {
+			for _, ent := range cp.StaticSite.Entries {
+				if strings.TrimSpace(ent.StorageKey) != "" {
+					validStaticKeys[fmt.Sprintf("%d:%s", cp.AppID, ent.StorageKey)] = struct{}{}
+				}
+			}
+		}
 	}
 
 	customDomains := make(map[string]int64, len(snap.CustomDomains))
@@ -136,8 +147,13 @@ func (s *Store) ApplySnapshot(snap *tunnel.EdgeSnapshot) {
 	s.customDomains = customDomains
 	s.nodesByUID = nodesByUID
 	s.peerGateways = peerGateways
+	if secret := strings.TrimSpace(snap.PeerSecret); secret != "" {
+		s.peerSecret = secret
+	}
 	s.certs = certs
 	s.mu.Unlock()
+	s.pruneStaleStaticBlobs(validStaticKeys)
+	s.pruneStaleLimiters(appsByID)
 
 	s.draining.Store(snap.Draining)
 	secguard.ApplyConfig(snap.SecurityConfig)
@@ -222,6 +238,14 @@ func (s *Store) LookupPeerGateway(nodeUID string) string {
 	u := s.peerGateways[strings.TrimSpace(nodeUID)]
 	s.mu.RUnlock()
 	return u
+}
+
+// PeerSecret 返回边缘网关间一跳兜底转发专用的派生 HMAC 密钥。
+func (s *Store) PeerSecret() string {
+	s.mu.RLock()
+	secret := s.peerSecret
+	s.mu.RUnlock()
+	return secret
 }
 
 // GetCertificate 按 TLS SNI 返回自定义域名证书，未命中时回落至可选默认泛域名证书。
@@ -346,4 +370,30 @@ func (s *Store) PutStaticBlob(cacheKey string, data []byte) {
 		lastUsed: time.Now().UnixNano(),
 	}
 	s.staticBytes += size
+}
+
+// pruneStaleStaticBlobs 在收到新快照后淘汰已被新版本替代或已删除应用的静态内存缓存条目。
+func (s *Store) pruneStaleStaticBlobs(validKeys map[string]struct{}) {
+	s.staticMu.Lock()
+	defer s.staticMu.Unlock()
+	for k, v := range s.staticBlobs {
+		if _, ok := validKeys[k]; !ok {
+			s.staticBytes -= int64(len(v.data))
+			delete(s.staticBlobs, k)
+		}
+	}
+	if s.staticBytes < 0 {
+		s.staticBytes = 0
+	}
+}
+
+// pruneStaleLimiters 在快照刷新后释放已下线/删除应用的限流器条目，防止长期运行限流表无界增长。
+func (s *Store) pruneStaleLimiters(activeApps map[int64]*tunnel.EdgeAppRoute) {
+	s.limitMu.Lock()
+	for appID := range s.limiters {
+		if _, ok := activeApps[appID]; !ok {
+			delete(s.limiters, appID)
+		}
+	}
+	s.limitMu.Unlock()
 }

@@ -5,9 +5,10 @@ import (
 	"strings"
 )
 
-// ensureVaryHost 在响应头中无损补充 Vary: Host（保留既有 Vary 项如 Accept-Encoding），
+// EnsureVaryHost 在响应头中无损补充 Vary: Host（保留既有 Vary 项如 Accept-Encoding），
 // 防止多租户泛域名网关前置的反向代理或 CDN 忽略 Host 头导致主站与应用之间串缓存。
-func ensureVaryHost(hdr http.Header) {
+// 供中心网关与纯边缘网关统一复用。
+func EnsureVaryHost(hdr http.Header) {
 	if hdr == nil {
 		return
 	}
@@ -21,15 +22,15 @@ func ensureVaryHost(hdr http.Header) {
 	hdr.Add("Vary", "Host")
 }
 
-// applyStaticSiteCacheHeaders 为应用静态网页托管设置防串站缓存策略：
+// ApplyStaticSiteCacheHeaders 为应用静态网页托管设置防串站缓存策略（中心网关与纯边缘网关共用）：
 //   - 统一追加 Vary: Host，并禁止共享反向代理（如未将 $host 纳入 proxy_cache_key 的 Nginx/CDN）跨域名缓存；
 //   - HTML 入口页采用 private, no-cache, must-revalidate，保证发版即刻生效；
 //   - 其他静态资源（JS/CSS/图片等）允许终端浏览器本地缓存 5 分钟（private, max-age=300）。
-func applyStaticSiteCacheHeaders(hdr http.Header, contentType string) {
+func ApplyStaticSiteCacheHeaders(hdr http.Header, contentType string) {
 	if hdr == nil {
 		return
 	}
-	ensureVaryHost(hdr)
+	EnsureVaryHost(hdr)
 	ct := strings.ToLower(strings.TrimSpace(contentType))
 	if strings.HasPrefix(ct, "text/html") || strings.HasPrefix(ct, "application/xhtml+xml") {
 		hdr.Set("Cache-Control", "private, no-cache, must-revalidate")
@@ -38,13 +39,13 @@ func applyStaticSiteCacheHeaders(hdr http.Header, contentType string) {
 	hdr.Set("Cache-Control", "private, max-age=300")
 }
 
-// sanitizeMultiTenantCacheHeaders 清洗上游应用返回的缓存响应头，防止租户代码主动下发
-// Cache-Control: public / s-maxage 等共享缓存指令污染平台主站或其他租户域名。
-func sanitizeMultiTenantCacheHeaders(statusCode int, hdr http.Header) {
+// SanitizeMultiTenantCacheHeaders 清洗上游应用返回的缓存响应头（中心网关与纯边缘网关共用），
+// 防止租户代码主动下发 Cache-Control: public / s-maxage 等共享缓存指令污染平台主站或其他租户域名。
+func SanitizeMultiTenantCacheHeaders(statusCode int, hdr http.Header) {
 	if hdr == nil || statusCode == http.StatusSwitchingProtocols {
 		return
 	}
-	ensureVaryHost(hdr)
+	EnsureVaryHost(hdr)
 
 	rawCC := strings.TrimSpace(hdr.Get("Cache-Control"))
 	hasExpires := strings.TrimSpace(hdr.Get("Expires")) != ""

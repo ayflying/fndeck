@@ -102,8 +102,11 @@ func RegisterRoutes(s *ghttp.Server) {
 	// 注册多副本 Hub 集群广播回调（热配置与缓存失效跨副本秒级同步，同时触发边缘网关快照更新）
 	registerClusterHandlers(gw, gwHub)
 
-	// 仅在 all 模式下挂载泛域名与自定义域名公网应用转发；control 模式下 Hub 作为纯中枢总控，彻底隔离公网业务攻击面。
-	if hubRole != consts.HubRoleControl {
+	// all 模式下挂载泛域名与自定义域名公网应用转发；
+	// control 模式下关闭公网业务转发，但仍挂载轻量的安全基线与 IP 黑白名单/CC 联防/扫描探测拦截保护控制面入口。
+	if hubRole == consts.HubRoleControl {
+		s.BindHookHandler("/*", ghttp.HookBeforeServe, gw.HookControlSecurity)
+	} else {
 		s.BindHookHandler("/*", ghttp.HookBeforeServe, gw.HookBeforeServe)
 	}
 

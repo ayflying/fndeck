@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	edgeMaxLogQueue         = 20000
-	edgeLogBatchSize        = 250
-	edgeMaxBatchesPerFlush  = 8
-	edgeMaxReportBackoff    = 60 * time.Second
+	edgeMaxLogQueue        = 20000
+	edgeLogBatchSize       = 250
+	edgeMaxBatchesPerFlush = 8
+	edgeMaxReportBackoff   = 60 * time.Second
 )
 
 // ReporterSink 定义边缘排队引擎向 Hub 发送批量日志、预聚合用量与去重封禁名单的抽象接口。
@@ -28,7 +28,7 @@ type ReporterSink interface {
 
 // Reporter 实现边缘网关侧的三条独立排队削峰上报通道：
 // 1. CC 清洗封禁 IP 去重排队（1 秒合批上报 Hub 触发全网联防）；
-// 2. 访问日志有界排队（容量 20000，优先保留 4xx/5xx，分片匀速上报，失败回放指数退避）；
+// 2. 访问日志有界排队（直接复用 telemetry.PriorityQueue，满载保 4xx/5xx、分片匀速上报、失败指数退避）；
 // 3. 分钟级指标与计费增量预聚合排队（每 5 秒打包低频上报，失败本地合并重试，精确不丢账）。
 type Reporter struct {
 	gatewayUID string
@@ -37,11 +37,7 @@ type Reporter struct {
 	banMu      sync.Mutex
 	pendingBan map[string]secguard.BanSyncEntry
 
-	logMu              sync.Mutex
-	logQueue           []telemetry.EdgeLogItem
-	droppedLogs        int64
-	consecutiveLogFail int
-	logBackoffUntil    time.Time
+	logQueue *telemetry.PriorityQueue[telemetry.EdgeLogItem]
 
 	usageMu        sync.Mutex
 	pendingMinutes map[string]*telemetry.EdgeMinuteBucket
@@ -51,9 +47,15 @@ type Reporter struct {
 // NewReporter 创建边缘网关排队削峰上报器。
 func NewReporter(gatewayUID string, sink ReporterSink) *Reporter {
 	return &Reporter{
-		gatewayUID:     strings.TrimSpace(gatewayUID),
-		sink:           sink,
-		pendingBan:     make(map[string]secguard.BanSyncEntry),
+		gatewayUID: strings.TrimSpace(gatewayUID),
+		sink:       sink,
+		pendingBan: make(map[string]secguard.BanSyncEntry),
+		logQueue: telemetry.NewPriorityQueue(
+			edgeMaxLogQueue,
+			edgeMaxReportBackoff,
+			func(it telemetry.EdgeLogItem) bool { return it.Status >= 400 },
+			func(it telemetry.EdgeLogItem) bool { return it.Status > 0 && it.Status < 400 },
+		),
 		pendingMinutes: make(map[string]*telemetry.EdgeMinuteBucket),
 		pendingUsage:   make(map[int64]*tunnel.EdgeUsageDelta),
 	}
@@ -73,27 +75,9 @@ func (r *Reporter) EnqueueBan(entry secguard.BanSyncEntry) {
 	r.banMu.Unlock()
 }
 
-// EnqueueLog 将单条请求日志非阻塞压入有界队列；队列满时优先保留 4xx/5xx 错误日志并淘汰旧 200 日志。
+// EnqueueLog 将单条请求日志非阻塞压入有界优先级队列（满载优先保留 4xx/5xx 异常日志）。
 func (r *Reporter) EnqueueLog(item telemetry.EdgeLogItem) {
-	r.logMu.Lock()
-	defer r.logMu.Unlock()
-	if len(r.logQueue) < edgeMaxLogQueue {
-		r.logQueue = append(r.logQueue, item)
-		return
-	}
-	r.droppedLogs++
-	if item.Status >= 400 {
-		limit := len(r.logQueue)
-		if limit > 256 {
-			limit = 256
-		}
-		for i := 0; i < limit; i++ {
-			if r.logQueue[i].Status > 0 && r.logQueue[i].Status < 400 {
-				r.logQueue[i] = item
-				return
-			}
-		}
-	}
+	r.logQueue.Enqueue(item)
 }
 
 // RecordRequest 将单次请求同时记入本地分钟指标预聚合桶、计费增量桶与异步日志队列（微秒级无网络 I/O）。
@@ -178,11 +162,8 @@ func (r *Reporter) RecordRequest(route *tunnel.EdgeAppRoute, category, method, r
 
 // Stats 返回当前排队积压与累计丢弃条数，供网关心跳上报与观测。
 func (r *Reporter) Stats() (pendingLogs int, droppedLogs int64) {
-	r.logMu.Lock()
-	pendingLogs = len(r.logQueue)
-	droppedLogs = r.droppedLogs
-	r.logMu.Unlock()
-	return pendingLogs, droppedLogs
+	st := r.logQueue.Status()
+	return st.PendingLogs, st.DroppedLogsTotal
 }
 
 // Run 启动三条独立定时排空协程，直至 ctx 取消并尽力做最后一次收尾刷写。
@@ -249,32 +230,10 @@ func (r *Reporter) FlushLogsOnce(ctx context.Context, forceAll bool) {
 	if r.sink == nil {
 		return
 	}
-	now := time.Now()
-	r.logMu.Lock()
-	if !forceAll && !r.logBackoffUntil.IsZero() && now.Before(r.logBackoffUntil) {
-		r.logMu.Unlock()
+	taken, _ := r.logQueue.Take(edgeLogBatchSize*edgeMaxBatchesPerFlush, forceAll)
+	if len(taken) == 0 {
 		return
 	}
-	if len(r.logQueue) == 0 {
-		r.logMu.Unlock()
-		return
-	}
-	maxTake := edgeLogBatchSize * edgeMaxBatchesPerFlush
-	if forceAll || maxTake > len(r.logQueue) {
-		maxTake = len(r.logQueue)
-	}
-	taken := make([]telemetry.EdgeLogItem, maxTake)
-	copy(taken, r.logQueue[:maxTake])
-	rem := r.logQueue[maxTake:]
-	if len(rem) == 0 {
-		r.logQueue = nil
-	} else {
-		next := make([]telemetry.EdgeLogItem, len(rem))
-		copy(next, rem)
-		r.logQueue = next
-	}
-	r.logMu.Unlock()
-
 	for offset := 0; offset < len(taken); offset += edgeLogBatchSize {
 		end := offset + edgeLogBatchSize
 		if end > len(taken) {
@@ -284,42 +243,11 @@ func (r *Reporter) FlushLogsOnce(ctx context.Context, forceAll bool) {
 		err := r.sink.SendLogs(callCtx, taken[offset:end])
 		cancel()
 		if err != nil {
-			r.requeueLogs(taken[offset:])
+			r.logQueue.RequeueWithBackoff(taken[offset:])
 			return
 		}
 	}
-
-	r.logMu.Lock()
-	r.consecutiveLogFail = 0
-	r.logBackoffUntil = time.Time{}
-	r.logMu.Unlock()
-}
-
-func (r *Reporter) requeueLogs(failed []telemetry.EdgeLogItem) {
-	if len(failed) == 0 {
-		return
-	}
-	r.logMu.Lock()
-	defer r.logMu.Unlock()
-	r.consecutiveLogFail++
-	shift := r.consecutiveLogFail - 1
-	if shift > 5 {
-		shift = 5
-	}
-	backoff := time.Duration(2<<shift) * time.Second
-	if backoff > edgeMaxReportBackoff {
-		backoff = edgeMaxReportBackoff
-	}
-	r.logBackoffUntil = time.Now().Add(backoff)
-
-	combined := make([]telemetry.EdgeLogItem, 0, len(failed)+len(r.logQueue))
-	combined = append(combined, failed...)
-	combined = append(combined, r.logQueue...)
-	if len(combined) > edgeMaxLogQueue {
-		r.droppedLogs += int64(len(combined) - edgeMaxLogQueue)
-		combined = combined[:edgeMaxLogQueue]
-	}
-	r.logQueue = combined
+	r.logQueue.MarkSuccess()
 }
 
 // FlushUsageOnce 打包上报预聚合的分钟统计与计费增量；若 Hub 短暂不可达则无缝合回本地缓冲，绝不丢账。

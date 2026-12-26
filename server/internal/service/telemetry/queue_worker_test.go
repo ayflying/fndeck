@@ -96,20 +96,19 @@ func TestQueuedLogChunkingBackoffAndPriorityOverflow(t *testing.T) {
 	}
 
 	// 2. 队列打满时验证异常 500 日志优先挤掉 200 正常日志，不丢失错误告警
-	mgr.mu.Lock()
-	mgr.logQueue = make([]pendingLog, maxPendingLogQueue)
-	for i := range mgr.logQueue {
-		mgr.logQueue[i] = pendingLog{status: 200, path: "/ok"}
+	q := mgr.getLogQueue()
+	for i := 0; i < maxPendingLogQueue; i++ {
+		q.Enqueue(pendingLog{status: 200, path: "/ok"})
 	}
-	mgr.enqueueLogLocked(pendingLog{status: 500, path: "/boom"})
+	q.Enqueue(pendingLog{status: 500, path: "/boom"})
+	taken, _ := q.Take(10, true)
 	found500 := false
-	for i := 0; i < 10; i++ {
-		if mgr.logQueue[i].status == 500 && mgr.logQueue[i].path == "/boom" {
+	for _, item := range taken {
+		if item.status == 500 && item.path == "/boom" {
 			found500 = true
 			break
 		}
 	}
-	mgr.mu.Unlock()
 	if !found500 {
 		t.Fatalf("队列满载时未优先保留 500 异常日志")
 	}

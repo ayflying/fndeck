@@ -154,6 +154,7 @@ type AssignedGateway struct {
 	AgentWSURL string `json:"agent_ws_url"`
 	PeerURL    string `json:"peer_url,omitempty"`
 	Weight     int    `json:"weight,omitempty"`
+	MaxAgents  int    `json:"max_agents,omitempty"`
 }
 
 // SyncGatewaysPayload 为 Hub 下发给 Agent 的目标边缘网关清单（Agent 据此自动增删数据隧道）。

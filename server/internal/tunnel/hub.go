@@ -15,7 +15,6 @@ import (
 	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/net/ghttp"
-	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 
@@ -237,10 +236,7 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 		return
 	}
 
-	cfg := yamux.DefaultConfig()
-	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.ConnectionWriteTimeout = 15 * time.Second
-	session, err := yamux.Client(WrapWebSocketConn(ws), cfg)
+	session, err := yamux.Client(WrapWebSocketConn(ws), NewYamuxConfig())
 	if err != nil {
 		_ = ws.Close()
 		g.Log().Errorf(r.Context(), "建立 Agent(%s) yamux 会话失败: %v", nodeUID, err)
@@ -468,56 +464,8 @@ func (h *Hub) callLocalControl(ctx context.Context, nodeUID, command string, pay
 	if !ok || as.session.IsClosed() {
 		return gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
 	}
-
-	stream, err := as.session.OpenStream()
-	if err != nil {
-		return gerror.Wrap(err, "打开 Agent 控制流失败")
-	}
-	defer stream.Close()
-
-	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
-		_ = stream.SetDeadline(deadline)
-	} else {
-		_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
-	}
-
-	var rawPayload json.RawMessage
-	switch v := payload.(type) {
-	case json.RawMessage:
-		rawPayload = v
-	default:
-		rawPayload, err = json.Marshal(payload)
-		if err != nil {
-			return gerror.Wrap(err, "序列化控制指令载荷失败")
-		}
-	}
-
-	if _, err = stream.Write([]byte{StreamTypeControl}); err != nil {
-		return gerror.Wrap(err, "写入控制流类型头失败")
-	}
-
-	reqEnv := ControlEnvelope{
-		ReqID:   uuid.NewString(),
-		Command: command,
-		Payload: rawPayload,
-	}
-	if err = json.NewEncoder(stream).Encode(reqEnv); err != nil {
-		return gerror.Wrap(err, "发送控制指令失败")
-	}
-
-	var respEnv ControlEnvelope
-	if err = json.NewDecoder(stream).Decode(&respEnv); err != nil {
-		return gerror.Wrap(err, "读取 Agent 控制回执失败")
-	}
-	if respEnv.Error != "" {
-		return gerror.New("Agent 执行失败：" + respEnv.Error)
-	}
-	if out != nil && len(respEnv.Payload) > 0 {
-		if rawOut, ok := out.(*json.RawMessage); ok {
-			*rawOut = respEnv.Payload
-		} else if err = json.Unmarshal(respEnv.Payload, out); err != nil {
-			return gerror.Wrap(err, "解析 Agent 返回数据失败")
-		}
+	if err := CallControlStream(ctx, as.session, 30*time.Second, command, payload, out); err != nil {
+		return gerror.Wrap(err, "Agent 控制指令执行失败")
 	}
 	return nil
 }

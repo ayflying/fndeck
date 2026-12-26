@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/gogf/gf/v2/frame/g"
-	"github.com/gogf/gf/v2/net/ghttp"
 
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/secguard"
@@ -85,7 +84,6 @@ func (p *mockEdgeProvider) BuildEdgeSnapshot(_ string) (*tunnel.EdgeSnapshot, er
 
 func (p *mockEdgeProvider) OnGatewayHeartbeat(string, tunnel.GatewayHeartbeatPayload) {}
 func (p *mockEdgeProvider) OnGatewayDisconnect(string)                              {}
-func (p *mockEdgeProvider) ListAssignableGateways() []tunnel.AssignedGateway        { return nil }
 func (p *mockEdgeProvider) OnEdgeUsageReport(_ string, payload tunnel.GatewayReportUsagePayload) {
 	for _, u := range payload.Usage {
 		p.usageCount.Add(u.FnInvocations)
@@ -118,7 +116,8 @@ func (d *mockAgentDriver) HandleProxyStream(_ context.Context, hdr tunnel.ProxyH
 	_, _ = io.Copy(io.Discard, req.Body)
 	_ = req.Body.Close()
 	body := fmt.Sprintf("ok:%s/%s:ip=%s", hdr.WorkspaceSlug, hdr.AppSlug, hdr.ClientIP)
-	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+	// 模拟租户故意返回 Cache-Control: public, max-age=600，验证边缘网关自动清洗为 private 并附带 Vary: Host。
+	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=600\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
 	_, err = io.WriteString(stream, resp)
 	return err
 }
@@ -228,6 +227,12 @@ func TestEdgeGatewayAutoScheduleDrainAndGlobalCCDefense(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "ok:demo/hello:ip=203.0.113.10") {
 			t.Fatalf("边缘网关 %s 响应异常: status=%d body=%s", target, resp.StatusCode, string(raw))
 		}
+		if cc := resp.Header.Get("Cache-Control"); strings.Contains(strings.ToLower(cc), "public") || !strings.Contains(strings.ToLower(cc), "private") {
+			t.Fatalf("边缘网关 %s 未清洗租户 public 缓存头: Cache-Control=%q", target, cc)
+		}
+		if vary := resp.Header.Get("Vary"); !strings.Contains(strings.ToLower(vary), "host") {
+			t.Fatalf("边缘网关 %s 未附加 Vary: Host: Vary=%q", target, vary)
+		}
 	}
 
 	// 5. 验证排空维护（drain）：gw-1 /health 立刻变 503，Agent 自动摘除 gw-1 隧道，gw-2 保持正常
@@ -294,6 +299,73 @@ func TestEdgeGatewayAutoScheduleDrainAndGlobalCCDefense(t *testing.T) {
 	if drv.proxyHits.Load() < 2 {
 		t.Fatalf("期望 Agent 至少承接 2 次边缘隧道请求，实际 %d", drv.proxyHits.Load())
 	}
+
+	// 8. 验证 PeerSecret 已安全下发且 PeerGatewayMap 不会把自身 PeerURL 下发给自己（防自环转发）
+	if gw1Store.PeerSecret() == "" || gw1Store.PeerSecret() != gw2Store.PeerSecret() {
+		t.Fatalf("边缘网关未收到一致的派生 PeerSecret")
+	}
+	if selfPeer := gwHub.PeerGatewayMap("gw-1")["node-e2e-1"]; selfPeer == gw1Srv.URL {
+		t.Fatalf("PeerGatewayMap(gw-1) 不应包含 gw-1 自身地址，防止自环转发")
+	}
+}
+
+func TestEdgePeerHMACAntiSpoofAndStaticPrune(t *testing.T) {
+	st := NewStore("", "", 16)
+	secret := tunnel.DeriveEdgePeerSecret()
+	st.ApplySnapshot(&tunnel.EdgeSnapshot{
+		Version:    1,
+		BaseDomain: "fn.test.local",
+		PeerSecret: secret,
+		Apps: []tunnel.EdgeAppRoute{
+			{
+				AppID:           1,
+				WorkspaceSlug:   "ws",
+				AppSlug:         "app1",
+				AssignedNodeUID: "node-1",
+				RateLimitQPS:    1,
+				StaticSite: &tunnel.EdgeStaticSite{
+					Entries: map[string]tunnel.EdgeStaticEntry{
+						"index.html": {Path: "index.html", ContentType: "text/html", StorageKey: "s/v1/index.html"},
+					},
+				},
+			},
+		},
+	})
+	st.PutStaticBlob("1:s/v1/index.html", []byte("<h1>v1</h1>"))
+	_ = st.AllowAppQPS(1, 1)
+
+	// 伪造的 X-Fndeck-Peer-Hop 头不得通过验签
+	spoofReq := httptest.NewRequest(http.MethodGet, "http://app1-ws.fn.test.local/api/ping", nil)
+	spoofReq.Header.Set(tunnel.HeaderPeerHop, "1")
+	spoofReq.Header.Set(tunnel.HeaderPeerTs, fmt.Sprintf("%d", time.Now().Unix()))
+	spoofReq.Header.Set(tunnel.HeaderPeerSig, "deadbeef")
+	if tunnel.VerifyPeerRequestWithSecret(st.PeerSecret(), spoofReq, "node-1") {
+		t.Fatalf("伪造的跨边缘网关签名不应通过校验")
+	}
+
+	// 合法签名应通过验签
+	ts, sig := tunnel.SignPeerRequestWithSecret(st.PeerSecret(), http.MethodGet, "/api/ping", "node-1")
+	spoofReq.Header.Set(tunnel.HeaderPeerTs, ts)
+	spoofReq.Header.Set(tunnel.HeaderPeerSig, sig)
+	if !tunnel.VerifyPeerRequestWithSecret(st.PeerSecret(), spoofReq, "node-1") {
+		t.Fatalf("合法派生密钥签名的跨边缘网关请求应通过校验")
+	}
+
+	// 新快照下线 app1 后，旧静态缓存与陈旧限流器均应自动回收，杜绝长期内存泄漏
+	st.ApplySnapshot(&tunnel.EdgeSnapshot{
+		Version:    2,
+		BaseDomain: "fn.test.local",
+		Apps:       nil,
+	})
+	if _, ok := st.GetStaticBlob("1:s/v1/index.html"); ok {
+		t.Fatalf("应用下线后陈旧静态文件缓存应自动淘汰")
+	}
+	st.limitMu.Lock()
+	limiterCount := len(st.limiters)
+	st.limitMu.Unlock()
+	if limiterCount != 0 {
+		t.Fatalf("应用下线后陈旧限流器应自动释放，实际剩余=%d", limiterCount)
+	}
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
@@ -307,5 +379,3 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 	}
 	t.Fatalf("等待超时（%s）：%s", timeout, desc)
 }
-
-var _ *ghttp.Server

@@ -1,14 +1,9 @@
 package edgegateway
 
 import (
-	"bufio"
-	"context"
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,10 +21,9 @@ import (
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
-// Server 为纯边缘零主库入口 HTTP/HTTPS 服务，负责：
-// 1. 暴露 /health（排空维护时返回 503，方便外层 LB/CDN 自动摘流）；
-// 2. 暴露 /agent/connect 接收由 Hub 自动调度连入的 Agent 数据隧道；
-// 3. 承接全部泛域名与自定义域名公网流量、CC 清洗、静态托管 LRU 直出与隧道/直连转发。
+// Server 为纯边缘零主库入口 HTTP/HTTPS 服务，与 proxy.go 按职责拆分：
+// - server.go：入口鉴权、/health 探针、/agent/connect 隧道接管、域名路由、静态站点直出；
+// - proxy.go：直连 Ingress、本地 Agent 数据隧道代理、重启自愈 singleflight 与跨网关兜底转发。
 type Server struct {
 	gatewayUID  string
 	store       *Store
@@ -39,9 +33,11 @@ type Server struct {
 	upgrader    websocket.Upgrader
 	activeConns atomic.Int64
 
-	hostedMu   sync.RWMutex
-	hostedApps map[string]struct{} // "<node_uid>:<app_id>"，节点重连时自动清空触发首包自愈
-	healGroup  singleflight.Group
+	// hostedApps 记录本会话期间已确认托管的 "<node_uid>:<app_id>"，节点重连时清空以触发首包自愈。
+	hostedMu    sync.RWMutex
+	hostedApps  map[string]struct{}
+	healGroup   singleflight.Group
+	staticGroup singleflight.Group // 合并并发静态文件回源，防止热点文件缓存未命中击穿 Hub
 }
 
 // NewServer 组装纯边缘网关请求处理器，并绑定本地 CC 清洗事件到联防上报队列。
@@ -60,7 +56,7 @@ func NewServer(gatewayUID string, store *Store, agentHub *tunnel.Hub, hubClient 
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
-	// 将本地 CC/扫描清洗事件接入去重上报队列，由 Hub 1~2 秒内广播全网所有网关与 Agent
+	// 将本地 CC/扫描清洗事件接入去重上报队列，由 Hub 1~2 秒内广播全网所有边缘网关与全部 Agent。
 	if reporter != nil {
 		secguard.SetSyncHooks(s.gatewayUID, func(entry secguard.BanSyncEntry) {
 			reporter.EnqueueBan(entry)
@@ -74,7 +70,7 @@ func (s *Server) ActiveConns() int {
 	return int(s.activeConns.Load())
 }
 
-// ServeHTTP 实现标准 http.Handler，便于同时挂载 HTTP(:8000)、SNI HTTPS(:8443) 及单元测试 httptest.Server。
+// ServeHTTP 实现标准 http.Handler，统一承接 HTTP(:8000)、SNI HTTPS(:8443) 与单元测试。
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/health":
@@ -92,14 +88,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	w.Header().Set("X-Fndeck-Gateway", s.gatewayUID)
 
-	// 1. 最外层安全防护：白名单、全网联防封禁 IP、漏洞扫描探测拦截、单 IP 秒级 QPS 限流与 CC 自动清洗
+	// 1. 最外层安全防护：白名单、全网联防封禁 IP、漏洞扫描探测拦截、单 IP 秒级限流与 CC 自动清洗。
 	clientIP, dec := secguard.CheckRequest(r.Context(), r)
 	if dec != nil {
 		writeEdgeJSON(w, dec.HTTPStatus, dec.Message)
 		return
 	}
 
-	// 2. 纯内存匹配泛域名或自定义独立域名（0 次访问数据库、0 次请求 Hub）
+	// 2. 纯内存匹配泛域名或自定义独立域名（0 次访问数据库、0 次穿透 Hub）。
 	route, customHost, ok := s.resolveRoute(r)
 	if !ok {
 		secguard.RecordAnomaly(r.Context(), clientIP, "subdomain_404", 1)
@@ -154,54 +150,15 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	cfg := yamux.DefaultConfig()
-	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.ConnectionWriteTimeout = 15 * time.Second
-	session, err := yamux.Client(tunnel.WrapWebSocketConn(ws), cfg)
+	session, err := yamux.Client(tunnel.WrapWebSocketConn(ws), tunnel.NewYamuxConfig())
 	if err != nil {
 		_ = ws.Close()
 		return
 	}
-	// 算力节点刚重连边缘网关时清理其已托管缓存，确保休眠应用在首包请求时经 Hub 完成自愈重下发
+	// 算力节点刚重连或断线时清理其本地已托管缓存，确保休眠应用在首包请求时经 Hub 完成自愈重下发。
 	s.clearNodeHosted(nodeUID)
 	s.agentHub.AttachExternalSession(nodeUID, secguard.ExtractRealClientIP(r), session)
 	s.clearNodeHosted(nodeUID)
-}
-
-func (s *Server) clearNodeHosted(nodeUID string) {
-	prefix := strings.TrimSpace(nodeUID) + ":"
-	s.hostedMu.Lock()
-	for k := range s.hostedApps {
-		if strings.HasPrefix(k, prefix) {
-			delete(s.hostedApps, k)
-		}
-	}
-	s.hostedMu.Unlock()
-}
-
-func (s *Server) ensureDockerHosted(ctx context.Context, appID int64, nodeUID string) error {
-	if s.hubClient == nil || appID <= 0 || strings.TrimSpace(nodeUID) == "" {
-		return nil
-	}
-	key := fmt.Sprintf("%s:%d", strings.TrimSpace(nodeUID), appID)
-	s.hostedMu.RLock()
-	_, ok := s.hostedApps[key]
-	s.hostedMu.RUnlock()
-	if ok {
-		return nil
-	}
-	_, err, _ := s.healGroup.Do(key, func() (any, error) {
-		callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		defer cancel()
-		if err := s.hubClient.EnsureHosted(callCtx, appID, nodeUID); err != nil {
-			return nil, err
-		}
-		s.hostedMu.Lock()
-		s.hostedApps[key] = struct{}{}
-		s.hostedMu.Unlock()
-		return nil, nil
-	})
-	return err
 }
 
 func (s *Server) resolveRoute(r *http.Request) (*tunnel.EdgeAppRoute, string, bool) {
@@ -231,60 +188,37 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 		return
 	}
 
-	// 1. 应用级本地令牌桶 QPS 限流
-	if !s.store.AllowAppQPS(route.AppID, route.RateLimitQPS) {
+	// 0. 校验是否来自受信任相邻边缘网关的内部一跳兜底转发（须通过派生 HMAC 签名校验）：
+	// 验签通过时免重复扣减 QPS 限流、免重复计费与重复日志，且严禁再次二次跳转；
+	// 外部伪造的 X-Fndeck-Peer-Hop 头因验签不通过将被视作普通外网请求，杜绝越权绕过。
+	peerVerified := strings.TrimSpace(r.Header.Get(tunnel.HeaderPeerHop)) != "" &&
+		tunnel.VerifyPeerRequestWithSecret(s.store.PeerSecret(), r, route.AssignedNodeUID)
+
+	// 1. 应用级本地令牌桶 QPS 限流（零中心 Redis 依赖，跨网关受信任内部转发不重复限流）
+	if !peerVerified && !s.store.AllowAppQPS(route.AppID, route.RateLimitQPS) {
 		secguard.RecordAnomaly(r.Context(), clientIP, "app_qps_limit", 1)
 		writeEdgeJSON(w, http.StatusTooManyRequests, "请求频率超过该应用限流阈值")
 		return
 	}
 
-	// 2. 应用级访问令牌校验（auth_mode=token）
+	// 2. 应用级访问令牌校验（复用中心网关统一提取口径）
 	if route.AuthMode == consts.AppAuthToken {
-		provided := strings.TrimSpace(r.Header.Get("X-Fndeck-Token"))
-		if provided == "" {
-			authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
-			if strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
-				provided = strings.TrimSpace(authHdr[len("Bearer "):])
-			}
-		}
+		provided := gateway.ExtractAppAccessToken(r)
 		if provided == "" || crypto.SHA256Hex(provided) != strings.TrimSpace(route.AccessTokenHash) {
 			writeEdgeJSON(w, http.StatusUnauthorized, "该应用已开启访问保护，请提供有效访问令牌")
 			return
 		}
 	}
 
-	// 3. 静态站点优先直出（本地内存 LRU 缓存命中 0 回源，未命中向 Hub 回源一次后缓存）
+	// 3. 静态站点优先直出（复用了中心网关防串站缓存头策略，命中本地 LRU 0 回源）
 	hasBackend := route.ActiveReleaseID > 0
-	isWS := strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
-	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !isWS {
+	if !peerVerified && (r.Method == http.MethodGet || r.Method == http.MethodHead) && !gateway.IsWebSocketUpgradeRequest(r) {
 		if ent, hit := MatchStaticEntry(route.StaticSite, hasBackend, r.URL.Path); hit {
 			if route.StaticBlock != nil {
 				writeEdgeJSON(w, route.StaticBlock.HTTPStatus, route.StaticBlock.Message)
 				return
 			}
-			started := time.Now()
-			data, err := s.loadStaticBlob(r.Context(), route.AppID, ent.StorageKey)
-			if err != nil {
-				writeEdgeJSON(w, http.StatusBadGateway, "读取静态站点文件失败")
-				return
-			}
-			w.Header().Set("Content-Type", ent.ContentType)
-			w.Header().Add("Vary", "Host")
-			if strings.Contains(strings.ToLower(ent.ContentType), "text/html") {
-				w.Header().Set("Cache-Control", "no-cache")
-			} else {
-				w.Header().Set("Cache-Control", "public, max-age=3600")
-			}
-			w.WriteHeader(http.StatusOK)
-			var written int64
-			if r.Method == http.MethodGet {
-				_, _ = w.Write(data)
-				written = int64(len(data))
-			}
-			if s.reporter != nil {
-				s.reporter.RecordRequest(route, telemetry.CategoryStatic, r.Method, r.URL.Path, http.StatusOK,
-					float64(time.Since(started).Microseconds())/1000.0, written, 0)
-			}
+			s.serveStaticHit(w, r, route, ent)
 			return
 		}
 	}
@@ -293,7 +227,7 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 		writeEdgeJSON(w, http.StatusNotFound, "应用尚未发布后端版本，且目标静态页面不存在")
 		return
 	}
-	if route.FnBlock != nil {
+	if !peerVerified && route.FnBlock != nil {
 		writeEdgeJSON(w, route.FnBlock.HTTPStatus, route.FnBlock.Message)
 		return
 	}
@@ -304,171 +238,70 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 		return
 	}
 
-	started := time.Now()
-	cw := &edgeCountingWriter{ResponseWriter: w}
-	proxyStatus := http.StatusOK
-
-	// 4. 优先 K3s 直连入口，其次本地已建立的 Agent 数据隧道，最后兜底转发给持有隧道的同网其他 Gateway
-	if strings.TrimSpace(nodeInfo.DirectIngressURL) != "" {
-		proxyStatus = s.proxyDirect(cw, r, nodeInfo.DirectIngressURL, route)
-	} else if s.agentHub.HasLocalSession(route.AssignedNodeUID) {
-		if nodeInfo.DriverType == consts.DriverDocker {
-			if healErr := s.ensureDockerHosted(r.Context(), route.AppID, route.AssignedNodeUID); healErr != nil {
-				writeEdgeJSON(w, http.StatusBadGateway, "节点重连自愈恢复应用失败："+healErr.Error())
-				return
-			}
+	// 4. 冷启动并发闸门：当目标应用处于休眠态时限制单池/单 IP 并发唤醒速率，防止批量冷启动打爆算力宿主机。
+	wasColdStart := !peerVerified && route.Status == consts.AppStatusSleeping
+	if wasColdStart {
+		releaseSlot, csDec := secguard.AcquireColdStartSlot(r.Context(), route.PoolID, route.AppID, clientIP)
+		if csDec != nil {
+			w.Header().Set("Retry-After", "3")
+			writeEdgeJSON(w, csDec.HTTPStatus, csDec.Message)
+			return
 		}
-		proxyStatus = s.proxyLocalTunnel(cw, r, route, clientIP)
-	} else if peerURL := s.store.LookupPeerGateway(route.AssignedNodeUID); peerURL != "" && strings.TrimSpace(r.Header.Get(tunnel.HeaderPeerHop)) == "" {
-		proxyStatus = s.proxyPeerGateway(cw, r, peerURL, route.AssignedNodeUID)
-	} else {
-		writeEdgeJSON(w, http.StatusServiceUnavailable, "目标算力节点尚未连入边缘网关，请稍后重试")
+		defer releaseSlot()
+	}
+
+	started := time.Now()
+	var (
+		firstRespAt   time.Time
+		firstRespOnce sync.Once
+	)
+	markFirstResp := func() {
+		firstRespOnce.Do(func() {
+			firstRespAt = time.Now()
+		})
+	}
+	cw := &gateway.CountingResponseWriter{ResponseWriter: w}
+	proxyStatus := s.dispatchUpstream(cw, r, route, nodeInfo, clientIP, peerVerified, markFirstResp)
+	if proxyStatus == 0 {
 		return
 	}
-
-	elapsed := time.Since(started)
-	if s.reporter != nil {
-		s.reporter.RecordRequest(route, telemetry.CategoryFn, r.Method, r.URL.Path, proxyStatus,
-			float64(elapsed.Microseconds())/1000.0, cw.bytesWritten, elapsed.Seconds())
-	}
-}
-
-func (s *Server) loadStaticBlob(ctx context.Context, appID int64, storageKey string) ([]byte, error) {
-	cacheKey := fmt.Sprintf("%d:%s", appID, storageKey)
-	if blob, ok := s.store.GetStaticBlob(cacheKey); ok {
-		return blob, nil
-	}
-	if s.hubClient == nil {
-		return nil, fmt.Errorf("未连接 Hub 回源通道")
-	}
-	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	data, err := s.hubClient.FetchStaticAsset(fetchCtx, appID, storageKey)
-	if err != nil {
-		return nil, err
-	}
-	s.store.PutStaticBlob(cacheKey, data)
-	return data, nil
-}
-
-func (s *Server) proxyDirect(cw *edgeCountingWriter, r *http.Request, ingressURL string, route *tunnel.EdgeAppRoute) int {
-	parsed, err := url.Parse(ingressURL)
-	if err != nil {
-		writeEdgeJSON(cw, http.StatusBadGateway, "节点直连入口配置不合法")
-		return http.StatusBadGateway
-	}
-	proxyStatus := http.StatusOK
-	proxy := httputil.NewSingleHostReverseProxy(parsed)
-	origDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		origDirector(req)
-		req.Host = route.AppSlug + "-" + route.WorkspaceSlug + "." + s.store.BaseDomain()
-	}
-	proxy.FlushInterval = -1
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		proxyStatus = resp.StatusCode
-		resp.Header.Add("Vary", "Host")
-		return nil
-	}
-	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
-		proxyStatus = http.StatusBadGateway
-		writeEdgeJSON(rw, http.StatusBadGateway, "直连入口响应失败")
-	}
-	proxy.ServeHTTP(cw, r)
-	return proxyStatus
-}
-
-func (s *Server) proxyLocalTunnel(cw *edgeCountingWriter, r *http.Request, route *tunnel.EdgeAppRoute, clientIP string) int {
-	hdr := tunnel.ProxyHeader{
-		AppID:         route.AppID,
-		WorkspaceSlug: route.WorkspaceSlug,
-		AppSlug:       route.AppSlug,
-		ClientIP:      clientIP,
-	}
-	transport := &http.Transport{
-		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
-			return s.agentHub.DialProxy(dialCtx, route.AssignedNodeUID, hdr)
-		},
-		ResponseHeaderTimeout: 30 * time.Second,
-		DisableKeepAlives:     true,
-	}
-	proxyStatus := http.StatusOK
-	proxy := &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = "http"
-			req.URL.Host = route.AppSlug + "." + route.WorkspaceSlug + ".internal"
-			req.Header.Set("X-Fndeck-Workspace", route.WorkspaceSlug)
-			req.Header.Set("X-Fndeck-App", route.AppSlug)
-			if clientIP != "" {
-				req.Header.Set("X-Fndeck-Client-IP", clientIP)
+	// 仅在入口边缘网关（非跨网关受信任兜底一跳）记录日志与计费，彻底消除跨网关转发导致的双倍计费。
+	// 若为冷启动请求，从上游首包到达时间起算算力活跃时长，剔除容器冷启动等待时间（与中心网关口径一致）。
+	if !peerVerified && s.reporter != nil {
+		now := time.Now()
+		totalElapsed := now.Sub(started)
+		activeSec := totalElapsed.Seconds()
+		if wasColdStart {
+			if !firstRespAt.IsZero() {
+				activeSec = now.Sub(firstRespAt).Seconds()
+			} else {
+				activeSec = 0
 			}
-		},
-		Transport:     transport,
-		FlushInterval: -1,
-		ModifyResponse: func(resp *http.Response) error {
-			proxyStatus = resp.StatusCode
-			resp.Header.Add("Vary", "Host")
-			return nil
-		},
-		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
-			proxyStatus = http.StatusBadGateway
-			writeEdgeJSON(rw, http.StatusBadGateway, "上游应用实例唤醒或响应失败")
-		},
+		}
+		s.reporter.RecordRequest(route, telemetry.CategoryFn, r.Method, r.URL.Path, proxyStatus,
+			float64(totalElapsed.Microseconds())/1000.0, cw.BytesWritten, activeSec)
 	}
-	proxy.ServeHTTP(cw, r)
-	return proxyStatus
 }
 
-func (s *Server) proxyPeerGateway(cw *edgeCountingWriter, r *http.Request, peerURL, nodeUID string) int {
-	parsed, err := url.Parse(peerURL)
+func (s *Server) serveStaticHit(w http.ResponseWriter, r *http.Request, route *tunnel.EdgeAppRoute, ent *tunnel.EdgeStaticEntry) {
+	started := time.Now()
+	data, err := s.loadStaticBlob(r.Context(), route.AppID, ent.StorageKey)
 	if err != nil {
-		writeEdgeJSON(cw, http.StatusBadGateway, "相邻边缘网关地址不合法")
-		return http.StatusBadGateway
+		writeEdgeJSON(w, http.StatusBadGateway, "读取静态站点文件失败")
+		return
 	}
-	origHost := r.Host
-	proxyStatus := http.StatusOK
-	proxy := httputil.NewSingleHostReverseProxy(parsed)
-	origDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		origDirector(req)
-		req.Host = origHost
-		req.Header.Set(tunnel.HeaderPeerHop, "1")
+	w.Header().Set("Content-Type", ent.ContentType)
+	gateway.ApplyStaticSiteCacheHeaders(w.Header(), ent.ContentType)
+	w.WriteHeader(http.StatusOK)
+	var written int64
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(data)
+		written = int64(len(data))
 	}
-	proxy.FlushInterval = -1
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		proxyStatus = resp.StatusCode
-		return nil
+	if s.reporter != nil {
+		s.reporter.RecordRequest(route, telemetry.CategoryStatic, r.Method, r.URL.Path, http.StatusOK,
+			float64(time.Since(started).Microseconds())/1000.0, written, 0)
 	}
-	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
-		proxyStatus = http.StatusBadGateway
-		writeEdgeJSON(rw, http.StatusBadGateway, "跨边缘网关兜底转发失败")
-	}
-	proxy.ServeHTTP(cw, r)
-	return proxyStatus
-}
-
-type edgeCountingWriter struct {
-	http.ResponseWriter
-	bytesWritten int64
-}
-
-func (c *edgeCountingWriter) Write(p []byte) (int, error) {
-	n, err := c.ResponseWriter.Write(p)
-	c.bytesWritten += int64(n)
-	return n, err
-}
-
-func (c *edgeCountingWriter) Flush() {
-	if f, ok := c.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (c *edgeCountingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := c.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, http.ErrNotSupported
 }
 
 func writeEdgeJSON(w http.ResponseWriter, status int, msg string) {

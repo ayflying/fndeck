@@ -1,7 +1,6 @@
 package edgegateway
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gerror"
-	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 
@@ -104,10 +102,7 @@ func (c *HubClient) connectAndServe(ctx context.Context) error {
 		return gerror.Wrap(err, "连接 Hub 控制入口失败")
 	}
 
-	cfg := yamux.DefaultConfig()
-	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.ConnectionWriteTimeout = 15 * time.Second
-	session, err := yamux.Server(tunnel.WrapWebSocketConn(ws), cfg)
+	session, err := yamux.Server(tunnel.WrapWebSocketConn(ws), tunnel.NewYamuxConfig())
 	if err != nil {
 		_ = ws.Close()
 		return gerror.Wrap(err, "初始化边缘网关 yamux 会话失败")
@@ -204,13 +199,8 @@ func (c *HubClient) sendHeartbeat(ctx context.Context) {
 
 func (c *HubClient) handleHubStream(st *yamux.Stream) {
 	defer st.Close()
-	br := bufio.NewReader(st)
-	streamType, err := br.ReadByte()
-	if err != nil || streamType != tunnel.StreamTypeControl {
-		return
-	}
-	var env tunnel.ControlEnvelope
-	if err = json.NewDecoder(br).Decode(&env); err != nil {
+	env, err := tunnel.ReadControlEnvelope(st)
+	if err != nil {
 		return
 	}
 	resp := tunnel.ControlEnvelope{
@@ -252,41 +242,7 @@ func (c *HubClient) callHub(ctx context.Context, command string, payload any, ou
 	if sess == nil || sess.IsClosed() {
 		return gerror.New("尚未连接至 Hub 中枢")
 	}
-	st, err := sess.OpenStream()
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = st.SetDeadline(deadline)
-	} else {
-		_ = st.SetDeadline(time.Now().Add(8 * time.Second))
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	if _, err = st.Write([]byte{tunnel.StreamTypeControl}); err != nil {
-		return err
-	}
-	if err = json.NewEncoder(st).Encode(tunnel.ControlEnvelope{
-		ReqID:   uuid.NewString(),
-		Command: command,
-		Payload: raw,
-	}); err != nil {
-		return err
-	}
-	var ack tunnel.ControlEnvelope
-	if err = json.NewDecoder(st).Decode(&ack); err != nil {
-		return err
-	}
-	if ack.Error != "" {
-		return gerror.New(ack.Error)
-	}
-	if out != nil && len(ack.Payload) > 0 {
-		return json.Unmarshal(ack.Payload, out)
-	}
-	return nil
+	return tunnel.CallControlStream(ctx, sess, 8*time.Second, command, payload, out)
 }
 
 // SendBans 实现 ReporterSink：向 Hub 批量上报去重清洗封禁的恶意 IP。

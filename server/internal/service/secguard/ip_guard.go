@@ -203,13 +203,7 @@ func AllowIPQPS(ctx context.Context, ip string, qps int) bool {
 	now := time.Now()
 	localGuardMu.Lock()
 	defer localGuardMu.Unlock()
-	if len(localIPQPS) > 16384 {
-		for k, v := range localIPQPS {
-			if now.After(v.expiresAt) {
-				delete(localIPQPS, k)
-			}
-		}
-	}
+	evictExpiredCounters(localIPQPS, now, 16384)
 	cur := localIPQPS[ip]
 	if now.After(cur.expiresAt) {
 		cur = localCounter{count: 0, expiresAt: now.Add(time.Second)}
@@ -249,13 +243,7 @@ func RecordAnomaly(ctx context.Context, ip, reason string, weight int) {
 	if !usedRedis {
 		now := time.Now()
 		localGuardMu.Lock()
-		if len(localStrikes) > 16384 {
-			for k, v := range localStrikes {
-				if now.After(v.expiresAt) {
-					delete(localStrikes, k)
-				}
-			}
-		}
+		evictExpiredCounters(localStrikes, now, 16384)
 		cur := localStrikes[ip]
 		if now.After(cur.expiresAt) {
 			cur = localCounter{count: 0, expiresAt: now.Add(time.Duration(cfg.AutoBanWindowSec) * time.Second)}
@@ -308,13 +296,7 @@ func banIPInternal(ctx context.Context, ip, reason string, durationSec int, emit
 	}
 
 	localGuardMu.Lock()
-	if len(localBans) > 16384 {
-		for k, v := range localBans {
-			if now.After(v.expiresAt) {
-				delete(localBans, k)
-			}
-		}
-	}
+	evictExpiredBans(localBans, now, 16384)
 	localBans[ip] = localBanEntry{record: rec, expiresAt: exp}
 	localGuardMu.Unlock()
 
@@ -362,11 +344,7 @@ func GetActiveBan(ctx context.Context, ip string) (*BanRecord, bool) {
 		return nil, false
 	}
 	rec := ent.record
-	rem := int64(time.Until(ent.expiresAt).Seconds())
-	if rem < 1 {
-		rem = 1
-	}
-	rec.RemainingSec = rem
+	rec.RemainingSec = remainingSeconds(ent.expiresAt)
 	return &rec, true
 }
 
@@ -406,11 +384,7 @@ func ListActiveBans(ctx context.Context) []BanRecord {
 			continue
 		}
 		rec := ent.record
-		rem := int64(time.Until(ent.expiresAt).Seconds())
-		if rem < 1 {
-			rem = 1
-		}
-		rec.RemainingSec = rem
+		rec.RemainingSec = remainingSeconds(ent.expiresAt)
 		out = append(out, rec)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].RemainingSec > out[j].RemainingSec })
@@ -491,4 +465,37 @@ func ResetLocalStateForTest() {
 
 func banKey(ip string) string {
 	return fmt.Sprintf("fnd:sec:ban:{%s}", ip)
+}
+
+// remainingSeconds 计算封禁过期时间距离当前的剩余秒数（不足 1 秒按 1 秒展示，供多处统一复用）。
+func remainingSeconds(exp time.Time) int64 {
+	rem := int64(time.Until(exp).Seconds())
+	if rem < 1 {
+		return 1
+	}
+	return rem
+}
+
+// evictExpiredCounters 在本地限流/异常计数表超过阈值时清理过期键，防止随机源 IP 攻击撑爆内存。
+func evictExpiredCounters(m map[string]localCounter, now time.Time, threshold int) {
+	if len(m) <= threshold {
+		return
+	}
+	for k, v := range m {
+		if now.After(v.expiresAt) {
+			delete(m, k)
+		}
+	}
+}
+
+// evictExpiredBans 在本地封禁表超过阈值时清理已过期的封禁记录。
+func evictExpiredBans(m map[string]localBanEntry, now time.Time, threshold int) {
+	if len(m) <= threshold {
+		return
+	}
+	for k, v := range m {
+		if now.After(v.expiresAt) {
+			delete(m, k)
+		}
+	}
 }

@@ -3,7 +3,6 @@ package telemetry
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -110,41 +109,6 @@ func (m *Manager) flushRedisDeltas() {
 	_, _ = pipe.Exec(ctx)
 }
 
-// recordGatewayRequestRedis 将单次网关请求指标写入共享 Redis 分钟桶（兼容单测直调）。
-// 采用独立短超时上下文，Redis 抖动时静默降级不阻塞业务流量。
-func recordGatewayRequestRedis(minUnix int64, wsSlug, appSlug string, status int, latencyMs float64) {
-	rdb := redisclient.Default()
-	if rdb == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-	defer cancel()
-
-	sumKey := telSumKey(minUnix)
-	latKey := telLatKey(minUnix)
-	appsKey := telAppsKey(minUnix)
-	appKey := wsSlug + "/" + appSlug
-
-	pipe := rdb.Pipeline()
-	pipe.HIncrBy(ctx, sumKey, "requests", 1)
-	if status >= 400 {
-		pipe.HIncrBy(ctx, sumKey, "errors", 1)
-	}
-	pipe.Expire(ctx, sumKey, redisTelemetryTTL)
-
-	pipe.LPush(ctx, latKey, strconv.FormatFloat(latencyMs, 'f', 2, 64))
-	pipe.LTrim(ctx, latKey, 0, 199)
-	pipe.Expire(ctx, latKey, redisTelemetryTTL)
-
-	pipe.HIncrBy(ctx, appsKey, "req:"+appKey, 1)
-	if status >= 400 {
-		pipe.HIncrBy(ctx, appsKey, "err:"+appKey, 1)
-	}
-	pipe.HIncrByFloat(ctx, appsKey, "ms:"+appKey, latencyMs)
-	pipe.Expire(ctx, appsKey, redisTelemetryTTL)
-	_, _ = pipe.Exec(ctx)
-}
-
 // snapshotFromRedis 从共享 Redis 聚合近 minutes 分钟的全集群网关流量指标；未启用 Redis 或查询失败时返回 false。
 func snapshotFromRedis(minutes int) (DashboardSnapshot, bool) {
 	rdb := redisclient.Default()
@@ -231,41 +195,5 @@ func snapshotFromRedis(minutes int) (DashboardSnapshot, bool) {
 		}
 		series = append(series, pt)
 	}
-
-	topApps := make([]AppTrafficStat, 0, len(appAggMap))
-	for _, ab := range appAggMap {
-		avg := 0.0
-		if ab.requests > 0 {
-			avg = ab.sumMs / float64(ab.requests)
-		}
-		topApps = append(topApps, AppTrafficStat{
-			Workspace: ab.workspace,
-			App:       ab.app,
-			Requests:  ab.requests,
-			Errors:    ab.errors,
-			AvgMs:     round1(avg),
-		})
-	}
-	sort.Slice(topApps, func(i, j int) bool {
-		if topApps[i].Requests != topApps[j].Requests {
-			return topApps[i].Requests > topApps[j].Requests
-		}
-		return topApps[i].Errors > topApps[j].Errors
-	})
-	if len(topApps) > 10 {
-		topApps = topApps[:10]
-	}
-
-	errRate := 0.0
-	if totalReq > 0 {
-		errRate = round1(float64(totalErr) * 100.0 / float64(totalReq))
-	}
-	return DashboardSnapshot{
-		TotalRequests: totalReq,
-		TotalErrors:   totalErr,
-		ErrorRate:     errRate,
-		P95Ms:         round1(calcP95(allLat)),
-		Series:        series,
-		TopApps:       topApps,
-	}, true
+	return buildDashboardSnapshot(totalReq, totalErr, allLat, series, appAggMap), true
 }

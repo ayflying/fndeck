@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { reactive, ref } from 'vue';
 import {
   KeyRound,
   PauseCircle,
@@ -24,9 +24,9 @@ import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import FormField from '@/components/ui/FormField.vue';
-import CopyBlock from '@/components/ui/CopyBlock.vue';
+import EdgeGatewayDeployModal, { type GatewayTokenInfo } from './EdgeGatewayDeployModal.vue';
 
-const props = defineProps<{
+defineProps<{
   gateways: EdgeGatewayItem[];
   loading: boolean;
   isSuperAdmin: boolean;
@@ -52,49 +52,10 @@ const form = reactive({
 });
 
 const tokenModalOpen = ref(false);
-const issuedTokenInfo = ref<{
-  gateway_uid: string;
-  gateway_token: string;
-  connect_path: string;
-  name: string;
-} | null>(null);
-
+const issuedTokenInfo = ref<GatewayTokenInfo | null>(null);
 const deleteTarget = ref<EdgeGatewayItem | null>(null);
 const deleting = ref(false);
 const busyId = ref<number>(0);
-
-const hubGatewayWsUrl = computed(() => {
-  const path = issuedTokenInfo.value?.connect_path || '/gateway/connect';
-  return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`;
-});
-
-const dockerComposeSnippet = computed(() => {
-  const info = issuedTokenInfo.value;
-  if (!info) return '';
-  return `services:
-  fndeck-gateway:
-    image: ghcr.io/ayflying/fndeck-gateway:latest
-    restart: unless-stopped
-    ports:
-      - "8000:8000"
-    environment:
-      TZ: Asia/Shanghai
-      FNDECK_HUB_WS_URL: "${hubGatewayWsUrl.value}"
-      FNDECK_GATEWAY_UID: "${info.gateway_uid}"
-      FNDECK_GATEWAY_TOKEN: "${info.gateway_token}"
-      FNDECK_LISTEN_ADDR: ":8000"`;
-});
-
-const dockerRunSnippet = computed(() => {
-  const info = issuedTokenInfo.value;
-  if (!info) return '';
-  return `docker run -d --name fndeck-gateway-${info.gateway_uid} --restart unless-stopped \\
-  -p 8000:8000 \\
-  -e FNDECK_HUB_WS_URL="${hubGatewayWsUrl.value}" \\
-  -e FNDECK_GATEWAY_UID="${info.gateway_uid}" \\
-  -e FNDECK_GATEWAY_TOKEN="${info.gateway_token}" \\
-  ghcr.io/ayflying/fndeck-gateway:latest`;
-});
 
 function openCreateModal() {
   editingGateway.value = null;
@@ -120,6 +81,19 @@ function openEditModal(gw: EdgeGatewayItem) {
   editorOpen.value = true;
 }
 
+// 统一构造创建/更新边缘网关请求体，避免字段裁剪与默认值规则在两处分叉
+function buildGatewayPayload() {
+  return {
+    name: form.name.trim(),
+    region: form.region.trim(),
+    public_url: form.public_url.trim(),
+    agent_ws_url: form.agent_ws_url.trim(),
+    peer_url: form.peer_url.trim(),
+    weight: Number(form.weight) || 100,
+    max_agents: Math.max(0, Number(form.max_agents) || 0),
+  };
+}
+
 async function submitForm() {
   if (!form.name.trim() || !form.agent_ws_url.trim()) {
     toast.error('请填写网关名称与 Agent 隧道接入地址（Agent WS URL）');
@@ -127,35 +101,20 @@ async function submitForm() {
   }
   saving.value = true;
   try {
+    const payload = buildGatewayPayload();
     if (editingGateway.value) {
-      await updateGatewayApi(editingGateway.value.id, {
-        name: form.name.trim(),
-        region: form.region.trim(),
-        public_url: form.public_url.trim(),
-        agent_ws_url: form.agent_ws_url.trim(),
-        peer_url: form.peer_url.trim(),
-        weight: Number(form.weight) || 100,
-        max_agents: Math.max(0, Number(form.max_agents) || 0),
-      });
+      await updateGatewayApi(editingGateway.value.id, payload);
       toast.success('已更新边缘网关配置并触发 Agent 调度同步');
       editorOpen.value = false;
       emit('refresh');
     } else {
-      const res = await createGatewayApi({
-        name: form.name.trim(),
-        region: form.region.trim(),
-        public_url: form.public_url.trim(),
-        agent_ws_url: form.agent_ws_url.trim(),
-        peer_url: form.peer_url.trim(),
-        weight: Number(form.weight) || 100,
-        max_agents: Math.max(0, Number(form.max_agents) || 0),
-      });
+      const res = await createGatewayApi(payload);
       editorOpen.value = false;
       issuedTokenInfo.value = {
         gateway_uid: res.gateway?.gateway_uid || '',
         gateway_token: res.gateway_token,
         connect_path: res.connect_path || '/gateway/connect',
-        name: res.gateway?.name || form.name.trim(),
+        name: res.gateway?.name || payload.name,
       };
       tokenModalOpen.value = true;
       toast.success('已注册边缘网关，请复制下方部署清单');
@@ -281,7 +240,9 @@ function metricNumber(gw: EdgeGatewayItem, key: string): number {
                   公网：{{ gw.public_url }}
                 </div>
               </td>
-              <td class="font-mono-num text-xs">{{ gw.connected_agents }}</td>
+              <td class="font-mono-num text-xs">
+                {{ gw.connected_agents }}<span v-if="gw.max_agents > 0" style="color: var(--text-muted)"> / {{ gw.max_agents }}</span>
+              </td>
               <td class="font-mono-num text-xs">{{ gw.active_conns }}</td>
               <td>
                 <span class="inline-flex items-center gap-1 text-xs font-mono-num">
@@ -362,12 +323,15 @@ function metricNumber(gw: EdgeGatewayItem, key: string): number {
         >
           <input v-model="form.agent_ws_url" class="deck-input font-mono-num" placeholder="wss://gw1.example.com/agent/connect" />
         </FormField>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <FormField label="区域 / 分组标签（可选）">
-            <input v-model="form.region" class="deck-input" placeholder="如 cn-south / default" />
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <FormField label="区域 / 分组标签">
+            <input v-model="form.region" class="deck-input" placeholder="如 cn-south" />
           </FormField>
           <FormField label="调度权重（1~1000）">
             <input v-model.number="form.weight" type="number" min="1" max="1000" class="deck-input font-mono-num" />
+          </FormField>
+          <FormField label="最大 Agent 数" hint="0 表示不限">
+            <input v-model.number="form.max_agents" type="number" min="0" class="deck-input font-mono-num" />
           </FormField>
         </div>
         <FormField label="公网入口展示地址（可选）" hint="仅用于运维展示，例如 https://*.fn.example.com">
@@ -385,23 +349,11 @@ function metricNumber(gw: EdgeGatewayItem, key: string): number {
       </form>
     </BaseModal>
 
-    <!-- 一次性接入令牌与部署清单弹框 -->
-    <BaseModal
+    <EdgeGatewayDeployModal
       :open="tokenModalOpen"
-      :title="`边缘网关「${issuedTokenInfo?.name || ''}」一键部署清单`"
+      :token-info="issuedTokenInfo"
       @close="tokenModalOpen = false"
-    >
-      <div v-if="issuedTokenInfo" class="flex flex-col gap-3.5">
-        <div class="text-xs p-3 rounded-md" style="background: var(--accent-soft); color: var(--text-primary)">
-          令牌仅在本次完整展示一次。边缘网关完全无需数据库和 Redis 凭据，启动连上 Hub 后将自动接收全内存路由与联防封禁快照，且 Hub 会自动通知所有 Agent 与其建连。
-        </div>
-        <CopyBlock label="Docker Compose（推荐）" :content="dockerComposeSnippet" />
-        <CopyBlock label="Docker Run 快速启动" :content="dockerRunSnippet" />
-        <div class="flex justify-end pt-2">
-          <button type="button" class="deck-btn deck-btn-primary" @click="tokenModalOpen = false">我已保存</button>
-        </div>
-      </div>
-    </BaseModal>
+    />
 
     <ConfirmModal
       :open="Boolean(deleteTarget)"

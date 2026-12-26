@@ -59,45 +59,7 @@ type EdgeMinuteBucket struct {
 
 // QueueStats 返回当前日志排队上报水位快照。
 func (m *Manager) QueueStats() QueueStatus {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	st := QueueStatus{
-		PendingLogs:         len(m.logQueue),
-		DroppedLogsTotal:    m.totalDroppedLogs,
-		ConsecutiveFailures: m.consecutiveLogFailures,
-	}
-	if !m.logBackoffUntil.IsZero() && time.Now().Before(m.logBackoffUntil) {
-		st.BackoffUntil = m.logBackoffUntil.Format(time.RFC3339)
-	}
-	return st
-}
-
-// enqueueLogLocked 在持有 m.mu 锁时以有界优先级策略将日志入队：
-// 当队列达到上限时，优先保住 4xx/5xx 异常日志（淘汰队列前部较早的 200 正常日志），
-// 普通 200 日志直接采样丢弃并累计 droppedLogs，确保业务主链路永不阻塞且内存有严格上界。
-func (m *Manager) enqueueLogLocked(item pendingLog) {
-	if !m.cfg.Enabled || !m.cfg.EnableLogs {
-		return
-	}
-	if len(m.logQueue) < maxPendingLogQueue {
-		m.logQueue = append(m.logQueue, item)
-		return
-	}
-	m.droppedLogs++
-	m.totalDroppedLogs++
-	if item.status >= 400 {
-		// 仅扫描有界前缀窗口（最多 256 条），防止高并发极端场景下 O(N) 锁争用
-		scanLimit := len(m.logQueue)
-		if scanLimit > 256 {
-			scanLimit = 256
-		}
-		for i := 0; i < scanLimit; i++ {
-			if m.logQueue[i].status > 0 && m.logQueue[i].status < 400 {
-				m.logQueue[i] = item
-				return
-			}
-		}
-	}
+	return m.getLogQueue().Status()
 }
 
 // IngestEdgeLogs 接收边缘网关批量排队上报的日志并压入 Hub 有界排队池，匀速刷往 OTLP，
@@ -106,19 +68,20 @@ func (m *Manager) IngestEdgeLogs(items []EdgeLogItem) (accepted int, dropped int
 	if len(items) == 0 {
 		return 0, 0
 	}
-	nowNano := time.Now().UnixNano()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.cfg.Enabled || !m.cfg.EnableLogs {
+	m.mu.RLock()
+	logEnabled := m.cfg.Enabled && m.cfg.EnableLogs
+	m.mu.RUnlock()
+	if !logEnabled {
 		return 0, len(items)
 	}
-	beforeDropped := m.totalDroppedLogs
+
+	nowNano := time.Now().UnixNano()
+	q := m.getLogQueue()
 	for _, it := range items {
 		ts := it.TsNano
 		if ts <= 0 {
 			ts = nowNano
 		}
-		cat := normalizeCategory(it.Category, CategoryFn)
 		status := it.Status
 		if status <= 0 {
 			status = 200
@@ -131,7 +94,7 @@ func (m *Manager) IngestEdgeLogs(items []EdgeLogItem) (accepted int, dropped int
 		if body == "" {
 			body = truncateLogField(it.Method+" "+target, 256)
 		}
-		m.enqueueLogLocked(pendingLog{
+		if q.Enqueue(pendingLog{
 			tsNano:      ts,
 			severity:    severityFromStatus(status),
 			body:        truncateLogField(body, 256),
@@ -139,7 +102,7 @@ func (m *Manager) IngestEdgeLogs(items []EdgeLogItem) (accepted int, dropped int
 			workspaceID: it.WorkspaceID,
 			appID:       it.AppID,
 			app:         strings.TrimSpace(it.App),
-			category:    cat,
+			category:    normalizeCategory(it.Category, CategoryFn),
 			operation:   strings.ToUpper(strings.TrimSpace(it.Operation)),
 			target:      target,
 			method:      strings.ToUpper(strings.TrimSpace(it.Method)),
@@ -147,14 +110,13 @@ func (m *Manager) IngestEdgeLogs(items []EdgeLogItem) (accepted int, dropped int
 			status:      status,
 			latencyMs:   round1(it.LatencyMs),
 			egressBytes: maxInt64Zero(it.EgressBytes),
-		})
+		}) {
+			dropped++
+		} else {
+			accepted++
+		}
 	}
-	deltaDropped := int(m.totalDroppedLogs - beforeDropped)
-	accepted = len(items) - deltaDropped
-	if accepted < 0 {
-		accepted = 0
-	}
-	return accepted, deltaDropped
+	return accepted, dropped
 }
 
 // IngestEdgeMinuteStats 合并边缘网关预聚合后的分钟级流量统计，更新本地滑动窗口并排队批量写入共享 Redis。
@@ -171,87 +133,32 @@ func (m *Manager) IngestEdgeMinuteStats(buckets []EdgeMinuteBucket) {
 		if minUnix <= 0 {
 			minUnix = time.Now().Truncate(time.Minute).Unix()
 		}
-		slot := int((minUnix / 60) % 60)
-		if slot < 0 {
-			slot += 60
-		}
-		b := m.buckets[slot]
-		if b == nil || b.minuteUnix != minUnix {
-			b = &minuteBucket{
-				minuteUnix: minUnix,
-				perApp:     make(map[string]*appBucket),
-			}
-			m.buckets[slot] = b
-		}
-		b.requests += item.Requests
-		b.errors += item.Errors
-		m.totalReq += item.Requests
-		m.totalErr += item.Errors
-		for _, lat := range item.Latencies {
-			if len(b.latencies) < 200 {
-				b.latencies = append(b.latencies, lat)
-			}
-		}
-		appKey := item.Workspace + "/" + item.App
-		ab, ok := b.perApp[appKey]
-		if !ok {
-			ab = &appBucket{workspace: item.Workspace, app: item.App}
-			b.perApp[appKey] = ab
-		}
-		ab.requests += item.Requests
-		ab.errors += item.Errors
-		ab.sumMs += item.SumMs
-
-		m.stageRedisDeltaLocked(minUnix, item.Workspace, item.App, item.Requests, item.Errors, item.SumMs, item.Latencies)
+		m.recordMinuteBucketLocked(minUnix, item.Workspace, item.App, item.Requests, item.Errors, item.SumMs, item.Latencies)
 	}
 	m.mu.Unlock()
 }
 
 // flushLogsStep 按有界分片与限速上限从队列匀速取出并上报日志；失败时自动回放队列头部并触发指数退避。
 func (m *Manager) flushLogsStep(ctx context.Context, forceAll bool) {
-	now := time.Now()
-	m.mu.Lock()
+	m.mu.RLock()
 	cfg := m.cfg
+	m.mu.RUnlock()
+
+	q := m.getLogQueue()
 	if !cfg.Enabled {
-		m.logQueue = nil
-		m.droppedLogs = 0
-		m.consecutiveLogFailures = 0
-		m.logBackoffUntil = time.Time{}
-		m.mu.Unlock()
+		q.Clear()
 		return
 	}
-	if !forceAll && !m.logBackoffUntil.IsZero() && now.Before(m.logBackoffUntil) {
-		m.mu.Unlock()
-		return
-	}
-	dropped := m.droppedLogs
-	m.droppedLogs = 0
-	if !cfg.EnableLogs || len(m.logQueue) == 0 {
-		m.mu.Unlock()
-		if dropped > 0 {
-			g.Log().Warningf(ctx, "OTLP 日志队列达到容量上限（%d），本周期采样丢弃 %d 条低优先级事件以保护主业务", maxPendingLogQueue, dropped)
-		}
+	if !cfg.EnableLogs {
 		return
 	}
 
-	maxTake := defaultLogBatchSize * defaultMaxBatchesPerFlush
-	if forceAll || maxTake > len(m.logQueue) {
-		maxTake = len(m.logQueue)
-	}
-	taken := make([]pendingLog, maxTake)
-	copy(taken, m.logQueue[:maxTake])
-	remaining := m.logQueue[maxTake:]
-	if len(remaining) == 0 {
-		m.logQueue = nil
-	} else {
-		nextQueue := make([]pendingLog, len(remaining))
-		copy(nextQueue, remaining)
-		m.logQueue = nextQueue
-	}
-	m.mu.Unlock()
-
+	taken, dropped := q.Take(defaultLogBatchSize*defaultMaxBatchesPerFlush, forceAll)
 	if dropped > 0 {
 		g.Log().Warningf(ctx, "OTLP 日志队列达到容量上限（%d），本周期采样丢弃 %d 条低优先级事件以保护主业务", maxPendingLogQueue, dropped)
+	}
+	if len(taken) == 0 {
+		return
 	}
 	logsURL, _ := resolveOTLPEndpoints(cfg)
 	if logsURL == "" {
@@ -266,46 +173,11 @@ func (m *Manager) flushLogsStep(ctx context.Context, forceAll bool) {
 		chunk := taken[offset:end]
 		if _, err := m.pushOTLPLogs(ctx, cfg, logsURL, chunk); err != nil {
 			g.Log().Warningf(ctx, "OTLP 日志排队分片上报失败（chunk=%d, url=%s），已自动回放排队并触发退避: %v", len(chunk), logsURL, err)
-			m.requeueFailedLogs(taken[offset:])
+			q.RequeueWithBackoff(taken[offset:])
 			return
 		}
 	}
-
-	m.mu.Lock()
-	m.consecutiveLogFailures = 0
-	m.logBackoffUntil = time.Time{}
-	m.mu.Unlock()
-}
-
-// requeueFailedLogs 将发送失败的分片回放至队列头部（不超出容量上限）并设置指数退避时间，防止持续雪崩下游。
-func (m *Manager) requeueFailedLogs(failed []pendingLog) {
-	if len(failed) == 0 {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.consecutiveLogFailures++
-	shift := m.consecutiveLogFailures - 1
-	if shift > 5 {
-		shift = 5
-	}
-	backoff := time.Duration(2<<shift) * time.Second
-	if backoff > maxLogBackoff {
-		backoff = maxLogBackoff
-	}
-	m.logBackoffUntil = time.Now().Add(backoff)
-
-	combined := make([]pendingLog, 0, len(failed)+len(m.logQueue))
-	combined = append(combined, failed...)
-	combined = append(combined, m.logQueue...)
-	if len(combined) > maxPendingLogQueue {
-		overflow := len(combined) - maxPendingLogQueue
-		m.droppedLogs += int64(overflow)
-		m.totalDroppedLogs += int64(overflow)
-		// 丢弃最老的溢出部分，保留最新与刚失败重放的数据
-		combined = combined[:maxPendingLogQueue]
-	}
-	m.logQueue = combined
+	q.MarkSuccess()
 }
 
 // flushMetricsStep 上报当前累计的增量指标计数（与日志队列解耦）。

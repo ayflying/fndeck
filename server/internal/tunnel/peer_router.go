@@ -150,13 +150,34 @@ func (h *Hub) FindNodeOwnerPeer(ctx context.Context, nodeUID string) string {
 
 // SignPeerRequest 生成 Hub 副本间内部调用的 HMAC-SHA256 签名头，防未授权内网调用与重放。
 func SignPeerRequest(method, path, scope string) (tsStr, sig string) {
-	tsStr = strconv.FormatInt(time.Now().Unix(), 10)
-	sig = computePeerHMAC(tsStr, method, path, scope)
-	return tsStr, sig
+	return SignPeerRequestWithSecret(defaultPeerHMACSecret(), method, path, scope)
 }
 
 // VerifyPeerRequest 校验 Hub 副本间内部调用签名与 60 秒时间窗口。
 func VerifyPeerRequest(r *http.Request, scope string) bool {
+	return VerifyPeerRequestWithSecret(defaultPeerHMACSecret(), r, scope)
+}
+
+// DeriveEdgePeerSecret 从 Hub 主密钥单向派生仅用于纯边缘网关间一跳兜底互信的独立 HMAC 密钥，
+// 避免直接向边缘下发平台主密钥或 JWT 密钥，同时确保外部伪造 X-Fndeck-Peer-Hop 头无法通过验签。
+func DeriveEdgePeerSecret() string {
+	mac := hmac.New(sha256.New, []byte("edge-peer-secret:"+defaultPeerHMACSecret()))
+	mac.Write([]byte("fndeck-edge-peer-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// SignPeerRequestWithSecret 使用指定共享密钥生成一跳内部转发的 HMAC-SHA256 签名（Hub 副本与边缘网关共用）。
+func SignPeerRequestWithSecret(secret, method, path, scope string) (tsStr, sig string) {
+	tsStr = strconv.FormatInt(time.Now().Unix(), 10)
+	sig = computePeerHMACWithSecret(secret, tsStr, method, path, scope)
+	return tsStr, sig
+}
+
+// VerifyPeerRequestWithSecret 使用指定共享密钥校验一跳内部转发签名与 ±60 秒防重放时间窗。
+func VerifyPeerRequestWithSecret(secret string, r *http.Request, scope string) bool {
+	if strings.TrimSpace(secret) == "" || r == nil {
+		return false
+	}
 	tsStr := strings.TrimSpace(r.Header.Get(HeaderPeerTs))
 	sig := strings.TrimSpace(r.Header.Get(HeaderPeerSig))
 	if tsStr == "" || sig == "" {
@@ -170,11 +191,11 @@ func VerifyPeerRequest(r *http.Request, scope string) bool {
 	if diff < -60 || diff > 60 {
 		return false
 	}
-	expected := computePeerHMAC(tsStr, r.Method, r.URL.Path, scope)
+	expected := computePeerHMACWithSecret(secret, tsStr, r.Method, r.URL.Path, scope)
 	return hmac.Equal([]byte(expected), []byte(sig))
 }
 
-func computePeerHMAC(tsStr, method, path, scope string) string {
+func defaultPeerHMACSecret() string {
 	secret := strings.TrimSpace(os.Getenv("FNDECK_MASTER_KEY"))
 	if secret == "" {
 		secret = strings.TrimSpace(os.Getenv("FNDECK_JWT_SECRET"))
@@ -182,6 +203,10 @@ func computePeerHMAC(tsStr, method, path, scope string) string {
 	if secret == "" {
 		secret = crypto.ProcessFallbackSecret()
 	}
+	return secret
+}
+
+func computePeerHMACWithSecret(secret, tsStr, method, path, scope string) string {
 	mac := hmac.New(sha256.New, []byte("peer:"+secret))
 	mac.Write([]byte(tsStr + "|" + strings.ToUpper(method) + "|" + path + "|" + scope))
 	return hex.EncodeToString(mac.Sum(nil))

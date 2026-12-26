@@ -101,15 +101,15 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 		return gerror.Wrap(err, "连接 Hub WebSocket 隧道失败")
 	}
 
-	cfg := yamux.DefaultConfig()
-	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.ConnectionWriteTimeout = 15 * time.Second
-	session, err := yamux.Server(WrapWebSocketConn(ws), cfg)
+	session, err := yamux.Server(WrapWebSocketConn(ws), NewYamuxConfig())
 	if err != nil {
 		_ = ws.Close()
 		return gerror.Wrap(err, "初始化 Agent yamux 会话失败")
 	}
 	defer session.Close()
+	if c.edgePool != nil {
+		c.edgePool.ResetVersion()
+	}
 	fmt.Printf("[%s] 已成功建立 Hub 隧道连接：node=%s, hub=%s\n",
 		time.Now().Format("2006-01-02 15:04:05"), c.NodeUID, c.HubWSURL)
 

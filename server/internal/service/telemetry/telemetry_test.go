@@ -395,8 +395,12 @@ func TestTelemetryRedisAggregation(t *testing.T) {
 		_ = rdb.Del(context.Background(), keys...).Err()
 	})
 
-	recordGatewayRequestRedis(minUnix, "ws-cluster", "app-alpha", 200, 15.0)
-	recordGatewayRequestRedis(minUnix, "ws-cluster", "app-alpha", 502, 85.0)
+	mgr := &Manager{}
+	mgr.mu.Lock()
+	mgr.stageRedisDeltaLocked(minUnix, "ws-cluster", "app-alpha", 1, 0, 15.0, []float64{15.0})
+	mgr.stageRedisDeltaLocked(minUnix, "ws-cluster", "app-alpha", 1, 1, 85.0, []float64{85.0})
+	mgr.mu.Unlock()
+	mgr.flushRedisDeltas()
 
 	snap, ok := snapshotFromRedis(15)
 	if !ok {

@@ -31,13 +31,11 @@ type EdgeBlockReason struct {
 	Message    string `json:"message"`
 }
 
-// EdgeStaticEntry 表示静态站点清单中的单文件元信息（用于边缘纯内存路由匹配与回源缓存）。
+// EdgeStaticEntry 表示静态站点清单中的单文件元信息（用于边缘纯内存路由匹配与按需回源缓存）。
 type EdgeStaticEntry struct {
 	Path        string `json:"path"`
 	ContentType string `json:"content_type"`
-	Size        int64  `json:"size"`
 	StorageKey  string `json:"storage_key"`
-	SHA256      string `json:"sha256,omitempty"`
 }
 
 // EdgeStaticSite 描述单个应用当前生效的前端静态站点索引。
@@ -96,12 +94,12 @@ type EdgeSnapshot struct {
 	BaseDomain     string                  `json:"base_domain"`
 	Draining       bool                    `json:"draining"`
 	SecurityConfig secguard.SecurityConfig `json:"security_config"`
-	OTLPConfig     *telemetry.OTLPConfig   `json:"otlp_config,omitempty"`
 	Apps           []EdgeAppRoute          `json:"apps"`
 	CustomDomains  map[string]int64        `json:"custom_domains,omitempty"`
 	Certs          []EdgeDomainCert        `json:"certs,omitempty"`
 	Nodes          map[string]EdgeNodeInfo `json:"nodes,omitempty"`
-	PeerGateways   map[string]string       `json:"peer_gateways,omitempty"` // node_uid -> 其他持有隧道的在线网关 PeerURL
+	PeerGateways   map[string]string       `json:"peer_gateways,omitempty"` // node_uid -> 其他持有隧道的在线网关 PeerURL（已排除接收方自身）
+	PeerSecret     string                  `json:"peer_secret,omitempty"`   // 边缘网关间一跳兜底转发专用派生 HMAC 密钥（非主密钥）
 	Bans           []secguard.BanSyncEntry `json:"bans,omitempty"`
 }
 
@@ -171,13 +169,12 @@ type SetDrainingPayload struct {
 	Draining bool `json:"draining"`
 }
 
-// GatewaySnapshotProvider 由 Hub 业务层实现，负责组装最新边缘路由与安全快照。
+// GatewaySnapshotProvider 由 Hub 业务层实现，负责组装边缘路由快照、处理心跳与用量入账及静态/自愈回调。
 type GatewaySnapshotProvider interface {
 	VerifyGatewayCredentials(ctx any, gatewayUID, token string) (*AssignedGateway, bool, error)
 	BuildEdgeSnapshot(gatewayUID string) (*EdgeSnapshot, error)
 	OnGatewayHeartbeat(gatewayUID string, hb GatewayHeartbeatPayload)
 	OnGatewayDisconnect(gatewayUID string)
-	ListAssignableGateways() []AssignedGateway
 	OnEdgeUsageReport(gatewayUID string, payload GatewayReportUsagePayload)
 	FetchStaticAsset(appID int64, storageKey string) ([]byte, error)
 	EnsureDockerNodeHosted(appID int64, nodeUID string) error

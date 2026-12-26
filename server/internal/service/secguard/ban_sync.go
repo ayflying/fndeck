@@ -83,11 +83,7 @@ func IsIPBannedLocal(rawIP string) (BanRecord, bool) {
 		return BanRecord{}, false
 	}
 	rec := ent.record
-	rem := int64(time.Until(ent.expiresAt).Seconds())
-	if rem < 1 {
-		rem = 1
-	}
-	rec.RemainingSec = rem
+	rec.RemainingSec = remainingSeconds(ent.expiresAt)
 	return rec, true
 }
 
@@ -138,17 +134,7 @@ func ApplySyncedBanList(payload BanSyncPayload) {
 		if !exp.After(now) {
 			continue
 		}
-		if len(localBans) > 65536 {
-			for k, v := range localBans {
-				if now.After(v.expiresAt) {
-					delete(localBans, k)
-				}
-			}
-		}
-		rem := int64(time.Until(exp).Seconds())
-		if rem < 1 {
-			rem = 1
-		}
+		evictExpiredBans(localBans, now, 65536)
 		reason := strings.TrimSpace(item.Reason)
 		if reason == "" {
 			reason = "edge_cluster_ban"
@@ -162,7 +148,7 @@ func ApplySyncedBanList(payload BanSyncPayload) {
 				Reason:       reason,
 				BannedAt:     now.Format("2006-01-02 15:04:05"),
 				ExpiresAt:    exp.Format("2006-01-02 15:04:05"),
-				RemainingSec: rem,
+				RemainingSec: remainingSeconds(exp),
 			},
 			expiresAt: exp,
 		}
