@@ -146,7 +146,7 @@ func (s *Service) List(ctx context.Context) ([]GatewayView, error) {
 	onlineSet := s.onlineSet()
 	out := make([]GatewayView, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, toGatewayView(row, onlineSet))
+		out = append(out, s.toGatewayView(row, onlineSet))
 	}
 	return out, nil
 }
@@ -191,7 +191,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*GatewayView, str
 	if rec == nil {
 		return nil, "", gerror.New("读取新建边缘网关失败")
 	}
-	view := toGatewayView(rec, nil)
+	view := s.toGatewayView(rec, nil)
 	return &view, plainToken, nil
 }
 
@@ -230,7 +230,7 @@ func (s *Service) Update(ctx context.Context, in UpdateInput) (*GatewayView, err
 	if in.Draining != nil {
 		s.gwHub.SetGatewayDraining(rec.GatewayUid, draining)
 	}
-	view := toGatewayView(rec, s.onlineSet())
+	view := s.toGatewayView(rec, s.onlineSet())
 	return &view, nil
 }
 
@@ -251,7 +251,7 @@ func (s *Service) SetDraining(ctx context.Context, id int64, draining bool) (*Ga
 	}
 	s.gwHub.SetGatewayDraining(rec.GatewayUid, draining)
 	_ = dao.EdgeGateways.Ctx(ctx).Where(do.EdgeGateways{Id: id}).Scan(&rec)
-	view := toGatewayView(rec, s.onlineSet())
+	view := s.toGatewayView(rec, s.onlineSet())
 	return &view, nil
 }
 
@@ -340,7 +340,7 @@ func maxZero(v int) int {
 	return v
 }
 
-func toGatewayView(row *entity.EdgeGateways, onlineSet map[string]struct{}) GatewayView {
+func (s *Service) toGatewayView(row *entity.EdgeGateways, onlineSet map[string]struct{}) GatewayView {
 	status := row.Status
 	if onlineSet != nil {
 		if _, online := onlineSet[row.GatewayUid]; online {
@@ -356,6 +356,33 @@ func toGatewayView(row *entity.EdgeGateways, onlineSet map[string]struct{}) Gate
 	var metrics map[string]any
 	if strings.TrimSpace(row.MetricsJson) != "" && strings.TrimSpace(row.MetricsJson) != "{}" {
 		_ = json.Unmarshal([]byte(row.MetricsJson), &metrics)
+	}
+	// 实时融合内存中枢的最终生效地址与来源，确保刚上线或刚清空手动覆盖后控制台立刻回显准确地址。
+	if s != nil && s.gwHub != nil {
+		if effWS, effSrc, effPeer, repPub, hostIPs, ok := s.gwHub.EffectiveEndpoint(row.GatewayUid); ok {
+			if metrics == nil {
+				metrics = map[string]any{}
+			}
+			if effWS != "" {
+				metrics["effective_agent_ws_url"] = effWS
+			} else {
+				delete(metrics, "effective_agent_ws_url")
+			}
+			if effSrc != "" {
+				metrics["agent_ws_source"] = effSrc
+			} else {
+				delete(metrics, "agent_ws_source")
+			}
+			if effPeer != "" {
+				metrics["effective_peer_url"] = effPeer
+			}
+			if repPub != "" {
+				metrics["reported_public_url"] = repPub
+			}
+			if len(hostIPs) > 0 {
+				metrics["host_ips"] = hostIPs
+			}
+		}
 	}
 	hbAt := ""
 	if row.LastHeartbeatAt != nil {

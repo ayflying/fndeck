@@ -81,7 +81,7 @@ func (gh *GatewayHub) UpdateGatewayMeta(meta AssignedGateway, draining bool) {
 	gs := gh.sessions[meta.GatewayUID]
 	gh.mu.RUnlock()
 	if gs != nil {
-		gs.setMeta(meta)
+		gs.setManualMeta(meta)
 		gs.draining.Store(draining)
 	}
 	go gh.ReconcileAllAgents(context.Background())

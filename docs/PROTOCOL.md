@@ -54,9 +54,10 @@
 | `sync_ban_list` | Hub 向全网边缘网关与全部在线 Agent 广播全量或增量联防封禁/解封 IP 名单（Agent 在代理流入口校验 `ProxyHeader.client_ip` 实现二次联防拦截） |
 
 ### 1.4 Hub ↔ 纯边缘入口网关（`/gateway/connect`）协议
-- **连接认证**：独立边缘网关（`fndeck-gateway`）主动以 `WSS` 连向 Hub `/gateway/connect`，握手头携带 `X-Gateway-ID` 与 `X-Gateway-Token`，封装 `yamux` 多路复用控制会话，不直连主库与 Redis。
+- **连接认证与端点自上报**：独立边缘网关（`fndeck-gateway`）主动以 `WSS` 连向 Hub `/gateway/connect`，握手头携带 `X-Gateway-ID` 与 `X-Gateway-Token`，并可自动携带容器编排配置与网卡探测头（`X-Gateway-Public-URL`、`X-Gateway-Agent-WS-URL`、`X-Gateway-Peer-URL`、`X-Gateway-Listen-Port`、`X-Gateway-Host-IPs`），封装 `yamux` 多路复用控制会话，不直连主库与 Redis。
+- **数据隧道地址生效优先级**：Hub 自动计算并下发给全网 Agent 的最终隧道地址，按「控制台手动覆盖（`edge_gateways.agent_ws_url`）> 网关编排显式上报（`FNDECK_AGENT_WS_URL` / `FNDECK_PUBLIC_URL` 自动推导 `ws(s)://.../agent/connect`）> 网关网卡自动探测（优选公网 IP > 组网 IP > 局域网 IP + `FNDECK_LISTEN_ADDR` 端口）> Hub 观测到的非回环源 IP」依次生效，无需在控制台重复手填外网隧道地址。
 - **下行指令（Hub → Gateway）**：`gw_sync_snapshot`（全量/增量路由、节点令牌哈希、静态清单、自定义域名 SNI 证书与安全策略快照）、`gw_sync_ban_list`（全网联防封禁/解封同步）、`gw_set_draining`（排空维护开关，`/health` 即时返回 `503`）。
-- **上行指令（Gateway → Hub）**：`gw_heartbeat`（连接数、拦截数、日志队列水位与主机指标）、`gw_report_bans`（CC 清洗封禁 IP 去重排队批量上报）、`gw_report_logs`（访问日志有界排队分片匀速上报）、`gw_report_usage`（分钟级指标与计费增量本地预聚合低频上报）、`gw_fetch_static_asset`（静态文件本地 LRU 缓存未命中时的一次性安全回源）。
+- **上行指令（Gateway → Hub）**：`gw_heartbeat`（连接数、拦截数、日志队列水位、编排/探测端点与主机指标）、`gw_report_bans`（CC 清洗封禁 IP 去重排队批量上报）、`gw_report_logs`（访问日志有界排队分片匀速上报）、`gw_report_usage`（分钟级指标与计费增量本地预聚合低频上报）、`gw_fetch_static_asset`（静态文件本地 LRU 缓存未命中时的一次性安全回源）。
 
 ---
 

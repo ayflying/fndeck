@@ -8,6 +8,7 @@ export interface GatewayTokenInfo {
   gateway_token: string;
   connect_path: string;
   name: string;
+  public_url?: string;
 }
 
 const props = defineProps<{
@@ -28,6 +29,7 @@ const hubGatewayWsUrl = computed(() => {
 const dockerComposeSnippet = computed(() => {
   const info = props.tokenInfo;
   if (!info) return '';
+  const publicUrl = info.public_url?.trim() || 'http://<网关外网IP或域名>:8000';
   return `services:
   fndeck-gateway:
     image: ghcr.io/ayflying/fndeck-gateway:latest
@@ -39,17 +41,23 @@ const dockerComposeSnippet = computed(() => {
       FNDECK_HUB_WS_URL: "${hubGatewayWsUrl.value}"
       FNDECK_GATEWAY_UID: "${info.gateway_uid}"
       FNDECK_GATEWAY_TOKEN: "${info.gateway_token}"
-      FNDECK_LISTEN_ADDR: ":8000"`;
+      FNDECK_LISTEN_ADDR: ":8000"
+      # 推荐直接配置本网关的外网 IP/域名入口，连上 Hub 后会自动上报并推导 Agent 数据隧道与 Peer 地址
+      FNDECK_PUBLIC_URL: "${publicUrl}"
+      # 可选：若 Agent 需走独立内网/组网 IP 连接本网关，可显式取消注释覆盖
+      # FNDECK_AGENT_WS_URL: "ws://<内网或组网IP>:8000/agent/connect"`;
 });
 
 const dockerRunSnippet = computed(() => {
   const info = props.tokenInfo;
   if (!info) return '';
+  const publicUrl = info.public_url?.trim() || 'http://<网关外网IP或域名>:8000';
   return `docker run -d --name fndeck-gateway-${info.gateway_uid} --restart unless-stopped \\
   -p 8000:8000 \\
   -e FNDECK_HUB_WS_URL="${hubGatewayWsUrl.value}" \\
   -e FNDECK_GATEWAY_UID="${info.gateway_uid}" \\
   -e FNDECK_GATEWAY_TOKEN="${info.gateway_token}" \\
+  -e FNDECK_PUBLIC_URL="${publicUrl}" \\
   ghcr.io/ayflying/fndeck-gateway:latest`;
 });
 </script>
@@ -62,7 +70,7 @@ const dockerRunSnippet = computed(() => {
   >
     <div v-if="tokenInfo" class="flex flex-col gap-3.5">
       <div class="text-xs p-3 rounded-md" style="background: var(--accent-soft); color: var(--text-primary)">
-        令牌仅在本次完整展示一次。边缘网关完全无需数据库和 Redis 凭据，启动连上 Hub 后将自动接收全内存路由与联防封禁快照，且 Hub 会自动通知所有 Agent 与其建连。
+        令牌仅在本次完整展示一次。边缘网关完全无需数据库和 Redis 凭据，只需在下方编排中填入该网关的 <code class="font-mono-num">FNDECK_PUBLIC_URL</code>（外网 IP 或域名，未填也会自动探测本机 IP + 监听端口上报），启动连上 Hub 后即自动接收内存路由与联防黑名单，且 Hub 会自动通知所有 Agent 与其建连。
       </div>
       <CopyBlock label="Docker Compose（推荐）" :content="dockerComposeSnippet" />
       <CopyBlock label="Docker Run 快速启动" :content="dockerRunSnippet" />

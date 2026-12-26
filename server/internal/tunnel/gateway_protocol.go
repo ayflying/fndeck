@@ -103,18 +103,23 @@ type EdgeSnapshot struct {
 	Bans           []secguard.BanSyncEntry `json:"bans,omitempty"`
 }
 
-// GatewayHeartbeatPayload 为边缘网关每 10 秒向 Hub 上报的实时运行指标与已连 Agent 清单。
+// GatewayHeartbeatPayload 为边缘网关每 10 秒向 Hub 上报的实时运行指标、本机自动发现地址与已连 Agent 清单。
 type GatewayHeartbeatPayload struct {
-	Version         string         `json:"version,omitempty"`
-	Arch            string         `json:"arch,omitempty"`
-	Draining        bool           `json:"draining,omitempty"`
-	ConnectedAgents int            `json:"connected_agents"`
-	ActiveConns     int            `json:"active_conns"`
-	BlockedIPsCount int            `json:"blocked_ips_count"`
-	PendingLogs     int            `json:"pending_logs"`
-	DroppedLogs     int64          `json:"dropped_logs"`
-	NodeUIDs        []string       `json:"node_uids,omitempty"`
-	Metrics         map[string]any `json:"metrics,omitempty"`
+	Version              string         `json:"version,omitempty"`
+	Arch                 string         `json:"arch,omitempty"`
+	Draining             bool           `json:"draining,omitempty"`
+	ConnectedAgents      int            `json:"connected_agents"`
+	ActiveConns          int            `json:"active_conns"`
+	BlockedIPsCount      int            `json:"blocked_ips_count"`
+	PendingLogs          int            `json:"pending_logs"`
+	DroppedLogs          int64          `json:"dropped_logs"`
+	NodeUIDs             []string       `json:"node_uids,omitempty"`
+	AdvertisedPublicURL  string         `json:"advertised_public_url,omitempty"`   // 网关编排通过 FNDECK_PUBLIC_URL 主动上报的公网入口
+	AdvertisedAgentWSURL string         `json:"advertised_agent_ws_url,omitempty"` // 网关编排主动上报或自动推导的 Agent 数据隧道地址
+	AdvertisedPeerURL    string         `json:"advertised_peer_url,omitempty"`     // 网关编排主动上报的跨网关兜底转发地址
+	ListenPort           int            `json:"listen_port,omitempty"`             // 网关实际监听端口（用于结合 HostIPs 自动发现）
+	HostIPs              []string       `json:"host_ips,omitempty"`                // 网关本机自动探测到的可达 IPv4 列表
+	Metrics              map[string]any `json:"metrics,omitempty"`
 }
 
 // GatewayReportBansPayload 为边缘网关去重排队上报给 Hub 的新清洗恶意 IP 批次。

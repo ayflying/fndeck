@@ -95,6 +95,11 @@ services:
       FNDECK_GATEWAY_UID: ${FNDECK_GATEWAY_UID:-}
       FNDECK_GATEWAY_TOKEN: ${FNDECK_GATEWAY_TOKEN:-}
       FNDECK_LISTEN_ADDR: ":8000"
+      # 推荐直接配置本网关的外网入口地址（如 https://gw1.example.com 或 http://外网IP:18080），自动上报给 Hub 并推导 Agent 隧道与 Peer 地址
+      FNDECK_PUBLIC_URL: ${FNDECK_GATEWAY_PUBLIC_URL:-}
+      # 可选：若 Agent 需走独立内网/组网 IP 建连，可单独指定以覆盖 FNDECK_PUBLIC_URL 自动推导
+      FNDECK_AGENT_WS_URL: ${FNDECK_GATEWAY_AGENT_WS_URL:-}
+      FNDECK_PEER_URL: ${FNDECK_GATEWAY_PEER_URL:-}
 
 volumes:
   fndeck_pg_data:

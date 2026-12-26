@@ -29,6 +29,9 @@ func main() {
 		gatewayToken  string
 		listenAddr    string
 		httpsAddr     string
+		publicURL     string
+		agentWSURL    string
+		peerURL       string
 		defaultCert   string
 		defaultKey    string
 		staticCacheMB int
@@ -41,6 +44,9 @@ func main() {
 	flag.StringVar(&gatewayToken, "token", envOr("FNDECK_GATEWAY_TOKEN", ""), "边缘网关持久认证令牌（X-Gateway-Token）")
 	flag.StringVar(&listenAddr, "listen", envOr("FNDECK_LISTEN_ADDR", ":8000"), "公网 HTTP 监听地址（承载泛域名业务流量与 /agent/connect）")
 	flag.StringVar(&httpsAddr, "https-listen", envOr("FNDECK_HTTPS_ADDR", ""), "可选：原生 SNI HTTPS 监听地址（如 :8443）")
+	flag.StringVar(&publicURL, "public-url", envOr("FNDECK_PUBLIC_URL", ""), "推荐：网关公网入口地址（如 https://gw1.example.com 或 http://外网IP:18080），自动上报 Hub 并推导 Agent 隧道地址")
+	flag.StringVar(&agentWSURL, "agent-ws-url", envOr("FNDECK_AGENT_WS_URL", ""), "可选：显式指定供 Agent 建连的数据隧道 WebSocket 地址（覆盖 FNDECK_PUBLIC_URL 自动推导）")
+	flag.StringVar(&peerURL, "peer-url", envOr("FNDECK_PEER_URL", ""), "可选：显式指定跨网关一跳兜底转发地址（默认由 FNDECK_PUBLIC_URL 自动推导）")
 	flag.StringVar(&defaultCert, "tls-cert", envOr("FNDECK_TLS_CERT_FILE", ""), "可选：默认泛域名 TLS 证书路径")
 	flag.StringVar(&defaultKey, "tls-key", envOr("FNDECK_TLS_KEY_FILE", ""), "可选：默认泛域名 TLS 私钥路径")
 	flag.IntVar(&staticCacheMB, "static-cache-mb", envInt("FNDECK_STATIC_CACHE_MB", 128), "静态站点本地内存 LRU 缓存上限（MB）")
@@ -59,6 +65,12 @@ func main() {
 	store := edgegateway.NewStore(defaultCert, defaultKey, staticCacheMB)
 	agentHub := tunnel.NewHub()
 	hubClient := edgegateway.NewHubClient(hubWSURL, gatewayUID, gatewayToken, store, agentHub)
+	hubClient.Advertised = edgegateway.AdvertisedEndpoints{
+		PublicURL:  publicURL,
+		AgentWSURL: agentWSURL,
+		PeerURL:    peerURL,
+		ListenAddr: listenAddr,
+	}
 	reporter := edgegateway.NewReporter(gatewayUID, hubClient)
 	srvHandler := edgegateway.NewServer(gatewayUID, store, agentHub, hubClient, reporter)
 	srvHandler.SetConnLimits(int64(maxConns), maxConnsPerIP)
@@ -101,8 +113,8 @@ func main() {
 	}
 
 	go func() {
-		fmt.Printf("fndeck 纯边缘网关启动成功：version=%s, gateway=%s, listen=%s, hub=%s\n",
-			consts.CurrentVersion(), gatewayUID, listenAddr, hubWSURL)
+		fmt.Printf("fndeck 纯边缘网关启动成功：version=%s, gateway=%s, listen=%s, public_url=%s, hub=%s\n",
+			consts.CurrentVersion(), gatewayUID, listenAddr, publicURL, hubWSURL)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "HTTP 服务异常退出：%v\n", err)
 			stop()

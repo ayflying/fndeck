@@ -95,8 +95,8 @@ function buildGatewayPayload() {
 }
 
 async function submitForm() {
-  if (!form.name.trim() || !form.agent_ws_url.trim()) {
-    toast.error('请填写网关名称与 Agent 隧道接入地址（Agent WS URL）');
+  if (!form.name.trim()) {
+    toast.error('请填写网关名称');
     return;
   }
   saving.value = true;
@@ -115,9 +115,10 @@ async function submitForm() {
         gateway_token: res.gateway_token,
         connect_path: res.connect_path || '/gateway/connect',
         name: res.gateway?.name || payload.name,
+        public_url: res.gateway?.public_url || payload.public_url || '',
       };
       tokenModalOpen.value = true;
-      toast.success('已注册边缘网关，请复制下方部署清单');
+      toast.success('已注册边缘网关，请复制下方部署清单并填入该网关的外网入口地址');
       emit('refresh');
     }
   } catch (err) {
@@ -149,6 +150,7 @@ async function handleResetToken(gw: EdgeGatewayItem) {
       gateway_token: res.gateway_token,
       connect_path: res.connect_path || '/gateway/connect',
       name: gw.name,
+      public_url: gw.public_url || metricString(gw, 'reported_public_url'),
     };
     tokenModalOpen.value = true;
     toast.success('已重置网关令牌，旧会话已断开');
@@ -178,6 +180,27 @@ async function confirmDelete() {
 function metricNumber(gw: EdgeGatewayItem, key: string): number {
   const val = gw.metrics?.[key];
   return typeof val === 'number' ? val : 0;
+}
+
+function metricString(gw: EdgeGatewayItem, key: string): string {
+  const val = gw.metrics?.[key];
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+function effectiveAgentWsUrl(gw: EdgeGatewayItem): string {
+  return gw.agent_ws_url?.trim() || metricString(gw, 'effective_agent_ws_url');
+}
+
+function effectivePublicUrl(gw: EdgeGatewayItem): string {
+  return gw.public_url?.trim() || metricString(gw, 'reported_public_url');
+}
+
+function endpointSourceLabel(gw: EdgeGatewayItem): string {
+  if (gw.agent_ws_url?.trim()) return '手动覆盖';
+  const src = metricString(gw, 'agent_ws_source');
+  if (src === 'reported') return '编排上报';
+  if (src === 'auto') return '自动发现';
+  return '';
 }
 </script>
 
@@ -235,9 +258,20 @@ function metricNumber(gw: EdgeGatewayItem, key: string): number {
                 <div class="text-xs font-mono-num" style="color: var(--text-muted)">权重 {{ gw.weight }}</div>
               </td>
               <td>
-                <div class="text-xs font-mono-num break-all">{{ gw.agent_ws_url || '-' }}</div>
-                <div v-if="gw.public_url" class="text-[11px] font-mono-num" style="color: var(--text-muted)">
-                  公网：{{ gw.public_url }}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs font-mono-num break-all">
+                    {{ effectiveAgentWsUrl(gw) || '等待网关上报 / 自动发现' }}
+                  </span>
+                  <span
+                    v-if="endpointSourceLabel(gw)"
+                    class="text-[10px] px-1.5 py-0.5 rounded"
+                    style="background: var(--accent-soft); color: var(--accent)"
+                  >
+                    {{ endpointSourceLabel(gw) }}
+                  </span>
+                </div>
+                <div v-if="effectivePublicUrl(gw)" class="text-[11px] font-mono-num" style="color: var(--text-muted)">
+                  入口：{{ effectivePublicUrl(gw) }}
                 </div>
               </td>
               <td class="font-mono-num text-xs">
@@ -314,18 +348,11 @@ function metricNumber(gw: EdgeGatewayItem, key: string): number {
     >
       <form class="flex flex-col gap-3.5" @submit.prevent="submitForm">
         <FormField label="网关名称" required>
-          <input v-model="form.name" class="deck-input" placeholder="例如：飞牛边缘入口-1" />
-        </FormField>
-        <FormField
-          label="Agent 数据隧道地址（Agent WS URL）"
-          required
-          hint="Hub 会自动把该地址下发给所有在线 Agent 建立并行数据隧道，例如 ws://192.168.50.10:18080/agent/connect 或 wss://gw1.example.com/agent/connect"
-        >
-          <input v-model="form.agent_ws_url" class="deck-input font-mono-num" placeholder="wss://gw1.example.com/agent/connect" />
+          <input v-model="form.name" class="deck-input" placeholder="例如：香港公网网关-1" />
         </FormField>
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
           <FormField label="区域 / 分组标签">
-            <input v-model="form.region" class="deck-input" placeholder="如 cn-south" />
+            <input v-model="form.region" class="deck-input" placeholder="如 cn-hk" />
           </FormField>
           <FormField label="调度权重（1~1000）">
             <input v-model.number="form.weight" type="number" min="1" max="1000" class="deck-input font-mono-num" />
@@ -334,11 +361,20 @@ function metricNumber(gw: EdgeGatewayItem, key: string): number {
             <input v-model.number="form.max_agents" type="number" min="0" class="deck-input font-mono-num" />
           </FormField>
         </div>
-        <FormField label="公网入口展示地址（可选）" hint="仅用于运维展示，例如 https://*.fn.example.com">
+        <div class="text-xs p-2.5 rounded-md" style="background: var(--accent-soft); color: var(--text-primary)">
+          外网地址与 Agent 数据隧道地址默认直接配在边缘网关容器编排的 <code class="font-mono-num">FNDECK_PUBLIC_URL</code> 中（未配时也会自动探测本机 IP + 监听端口上报给 Hub），以下地址均无需必填，仅在需要控制台强制覆盖时填写。
+        </div>
+        <FormField
+          label="Agent 数据隧道地址覆盖（可选）"
+          hint="留空则自动采用网关编排上报的 FNDECK_PUBLIC_URL / FNDECK_AGENT_WS_URL 或自动发现地址"
+        >
+          <input v-model="form.agent_ws_url" class="deck-input font-mono-num" placeholder="留空自动上报/发现（需要覆盖时填 ws(s)://.../agent/connect）" />
+        </FormField>
+        <FormField label="公网入口展示地址（可选）" hint="留空时自动展示网关编排上报的 FNDECK_PUBLIC_URL">
           <input v-model="form.public_url" class="deck-input font-mono-num" placeholder="https://gw1.example.com" />
         </FormField>
-        <FormField label="跨网关兜底转发地址 Peer URL（可选）" hint="当某网关尚未直连目标 Agent 时，由其他网关经此地址一跳兜底转发">
-          <input v-model="form.peer_url" class="deck-input font-mono-num" placeholder="http://10.0.0.11:8000" />
+        <FormField label="跨网关兜底转发地址 Peer URL（可选）" hint="留空时自动由网关入口推导，多网关跨机兜底转发使用">
+          <input v-model="form.peer_url" class="deck-input font-mono-num" placeholder="留空自动推导" />
         </FormField>
         <div class="flex justify-end gap-2 pt-2">
           <button type="button" class="deck-btn" @click="editorOpen = false">取消</button>

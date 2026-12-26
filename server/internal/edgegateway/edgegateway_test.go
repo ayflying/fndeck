@@ -389,3 +389,75 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 	}
 	t.Fatalf("等待超时（%s）：%s", timeout, desc)
 }
+
+// TestEdgeGatewayAdvertisedPublicURLZeroConsoleConfig 验证控制台留空 AgentWSURL 时，
+// 仅在网关侧配置 AdvertisedEndpoints.PublicURL 即可通过握手头自动上报 Hub 并令 Agent 自动建连。
+func TestEdgeGatewayAdvertisedPublicURLZeroConsoleConfig(t *testing.T) {
+	agentToken := "fna_test_autoreport_agent"
+	gwToken := "fng_test_autoreport_gw"
+
+	agentHub := tunnel.NewHub()
+	gwHub := tunnel.NewGatewayHub(agentHub)
+	provider := &mockEdgeProvider{
+		// 注意：控制台 DB 中不配置 AgentWSURL 与 PeerURL，完全依赖网关编排上报
+		gateways: map[string]tunnel.AssignedGateway{
+			"gw-auto": {GatewayUID: "gw-auto", Name: "自动上报网关", Weight: 100},
+		},
+		tokenHashes: map[string]string{
+			"gw-auto": crypto.SHA256Hex(gwToken),
+		},
+		agentHash: crypto.SHA256Hex(agentToken),
+	}
+	gwHub.SetProvider(provider)
+	agentHub.SetConnectCallback(func(ctx context.Context, nodeUID string) {
+		gwHub.SyncAgentOnConnect(ctx, nodeUID)
+	})
+
+	hubGfSrv := g.Server("hub-edge-auto-" + fmt.Sprintf("%d", time.Now().UnixNano()))
+	hubGfSrv.SetDumpRouterMap(false)
+	hubGfSrv.SetAddr("127.0.0.1:0")
+	hubGfSrv.BindHandler("GET:/agent/connect", agentHub.HandleAgentConnect)
+	hubGfSrv.BindHandler("GET:/gateway/connect", gwHub.HandleGatewayConnect)
+	if err := hubGfSrv.Start(); err != nil {
+		t.Fatalf("启动测试 Hub 失败: %v", err)
+	}
+	defer func() { _ = hubGfSrv.Shutdown() }()
+	hubWSBase := fmt.Sprintf("ws://127.0.0.1:%d", hubGfSrv.GetListenedPort())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := NewStore("", "", 8)
+	localAgentHub := tunnel.NewHub()
+	cli := NewHubClient(hubWSBase+"/gateway/connect", "gw-auto", gwToken, st, localAgentHub)
+	rep := NewReporter("gw-auto", cli)
+	handler := NewServer("gw-auto", st, localAgentHub, cli, rep)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// 仅在网关侧模拟容器编排填入 FNDECK_PUBLIC_URL
+	cli.Advertised = AdvertisedEndpoints{
+		PublicURL: srv.URL,
+	}
+	go cli.RunForever(ctx)
+
+	waitUntil(t, 5*time.Second, "网关上线并由 Hub 自动解析出编排上报地址", func() bool {
+		wsURL, src, peerURL, repPub, _, ok := gwHub.EffectiveEndpoint("gw-auto")
+		return ok && src == tunnel.GatewaySourceReported &&
+			wsURL == "ws"+strings.TrimPrefix(srv.URL, "http")+"/agent/connect" &&
+			peerURL == srv.URL && repPub == srv.URL
+	})
+
+	drv := &mockAgentDriver{}
+	agentClient := &tunnel.AgentClient{
+		HubWSURL:   hubWSBase + "/agent/connect",
+		NodeUID:    "node-e2e-1",
+		AgentToken: agentToken,
+		Handler:    drv,
+	}
+	go func() { _ = agentClient.RunForever(ctx) }()
+
+	waitUntil(t, 6*time.Second, "Agent 根据网关自动上报地址完成数据隧道建连", func() bool {
+		return localAgentHub.HasLocalSession("node-e2e-1")
+	})
+}

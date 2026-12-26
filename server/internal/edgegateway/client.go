@@ -29,6 +29,7 @@ type HubClient struct {
 	HubWSURL     string
 	GatewayUID   string
 	GatewayToken string
+	Advertised   AdvertisedEndpoints
 	Store        *Store
 	AgentHub     *tunnel.Hub
 	ActiveConns  func() int
@@ -90,6 +91,7 @@ func (c *HubClient) connectAndServe(ctx context.Context) error {
 	header := http.Header{}
 	header.Set("X-Gateway-ID", c.GatewayUID)
 	header.Set("X-Gateway-Token", c.GatewayToken)
+	c.Advertised.ApplyHandshakeHeaders(header, CollectAdvertisedHostIPs())
 
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
 	ws, resp, err := dialer.DialContext(ctx, c.HubWSURL, header)
@@ -192,6 +194,7 @@ func (c *HubClient) sendHeartbeat(ctx context.Context) {
 		NodeUIDs:        nodeUIDs,
 		Metrics:         c.sampler.Sample(),
 	}
+	c.Advertised.FillHeartbeat(&hb, CollectAdvertisedHostIPs())
 	hbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_ = c.callHub(hbCtx, tunnel.GwCmdHeartbeat, hb, nil)

@@ -39,9 +39,9 @@ type CreateReq struct {
 	g.Meta     `path:"/admin/gateways" method:"post" tags:"边缘网关" summary:"创建边缘入口网关并签发接入令牌"`
 	Name       string `json:"name"         v:"required|length:1,64" dc:"网关名称"`
 	Region     string `json:"region"       v:"max-length:64"        dc:"可选：区域或分组标签"`
-	PublicUrl  string `json:"public_url"   v:"max-length:255"       dc:"可选：公网入口展示地址"`
-	AgentWsUrl string `json:"agent_ws_url" v:"required|max-length:255" dc:"供算力节点 Agent 连接的 WebSocket 地址（如 wss://gw1.example.com/agent/connect）"`
-	PeerUrl    string `json:"peer_url"     v:"max-length:255"       dc:"可选：跨网关兜底转发地址"`
+	PublicUrl  string `json:"public_url"   v:"max-length:255"       dc:"可选：公网入口展示地址（推荐直接配在网关容器编排 FNDECK_PUBLIC_URL 自动上报）"`
+	AgentWsUrl string `json:"agent_ws_url" v:"max-length:255"       dc:"可选：手动覆盖 Agent 数据隧道地址；留空时自动采用网关编排上报或自动发现地址"`
+	PeerUrl    string `json:"peer_url"     v:"max-length:255"       dc:"可选：手动覆盖跨网关兜底转发地址"`
 	Weight     int    `json:"weight"       v:"min:0|max:1000"       dc:"调度权重（默认 100）"`
 	MaxAgents  int    `json:"max_agents"   v:"min:0"                dc:"最大可接入 Agent 隧道数（0 表示不限）"`
 }
@@ -59,9 +59,9 @@ type UpdateReq struct {
 	Id         int64  `in:"path"           v:"required|min:1"       dc:"边缘网关主键 ID"`
 	Name       string `json:"name"         v:"required|length:1,64" dc:"网关名称"`
 	Region     string `json:"region"       v:"max-length:64"        dc:"区域或分组标签"`
-	PublicUrl  string `json:"public_url"   v:"max-length:255"       dc:"公网入口展示地址"`
-	AgentWsUrl string `json:"agent_ws_url" v:"required|max-length:255" dc:"供 Agent 连接的数据隧道 WebSocket 地址"`
-	PeerUrl    string `json:"peer_url"     v:"max-length:255"       dc:"可选跨网关兜底转发地址"`
+	PublicUrl  string `json:"public_url"   v:"max-length:255"       dc:"可选：公网入口展示地址"`
+	AgentWsUrl string `json:"agent_ws_url" v:"max-length:255"       dc:"可选：手动覆盖 Agent 数据隧道地址；留空时自动采用网关编排上报或自动发现地址"`
+	PeerUrl    string `json:"peer_url"     v:"max-length:255"       dc:"可选：手动覆盖跨网关兜底转发地址"`
 	Weight     int    `json:"weight"       v:"min:0|max:1000"       dc:"调度权重"`
 	MaxAgents  int    `json:"max_agents"   v:"min:0"                dc:"最大可接入 Agent 隧道数"`
 	Draining   *bool  `json:"draining"                              dc:"可选：是否排空维护"`

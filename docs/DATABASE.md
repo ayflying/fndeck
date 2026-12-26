@@ -122,9 +122,9 @@
 | `gateway_uid` | `VARCHAR(64)` | NOT NULL | 网关全局唯一标识（握手 `X-Gateway-ID`，未删除唯一） |
 | `name` | `VARCHAR(64)` | NOT NULL | 网关备注名称 |
 | `region` | `VARCHAR(64)` | NOT NULL DEFAULT '' | 区域或分组标签（留空表示全局通用） |
-| `public_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 公网入口展示地址 |
-| `agent_ws_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 供 Agent 主动建连的数据隧道 WebSocket 地址 |
-| `peer_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 可选跨网关兜底转发地址 |
+| `public_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 可选：控制台公网入口展示地址（留空时自动展示网关上报的 `FNDECK_PUBLIC_URL`） |
+| `agent_ws_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 可选：控制台手动覆盖的 Agent 数据隧道地址（留空时自动采用网关编排上报或自动发现地址） |
+| `peer_url` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 可选：控制台手动覆盖的跨网关兜底转发地址（留空时自动推导） |
 | `token_hash` | `CHAR(64)` | NOT NULL | 网关持久认证令牌 SHA-256 哈希 |
 | `weight` | `INT` | NOT NULL DEFAULT 100 | 调度权重（1~1000） |
 | `max_agents` | `INT` | NOT NULL DEFAULT 0 | 最大可接入 Agent 隧道数（0 表示不限） |

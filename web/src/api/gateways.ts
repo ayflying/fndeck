@@ -16,7 +16,7 @@ export function createGatewayApi(payload: {
   name: string;
   region?: string;
   public_url?: string;
-  agent_ws_url: string;
+  agent_ws_url?: string;
   peer_url?: string;
   weight?: number;
   max_agents?: number;
@@ -33,7 +33,7 @@ export function updateGatewayApi(
     name: string;
     region?: string;
     public_url?: string;
-    agent_ws_url: string;
+    agent_ws_url?: string;
     peer_url?: string;
     weight?: number;
     max_agents?: number;

@@ -36,9 +36,12 @@ type gatewaySession struct {
 	activeConns atomic.Int64
 	closed      chan struct{}
 
-	mu       sync.RWMutex
-	meta     AssignedGateway
-	nodeUIDs map[string]struct{} // 该边缘网关最近心跳上报的已连 Agent 集合
+	mu         sync.RWMutex
+	manualMeta AssignedGateway           // 控制台 DB 人工配置（AgentWSURL / PeerURL 可留空）
+	advertised GatewayAdvertisedEndpoint // 网关握手头与心跳上报的编排地址及本机探测 IP
+	meta       AssignedGateway           // 合并后的最终生效元信息（用于 Agent 调度与 Peer 兜底转发）
+	metaSource string                    // 生效地址来源：manual / reported / auto
+	nodeUIDs   map[string]struct{}       // 该边缘网关最近心跳上报的已连 Agent 集合
 }
 
 func (gs *gatewaySession) getMeta() AssignedGateway {
@@ -48,10 +51,50 @@ func (gs *gatewaySession) getMeta() AssignedGateway {
 	return m
 }
 
-func (gs *gatewaySession) setMeta(m AssignedGateway) {
+// recomputeMetaLocked 在持有 gs.mu 写锁时重算最终生效地址，返回路由或调度关键参数是否发生变化。
+func (gs *gatewaySession) recomputeMetaLocked() bool {
+	next, source := ResolveEffectiveGatewayMeta(gs.manualMeta, gs.advertised, gs.clientIP)
+	changed := gs.meta.AgentWSURL != next.AgentWSURL ||
+		gs.meta.PeerURL != next.PeerURL ||
+		gs.meta.Weight != next.Weight ||
+		gs.meta.MaxAgents != next.MaxAgents
+	gs.meta = next
+	gs.metaSource = source
+	return changed
+}
+
+func (gs *gatewaySession) setManualMeta(m AssignedGateway) bool {
 	gs.mu.Lock()
-	gs.meta = m
+	gs.manualMeta = m
+	changed := gs.recomputeMetaLocked()
 	gs.mu.Unlock()
+	return changed
+}
+
+func (gs *gatewaySession) updateAdvertised(adv GatewayAdvertisedEndpoint) (AssignedGateway, string, bool) {
+	gs.mu.Lock()
+	// 仅在心跳显式携带了编排地址、端口或本机网卡探测信息时覆盖，兼容未升级旧版边缘网关。
+	if adv.PublicURL != "" || adv.AgentWSURL != "" || adv.PeerURL != "" || adv.ListenPort > 0 || len(adv.HostIPs) > 0 {
+		gs.advertised = adv
+	}
+	changed := gs.recomputeMetaLocked()
+	eff := gs.meta
+	src := gs.metaSource
+	gs.mu.Unlock()
+	return eff, src, changed
+}
+
+func (gs *gatewaySession) endpointSnapshot() (effectiveWS, source, effectivePeer, reportedPublic string, hostIPs []string) {
+	gs.mu.RLock()
+	effectiveWS = gs.meta.AgentWSURL
+	source = gs.metaSource
+	effectivePeer = gs.meta.PeerURL
+	reportedPublic = gs.advertised.PublicURL
+	if len(gs.advertised.HostIPs) > 0 {
+		hostIPs = append([]string(nil), gs.advertised.HostIPs...)
+	}
+	gs.mu.RUnlock()
+	return
 }
 
 func (gs *gatewaySession) connectedCount() int {
@@ -140,6 +183,18 @@ func (gh *GatewayHub) OnlineGatewayUIDs() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// EffectiveEndpoint 返回指定在线边缘网关当前在内存中枢生效的地址与来源，供控制台即时回显。
+func (gh *GatewayHub) EffectiveEndpoint(gatewayUID string) (effectiveWS, source, effectivePeer, reportedPublic string, hostIPs []string, ok bool) {
+	gh.mu.RLock()
+	gs := gh.sessions[strings.TrimSpace(gatewayUID)]
+	gh.mu.RUnlock()
+	if gs == nil || gs.session.IsClosed() {
+		return "", "", "", "", nil, false
+	}
+	effectiveWS, source, effectivePeer, reportedPublic, hostIPs = gs.endpointSnapshot()
+	return effectiveWS, source, effectivePeer, reportedPublic, hostIPs, true
 }
 
 // PeerGatewayMap 返回每个 node_uid 对应的任意一台健康活跃边缘网关 PeerURL，供未直连网关一跳兜底。
@@ -233,14 +288,20 @@ func (gh *GatewayHub) HandleGatewayConnect(r *ghttp.Request) {
 		return
 	}
 
+	clientIP := secguard.ExtractRealClientIP(r.Request)
+	if clientIP == "" {
+		clientIP = strings.TrimSpace(r.GetClientIp())
+	}
 	gs := &gatewaySession{
 		gatewayUID: gwUID,
-		meta:       meta,
-		clientIP:   strings.TrimSpace(r.GetClientIp()),
+		manualMeta: meta,
+		advertised: ParseGatewayAdvertisedHeaders(r.Header),
+		clientIP:   clientIP,
 		session:    session,
 		nodeUIDs:   make(map[string]struct{}),
 		closed:     make(chan struct{}),
 	}
+	gs.recomputeMetaLocked()
 	gs.draining.Store(draining)
 
 	gh.mu.Lock()
@@ -310,11 +371,40 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		gs.mu.Lock()
 		gs.nodeUIDs = nextNodes
 		gs.mu.Unlock()
+		effMeta, effSource, endpointChanged := gs.updateAdvertised(GatewayAdvertisedEndpoint{
+			PublicURL:  strings.TrimRight(strings.TrimSpace(hb.AdvertisedPublicURL), "/"),
+			AgentWSURL: strings.TrimSpace(hb.AdvertisedAgentWSURL),
+			PeerURL:    strings.TrimRight(strings.TrimSpace(hb.AdvertisedPeerURL), "/"),
+			ListenPort: hb.ListenPort,
+			HostIPs:    hb.HostIPs,
+		})
+		if hb.Metrics == nil {
+			hb.Metrics = map[string]any{}
+		}
+		if effMeta.AgentWSURL != "" {
+			hb.Metrics["effective_agent_ws_url"] = effMeta.AgentWSURL
+		}
+		if effSource != "" {
+			hb.Metrics["agent_ws_source"] = effSource
+		}
+		if effMeta.PeerURL != "" {
+			hb.Metrics["effective_peer_url"] = effMeta.PeerURL
+		}
+		if pub := strings.TrimRight(strings.TrimSpace(hb.AdvertisedPublicURL), "/"); pub != "" {
+			hb.Metrics["reported_public_url"] = pub
+		}
+		if len(hb.HostIPs) > 0 {
+			hb.Metrics["host_ips"] = hb.HostIPs
+		}
 		// 先回执释放流再异步持久化，避免主库抖动拖慢网关心跳
 		_ = json.NewEncoder(st).Encode(resp)
 		_ = st.Close()
 		if provider != nil {
 			provider.OnGatewayHeartbeat(gs.gatewayUID, hb)
+		}
+		if endpointChanged {
+			go gh.ReconcileAllAgents(context.Background())
+			gh.ScheduleSnapshotBroadcast()
 		}
 		return
 
