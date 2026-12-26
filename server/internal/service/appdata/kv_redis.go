@@ -39,6 +39,7 @@ type redisKVEnvelope struct {
 //  3. 容量上限按应用总字节数计量，仅在计数触顶且超出冷却期时执行一次低频校准以回收 TTL 自然过期误差。
 type redisKVStore struct {
 	client          redis.UniversalClient
+	skipDataPool    bool // 仅用于单元测试直连指定测试 Redis 实例，绕过全局 PG 数据池查找
 	reconcileMu     sync.Mutex
 	lastReconcileAt map[int64]time.Time
 }
@@ -53,8 +54,10 @@ func newRedisKVStore(client redis.UniversalClient) KVStore {
 // clientFor 优先路由至应用绑定的独立 Redis 数据节点（或平台默认 Redis 数据池），
 // 实现用户 KV 与 Hub 系统 Redis 的彻底物理隔离；未配置数据池时兼容回落系统 Redis。
 func (r *redisKVStore) clientFor(ctx context.Context, appID int64) redis.UniversalClient {
-	if rc := datapool.ResolveRedisClientForApp(ctx, appID); rc != nil {
-		return rc
+	if !r.skipDataPool {
+		if rc := datapool.ResolveRedisClientForApp(ctx, appID); rc != nil {
+			return rc
+		}
 	}
 	return r.client
 }

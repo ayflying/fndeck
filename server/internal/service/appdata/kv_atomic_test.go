@@ -81,6 +81,7 @@ func TestRedisKVAtomicLuaEndToEnd(t *testing.T) {
 
 	const appID int64 = 999887
 	store := newRedisKVStore(rc)
+	store.(*redisKVStore).skipDataPool = true
 	_ = store.PurgeApp(ctx, appID)
 	t.Cleanup(func() { _ = store.PurgeApp(ctx, appID) })
 
