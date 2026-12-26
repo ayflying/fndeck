@@ -25,6 +25,7 @@ type managedReplica struct {
 	containerName string         // fndeck-app-<appID>-v<ver>-r<seq>（带版本与序号避免滚动发版命名冲突）
 	releaseID     int64
 	hostPort      int            // 宿主机本地回环端口（承载主 HTTP/WS 端口）
+	l4BindIP      string         // 四层端口实际绑定的宿主机 IP（默认 127.0.0.1）
 	l4HostPorts   map[string]int // "<proto>:<containerPort>" -> 宿主机映射端口（TCP/UDP）
 	running       bool
 	draining      bool
@@ -47,6 +48,7 @@ func (r *managedReplica) runtimeInfo() tunnel.ReplicaRuntimeInfo {
 		Draining:    r.draining,
 		ActiveConns: r.activeConns.Load(),
 		LocalPort:   r.hostPort,
+		L4BindIP:    r.l4BindIP,
 		L4Ports:     l4Copy,
 	}
 }
@@ -137,6 +139,7 @@ func (d *Driver) spawnReplica(
 		containerName: containerName,
 		releaseID:     spec.ReleaseID,
 		hostPort:      hostPort,
+		l4BindIP:      bindIP,
 		l4HostPorts:   l4Bindings,
 		running:       false,
 		lastActiveAt:  time.Now(),

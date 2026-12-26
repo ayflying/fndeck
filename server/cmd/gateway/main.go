@@ -98,6 +98,7 @@ func main() {
 	var l4Mgr *edgegateway.L4ProxyManager
 	if strings.TrimSpace(l4PortRange) != "" {
 		l4Mgr = edgegateway.NewL4ProxyManager(ctx, l4PortRange, store, agentHub, quicSrv, srvHandler.Selector(), srvHandler.AddLongConns)
+		l4Mgr.SetConnLimits(int64(maxLongConns), maxConnsPerIP*8)
 		if l4Mgr.Enabled() {
 			store.SetSnapshotCallback(l4Mgr.SyncFromSnapshot)
 			fmt.Printf("fndeck 纯边缘网关已启用四层 TCP/UDP(KCP) 端口池：%s\n", l4Mgr.RangeString())

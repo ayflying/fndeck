@@ -180,22 +180,26 @@ func loadAppDeploymentsMap(ctx context.Context, nodeByID map[int64]*entity.Nodes
 		if n == nil {
 			continue
 		}
-		// 从心跳回写的实例清单中汇总首个健康副本的 L4 端口映射，供边缘网关同内网直通 UDP/TCP
-		var l4Ports map[string]int
+		// 仅当 Agent 显式通过 FNDECK_AGENT_L4_BIND_IP 将容器四层端口绑定到非回环内网/组网 IP 时才填充 DirectL4Host；
+		// 默认绑定 127.0.0.1 时必须留空 DirectL4Host，确保边缘网关直接走并行 yamux / QUIC Datagram 穿透，避免直连黑洞或 3s 超时。
+		var (
+			l4Ports    map[string]int
+			directHost string
+		)
 		if strings.TrimSpace(r.EndpointsJson) != "" && strings.TrimSpace(r.EndpointsJson) != "[]" {
 			var instances []tunnel.ReplicaRuntimeInfo
 			if json.Unmarshal([]byte(r.EndpointsJson), &instances) == nil {
 				for _, inst := range instances {
 					if inst.Running && !inst.Draining && len(inst.L4Ports) > 0 {
 						l4Ports = inst.L4Ports
+						bindIP := strings.TrimSpace(inst.L4BindIP)
+						if bindIP != "" && bindIP != "127.0.0.1" && bindIP != "::1" && bindIP != "localhost" {
+							directHost = bindIP
+						}
 						break
 					}
 				}
 			}
-		}
-		directHost := ""
-		if ips := tunnel.DefaultHub().HostIPs(n.NodeUid); len(ips) > 0 {
-			directHost = ips[0]
 		}
 		out[r.AppId] = append(out[r.AppId], tunnel.EdgeAppBackend{
 			NodeUID:       n.NodeUid,

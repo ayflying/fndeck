@@ -25,6 +25,7 @@ const (
 	quicDatagramVersion = byte(1)
 	quicDatagramHdrSize = 16 // [1B ver][8B appID][2B containerPort][4B sessionID][1B flags]
 	quicUDPIdleTimeout  = 60 * time.Second
+	maxAgentUDPSessions = 16384 // 防止异常 UDP 伪造源端口泛洪耗尽 Agent 宿主机文件描述符
 )
 
 type quicAuthReq struct {
@@ -301,6 +302,12 @@ func RunQuicUDPClient(ctx context.Context, quicAddr, nodeUID, agentToken string,
 		sessMu.Unlock()
 
 		if sess == nil {
+			sessMu.Lock()
+			atLimit := len(sessions) >= maxAgentUDPSessions
+			sessMu.Unlock()
+			if atLimit {
+				continue
+			}
 			targetAddr, rErr := resolver.ResolveLocalUDPTarget(ctx, appID, int(cPort))
 			if rErr != nil || strings.TrimSpace(targetAddr) == "" {
 				continue

@@ -64,13 +64,16 @@ type udpClientSession struct {
 // - 裸 TCP：走零 HTTP 栈开销双向拷贝（直连优先，NAT 走并行 yamux 隧道池）；
 // - UDP/KCP：直连/组网节点直接原生 UDP→UDP 透传；NAT 节点经 QUIC Unreliable Datagram 透传，杜绝 TCP-over-TCP 队头阻塞。
 type L4ProxyManager struct {
-	minPort  int
-	maxPort  int
-	store    *Store
-	agentHub *tunnel.Hub
-	quicUDP  *tunnel.QuicUDPServer
-	selector *BackendSelector
-	onLong   func(delta int64)
+	minPort    int
+	maxPort    int
+	store      *Store
+	agentHub   *tunnel.Hub
+	quicUDP    *tunnel.QuicUDPServer
+	selector   *BackendSelector
+	onLong     func(delta int64)
+	maxLong    int64
+	maxPerIP   int
+	activeLong atomic.Int64
 
 	mu       sync.Mutex
 	rootCtx  context.Context
@@ -113,6 +116,19 @@ func NewL4ProxyManager(
 		quicUDP.SetReplySink(mgr.handleQuicUDPReply)
 	}
 	return mgr
+}
+
+// SetConnLimits 配置四层 TCP 代理的全局长连接与单 IP 并发保护上限，防止端口洪峰打爆文件描述符。
+func (m *L4ProxyManager) SetConnLimits(maxLong int64, maxPerIP int) {
+	if m == nil {
+		return
+	}
+	if maxLong > 0 {
+		m.maxLong = maxLong
+	}
+	if maxPerIP > 0 {
+		m.maxPerIP = maxPerIP
+	}
 }
 
 // Enabled 返回是否已启用四层端口池。
@@ -259,13 +275,25 @@ func (m *L4ProxyManager) serveTCPListener(ctx context.Context, b *l4PortBinding)
 
 func (m *L4ProxyManager) handleTCPConn(ctx context.Context, b *l4PortBinding, clientConn net.Conn) {
 	defer clientConn.Close()
-	if m.onLong != nil {
-		m.onLong(1)
-		defer m.onLong(-1)
-	}
 	clientIP := extractRemoteIP(clientConn.RemoteAddr())
 	if _, banned := secguard.IsIPBannedLocal(clientIP); banned {
 		return
+	}
+	curLong := m.activeLong.Add(1)
+	defer m.activeLong.Add(-1)
+	if m.maxLong > 0 && curLong > m.maxLong {
+		return
+	}
+	if m.maxPerIP > 0 {
+		releaseIP, dec := secguard.AcquireIPConnSlot(ctx, clientIP, m.maxPerIP)
+		if dec != nil {
+			return
+		}
+		defer releaseIP()
+	}
+	if m.onLong != nil {
+		m.onLong(1)
+		defer m.onLong(-1)
 	}
 	route, ok := m.store.LookupByAppID(b.appID)
 	if !ok || route.ActiveReleaseID <= 0 || route.FnBlock != nil || route.MigratingFrozen {
@@ -383,7 +411,9 @@ func (m *L4ProxyManager) serveUDPListener(ctx context.Context, b *l4PortBinding)
 			if !ok || route.ActiveReleaseID <= 0 || route.FnBlock != nil || route.MigratingFrozen {
 				continue
 			}
-			nodeUID, backend := m.selector.SelectBackend(route, nil, clientIP, m.isUDPNodeReachable)
+			nodeUID, backend := m.selector.SelectBackend(route, nil, clientIP, func(uid string) bool {
+				return m.isUDPBackendReachable(route, uid, b.containerPort)
+			})
 			if nodeUID == "" {
 				continue
 			}
@@ -465,12 +495,16 @@ func (m *L4ProxyManager) isNodeReachable(nodeUID string) bool {
 	return false
 }
 
-func (m *L4ProxyManager) isUDPNodeReachable(nodeUID string) bool {
+func (m *L4ProxyManager) isUDPBackendReachable(route *tunnel.EdgeAppRoute, nodeUID string, containerPort int) bool {
 	if m.quicUDP != nil && m.quicUDP.HasNode(nodeUID) {
 		return true
 	}
-	if info, ok := m.store.LookupNode(nodeUID); ok && len(info.HostIPs) > 0 {
-		return true
+	if route != nil {
+		for i := range route.Backends {
+			if route.Backends[i].NodeUID == nodeUID && resolveDirectL4Addr(&route.Backends[i], consts.ProtocolUDP, containerPort) != "" {
+				return true
+			}
+		}
 	}
 	return false
 }

@@ -63,7 +63,8 @@ type ReplicaRuntimeInfo struct {
 	Draining    bool           `json:"draining,omitempty"`
 	ActiveConns int64          `json:"active_conns"`
 	LocalPort   int            `json:"local_port,omitempty"`
-	L4Ports     map[string]int `json:"l4_ports,omitempty"` // "<proto>:<container_port>" -> host port
+	L4BindIP    string         `json:"l4_bind_ip,omitempty"` // 四层端口在宿主机实际绑定的 IP（127.0.0.1 走隧道/QUIC，非回环内网 IP 可直通）
+	L4Ports     map[string]int `json:"l4_ports,omitempty"`   // "<proto>:<container_port>" -> host port
 }
 
 // HeartbeatPayload 为 Agent 定期上报的节点健康与运行概览。
