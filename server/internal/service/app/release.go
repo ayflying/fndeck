@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -105,6 +107,12 @@ func (s *Service) DeployImage(ctx context.Context, req *v1.DeployImageReq) (*v1.
 	if port <= 0 {
 		port = 8080
 	}
+	commandJSON := ""
+	if len(req.Command) > 0 {
+		if b, mErr := json.Marshal(req.Command); mErr == nil {
+			commandJSON = string(b)
+		}
+	}
 	nextVer := s.nextVersionNo(ctx, appRec.Id)
 	releaseID, err := dao.AppReleases.Ctx(ctx).Data(do.AppReleases{
 		AppId:         appRec.Id,
@@ -112,6 +120,7 @@ func (s *Service) DeployImage(ctx context.Context, req *v1.DeployImageReq) (*v1.
 		Mode:          consts.AppModeImage,
 		ImageRef:      strings.TrimSpace(req.Image),
 		ContainerPort: port,
+		CommandJson:   commandJSON,
 		Status:        consts.ReleaseStatusPending,
 		Note:          strings.TrimSpace(req.Note),
 		CreatedBy:     authUser.UserId,
@@ -447,6 +456,13 @@ func (s *Service) dispatchReleaseToSpecificNodeWithScale(
 			hubInternalURL, url.QueryEscape(rel.ArtifactPath), exp, sig)
 	}
 
+	// 若调用方未显式传入覆盖命令（如重启恢复、回滚、故障转移或迁移场景），自动回填版本表持久化的自定义镜像启动命令
+	if len(command) == 0 && strings.TrimSpace(rel.CommandJson) != "" {
+		var savedCmd []string
+		if json.Unmarshal([]byte(rel.CommandJson), &savedCmd) == nil && len(savedCmd) > 0 {
+			command = savedCmd
+		}
+	}
 	spec := tunnel.ReleaseSpec{
 		AppID:          appRec.Id,
 		WorkspaceSlug:  ws.Slug,
@@ -543,21 +559,11 @@ func (s *Service) collectControlledEgressEndpoints(ctx context.Context, appRec *
 		if err != nil || strings.TrimSpace(plain) == "" {
 			return
 		}
-		u, err := url.Parse(strings.TrimSpace(plain))
-		if err != nil || u.Hostname() == "" {
-			return
-		}
-		port := u.Port()
-		if port == "" && defaultPort > 0 {
-			port = fmt.Sprintf("%d", defaultPort)
-		}
-		if port == "" {
-			return
-		}
-		ep := u.Hostname() + ":" + port
-		if _, dup := seen[ep]; !dup {
-			seen[ep] = struct{}{}
-			out = append(out, ep)
+		for _, ep := range extractHostPortsFromDSN(plain, defaultPort) {
+			if _, dup := seen[ep]; !dup {
+				seen[ep] = struct{}{}
+				out = append(out, ep)
+			}
 		}
 	}
 	for _, dn := range nodes {
@@ -567,6 +573,63 @@ func (s *Service) collectControlledEgressEndpoints(ctx context.Context, appRec *
 		}
 		appendDSNHostPort(dn.DsnCipher, defPort)
 		appendDSNHostPort(dn.ReadDsnCipher, defPort)
+	}
+	return out
+}
+
+// extractHostPortsFromDSN 从单节点或多节点逗号分隔 DSN（如 Redis Cluster：redis://:pass@10.7.107.102:16380,10.7.166.87:16380
+// 或 redis://h1:6379,redis://h2:6379）中解析全部 host:port 端点，确保集群所有分片均被写入容器防火墙放行白名单。
+func extractHostPortsFromDSN(raw string, defaultPort int) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(host, port string) {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			return
+		}
+		if port == "" && defaultPort > 0 {
+			port = fmt.Sprintf("%d", defaultPort)
+		}
+		if port == "" {
+			return
+		}
+		ep := net.JoinHostPort(host, port)
+		if _, dup := seen[ep]; !dup {
+			seen[ep] = struct{}{}
+			out = append(out, ep)
+		}
+	}
+
+	// 按逗号切分，兼容 "redis://h1:6379,redis://h2:6379" 以及 "redis://:pass@10.0.0.1:6380,10.0.0.2:6380/0"
+	for _, part := range strings.Split(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		// 去掉末尾路径/查询参数（如第二段可能是 "10.7.166.87:16380/0"）
+		if !strings.Contains(item, "://") {
+			if idx := strings.IndexAny(item, "/?"); idx >= 0 {
+				item = item[:idx]
+			}
+			if at := strings.LastIndex(item, "@"); at >= 0 {
+				item = item[at+1:]
+			}
+			if h, p, err := net.SplitHostPort(item); err == nil {
+				add(h, p)
+			} else {
+				add(strings.Trim(item, "[]"), "")
+			}
+			continue
+		}
+		u, err := url.Parse(item)
+		if err != nil {
+			continue
+		}
+		add(u.Hostname(), u.Port())
 	}
 	return out
 }

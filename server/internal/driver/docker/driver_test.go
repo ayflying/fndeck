@@ -2,7 +2,10 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,8 +13,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
 func TestExtractContainerIDFromProcText(t *testing.T) {
@@ -167,5 +172,148 @@ func TestEnsureImageAutoPullAndStreamErrors(t *testing.T) {
 	}
 	if _, err := errDrv.ensureImage(ctx, "ayflying/nonexistent:latest"); err == nil {
 		t.Fatalf("流内返回 manifest unknown 时必须报错")
+	}
+}
+
+func TestNormalizeImageRef(t *testing.T) {
+	cases := map[string]string{
+		"nginx":                            "nginx:latest",
+		"traefik/whoami":                   "traefik/whoami:latest",
+		"registry.local:5000/team/app":     "registry.local:5000/team/app:latest",
+		"registry.local:5000/team/app:1.2": "registry.local:5000/team/app:1.2",
+		"nginx:alpine":                     "nginx:alpine",
+		"nginx@sha256:abcdef":              "nginx@sha256:abcdef",
+	}
+	for in, want := range cases {
+		if got := normalizeImageRef(in); got != want {
+			t.Fatalf("normalizeImageRef(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestCreateContainerPayloadCodeVsImage(t *testing.T) {
+	ctx := context.Background()
+	var lastPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		lastPayload = nil
+		_ = json.Unmarshal(raw, &lastPayload)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"Id":"cid-test"}`))
+	}))
+	defer srv.Close()
+
+	work := t.TempDir()
+	codeDir := filepath.Join(work, "apps", "app-3-v1")
+	depsDir := filepath.Join(work, "deps-cache", "node-abc")
+	_ = os.MkdirAll(codeDir, 0o755)
+	_ = os.MkdirAll(depsDir, 0o755)
+
+	drv := &Driver{
+		workDir:     work,
+		hostWorkDir: work,
+		httpClient:  srv.Client(),
+		apiBase:     srv.URL,
+	}
+
+	// 1. Node code 模式：必须同时挂载 /app/deps/node_modules 与 /app/code/node_modules，且保持只读根层与 10001 非 root
+	err := drv.createContainerWithL4(ctx, "c-node", "r0", defaultNodeImage, tunnel.ReleaseSpec{
+		AppID: 3, Mode: consts.AppModeCode, Runtime: consts.RuntimeNode, ContainerPort: 8080,
+	}, codeDir, depsDir, 38080, "127.0.0.1", nil)
+	if err != nil {
+		t.Fatalf("create code container failed: %v", err)
+	}
+	if lastPayload["User"] != "10001:10001" {
+		t.Fatalf("code 模式必须使用 10001:10001 非 root，实际=%v", lastPayload["User"])
+	}
+	hc := lastPayload["HostConfig"].(map[string]any)
+	if hc["ReadonlyRootfs"] != true {
+		t.Fatalf("code 模式必须开启 ReadonlyRootfs=true，实际=%v", hc["ReadonlyRootfs"])
+	}
+	if _, hasCapAdd := hc["CapAdd"]; hasCapAdd {
+		t.Fatalf("code 模式禁止 CapAdd，实际=%v", hc["CapAdd"])
+	}
+	bindsRaw := hc["Binds"].([]any)
+	hasCodeNodeModules := false
+	for _, b := range bindsRaw {
+		if strings.HasSuffix(b.(string), ":/app/code/node_modules:ro") {
+			hasCodeNodeModules = true
+		}
+	}
+	if !hasCodeNodeModules {
+		t.Fatalf("Node code 模式缺少 /app/code/node_modules:ro 叠加挂载（会导致 ESM import 找不到依赖），binds=%v", bindsRaw)
+	}
+	if fi, statErr := os.Stat(filepath.Join(codeDir, "node_modules")); statErr != nil || !fi.IsDir() {
+		t.Fatalf("codeDir 下应预先创建 node_modules 挂载点目录: err=%v", statErr)
+	}
+
+	// 2. Custom OCI image 模式：允许可写根层 + 最小运行能力集 + 保留 Cmd 与自定义端口
+	err = drv.createContainerWithL4(ctx, "c-img", "r0", "nginx:alpine", tunnel.ReleaseSpec{
+		AppID: 99, Mode: consts.AppModeImage, ImageRef: "nginx:alpine", ContainerPort: 80, Command: []string{"nginx", "-g", "daemon off;"},
+	}, "", "", 38081, "127.0.0.1", nil)
+	if err != nil {
+		t.Fatalf("create image container failed: %v", err)
+	}
+	if _, hasUser := lastPayload["User"]; hasUser {
+		t.Fatalf("image 模式不应强行覆盖镜像默认 User，实际=%v", lastPayload["User"])
+	}
+	hcImg := lastPayload["HostConfig"].(map[string]any)
+	if hcImg["ReadonlyRootfs"] != false {
+		t.Fatalf("image 模式应允许可写根层（ReadonlyRootfs=false），实际=%v", hcImg["ReadonlyRootfs"])
+	}
+	capAdd, ok := hcImg["CapAdd"].([]any)
+	if !ok || len(capAdd) < 5 {
+		t.Fatalf("image 模式应授予最小兼容能力集，实际=%v", hcImg["CapAdd"])
+	}
+	if _, ok := lastPayload["Cmd"].([]any); !ok {
+		t.Fatalf("image 模式应保留自定义启动 Cmd，实际=%v", lastPayload["Cmd"])
+	}
+}
+
+func TestWaitContainerReadyFastFailAndImageRootFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// 场景 1：容器崩溃立即退出 -> 应在 <2s 内快速失败并附带日志摘要，而非死等超时
+	dockerMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/json"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"State":{"Running":false,"Status":"exited","ExitCode":1,"OOMKilled":false}}`))
+		case strings.HasSuffix(r.URL.Path, "/logs"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("[fndeck-node] 启动失败: Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'nanoid'\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer dockerMock.Close()
+
+	drv := &Driver{httpClient: dockerMock.Client(), apiBase: dockerMock.URL}
+	freePort, err := pickFreeLocalPort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	waitErr := drv.waitContainerReady(ctx, "c-crash", freePort, consts.AppModeCode, 10*time.Second)
+	if waitErr == nil || !strings.Contains(waitErr.Error(), "exit_code=1") || !strings.Contains(waitErr.Error(), "ERR_MODULE_NOT_FOUND") {
+		t.Fatalf("崩溃容器应返回退出码与日志摘要，实际=%v", waitErr)
+	}
+	if time.Since(started) > 3*time.Second {
+		t.Fatalf("崩溃容器未快速失败，耗时=%v", time.Since(started))
+	}
+
+	// 场景 2：自定义镜像对 /__health 返回 500，但对 / 返回 200 -> 应正常判为就绪
+	appMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/__health" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("welcome nginx"))
+	}))
+	defer appMock.Close()
+	appPort := appMock.Listener.Addr().(*net.TCPAddr).Port
+	if err := drv.waitContainerReady(ctx, "", appPort, consts.AppModeImage, 3*time.Second); err != nil {
+		t.Fatalf("自定义镜像根路径 200 应判定就绪，实际=%v", err)
 	}
 }

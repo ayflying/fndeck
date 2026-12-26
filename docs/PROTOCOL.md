@@ -106,12 +106,14 @@
 ### 3.2 容器安全与资源隔离参数
 Agent 创建租户容器时强制写入：
 - 资源限额：`NanoCPUs`、`Memory`、`MemorySwap`（禁止无限吃 swap）、`Ulimits` 显式放开 `nofile=65535`（防止万级 WSS/TCP 长连接撞上宿主机默认 `1024` 句柄上限）、按内存/CPU 档位自适应的 `PidsLimit`（`256`～`2048`，兼顾防 Fork 炸弹与高配多线程容器）。
-- 文件系统：`ReadonlyRootfs = true`（根文件系统只读），仅挂载受限大小的 `/tmp`（如 `64MB`）及只读代码包目录。
-- 网络与权限：使用专用隔离 Bridge 网络（默认禁用容器间 ICC 互通），`CapDrop = ["ALL"]`，禁止 `privileged` 与 `hostNetwork`。
+- 文件系统与权限分级：
+  - 代码热加载轨道（`code`）：强制 `ReadonlyRootfs = true`（根文件系统只读）、`CapDrop = ["ALL"]` 与非 root `10001:10001` 运行，仅挂载受限大小的 `/tmp`（`64MB, noexec, nosuid`）、只读代码包目录，以及 Node/Bun 依赖缓存只读双挂载（`/app/deps/node_modules:ro` 与 `/app/code/node_modules:ro`，确保 Node 原生 ESM `import` 与 CJS `require` 均可直接命中第三方依赖）。
+  - 自定义 OCI 镜像轨道（`image`，受超管/镜像权限门禁保护）：开放容器自身可写根层（`ReadonlyRootfs = false`），在 `CapDrop = ["ALL"]` 基础上按需授予最小兼容能力集（`CHOWN` / `SETGID` / `SETUID` / `NET_BIND_SERVICE` / `DAC_OVERRIDE`）以兼容标准 Web/后端容器镜像，同时强制 `no-new-privileges:true`、禁止 `privileged` 与 `hostNetwork`、保持专用隔离网桥与双链防火墙、CPU/内存/PIDs/nofile 硬限制不弱化。
+- 就绪探针与崩溃快速诊断：代码轨道探测 `/__health`（超时 `15s`），自定义镜像轨道支持 `/__health` 与 `/` 双探针兜底（超时 `30s`）；等待期间若容器异常退出或 OOMKilled，立即终止轮询并回传退出码与尾部容器日志。未带标签的镜像名自动补齐 `:latest` 防止拉取全仓库历史标签。
 - **双链 `iptables` 宿主机与出站防护**：Agent 容器按最小权限授予 `cap_add: [NET_ADMIN]`（无需 `privileged`），镜像同时内置 `iptables`（nftables）与 `iptables-legacy` 并自动探测与宿主机 Docker 匹配的表后端；启动时幂等维护两条专用链：
   - `FNDECK-APP-EGRESS`（挂载至 `DOCKER-USER`，若宿主机无该链则自动兜底挂载至 `FORWARD`）：拦截租户容器访问私网网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`）、链路本地与云元数据段（`169.254.0.0/16`），自动精确放行受控数据面与超管托管数据节点（含 PG 只读从库、托管 Redis），并支持节点管理员通过 `FNDECK_EGRESS_ALLOW_ENDPOINTS` 追加受控内网白名单；
   - `FNDECK-APP-INPUT`（挂载至 `INPUT`）：按租户子网拦截容器直接探测宿主机本机管理端口（如 SSH、数据库、宿主机面板、Agent/Hub 内网口），仅放行已建连接回包、DNS 与显式允许的本机代理端口。
-- **依赖装包安全守卫**：解析 `package.json` / `requirements.txt` 时强制拦截本地文件路径、`git+`/`http(s)` 任意源与危险命令行参数，Node/Bun 装包默认附带 `--ignore-scripts` 阻断恶意安装钩子执行。
+- **依赖装包安全守卫**：解析 `package.json` / `requirements.txt` 时强制拦截本地文件路径、`git+`/`http(s)` 任意源与危险命令行参数，Node/Bun 装包默认附带 `--ignore-scripts` 阻断恶意安装钩子执行；装包失败时自动回传构建容器尾部 stderr 日志便于排障。
 
 ---
 

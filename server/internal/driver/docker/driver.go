@@ -296,6 +296,8 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 
 	if spec.Mode == consts.AppModeCode {
 		imageRef = resolveCodeRuntimeImage(spec.Runtime)
+	} else {
+		imageRef = normalizeImageRef(imageRef)
 	}
 	// 创建容器或构建依赖层前确保目标运行时/自定义镜像已在本地就绪（缺失时自动拉取）
 	pulled, err := d.ensureImage(ctx, imageRef)
@@ -385,6 +387,8 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 
 	// 新副本已全部就绪，平滑排空并清理旧版本副本（支持自定义宽限期与 /__drain 提前通知，保护在线长连接不瞬间断流）
 	d.drainAndRemoveReplicas(spec.AppID, oldReplicas, spec.DrainGraceSec)
+	// 清理 Agent 重启后残留的同应用孤儿历史容器（避免退出态容器长期堆积占用端口元数据与磁盘）
+	d.cleanupOrphanAppContainers(ctx, spec.AppID)
 
 	// 容器重建成功后清理该应用超出上限的旧版本解压目录，避免宿主机磁盘持续增长
 	if spec.Mode == consts.AppModeCode {
@@ -414,8 +418,9 @@ func (d *Driver) HandleDeleteApp(ctx context.Context, req tunnel.DeleteAppReques
 			}
 		}
 	}
-	// 兜底清理历史单容器命名
+	// 兜底清理历史单容器命名与任何残留孤儿副本容器
 	_ = d.removeContainer(ctx, fmt.Sprintf("fndeck-app-%d", req.AppID))
+	d.cleanupOrphanAppContainers(ctx, req.AppID)
 	removeAllAppCodeDirs(filepath.Join(d.workDir, "apps"), req.AppID)
 	return firstErr
 }
@@ -730,13 +735,25 @@ func (d *Driver) createContainerWithL4(
 		envs = append(envs, "FNDECK_INSTANCE_ID="+instanceID)
 	}
 
-	binds := make([]string, 0, 2)
+	binds := make([]string, 0, 3)
 	if codeDir != "" {
+		// Node.js 原生 ESM（import）会忽略 NODE_PATH，只沿代码目录向上查找 node_modules；
+		// 在代码目录预先创建空挂载点，使只读叠加挂载 /app/code/node_modules:ro 在任何内核下均能无缝生效。
+		if depsDir != "" && (spec.Runtime == consts.RuntimeNode || spec.Runtime == consts.RuntimeBun) {
+			nmMount := filepath.Join(codeDir, "node_modules")
+			if fi, statErr := os.Lstat(nmMount); statErr == nil && !fi.IsDir() {
+				_ = os.Remove(nmMount)
+			}
+			_ = os.MkdirAll(nmMount, 0o755)
+		}
 		binds = append(binds, d.toHostPath(codeDir)+":/app/code:ro")
 	}
 	if depsDir != "" {
 		if spec.Runtime == consts.RuntimeNode || spec.Runtime == consts.RuntimeBun {
 			binds = append(binds, d.toHostPath(depsDir)+":/app/deps/node_modules:ro")
+			if codeDir != "" {
+				binds = append(binds, d.toHostPath(depsDir)+":/app/code/node_modules:ro")
+			}
 		} else {
 			binds = append(binds, d.toHostPath(depsDir)+":/app/deps/site-packages:ro")
 		}
@@ -784,6 +801,34 @@ func (d *Driver) createContainerWithL4(
 	}
 	pidsLimit := calcContainerPidsLimit(spec.MemoryMB, spec.CPUCores)
 
+	// 安全沙箱分级：
+	// - 代码热加载模式（code）：强制只读根文件系统 + CapDrop ALL + 非 root UID 10001；
+	// - 自定义 OCI 镜像模式（image，已受超管/镜像权限门禁保护）：开放可写容器根层并仅按需授予最小运行能力
+	//   （允许 nginx/caddy/node 等标准镜像绑定 80 端口、写入 /var/cache 与 /var/run 及降权运行），
+	//   同时保持 no-new-privileges、隔离网桥 + 防火墙、CPU/内存/PIDs/nofile 硬限制不弱化。
+	hostConfig := map[string]any{
+		"Binds":          binds,
+		"NetworkMode":    defaultNetworkName,
+		"ReadonlyRootfs": spec.Mode == consts.AppModeCode,
+		"CapDrop":        []string{"ALL"},
+		"SecurityOpt":    []string{"no-new-privileges:true"},
+		"Tmpfs":          map[string]string{"/tmp": "rw,noexec,nosuid,size=64m,mode=1777"},
+		"NanoCpus":       nanoCPUs,
+		"Memory":         memBytes,
+		"MemorySwap":     memBytes,
+		"PidsLimit":      pidsLimit,
+		// 显式放开容器文件句柄上限至 65535，避免高并发 WSS/TCP/UDP 长连接撞上宿主机默认 1024 限制
+		"Ulimits": []map[string]any{
+			{"Name": "nofile", "Soft": 65535, "Hard": 65535},
+		},
+		"PortBindings": portBindings,
+	}
+	if spec.Mode == consts.AppModeImage {
+		hostConfig["CapAdd"] = []string{"CHOWN", "SETGID", "SETUID", "NET_BIND_SERVICE", "DAC_OVERRIDE"}
+		// 自定义镜像可能需要在 /tmp 解压可执行脚本或临时二进制，保留 nosuid 与体积上限但移除 noexec
+		hostConfig["Tmpfs"] = map[string]string{"/tmp": "rw,nosuid,size=128m,mode=1777"}
+	}
+
 	payload := map[string]any{
 		"Image":        image,
 		"Env":          envs,
@@ -795,23 +840,7 @@ func (d *Driver) createContainerWithL4(
 			"fndeck.app":         spec.AppSlug,
 			"fndeck.instance_id": instanceID,
 		},
-		"HostConfig": map[string]any{
-			"Binds":          binds,
-			"NetworkMode":    defaultNetworkName,
-			"ReadonlyRootfs": true,
-			"CapDrop":        []string{"ALL"},
-			"SecurityOpt":    []string{"no-new-privileges:true"},
-			"Tmpfs":          map[string]string{"/tmp": "rw,noexec,nosuid,size=64m,mode=1777"},
-			"NanoCpus":       nanoCPUs,
-			"Memory":         memBytes,
-			"MemorySwap":     memBytes,
-			"PidsLimit":      pidsLimit,
-			// 显式放开容器文件句柄上限至 65535，避免高并发 WSS/TCP/UDP 长连接撞上宿主机默认 1024 限制
-			"Ulimits": []map[string]any{
-				{"Name": "nofile", "Soft": 65535, "Hard": 65535},
-			},
-			"PortBindings": portBindings,
-		},
+		"HostConfig": hostConfig,
 	}
 	// 代码热加载模式强制以非 root 固定 UID/GID 运行，进一步收窄内核与容器逃逸面
 	if spec.Mode == consts.AppModeCode {
@@ -893,24 +922,178 @@ func (d *Driver) dockerJSON(ctx context.Context, method, path string, body any) 
 
 // waitContainerReady 等待容器内进程真正开始处理 HTTP 请求。
 // 不能使用裸 TCP Dial 兜底：Linux 下 docker-proxy 会在进程未 listen 前先接受 TCP 握手并随后 RST，
-// 因此必须收到真实 HTTP 响应（如 /__health 返回 200，或自定义镜像返回任意有效 HTTP 响应）才视为就绪。
-func waitContainerReady(ctx context.Context, port int, timeout time.Duration) error {
+// 因此必须收到真实 HTTP 响应（如 /__health 返回 <500，自定义镜像兜底探测 / 收到任意有效 HTTP 响应）才视为就绪；
+// 若容器在等待期间提前异常退出，立即中止轮询并附带退出码与尾部日志，便于快速定位启动故障。
+func (d *Driver) waitContainerReady(ctx context.Context, containerName string, port int, mode string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: 800 * time.Millisecond}
-	healthURL := fmt.Sprintf("http://127.0.0.1:%d/__health", port)
+	startedAt := time.Now()
+	client := &http.Client{
+		Timeout: 800 * time.Millisecond,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	probeURLs := []string{fmt.Sprintf("http://127.0.0.1:%d/__health", port)}
+	if mode == consts.AppModeImage {
+		probeURLs = append(probeURLs, fmt.Sprintf("http://127.0.0.1:%d/", port))
+	}
+	var lastCheck time.Time
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if resp, err := client.Get(healthURL); err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode < 500 {
-				return nil
+		for _, u := range probeURLs {
+			if resp, err := client.Get(u); err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode < 500 || (mode == consts.AppModeImage && strings.HasSuffix(u, "/")) {
+					return nil
+				}
+			}
+		}
+		// 容器启动 300ms 后每隔 450ms 核查运行状态，若进程已崩溃退出立即返回退出码与日志，不必干等超时
+		if containerName != "" && d != nil && d.httpClient != nil && time.Since(startedAt) >= 300*time.Millisecond && time.Since(lastCheck) >= 450*time.Millisecond {
+			lastCheck = time.Now()
+			if exited, exitCode, oomKilled := d.inspectContainerExited(ctx, containerName); exited {
+				tail := d.readContainerLogTail(ctx, containerName, 15)
+				reason := fmt.Sprintf("应用容器启动后异常退出（exit_code=%d", exitCode)
+				if oomKilled {
+					reason += ", OOMKilled"
+				}
+				reason += "）"
+				if summary := firstMeaningfulLine(tail); summary != "" {
+					return gerror.Newf("%s：%s", reason, summary)
+				}
+				return gerror.New(reason)
 			}
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
+	if containerName != "" && d != nil && d.httpClient != nil {
+		if tail := d.readContainerLogTail(ctx, containerName, 10); tail != "" {
+			if summary := firstMeaningfulLine(tail); summary != "" {
+				return gerror.Newf("等待应用容器健康就绪超时（最近日志：%s）", summary)
+			}
+		}
+	}
 	return gerror.New("等待应用容器健康就绪超时")
+}
+
+// inspectContainerExited 查询容器当前是否已处于退出/崩溃状态。
+func (d *Driver) inspectContainerExited(ctx context.Context, name string) (exited bool, exitCode int, oomKilled bool) {
+	code, raw, err := d.dockerJSON(ctx, http.MethodGet, "/containers/"+name+"/json", nil)
+	if err != nil || code != http.StatusOK {
+		return false, 0, false
+	}
+	var info struct {
+		State struct {
+			Running   bool   `json:"Running"`
+			Status    string `json:"Status"`
+			ExitCode  int    `json:"ExitCode"`
+			OOMKilled bool   `json:"OOMKilled"`
+		} `json:"State"`
+	}
+	if json.Unmarshal(raw, &info) != nil {
+		return false, 0, false
+	}
+	if !info.State.Running && (info.State.Status == "exited" || info.State.Status == "dead") {
+		return true, info.State.ExitCode, info.State.OOMKilled
+	}
+	return false, 0, false
+}
+
+// readContainerLogTail 拉取指定容器最近 N 行 stdout/stderr 日志（用于装包或启动崩溃诊断）。
+func (d *Driver) readContainerLogTail(ctx context.Context, name string, lines int) string {
+	if d == nil || d.httpClient == nil || name == "" {
+		return ""
+	}
+	logCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	endpoint := fmt.Sprintf("%s/containers/%s/logs?stdout=1&stderr=1&tail=%d", d.apiBase, name, lines)
+	req, err := http.NewRequestWithContext(logCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	return strings.TrimSpace(stripDockerLogFrames(raw))
+}
+
+func firstMeaningfulLine(text string) string {
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	for _, ln := range lines {
+		s := strings.TrimSpace(ln)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "Error") || strings.Contains(s, "error") || strings.Contains(s, "ERR") || strings.Contains(s, "failed") || strings.Contains(s, "失败") {
+			if len(s) > 220 {
+				return s[:220] + "..."
+			}
+			return s
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		s := strings.TrimSpace(lines[i])
+		if s != "" {
+			if len(s) > 220 {
+				return s[:220] + "..."
+			}
+			return s
+		}
+	}
+	return ""
+}
+
+// cleanupOrphanAppContainers 清理宿主机上属于指定应用但已不在当前内存副本表中的历史孤儿容器（如 Agent 重启前遗留的旧副本）。
+func (d *Driver) cleanupOrphanAppContainers(ctx context.Context, appID int64) {
+	if d == nil || d.httpClient == nil || appID <= 0 {
+		return
+	}
+	keep := make(map[string]struct{})
+	d.mu.RLock()
+	if st := d.apps[appID]; st != nil {
+		for _, r := range st.replicas {
+			keep[r.containerName] = struct{}{}
+		}
+	}
+	d.mu.RUnlock()
+
+	code, raw, err := d.dockerJSON(ctx, http.MethodGet, "/containers/json?all=1", nil)
+	if err != nil || code != http.StatusOK {
+		return
+	}
+	var list []struct {
+		ID     string            `json:"Id"`
+		Names  []string          `json:"Names"`
+		Labels map[string]string `json:"Labels"`
+	}
+	if json.Unmarshal(raw, &list) != nil {
+		return
+	}
+	wantApp := strconv.FormatInt(appID, 10)
+	for _, c := range list {
+		if c.Labels["fndeck.managed"] != "true" || c.Labels["fndeck.app_id"] != wantApp {
+			continue
+		}
+		isTracked := false
+		for _, n := range c.Names {
+			clean := strings.TrimPrefix(n, "/")
+			if _, ok := keep[clean]; ok {
+				isTracked = true
+				break
+			}
+		}
+		if !isTracked {
+			_ = d.removeContainer(ctx, c.ID)
+		}
+	}
 }
 
 func pickFreeLocalPort() (int, error) {

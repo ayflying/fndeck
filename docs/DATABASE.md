@@ -214,6 +214,7 @@
 | `entry_point` | `VARCHAR(128)` | NOT NULL DEFAULT '' | 代码入口文件（如 `index.js` / `main.py`） |
 | `image_ref` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 自定义容器镜像地址（`mode=image` 时使用） |
 | `container_port` | `INTEGER` | NOT NULL DEFAULT 8080 | 容器监听端口 |
+| `command_json` | `TEXT` | NOT NULL DEFAULT '' | 自定义容器镜像覆盖启动命令 JSON 数组（迁移 `000018`，重启/回滚/迁移时自动恢复） |
 | `status` | `VARCHAR(32)` | NOT NULL DEFAULT 'pending' | 发布状态：`pending` / `building_deps` / `active` / `superseded` / `failed` |
 | `build_logs` | `TEXT` | NOT NULL DEFAULT '' | 依赖装包或发布阶段摘要日志 |
 | `note` | `VARCHAR(255)` | NOT NULL DEFAULT '' | 发布说明 |

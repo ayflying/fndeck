@@ -67,6 +67,59 @@ func (s *Service) ensurePrimaryDeployment(ctx context.Context, appRec *entity.Ap
 	}).Insert()
 }
 
+// replacePrimaryDeployment 在跨节点池迁移切流或单节点自动故障转移后，原子重建 app_deployments 主部署记录：
+// 清除已失效的旧池/旧离线节点部署映射，写入目标节点部署记录并立即触发边缘网关路由快照广播，避免流量仍打向旧节点。
+func (s *Service) replacePrimaryDeployment(ctx context.Context, appID, targetNodeID int64, scaleCfg v1.ScaleConfig, status string) {
+	if appID <= 0 || targetNodeID <= 0 {
+		return
+	}
+	_, _ = dao.AppDeployments.Ctx(ctx).
+		Where(do.AppDeployments{AppId: appID}).
+		WhereNot(dao.AppDeployments.Columns().NodeId, targetNodeID).
+		Delete()
+
+	desired := scaleCfg.MinScale
+	if desired < 0 {
+		desired = 0
+	}
+	maxRep := scaleCfg.MaxScale
+	if maxRep < 1 {
+		maxRep = 1
+	}
+	if strings.TrimSpace(status) == "" {
+		status = consts.AppStatusCreated
+	}
+
+	var existing *entity.AppDeployments
+	_ = dao.AppDeployments.Ctx(ctx).
+		Where(do.AppDeployments{AppId: appID, NodeId: targetNodeID}).
+		Scan(&existing)
+	if existing != nil {
+		_, _ = dao.AppDeployments.Ctx(ctx).
+			Where(do.AppDeployments{Id: existing.Id}).
+			Data(do.AppDeployments{
+				DesiredReplicas: desired,
+				MaxReplicas:     maxRep,
+				Weight:          100,
+				Status:          status,
+				Draining:        false,
+				LastSyncAt:      gtime.Now(),
+			}).Update()
+	} else {
+		_, _ = dao.AppDeployments.Ctx(ctx).Data(do.AppDeployments{
+			AppId:           appID,
+			NodeId:          targetNodeID,
+			DesiredReplicas: desired,
+			MaxReplicas:     maxRep,
+			Weight:          100,
+			Status:          status,
+			Draining:        false,
+			LastSyncAt:      gtime.Now(),
+		}).Insert()
+	}
+	tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
+}
+
 // loadAppDeploymentItems 加载应用的全部跨节点多实例部署视图（融合节点名与逐副本状态）。
 func (s *Service) loadAppDeploymentItems(ctx context.Context, appID int64) []v1.AppDeploymentItem {
 	var rows []*entity.AppDeployments
@@ -164,7 +217,11 @@ func (s *Service) dispatchReleaseToDeployments(
 	if len(onlineTargets) == 0 {
 		res, err := s.dispatchReleaseToNodeWithCmd(ctx, ws, appRec, rel, command)
 		if err == nil && appRec.AssignedNodeId > 0 {
-			s.ensurePrimaryDeployment(ctx, appRec, scaleCfg)
+			st := consts.AppStatusRunning
+			if res != nil && res.Status != "" {
+				st = res.Status
+			}
+			s.replacePrimaryDeployment(ctx, appRec.Id, appRec.AssignedNodeId, scaleCfg, st)
 		}
 		return res, err
 	}

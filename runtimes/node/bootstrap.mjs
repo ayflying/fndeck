@@ -8,6 +8,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import moduleApi from 'node:module';
 import { Readable } from 'node:stream';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -16,6 +17,37 @@ const PORT = Number(process.env.PORT || 8080);
 const ENTRY = process.env.FNDECK_ENTRY_POINT || 'index.js';
 const IS_BUN = typeof globalThis.Bun !== 'undefined';
 const RUNTIME_TAG = IS_BUN ? 'fndeck-bun' : 'fndeck-node';
+
+// Node.js 原生 ESM 解析器默认忽略 NODE_PATH；在支持 module.registerHooks 的 Node 22.15+ 环境中注册兜底解析钩子，
+// 确保即使在未叠加挂载 /app/code/node_modules 的场景（如 Knative/独立运行时）下，用户 ESM import 也能命中 /app/deps/node_modules。
+if (!IS_BUN && typeof moduleApi.registerHooks === 'function') {
+  const depsBase = '/app/deps/node_modules';
+  const depsReq = moduleApi.createRequire(path.join(depsBase, '__fndeck_resolve__.cjs'));
+  moduleApi.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        if (
+          err?.code === 'ERR_MODULE_NOT_FOUND' &&
+          !specifier.startsWith('.') &&
+          !specifier.startsWith('/') &&
+          !specifier.startsWith('node:') &&
+          !specifier.startsWith('file:') &&
+          fs.existsSync(depsBase)
+        ) {
+          try {
+            const resolvedPath = depsReq.resolve(specifier);
+            return { url: pathToFileURL(resolvedPath).href, shortCircuit: true };
+          } catch {
+            // 兜底失败时继续抛出原始模块缺失错误
+          }
+        }
+        throw err;
+      }
+    },
+  });
+}
 
 export async function prepareCodeDir() {
   const customDir = process.env.FNDECK_CODE_DIR;

@@ -80,3 +80,29 @@ func TestResolveKnativeRuntimeImage(t *testing.T) {
 		t.Fatalf("Knative bun 镜像环境变量覆盖未生效: %s", got)
 	}
 }
+
+func TestBuildKnativeServiceManifestImageModeCapabilities(t *testing.T) {
+	spec := tunnel.ReleaseSpec{
+		AppID:         8,
+		WorkspaceSlug: "alice",
+		AppSlug:       "web-nginx",
+		ReleaseID:     15,
+		Mode:          consts.AppModeImage,
+		ImageRef:      "nginx:alpine",
+		ContainerPort: 80,
+		MinScale:      1,
+		MaxScale:      2,
+	}
+	manifest := BuildKnativeServiceManifest("fndeck-ws-alice", spec, "nginx:alpine")
+	podSpec := manifest["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	containers := podSpec["containers"].([]map[string]any)
+	secCtx := containers[0]["securityContext"].(map[string]any)
+	if _, hasRunAsNonRoot := secCtx["runAsNonRoot"]; hasRunAsNonRoot {
+		t.Fatalf("image 模式不应强制 runAsNonRoot，实际=%+v", secCtx)
+	}
+	caps := secCtx["capabilities"].(map[string]any)
+	added, ok := caps["add"].([]string)
+	if !ok || len(added) == 0 {
+		t.Fatalf("image 模式应授予最小运行能力集，实际=%+v", caps)
+	}
+}

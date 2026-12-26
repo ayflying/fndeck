@@ -135,6 +135,9 @@ func (s *Service) EnsureAppReady(ctx context.Context, ws *entity.Workspaces, app
 				}).Update(); uErr != nil {
 				return nil, gerror.Wrap(uErr, "更新故障转移后的目标节点失败")
 			}
+			// 同步替换 app_deployments 并刷新边缘网关路由快照，避免边缘入口仍路由到已离线旧节点
+			scaleCfg := parseScaleConfig(freshApp.ScaleConfigJson, nextNode.DriverType)
+			s.replacePrimaryDeployment(recCtx, freshApp.Id, nextNode.Id, scaleCfg, newStatus)
 			if curNode != nil && curNode.NodeUid != "" {
 				recordStaleCleanup(curNode.NodeUid, staleAppCleanup{
 					AppID:         freshApp.Id,

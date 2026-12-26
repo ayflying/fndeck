@@ -323,12 +323,17 @@ func BuildKnativeServiceManifest(ns string, spec tunnel.ReleaseSpec, imageRef st
 		drainGraceSec = 300
 	}
 
+	caps := map[string]any{
+		"drop": []string{"ALL"},
+	}
+	if spec.Mode == consts.AppModeImage {
+		// 自定义镜像按需授予最小兼容能力（允许 nginx 等标准镜像监听 80 端口与降权运行）
+		caps["add"] = []string{"CHOWN", "SETGID", "SETUID", "NET_BIND_SERVICE", "DAC_OVERRIDE"}
+	}
 	containerSecCtx := map[string]any{
 		"allowPrivilegeEscalation": false,
 		"readOnlyRootFilesystem":   false, // 热加载镜像在容器内 /tmp 解压代码包
-		"capabilities": map[string]any{
-			"drop": []string{"ALL"},
-		},
+		"capabilities":             caps,
 	}
 	if spec.Mode == consts.AppModeCode {
 		containerSecCtx["runAsNonRoot"] = true

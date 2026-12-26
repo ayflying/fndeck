@@ -15,13 +15,29 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/errfmt"
 )
 
+// normalizeImageRef 补齐缺失的镜像标签：Docker Engine /images/create 若不带 tag 会拉取整个仓库的全部历史标签，
+// 极易超时写爆磁盘；对于未显式指定 :tag 或 @digest 的镜像引用自动补齐 :latest。
+func normalizeImageRef(raw string) string {
+	ref := strings.TrimSpace(raw)
+	if ref == "" || strings.Contains(ref, "@") {
+		return ref
+	}
+	lastSlash := strings.LastIndex(ref, "/")
+	lastColon := strings.LastIndex(ref, ":")
+	if lastColon <= lastSlash {
+		return ref + ":latest"
+	}
+	return ref
+}
+
 // ensureImage 检查宿主机本地是否已存在目标镜像；若不存在则自动向 Docker Engine 发起拉取并完整消费进度流。
 // 设计原因：
 //  1. 统一服务于云函数运行时镜像（node/bun/python）、自定义 OCI 镜像与托管数据容器镜像，避免新接入算力节点首推报 "No such image"；
-//  2. Docker Engine /images/create 接口以 NDJSON 流式返回进度，必须完整读到 EOF 且逐行检查 error/errorDetail，
+//  2. 自动规范化未带标签的镜像名（补齐 :latest），防止 Docker API 拉取全量历史标签导致超时；
+//  3. Docker Engine /images/create 接口以 NDJSON 流式返回进度，必须完整读到 EOF 且逐行检查 error/errorDetail，
 //     避免因提前截断连接导致拉取中断，或把 HTTP 200 流内错误误判为拉取成功。
 func (d *Driver) ensureImage(ctx context.Context, imageRef string) (bool, error) {
-	ref := strings.TrimSpace(imageRef)
+	ref := normalizeImageRef(imageRef)
 	if ref == "" {
 		return false, gerror.New("目标容器镜像地址不能为空")
 	}

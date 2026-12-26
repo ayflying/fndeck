@@ -102,9 +102,9 @@ func (d *Driver) buildDepsLayer(ctx context.Context, image, rt, codeDir, depsDir
 	var cmd []string
 	switch rt {
 	case consts.RuntimeNode:
-		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && npm install --omit=dev --no-audit --no-fund --ignore-scripts && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/* /deps/; fi"}
+		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && npm install --omit=dev --no-audit --no-fund --ignore-scripts && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/. /deps/; fi"}
 	case consts.RuntimeBun:
-		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && bun install --production --no-save --ignore-scripts && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/* /deps/; fi"}
+		cmd = []string{"sh", "-c", "cp /src/package.json /tmp/package.json && cd /tmp && bun install --production --no-save --ignore-scripts && if [ -d /tmp/node_modules ]; then cp -r /tmp/node_modules/. /deps/; fi"}
 	default:
 		cmd = []string{"sh", "-c", "pip install --no-cache-dir --target /deps -r /src/requirements.txt"}
 	}
@@ -152,6 +152,10 @@ func (d *Driver) buildDepsLayer(ctx context.Context, image, rt, codeDir, depsDir
 	}
 	_ = json.Unmarshal(waitRaw, &waitResp)
 	if waitResp.StatusCode != 0 {
+		tail := d.readContainerLogTail(context.Background(), builderName, 40)
+		if tail != "" {
+			return fmt.Sprintf("依赖安装容器退出码=%d\n%s\n", waitResp.StatusCode, tail), gerror.Newf("依赖安装退出码非零（%d）：%s", waitResp.StatusCode, firstMeaningfulLine(tail))
+		}
 		return fmt.Sprintf("依赖安装容器退出码=%d\n", waitResp.StatusCode), gerror.Newf("依赖安装退出码非零：%d", waitResp.StatusCode)
 	}
 	_ = os.Chmod(depsDir, 0o755)

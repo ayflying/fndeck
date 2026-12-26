@@ -37,6 +37,7 @@ type AppReleasesColumns struct {
 	CreatedBy      string // 发布操作人用户 ID
 	CreatedAt      string // 创建时间
 	UpdatedAt      string // 更新时间
+	CommandJson    string // 自定义容器镜像覆盖启动命令 JSON 数组（如 ["node","server.js"]），代码热加载模式为空
 }
 
 // appReleasesColumns holds the columns for the table app_releases.
@@ -57,6 +58,7 @@ var appReleasesColumns = AppReleasesColumns{
 	CreatedBy:      "created_by",
 	CreatedAt:      "created_at",
 	UpdatedAt:      "updated_at",
+	CommandJson:    "command_json",
 }
 
 // NewAppReleasesDao creates and returns a new DAO object for table data access.

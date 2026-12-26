@@ -546,6 +546,12 @@ func (s *Service) executeMigrationAsync(migID int64) {
 		s.rollbackMigration(ctx, mig, state, "原子切换应用路由落库失败："+err.Error())
 		return
 	}
+	// 同步替换 app_deployments 为目标池新节点并触发边缘网关路由快照刷新，防止边缘网关继续把流量发往源节点池
+	if state.targetNode != nil {
+		s.replacePrimaryDeployment(ctx, state.appRec.Id, state.targetNode.Id, newScaleCfg, finalAppStatus)
+	} else {
+		tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
+	}
 
 	// 立即解除数据冻结窗口并广播失效数据节点路由缓存，令新节点与新数据层秒级对外生效
 	if mig.DataFrozen {

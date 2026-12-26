@@ -179,8 +179,12 @@ func (d *Driver) spawnReplica(
 			_ = d.removeContainer(ctx, containerName)
 			return nil, err
 		}
+		readyTimeout := 15 * time.Second
+		if spec.Mode == consts.AppModeImage {
+			readyTimeout = 30 * time.Second
+		}
 		// 若仅暴露四层纯 TCP/UDP 自定义镜像且无 HTTP 探针时，仍先尝试 HTTP 探针，若主端口是标准 HTTP 则等就绪
-		if err = waitContainerReady(ctx, hostPort, 15*time.Second); err != nil {
+		if err = d.waitContainerReady(ctx, containerName, hostPort, spec.Mode, readyTimeout); err != nil {
 			if spec.Mode == consts.AppModeCode || len(spec.L4Ports) == 0 {
 				_ = d.removeContainer(ctx, containerName)
 				return nil, err
@@ -298,7 +302,11 @@ func (d *Driver) selectOrScaleReplica(ctx context.Context, appID int64, preferre
 			if err := d.startContainer(ctx, coldTarget.containerName); err != nil {
 				return nil, err
 			}
-			if err := waitContainerReady(ctx, coldTarget.hostPort, 15*time.Second); err != nil {
+			readyTimeout := 15 * time.Second
+			if cur.spec.Mode == consts.AppModeImage {
+				readyTimeout = 30 * time.Second
+			}
+			if err := d.waitContainerReady(ctx, coldTarget.containerName, coldTarget.hostPort, cur.spec.Mode, readyTimeout); err != nil {
 				if cur.spec.Mode == consts.AppModeCode || len(cur.spec.L4Ports) == 0 {
 					return nil, err
 				}
@@ -351,8 +359,12 @@ func (d *Driver) scaleOutOneAsync(appID int64) {
 		sCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if cold != nil {
+			readyTimeout := 15 * time.Second
+			if st.spec.Mode == consts.AppModeImage {
+				readyTimeout = 30 * time.Second
+			}
 			if err := d.startContainer(sCtx, cold.containerName); err == nil {
-				if waitContainerReady(sCtx, cold.hostPort, 15*time.Second) == nil || len(st.spec.L4Ports) > 0 {
+				if d.waitContainerReady(sCtx, cold.containerName, cold.hostPort, st.spec.Mode, readyTimeout) == nil || len(st.spec.L4Ports) > 0 {
 					d.mu.Lock()
 					cold.running = true
 					cold.lastActiveAt = time.Now()

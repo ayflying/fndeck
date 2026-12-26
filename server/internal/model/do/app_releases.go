@@ -28,4 +28,5 @@ type AppReleases struct {
 	CreatedBy      any         // 发布操作人用户 ID
 	CreatedAt      *gtime.Time // 创建时间
 	UpdatedAt      *gtime.Time // 更新时间
+	CommandJson    any         // 自定义容器镜像覆盖启动命令 JSON 数组（如 ["node","server.js"]），代码热加载模式为空
 }

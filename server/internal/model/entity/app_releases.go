@@ -26,4 +26,5 @@ type AppReleases struct {
 	CreatedBy      int64       `json:"created_by"       orm:"created_by"      description:"发布操作人用户 ID"`                                                  // 发布操作人用户 ID
 	CreatedAt      *gtime.Time `json:"created_at"       orm:"created_at"      description:"创建时间"`                                                        // 创建时间
 	UpdatedAt      *gtime.Time `json:"updated_at"       orm:"updated_at"      description:"更新时间"`                                                        // 更新时间
+	CommandJson    string      `json:"command_json"     orm:"command_json"    description:"自定义容器镜像覆盖启动命令 JSON 数组（如 [\"node\",\"server.js\"]），代码热加载模式为空"` // 自定义容器镜像覆盖启动命令 JSON 数组（如 ["node","server.js"]），代码热加载模式为空
 }
