@@ -276,7 +276,7 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("普通用户不应有权限访问数据池管理列表")
 	}
 
-	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 11 工具闭环（应用须在网站端选套餐新建，禁止 MCP/PAT 创建）
+	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 12 工具闭环（含 list_workspaces；应用须在网站端选套餐新建，禁止 MCP/PAT 创建）
 	_, patRes := doJSON[tokenv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/tokens", aliceJWT, map[string]any{
 		"name": "ai-agent", "workspace_slug": "alice", "scopes": []string{consts.ScopeAll},
 	})
@@ -288,8 +288,15 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	toolsResp := callMCP(t, baseURL, aiPAT, "tools/list", map[string]any{})
 	tools := toolsResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 11 {
-		t.Fatalf("MCP 工具数量应为 11，实际=%d", len(tools))
+	if len(tools) != 12 {
+		t.Fatalf("MCP 工具数量应为 12，实际=%d", len(tools))
+	}
+	wsCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name":      "list_workspaces",
+		"arguments": map[string]any{},
+	})
+	if resObj, ok := wsCall["result"].(map[string]any); !ok || resObj["isError"] == true {
+		t.Fatalf("MCP list_workspaces 调用失败: %+v", wsCall)
 	}
 
 	// 验证 MCP create_app 已被移除
