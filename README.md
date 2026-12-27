@@ -29,7 +29,7 @@
 - [系统架构总览](docs/ARCHITECTURE.md) — Hub 中枢 + 独立边缘入口网关总体拓扑、单一 HTTP/HTTPS/WebSocket 入口、纯 Docker/K3s 双引擎 `0→N` 多实例、万级长连接与多层安全护栏
 - [主库表结构设计](docs/DATABASE.md) — PostgreSQL 版本化迁移表结构（`000001`~`000021`，含边缘网关、节点地域亲和、跨节点多实例、自定义镜像启动命令、应用级协作者、KV 乐观锁版本、数据池、计费与审计）、索引与迁移工作流
 - [通信协议与驱动规范](docs/PROTOCOL.md) — Hub/Edge Gateway/Agent 多通道 `yamux` 隧道协议、跨机/同机实例级粘性一致性哈希、WS 零拷贝直通、优雅排空 `/__drain`、Node ESM 依赖隔离与自定义 OCI 镜像沙箱、纯 Docker `0→N` 弹缩与双链防火墙
-- [API 与 MCP 契约](docs/API-AND-MCP.md) — REST API、应用级协作者与用户搜索、PAT 作用空间管理、多实例与运行期 `/data/v1/endpoints` 自发现、PG Schema 代理与 12 个核心 MCP 工具定义
+- [API 与 MCP 契约](docs/API-AND-MCP.md) — REST API、应用级协作者与用户搜索、PAT 作用空间管理、多实例与运行期 `/data/v1/endpoints` 自发现、PG Schema 代理与 13 个核心 MCP 工具定义（含仅限免费版的 `create_app`）
 - [计费与商业化设计](docs/BILLING.md) — 个人账号按量计费、每日资源上限防刷（一期）与应用级包月套餐（二期）
 - [云开发核心扩展规范](docs/CLOUD-DEV.md) — 应用级云存储、前端静态网页托管（含同域一体）与监控计费主动告警设计
 - [实施路线图与验收标准](docs/ROADMAP.md) — M1~M11 里程碑与最新运行期/协作收口验收记录、端到端验收标准与后续规划

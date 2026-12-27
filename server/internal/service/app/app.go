@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -61,6 +62,41 @@ func BuildAppURL(wsSlug, appSlug string) string {
 	return fmt.Sprintf("%s://%s-%s.%s", sysconfig.PublicScheme(), appSlug, wsSlug, sysconfig.DefaultDomain())
 }
 
+var appSlugRegexp = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*[a-z0-9]$`)
+
+// validateCreatePlanForPAT 校验通过 PAT / MCP 创建应用时的免费版安全红线：
+// 仅允许绑定零月费免费套餐，且禁止开启超额自动转按量计费，避免 AI 误操作触发意外扣费。
+func validateCreatePlanForPAT(selectedPlan *entity.BillingPlans, overagePayg bool) error {
+	if overagePayg {
+		return gerror.NewCode(gcode.CodeNotAuthorized, "通过 PAT 或 MCP 创建应用仅支持免费套餐且不允许开启超额按量计费，如需开启请在网站管理台操作")
+	}
+	if !billing.IsFreePlan(selectedPlan) {
+		return gerror.NewCode(gcode.CodeNotAuthorized, "通过 PAT 或 MCP 仅支持创建免费套餐应用，如需选择付费套餐请在网站管理台操作")
+	}
+	return nil
+}
+
+// validateCreateBaseParams 统一校验应用创建基础字段（同时覆盖 HTTP REST 与 MCP 内部调用入口）。
+func validateCreateBaseParams(slug, mode, runtime, authMode string) error {
+	if len(slug) < 2 || len(slug) > 32 || !appSlugRegexp.MatchString(slug) {
+		return gerror.NewCode(gcode.CodeValidationFailed, "应用短名 slug 须为 2~32 位小写字母、数字或中划线，且首尾须为字母或数字")
+	}
+	if mode != consts.AppModeCode && mode != consts.AppModeImage {
+		return gerror.NewCode(gcode.CodeValidationFailed, "运行轨道 mode 仅支持 code 或 image")
+	}
+	if mode == consts.AppModeCode {
+		switch runtime {
+		case consts.RuntimeNode, consts.RuntimeBun, consts.RuntimePython:
+		default:
+			return gerror.NewCode(gcode.CodeValidationFailed, "代码热加载轨道必须指定有效 runtime（node、bun 或 python）")
+		}
+	}
+	if authMode != "" && authMode != consts.AppAuthPublic && authMode != consts.AppAuthToken {
+		return gerror.NewCode(gcode.CodeValidationFailed, "访问模式 auth_mode 仅支持 public 或 token")
+	}
+	return nil
+}
+
 // Create 创建迷你应用（校验 RBAC、节点池可见性、镜像权限红线，并按需自动分配独立 PG Schema）。
 func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes, error) {
 	ws, _, err := s.wsSvc.RequireWorkspaceRole(ctx, req.Ws, consts.WorkspaceRoleDev, consts.ScopeAppsWrite)
@@ -71,19 +107,41 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	if err != nil {
 		return nil, err
 	}
-	// 创建应用涉及套餐选择与费用确认，禁止通过 PAT（MCP/CLI）直接创建，统一要求在网站管理台操作
-	if authUser.AuthType == consts.AuthTypePAT {
-		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "创建应用必须在网站管理台先选择套餐后新建，不支持通过 PAT 或 MCP 创建")
+
+	slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	runtime := strings.ToLower(strings.TrimSpace(req.Runtime))
+	if mode == consts.AppModeImage {
+		runtime = ""
 	}
-	// 前置校验所选套餐有效性及账户可用额度，避免创建失败或扣款不足产生脏应用
-	billingSvc := billing.New()
-	selectedPlan, err := billingSvc.ValidatePlanForNewApp(ctx, ws.OwnerUserId, req.PlanId, authUser.IsSuperAdmin())
-	if err != nil {
+	authMode := strings.ToLower(strings.TrimSpace(req.AuthMode))
+	if err = validateCreateBaseParams(slug, mode, runtime, authMode); err != nil {
 		return nil, err
 	}
 
-	if req.Mode == consts.AppModeCode && req.Runtime == "" {
-		return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码热加载轨道必须指定 runtime（node、bun 或 python）")
+	// 前置校验所选套餐有效性及账户可用额度；PAT/MCP 调用仅允许创建免费套餐应用且禁止开启超额按量
+	billingSvc := billing.New()
+	var selectedPlan *entity.BillingPlans
+	if authUser.AuthType == consts.AuthTypePAT {
+		if req.OveragePayg {
+			return nil, validateCreatePlanForPAT(nil, true)
+		}
+		if req.PlanId <= 0 {
+			selectedPlan, err = billingSvc.FindDefaultFreePlan(ctx, authUser.IsSuperAdmin())
+		} else {
+			selectedPlan, err = billingSvc.ValidatePlanForNewApp(ctx, ws.OwnerUserId, req.PlanId, authUser.IsSuperAdmin())
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err = validateCreatePlanForPAT(selectedPlan, req.OveragePayg); err != nil {
+			return nil, err
+		}
+	} else {
+		selectedPlan, err = billingSvc.ValidatePlanForNewApp(ctx, ws.OwnerUserId, req.PlanId, authUser.IsSuperAdmin())
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var effPolicy *policy.EffectivePolicy
@@ -103,7 +161,7 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 			}
 		}
 		// 自定义镜像安全红线：需工作空间配额或用户组显式授权
-		if req.Mode == consts.AppModeImage && !workspaceAllowsCustomImage(ws.QuotaJson) && !effPolicy.AllowCustomImage {
+		if mode == consts.AppModeImage && !workspaceAllowsCustomImage(ws.QuotaJson) && !effPolicy.AllowCustomImage {
 			return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前账号或工作空间未开通自定义容器镜像权限，请联系管理员")
 		}
 		// 独立 PostgreSQL 权限校验
@@ -132,7 +190,6 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		return nil, gerror.NewCode(gcode.CodeNotAuthorized, "当前账号或工作空间无权调度至该节点池")
 	}
 
-	slug := strings.ToLower(strings.TrimSpace(req.Slug))
 	dupCount, err := dao.Apps.Ctx(ctx).Where(do.Apps{WorkspaceId: ws.Id, Slug: slug}).Count()
 	if err != nil {
 		return nil, gerror.Wrap(err, "校验应用名称唯一性失败")
@@ -147,7 +204,6 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "默认域名 %s-%s.%s 与其他空间已有应用冲突，请更换应用标识", slug, ws.Slug, sysconfig.DefaultDomain())
 	}
 
-	authMode := req.AuthMode
 	if authMode == "" {
 		authMode = consts.AppAuthPublic
 	}
@@ -210,8 +266,8 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		PgNodeId:        pgNodeID,
 		RedisNodeId:     redisNodeID,
 		Slug:            slug,
-		Mode:            req.Mode,
-		Runtime:         req.Runtime,
+		Mode:            mode,
+		Runtime:         runtime,
 		AuthMode:        authMode,
 		AccessTokenHash: accessTokenHash,
 		DataTokenHash:   dataTokenHash,
@@ -305,8 +361,8 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		"plan_id":         selectedPlan.Id,
 		"plan_code":       selectedPlan.Code,
 		"overage_payg":    req.OveragePayg,
-		"mode":            req.Mode,
-		"runtime":         req.Runtime,
+		"mode":            mode,
+		"runtime":         runtime,
 		"enable_postgres": req.EnablePostgres,
 	})
 

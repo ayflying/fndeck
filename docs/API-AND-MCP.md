@@ -38,8 +38,8 @@
 | `GET` | `/api/v1/users/search` | 按昵称（`display_name`）、用户名或邮箱模糊搜索可添加的已启用协作者用户（返回脱敏邮箱，单次最多 20 条） | 已登录 |
 | `POST` | `/api/v1/workspaces/{ws}/members` | 邀请成员或更新角色（支持优先传搜索选中的 `user_id` 或 `account`，角色：`workspace_owner` / `developer` / `viewer`） | `workspace_owner` |
 | `DELETE` | `/api/v1/workspaces/{ws}/members/{userId}` | 移除指定工作空间成员（禁止移除空间原始所有者） | `workspace_owner` |
-| `POST` | `/api/v1/tokens` | 创建 PAT（默认作用域为全部有权访问的空间，可选限定单空间；明文仅创建时返回一次） | 已登录（仅 Web JWT） |
-| `PATCH` | `/api/v1/tokens/{id}` | 动态修改已有 PAT 的作用空间范围（传空 `workspace_slug` 即切换为全部空间，免重新生成配置） | 本人或超管（仅 Web JWT） |
+| `POST` | `/api/v1/tokens` | 创建 PAT（默认作用域为全部有权访问的空间，可选限定单空间——同时支持整空间成员空间与单应用协作空间；明文仅创建时返回一次） | 已登录（仅 Web JWT） |
+| `PATCH` | `/api/v1/tokens/{id}` | 动态修改已有 PAT 的作用空间范围（传空 `workspace_slug` 即切换为全部空间，也支持限定单应用协作空间，免重新生成配置） | 本人或超管（仅 Web JWT） |
 | `DELETE` | `/api/v1/tokens/{id}` | 吊销指定 PAT | 本人或超管（仅 Web JWT） |
 
 ---
@@ -86,7 +86,7 @@
 
 | 方法 | 路径 | 说明 | 权限要求 |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/apps` | 创建迷你应用（**仅限网站管理台登录会话调用**，禁止 PAT/MCP 创建；必须先选定应用套餐 `plan_id` 并可选开关超额转按量 `overage_payg`，指定名称、运行轨道 `code`/`image`、运行时 `node`/`bun`/`python`、节点池、访问模式、是否开启 PG Schema） | `developer+`（仅 Web JWT） |
+| `POST` | `/apps` | 创建迷你应用（Web 管理台会话支持任选套餐与超额按量开关；**PAT/MCP 调用仅允许创建免费套餐且关闭超额按量 `overage_payg=false` 的应用**，付费套餐须在网站管理台操作） | `developer+`（付费套餐仅 Web JWT） |
 | `GET` | `/apps` | 列出空间内应用、公网 URL、状态与当前副本数 | `viewer+` |
 | `GET` | `/apps/{app}` | 查看应用详情、版本历史、配额与存储连接状态 | `viewer+` |
 | `GET` | `/apps/{app}/usage-overview` | 查询应用自然月与今日的四栏资源概况（云函数、云数据库、内置云存储、前端网页托管）及生效防刷上限 | `viewer+` |
@@ -192,13 +192,14 @@
 
 Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PAT 鉴权；同时 CLI 提供 `fndeckctl mcp stdio` 桥接本地 Stdio 模式）。
 
-### 5.1 12 个核心工具定义
+### 5.1 13 个核心工具定义
 
 | 工具名 | 必填参数 | 可选参数 | 返回关键字段 |
 | :--- | :--- | :--- | :--- |
 | `list_workspaces` | 无 | 无 | 当前令牌有权访问的全部工作空间列表（含空间角色与单应用协作空间），以及当前 PAT 是否限定于单个空间的提示 |
 | `list_nodes` | 无 | `workspace` | 有权使用的节点池列表、驱动类型、在线节点数、剩余配额 |
 | `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`, `active_plan`）；全局 PAT 省略 `workspace` 或传 `"*"` 时跨全部有权访问的工作空间（含单应用协作）聚合列出 |
+| `create_app` | `slug` | `workspace`, `pool_slug`(留空自动选首个在线节点池), `mode`(`code`/`image`, 默认 `code`), `runtime`(`node`/`bun`/`python`, `code` 轨道默认 `node`), `auth_mode`(`public`/`token`, 默认 `public`), `enable_postgres`(默认 `false`) | 新建应用摘要（含公网 `url`、绑定免费套餐 `active_plan`）与可选 `access_token`。**强制绑定平台免费套餐且关闭超额按量（零扣费）**，受用户组免费应用数与节点池权限约束；单应用协作者不能在他人空间新建应用 |
 | `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `chunked_upload`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，支持大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 整包直传或分片上传） |
 | `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码兼容主流无服务器函数、FastAPI / Flask 与原生 WebSocket `export default { fetch(req, envOrServer, ctx), websocket }` 标准写法，支持通过 `ctx.upgrade(req, { data })` 或 `server.upgrade(req, { data })` 在升级阶段鉴权与注入初始上下文） |
 | `deploy_image` | `app`, `image` | `port`(默认 `8080`), `command`, `note` | `release_id`, `status`, `url` |
@@ -209,10 +210,12 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `manage_cron` | `app`, `action`(`list`/`create`/`update`/`delete`/`run`) | `cron_id`, `name`, `schedule`, `timezone`, `http_method`, `target_path`, `payload_json`, `enabled` | 定时任务配置或立即手动触发的状态码、耗时与响应体预览 |
 | `deploy_static` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `spa_fallback`(默认 `true`), `note` | 前端静态网页托管版本号、文件总数与总字节数（零容器直出，混合部署时 `/api/*` 与 WebSocket `Upgrade` 握手自动透传后端） |
 
-> 涉及计费选择或高危/低频运维操作（**创建应用与套餐选择**、销毁应用、版本回滚、自定义域名绑定与云存储文件管理）统一收敛到 Web 管理台，不通过 MCP 暴露给 AI，降低误操作与意外扣费风险。
+> 权限与防误操作护栏：
+> - **单应用协作者完整可用**：被邀请为单应用 `developer` / `viewer` 协作者的成员，可使用全局 PAT 或限定于该协作空间的 PAT 接入 MCP；调用应用级工具省略 `workspace` 时会自动在全部有权访问的空间（含协作空间）按 `app` 唯一定位（跨空间同名时提示显式指定 `workspace`），且永远无法越权操作同空间其他应用。
+> - **计费与高危操作隔离**：MCP `create_app` 仅允许创建免费版应用并关闭超额按量；付费套餐选购/升配、销毁应用、版本回滚、自定义域名绑定与云存储文件管理仍统一收敛到 Web 管理台，降低误操作与意外扣费风险。
 
 ### 5.2 AI 典型端到端调用流（“单机秒变联网”闭环）
-1. 开发者先在 Web 管理台选择应用套餐（默认免费版，可开关超额转按量）新建应用 `score-board`，拿到公网地址 `https://score-board-me.fn.example.com`。
-2. AI 调用 `list_apps` 确认目标应用与运行轨道。
+1. AI 调用 `create_app(slug="score-board", mode="code", runtime="node")` 直接创建免费版应用（或由开发者在 Web 管理台选择付费套餐新建），拿到公网地址 `https://score-board-me.fn.example.com`。
+2. AI 调用 `list_apps` 确认目标应用与运行轨道（单应用协作者也可直接发现协作应用）。
 3. AI 调用 `deploy_code` 提交 40 行后端接口代码（内部通过 `FNDECK_DATA_URL` 存取排行榜）。
 4. AI 直接请求公网地址自测；若接口报错，调用 `get_logs` 拿到报错堆栈 → 修复代码再次 `deploy_code` → 调用 `query_kv` 核验数据落库 → 把可用接口地址嵌入前端单机项目完成交付。

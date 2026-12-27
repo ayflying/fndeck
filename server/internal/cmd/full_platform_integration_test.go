@@ -276,7 +276,7 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("普通用户不应有权限访问数据池管理列表")
 	}
 
-	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 12 工具闭环（含 list_workspaces；应用须在网站端选套餐新建，禁止 MCP/PAT 创建）
+	// 4. 签发全权 PAT，通过标准 MCP 协议跑完 13 工具闭环（含 list_workspaces 与仅限免费版的 create_app）
 	_, patRes := doJSON[tokenv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/tokens", aliceJWT, map[string]any{
 		"name": "ai-agent", "workspace_slug": "alice", "scopes": []string{consts.ScopeAll},
 	})
@@ -288,8 +288,8 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	toolsResp := callMCP(t, baseURL, aiPAT, "tools/list", map[string]any{})
 	tools := toolsResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 12 {
-		t.Fatalf("MCP 工具数量应为 12，实际=%d", len(tools))
+	if len(tools) != 13 {
+		t.Fatalf("MCP 工具数量应为 13，实际=%d", len(tools))
 	}
 	wsCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
 		"name":      "list_workspaces",
@@ -299,47 +299,63 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("MCP list_workspaces 调用失败: %+v", wsCall)
 	}
 
-	// 验证 MCP create_app 已被移除
-	removedCreateCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
-		"name":      "create_app",
-		"arguments": map[string]any{"name": "should-fail", "mode": "code", "runtime": "node", "pool": "private-docker"},
+	// 验证 MCP create_app 可新建免费版应用（强制绑定免费套餐且关闭超额按量）
+	mcpCreateCall := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "create_app",
+		"arguments": map[string]any{
+			"slug": "mcp-free-app", "mode": "code", "runtime": "node", "pool_slug": "private-docker",
+		},
 	})
-	if resObj, ok := removedCreateCall["result"].(map[string]any); ok {
-		if isErr, _ := resObj["isError"].(bool); !isErr {
-			t.Fatalf("已移除的 MCP create_app 不应调用成功: %+v", removedCreateCall)
+	if resObj, ok := mcpCreateCall["result"].(map[string]any); !ok || resObj["isError"] == true {
+		t.Fatalf("MCP create_app 创建免费应用失败: %+v", mcpCreateCall)
+	}
+	if sc, ok := mcpCreateCall["result"].(map[string]any)["structuredContent"].(map[string]any); ok {
+		appObj, _ := sc["app"].(map[string]any)
+		planObj, _ := appObj["active_plan"].(map[string]any)
+		if planObj == nil || planObj["plan_code"] != "free" || planObj["overage_payg"] == true {
+			t.Fatalf("MCP create_app 必须绑定免费套餐且关闭超额按量: %+v", sc)
 		}
 	}
 
-	// 查询可选套餐列表获取免费版 plan_id
+	// 查询可选套餐列表获取免费版与付费版 plan_id
 	_, plansRes := doJSON[map[string]any](t, baseURL, http.MethodGet, "/api/v1/billing/plans", aliceJWT, nil)
 	if plansRes.Code != 0 {
 		t.Fatalf("查询套餐列表失败: %+v", plansRes)
 	}
 	rawPlans, _ := plansRes.Data["plans"].([]any)
-	var freePlanID int64
+	var freePlanID, paidPlanID int64
 	for _, rp := range rawPlans {
 		m, _ := rp.(map[string]any)
 		if m["code"] == "free" {
 			freePlanID = int64(m["id"].(float64))
-			break
+		} else if price, ok := m["price_month_micro"].(float64); ok && price > 0 && paidPlanID == 0 {
+			paidPlanID = int64(m["id"].(float64))
 		}
 	}
 	if freePlanID <= 0 {
 		t.Fatalf("未找到默认免费版套餐: %+v", plansRes.Data)
 	}
 
-	// 验证不选套餐或使用 PAT 均无法创建应用
+	// 验证未选套餐（Web JWT）、PAT 开启超额按量或 PAT 选付费套餐均被拒绝
 	_, noPlanRes := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps", aliceJWT, map[string]any{
 		"slug": "no-plan-app", "pool_slug": "private-docker", "mode": "code", "runtime": "node",
 	})
 	if noPlanRes.Code == 0 {
 		t.Fatalf("未选择套餐时不应允许创建应用")
 	}
-	_, patCreateRes := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps", aiPAT, map[string]any{
-		"slug": "pat-app", "pool_slug": "private-docker", "plan_id": freePlanID, "mode": "code", "runtime": "node",
+	_, patOverageRes := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps", aiPAT, map[string]any{
+		"slug": "pat-overage-app", "pool_slug": "private-docker", "plan_id": freePlanID, "overage_payg": true, "mode": "code", "runtime": "node",
 	})
-	if patCreateRes.Code == 0 {
-		t.Fatalf("PAT 不应允许直接创建应用（必须在网站管理台新建）")
+	if patOverageRes.Code == 0 {
+		t.Fatalf("PAT 不应允许开启超额按量创建应用")
+	}
+	if paidPlanID > 0 {
+		_, patPaidRes := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps", aiPAT, map[string]any{
+			"slug": "pat-paid-app", "pool_slug": "private-docker", "plan_id": paidPlanID, "mode": "code", "runtime": "node",
+		})
+		if patPaidRes.Code == 0 {
+			t.Fatalf("PAT 不应允许创建付费套餐应用")
+		}
 	}
 
 	// 通过网站登录态 JWT 选择免费版套餐创建开启独立 PG Schema 且 token 保护的应用
@@ -366,6 +382,49 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	if byIdDenied.Code == 0 {
 		t.Fatalf("跨租户普通用户不应按 ID 查看到他人空间应用详情")
 	}
+
+	// 验证单应用协作者（app_members）可通过 PAT 绑定协作空间与 MCP 省略 workspace 控制协作应用，且无法越权建应用
+	_, addCollabRes := doJSON[appv1.UpsertMemberRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/alice/apps/score-board/members", aliceJWT, map[string]any{
+		"user_id": regBob.Data.User.Id,
+		"role":    consts.WorkspaceRoleDev,
+	})
+	if addCollabRes.Code != 0 {
+		t.Fatalf("添加单应用协作者 bob 失败: %+v", addCollabRes)
+	}
+	_, bobScopedPAT := doJSON[tokenv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/tokens", bobJWT, map[string]any{
+		"name": "bob-collab-scoped", "workspace_slug": "alice", "scopes": []string{consts.ScopeAll},
+	})
+	if bobScopedPAT.Code != 0 || bobScopedPAT.Data.PlainToken == "" {
+		t.Fatalf("单应用协作者应允许签发限定至协作空间的 PAT: %+v", bobScopedPAT)
+	}
+	_, bobGlobalPAT := doJSON[tokenv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/tokens", bobJWT, map[string]any{
+		"name": "bob-collab-global", "scopes": []string{consts.ScopeAll},
+	})
+	if bobGlobalPAT.Code != 0 || bobGlobalPAT.Data.PlainToken == "" {
+		t.Fatalf("签发 bob 全局 PAT 失败: %+v", bobGlobalPAT)
+	}
+	// 全局 PAT 省略 workspace 参数应能自动定位协作应用 score-board 并写入环境变量
+	collabEnvCall := callMCP(t, baseURL, bobGlobalPAT.Data.PlainToken, "tools/call", map[string]any{
+		"name":      "set_env",
+		"arguments": map[string]any{"app": "score-board", "vars": map[string]any{"COLLAB_CHECK": "ok"}},
+	})
+	if resObj, ok := collabEnvCall["result"].(map[string]any); !ok || resObj["isError"] == true {
+		t.Fatalf("单应用协作者通过 MCP 省略 workspace 控制协作应用失败: %+v", collabEnvCall)
+	}
+	// 单应用协作者在协作空间中无权新建应用
+	collabCreateDenied := callMCP(t, baseURL, bobScopedPAT.Data.PlainToken, "tools/call", map[string]any{
+		"name":      "create_app",
+		"arguments": map[string]any{"workspace": "alice", "slug": "collab-forbidden", "mode": "code", "runtime": "node"},
+	})
+	if resObj, ok := collabCreateDenied["result"].(map[string]any); !ok || resObj["isError"] != true {
+		t.Fatalf("单应用协作者不应被允许在协作空间新建应用: %+v", collabCreateDenied)
+	}
+	// 清理测试协作者与临时环境变量，保持后续隔离断言状态一致
+	_, _ = doJSON[appv1.RemoveMemberRes](t, baseURL, http.MethodDelete, fmt.Sprintf("/api/v1/workspaces/alice/apps/score-board/members/%d", regBob.Data.User.Id), aliceJWT, nil)
+	_ = callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name":      "set_env",
+		"arguments": map[string]any{"app": "score-board", "vars": map[string]any{"COLLAB_CHECK": nil}},
+	})
 
 	// 验证未分配任何用户组的普通用户 bob 禁止创建应用
 	_, bobNoGroupApp := doJSON[appv1.CreateRes](t, baseURL, http.MethodPost, "/api/v1/workspaces/bob/apps", bobJWT, map[string]any{

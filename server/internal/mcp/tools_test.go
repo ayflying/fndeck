@@ -5,16 +5,23 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	appv1 "github.com/ayflying/fndeck/server/api/app/v1"
+	nodev1 "github.com/ayflying/fndeck/server/api/node/v1"
+	wsv1 "github.com/ayflying/fndeck/server/api/workspace/v1"
+	"github.com/ayflying/fndeck/server/internal/consts"
+	svcWorkspace "github.com/ayflying/fndeck/server/internal/service/workspace"
 )
 
-// TestToolDefinitionsPreciselyTwelve 验证 MCP 工具清单保持精简的 12 个核心工具（含 list_workspaces 与大包短效直传 prepare_deploy_upload），
-// 且已移除的创建/高危/低频工具（create_app / delete_app / rollback_app / manage_domain / manage_files）不再暴露。
-func TestToolDefinitionsPreciselyTwelve(t *testing.T) {
+// TestToolDefinitionsPreciselyThirteen 验证 MCP 工具清单保持精简的 13 个核心工具（含仅限免费版的 create_app、list_workspaces 与大包短效直传 prepare_deploy_upload），
+// 且高危/低频工具（delete_app / rollback_app / manage_domain / manage_files）仍不暴露。
+func TestToolDefinitionsPreciselyThirteen(t *testing.T) {
 	defs := toolDefinitions()
 	wantNames := []string{
 		"list_workspaces",
 		"list_nodes",
 		"list_apps",
+		"create_app",
 		"prepare_deploy_upload",
 		"deploy_code",
 		"deploy_image",
@@ -39,6 +46,18 @@ func TestToolDefinitionsPreciselyTwelve(t *testing.T) {
 		}
 	}
 
+	// 验证 create_app 严格不暴露付费套餐或超额按量参数，仅允许创建免费版应用
+	createSchema, _ := seen["create_app"]["inputSchema"].(map[string]any)
+	createProps, _ := createSchema["properties"].(map[string]any)
+	for _, forbidden := range []string{"plan_id", "overage_payg"} {
+		if _, ok := createProps[forbidden]; ok {
+			t.Fatalf("MCP create_app 不应暴露计费参数 %s", forbidden)
+		}
+	}
+	if _, ok := createProps["slug"]; !ok {
+		t.Fatalf("MCP create_app 缺少 slug 参数定义")
+	}
+
 	// 验证 deploy_code 与 deploy_static 均已开放 upload_id 入参（与 files 二选一）
 	for _, toolName := range []string{"deploy_code", "deploy_static"} {
 		schema, _ := seen[toolName]["inputSchema"].(map[string]any)
@@ -49,7 +68,7 @@ func TestToolDefinitionsPreciselyTwelve(t *testing.T) {
 	}
 
 	srv := New()
-	for _, removed := range []string{"create_app", "delete_app", "rollback_app", "manage_domain", "manage_files"} {
+	for _, removed := range []string{"delete_app", "rollback_app", "manage_domain", "manage_files"} {
 		if _, ok := seen[removed]; ok {
 			t.Fatalf("已移除的 MCP 工具不应继续暴露: %s", removed)
 		}
@@ -57,5 +76,75 @@ func TestToolDefinitionsPreciselyTwelve(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "未知 MCP 工具") {
 			t.Fatalf("调用已移除工具 %s 应返回未知工具错误，实际 err=%v", removed, err)
 		}
+	}
+}
+
+func TestPickUniqueWorkspaceForApp(t *testing.T) {
+	items := []appv1.AppItem{
+		{WorkspaceSlug: "bob", Slug: "my-own-app"},
+		{WorkspaceSlug: "alice", Slug: "shared-collab-app"},
+		{WorkspaceSlug: "bob", Slug: "dup-app"},
+		{WorkspaceSlug: "alice", Slug: "dup-app"},
+	}
+
+	// 单应用协作者省略 workspace 时应能直接定位到协作空间
+	ws, err := pickUniqueWorkspaceForApp(items, "shared-collab-app")
+	if err != nil || ws != "alice" {
+		t.Fatalf("预期唯一命中协作空间 alice，实际 ws=%q err=%v", ws, err)
+	}
+
+	// 跨空间同名应用应返回明确的消歧报错
+	ws, err = pickUniqueWorkspaceForApp(items, "dup-app")
+	if err == nil || !strings.Contains(err.Error(), "请显式传入 workspace") {
+		t.Fatalf("跨空间同名应用应提示指定 workspace，实际 ws=%q err=%v", ws, err)
+	}
+
+	// 未命中返回空串与 nil，交由下游标准逻辑处理
+	ws, err = pickUniqueWorkspaceForApp(items, "not-exists")
+	if err != nil || ws != "" {
+		t.Fatalf("未命中时应返回空串，实际 ws=%q err=%v", ws, err)
+	}
+}
+
+func TestPickWritableWorkspace(t *testing.T) {
+	// 跳过仅 app_collaborator / viewer 角色，选择首个 developer+ 空间
+	ws, err := pickWritableWorkspace([]wsv1.WorkspaceItem{
+		{Slug: "shared-ws", Role: svcWorkspace.RoleAppCollaborator},
+		{Slug: "readonly-ws", Role: consts.WorkspaceRoleViewer},
+		{Slug: "dev-ws", Role: consts.WorkspaceRoleDev},
+		{Slug: "own-ws", Role: consts.WorkspaceRoleOwner},
+	}, false)
+	if err != nil || ws != "dev-ws" {
+		t.Fatalf("预期选择首个 developer+ 空间 dev-ws，实际 ws=%q err=%v", ws, err)
+	}
+
+	// 若仅有协作空间和只读空间，应拒绝自动新建
+	_, err = pickWritableWorkspace([]wsv1.WorkspaceItem{
+		{Slug: "shared-ws", Role: svcWorkspace.RoleAppCollaborator},
+		{Slug: "readonly-ws", Role: consts.WorkspaceRoleViewer},
+	}, false)
+	if err == nil {
+		t.Fatalf("无 developer+ 空间时应返回权限错误")
+	}
+}
+
+func TestPickPreferredPoolSlug(t *testing.T) {
+	slug, err := pickPreferredPoolSlug([]nodev1.NodePoolItem{
+		{Slug: "offline-pool", OnlineNodes: 0},
+		{Slug: "online-pool", OnlineNodes: 2},
+	})
+	if err != nil || slug != "online-pool" {
+		t.Fatalf("预期优先选择在线节点池 online-pool，实际 slug=%q err=%v", slug, err)
+	}
+
+	slug, err = pickPreferredPoolSlug([]nodev1.NodePoolItem{
+		{Slug: "offline-only", OnlineNodes: 0},
+	})
+	if err != nil || slug != "offline-only" {
+		t.Fatalf("无在线节点时应兜底首个可见池 offline-only，实际 slug=%q err=%v", slug, err)
+	}
+
+	if _, err = pickPreferredPoolSlug(nil); err == nil {
+		t.Fatalf("空节点池列表应返回错误")
 	}
 }

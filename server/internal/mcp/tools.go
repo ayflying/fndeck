@@ -49,6 +49,23 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name":        "create_app",
+			"description": "在指定工作空间新建免费版迷你应用（仅支持绑定平台免费套餐且强制关闭超额按量，零扣费；受用户组免费应用数量上限约束，付费套餐请在控制台创建）。创建后直接返回公网地址与可选访问令牌，可紧接着调用 deploy_code / deploy_image / deploy_static 发布上线。",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"slug"},
+				"properties": map[string]any{
+					"workspace":       map[string]any{"type": "string", "description": "可选工作空间 slug（留空默认选择首个具备开发权限的工作空间；单应用协作者不可在他人空间建应用）"},
+					"slug":            map[string]any{"type": "string", "description": "应用短名（2~32 位小写字母、数字或中划线，首尾须为字母或数字，如 score-board）"},
+					"pool_slug":       map[string]any{"type": "string", "description": "可选目标节点池 slug（留空自动选择当前空间有权调度的首个在线节点池，可先调 list_nodes 查看）"},
+					"mode":            map[string]any{"type": "string", "enum": []string{"code", "image"}, "description": "运行轨道：code（热加载云函数，默认）或 image（自定义 OCI 容器镜像，需具备对应权限）"},
+					"runtime":         map[string]any{"type": "string", "enum": []string{"node", "bun", "python"}, "description": "代码运行时（mode=code 时生效，默认 node）"},
+					"auth_mode":       map[string]any{"type": "string", "enum": []string{"public", "token"}, "description": "公网访问模式：public（公开，默认）或 token（一次性返回访问令牌）"},
+					"enable_postgres": map[string]any{"type": "boolean", "description": "是否同时分配独立 PostgreSQL Schema（默认 false，需所属用户组开通 PG 权限）"},
+				},
+			},
+		},
+		{
 			"name":        "prepare_deploy_upload",
 			"description": "为大体积代码目录、压缩构建产物（>20KB）或含二进制资源的前端 dist 签发一次性短效直传 URL（支持 .tar.gz / .zip，最大 64MB，同时支持整包直传与分片上传合并以穿透反代大小限制与弱网续传，有效期 10 分钟、用完即焚、不暴露长期 PAT）。上传完成后将 upload_id 传给 deploy_code 或 deploy_static 即可发布。",
 			"inputSchema": map[string]any{
@@ -248,6 +265,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return s.appSvc.List(ctx, &appv1.ListReq{Ws: ws})
 
+	case "create_app":
+		return s.handleCreateApp(ctx, rawArgs)
+
 	case "prepare_deploy_upload":
 		return s.handlePrepareDeployUpload(ctx, rawArgs)
 
@@ -264,7 +284,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return nil, gerror.Wrap(err, "解析 deploy_code 参数失败")
 		}
-		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		ws, err := s.resolveWorkspaceForApp(ctx, args.Workspace, args.App)
 		if err != nil {
 			return nil, err
 		}
@@ -290,7 +310,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return nil, gerror.Wrap(err, "解析 deploy_image 参数失败")
 		}
-		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		ws, err := s.resolveWorkspaceForApp(ctx, args.Workspace, args.App)
 		if err != nil {
 			return nil, err
 		}
@@ -312,7 +332,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return nil, gerror.Wrap(err, "解析 set_env 参数失败")
 		}
-		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		ws, err := s.resolveWorkspaceForApp(ctx, args.Workspace, args.App)
 		if err != nil {
 			return nil, err
 		}
@@ -334,7 +354,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return nil, gerror.Wrap(err, "解析 get_logs 参数失败")
 		}
-		ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+		ws, err := s.resolveWorkspaceForApp(ctx, args.Workspace, args.App)
 		if err != nil {
 			return nil, err
 		}
@@ -364,7 +384,7 @@ func (s *Server) handleQueryKV(ctx context.Context, rawArgs json.RawMessage) (an
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, gerror.Wrap(err, "解析 query_kv 参数失败")
 	}
-	ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+	ws, err := s.resolveWorkspaceForApp(ctx, args.Workspace, args.App)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +435,7 @@ func (s *Server) handleQueryAppSQL(ctx context.Context, rawArgs json.RawMessage)
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, gerror.Wrap(err, "解析 query_app_sql 参数失败")
 	}
-	wsSlug, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+	wsSlug, err := s.resolveWorkspaceForApp(ctx, args.Workspace, args.App)
 	if err != nil {
 		return nil, err
 	}
@@ -458,7 +478,7 @@ func (s *Server) handleManageCron(ctx context.Context, rawArgs json.RawMessage) 
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, gerror.Wrap(err, "解析 manage_cron 参数失败")
 	}
-	ws, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+	ws, err := s.resolveWorkspaceForApp(ctx, args.Workspace, args.App)
 	if err != nil {
 		return nil, err
 	}

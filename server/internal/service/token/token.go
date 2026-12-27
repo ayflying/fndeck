@@ -67,7 +67,9 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 	var boundWorkspaceId int64
 	var boundWorkspaceSlug, boundWorkspaceName string
 	if wsSlug := strings.TrimSpace(req.WorkspaceSlug); wsSlug != "" {
-		ws, _, wsErr := s.wsSvc.RequireWorkspaceRole(ctx, wsSlug, consts.WorkspaceRoleViewer, "")
+		// 使用 ResolveWorkspaceAccess 同时允许空间成员与单应用直邀协作者将 PAT 限定至该协作空间；
+		// 实际访问应用时仍由 RequireAppRole 严格校验 app_members，单应用协作者无法越权访问同空间其他应用。
+		ws, _, _, wsErr := s.wsSvc.ResolveWorkspaceAccess(ctx, wsSlug, "")
 		if wsErr != nil {
 			return nil, wsErr
 		}
@@ -181,7 +183,8 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 		boundName string
 	)
 	if wsSlug := strings.TrimSpace(req.WorkspaceSlug); wsSlug != "" {
-		ws, _, wsErr := s.wsSvc.RequireWorkspaceRole(ctx, wsSlug, consts.WorkspaceRoleViewer, "")
+		// 与 Create 保持一致，允许单应用协作者将 PAT 限定至协作应用所在工作空间
+		ws, _, _, wsErr := s.wsSvc.ResolveWorkspaceAccess(ctx, wsSlug, "")
 		if wsErr != nil {
 			return nil, wsErr
 		}

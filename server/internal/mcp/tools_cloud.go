@@ -12,11 +12,103 @@ import (
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
 
+	appv1 "github.com/ayflying/fndeck/server/api/app/v1"
+	nodev1 "github.com/ayflying/fndeck/server/api/node/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/staticsite"
 )
+
+// handleCreateApp 通过 MCP 创建免费版迷你应用：
+// 服务端强制绑定默认免费套餐并关闭超额按量（OveragePayg=false），完整复用 app.Service.Create 的 RBAC、配额与节点池校验。
+func (s *Server) handleCreateApp(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Workspace      string `json:"workspace"`
+		Slug           string `json:"slug"`
+		PoolSlug       string `json:"pool_slug"`
+		Mode           string `json:"mode"`
+		Runtime        string `json:"runtime"`
+		AuthMode       string `json:"auth_mode"`
+		EnablePostgres bool   `json:"enable_postgres"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, gerror.Wrap(err, "解析 create_app 参数失败")
+	}
+	authUser, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	wsSlug, err := s.resolveWorkspaceForCreateApp(ctx, args.Workspace)
+	if err != nil {
+		return nil, err
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(args.Mode))
+	if mode == "" {
+		mode = consts.AppModeCode
+	}
+	runtime := strings.ToLower(strings.TrimSpace(args.Runtime))
+	if mode == consts.AppModeCode && runtime == "" {
+		runtime = consts.RuntimeNode
+	}
+	if mode == consts.AppModeImage {
+		runtime = ""
+	}
+	authMode := strings.ToLower(strings.TrimSpace(args.AuthMode))
+	if authMode == "" {
+		authMode = consts.AppAuthPublic
+	}
+
+	poolSlug := strings.TrimSpace(args.PoolSlug)
+	if poolSlug == "" {
+		poolSlug, err = s.resolveDefaultPoolSlug(ctx, wsSlug)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	freePlan, err := billing.New().FindDefaultFreePlan(ctx, authUser.IsSuperAdmin())
+	if err != nil {
+		return nil, err
+	}
+
+	return s.appSvc.Create(ctx, &appv1.CreateReq{
+		Ws:             wsSlug,
+		Slug:           strings.ToLower(strings.TrimSpace(args.Slug)),
+		PoolSlug:       poolSlug,
+		PlanId:         freePlan.Id,
+		OveragePayg:    false,
+		Mode:           mode,
+		Runtime:        runtime,
+		AuthMode:       authMode,
+		EnablePostgres: args.EnablePostgres,
+	})
+}
+
+// resolveDefaultPoolSlug 当 create_app 未指定 pool_slug 时，自动挑选当前空间有权调度的首个在线节点池（若均离线则兜底首个可见池）。
+func (s *Server) resolveDefaultPoolSlug(ctx context.Context, wsSlug string) (string, error) {
+	listRes, err := s.nodeSvc.List(ctx, &nodev1.ListReq{WorkspaceSlug: wsSlug})
+	if err != nil {
+		return "", err
+	}
+	return pickPreferredPoolSlug(listRes.Pools)
+}
+
+// pickPreferredPoolSlug 纯函数：优先返回存在在线节点的首个节点池，其次返回首个可见节点池。
+func pickPreferredPoolSlug(pools []nodev1.NodePoolItem) (string, error) {
+	if len(pools) == 0 {
+		return "", gerror.NewCode(gcode.CodeNotAuthorized, "当前账号或工作空间暂无有权调度的节点池，请联系管理员分配节点池权限")
+	}
+	for _, p := range pools {
+		if p.OnlineNodes > 0 && strings.TrimSpace(p.Slug) != "" {
+			return p.Slug, nil
+		}
+	}
+	return pools[0].Slug, nil
+}
 
 // handlePrepareDeployUpload 为指定应用签发短效一次性打包上传 URL 与 upload_id，
 // 供本地终端直接上传 .tar.gz / .zip，避免大模型把大体积打包产物抄录进工具 JSON 参数。
@@ -29,7 +121,7 @@ func (s *Server) handlePrepareDeployUpload(ctx context.Context, rawArgs json.Raw
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, gerror.Wrap(err, "解析 prepare_deploy_upload 参数失败")
 	}
-	wsSlug, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+	wsSlug, err := s.resolveWorkspaceForApp(ctx, args.Workspace, args.App)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +190,7 @@ func (s *Server) handleDeployStatic(ctx context.Context, rawArgs json.RawMessage
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, gerror.Wrap(err, "解析 deploy_static 参数失败")
 	}
-	wsSlug, err := s.resolveWorkspaceSlug(ctx, args.Workspace)
+	wsSlug, err := s.resolveWorkspaceForApp(ctx, args.Workspace, args.App)
 	if err != nil {
 		return nil, err
 	}

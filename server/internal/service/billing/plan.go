@@ -217,6 +217,44 @@ func (s *Service) ListPlans(ctx context.Context, publicOnly bool) ([]PlanView, e
 	return out, nil
 }
 
+// FindDefaultFreePlan 查询可供新应用绑定的默认免费版套餐（要求已启用、价格为 0 且普通用户需公开可见）。
+// 供 MCP create_app 及 PAT 免选付费套餐创建路径统一复用。
+func (s *Service) FindDefaultFreePlan(ctx context.Context, isSuperAdmin bool) (*entity.BillingPlans, error) {
+	var plan *entity.BillingPlans
+	q := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{
+		Code:      FreePlanCode,
+		IsEnabled: true,
+	})
+	if !isSuperAdmin {
+		q = q.Where(do.BillingPlans{IsPublic: true})
+	}
+	if err := q.Scan(&plan); err != nil {
+		return nil, gerror.Wrap(err, "查询默认免费套餐失败")
+	}
+	if plan != nil && IsFreePlan(plan) {
+		return plan, nil
+	}
+
+	plan = nil
+	fallback := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{
+		PriceMonthMicro: 0,
+		IsEnabled:       true,
+	})
+	if !isSuperAdmin {
+		fallback = fallback.Where(do.BillingPlans{IsPublic: true})
+	}
+	if err := fallback.
+		OrderAsc(dao.BillingPlans.Columns().SortOrder).
+		OrderAsc(dao.BillingPlans.Columns().Id).
+		Scan(&plan); err != nil {
+		return nil, gerror.Wrap(err, "查询可用免费套餐失败")
+	}
+	if plan == nil || !IsFreePlan(plan) {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "系统尚未开放可用的免费套餐，暂无法通过 MCP/PAT 创建免费应用")
+	}
+	return plan, nil
+}
+
 // findDefaultFreePlan 查询平台默认免费版套餐模板（优先 code='free'，兜底任意售价为 0 的启用套餐）。
 func (s *Service) findDefaultFreePlan(ctx context.Context) (*entity.BillingPlans, error) {
 	var plan *entity.BillingPlans

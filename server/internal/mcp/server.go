@@ -1,5 +1,5 @@
 // Package mcp 实现面向 AI 客户端的标准 JSON-RPC 2.0 MCP（模型上下文协议）Streamable HTTP 服务。
-// 全部 12 个核心工具严格复用 Hub 内部 service 层与 RBAC/PAT 鉴权门禁，确保与 REST API 行为 100% 一致。
+// 全部 13 个核心工具严格复用 Hub 内部 service 层与 RBAC/PAT 鉴权门禁，确保与 REST API 行为 100% 一致。
 package mcp
 
 import (
@@ -9,8 +9,13 @@ import (
 	"os"
 	"strings"
 
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/net/ghttp"
 
+	appv1 "github.com/ayflying/fndeck/server/api/app/v1"
+	wsv1 "github.com/ayflying/fndeck/server/api/workspace/v1"
+	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
@@ -182,6 +187,98 @@ func (s *Server) resolveWorkspaceSlug(ctx context.Context, provided string) (str
 		return "", nil
 	}
 	return listRes.Items[0].Slug, nil
+}
+
+// resolveWorkspaceForApp 为应用级 MCP 工具解析目标工作空间：
+// - 显式传入 workspace 或使用单空间绑定 PAT 时直接采用对应空间；
+// - 全局 PAT / JWT 省略 workspace 时，自动在全部有权访问的空间（含单应用协作空间）中按 appSlug 唯一定位，
+//   解决单应用协作者默认落到自己个人空间而报“应用不存在”的问题；跨空间同名时返回清晰消歧提示。
+func (s *Server) resolveWorkspaceForApp(ctx context.Context, provided, appSlug string) (string, error) {
+	if slug := strings.TrimSpace(provided); slug != "" {
+		return slug, nil
+	}
+	authUser, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return "", err
+	}
+	if authUser.AuthType == consts.AuthTypePAT && authUser.PATWorkspaceId > 0 {
+		return s.resolveWorkspaceSlug(ctx, "")
+	}
+	targetApp := strings.ToLower(strings.TrimSpace(appSlug))
+	if targetApp != "" {
+		if listRes, listErr := s.appSvc.List(ctx, &appv1.ListReq{Ws: "*"}); listErr == nil && listRes != nil {
+			matchedWS, matchErr := pickUniqueWorkspaceForApp(listRes.Items, targetApp)
+			if matchErr != nil {
+				return "", matchErr
+			}
+			if matchedWS != "" {
+				return matchedWS, nil
+			}
+		}
+	}
+	return s.resolveWorkspaceSlug(ctx, "")
+}
+
+// resolveWorkspaceForCreateApp 为 create_app 工具解析可写工作空间：
+// 省略 workspace 且非单空间 PAT 时，跳过仅有 app_collaborator / viewer 角色的空间，优先选中首个具备 developer+ 角色的自有/成员空间。
+func (s *Server) resolveWorkspaceForCreateApp(ctx context.Context, provided string) (string, error) {
+	if slug := strings.TrimSpace(provided); slug != "" {
+		return slug, nil
+	}
+	authUser, err := bizctx.MustAuthUser(ctx)
+	if err != nil {
+		return "", err
+	}
+	if authUser.AuthType == consts.AuthTypePAT && authUser.PATWorkspaceId > 0 {
+		return s.resolveWorkspaceSlug(ctx, "")
+	}
+	listRes, err := s.wsSvc.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	return pickWritableWorkspace(listRes.Items, authUser.IsSuperAdmin())
+}
+
+// pickUniqueWorkspaceForApp 纯函数：在跨空间可见应用列表中按应用短名唯一定位所属工作空间。
+func pickUniqueWorkspaceForApp(items []appv1.AppItem, appSlug string) (string, error) {
+	target := strings.ToLower(strings.TrimSpace(appSlug))
+	if target == "" {
+		return "", nil
+	}
+	matched := make([]string, 0, 2)
+	seen := make(map[string]bool)
+	for _, it := range items {
+		if strings.ToLower(strings.TrimSpace(it.Slug)) != target {
+			continue
+		}
+		wsSlug := strings.TrimSpace(it.WorkspaceSlug)
+		if wsSlug != "" && !seen[wsSlug] {
+			seen[wsSlug] = true
+			matched = append(matched, wsSlug)
+		}
+	}
+	if len(matched) == 1 {
+		return matched[0], nil
+	}
+	if len(matched) > 1 {
+		return "", gerror.NewCodef(
+			gcode.CodeValidationFailed,
+			"在多个工作空间中均存在名为 %q 的应用（%s），请显式传入 workspace 参数指定目标空间",
+			target, strings.Join(matched, "、"),
+		)
+	}
+	return "", nil
+}
+
+// pickWritableWorkspace 纯函数：从用户可见空间中挑选首个具备 developer+ 写权限的工作空间（跳过 app_collaborator 与 viewer）。
+func pickWritableWorkspace(items []wsv1.WorkspaceItem, isSuperAdmin bool) (string, error) {
+	minRank := consts.WorkspaceRoleRank(consts.WorkspaceRoleDev)
+	for _, w := range items {
+		if isSuperAdmin || consts.WorkspaceRoleRank(w.Role) >= minRank {
+			return w.Slug, nil
+		}
+	}
+	return "", gerror.NewCode(gcode.CodeNotAuthorized, "当前账号没有可新建应用的工作空间（需要目标空间的 developer 或 owner 角色；单应用协作者不能在他人空间新建应用）")
 }
 
 func writeRPC(r *ghttp.Request, resp rpcResponse) {
