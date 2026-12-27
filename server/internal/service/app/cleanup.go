@@ -54,7 +54,6 @@ func (s *Service) purgeAppAllResources(ctx context.Context, ws *entity.Workspace
 	s.purgeAppReleaseArtifacts(ctx, appID)
 	_, _ = dao.AppReleases.Ctx(ctx).Where(do.AppReleases{AppId: appID}).Delete()
 	_, _ = dao.AppDeployments.Ctx(ctx).Where(do.AppDeployments{AppId: appID}).Delete()
-	_, _ = dao.AppPorts.Ctx(ctx).Where(do.AppPorts{AppId: appID}).Delete()
 	_, _ = dao.AppMigrations.Ctx(ctx).Where(do.AppMigrations{AppId: appID}).Delete()
 
 	// 5. 清理加密环境变量（含 FNDECK_DATA_TOKEN）与应用级直邀协作者关系

@@ -48,26 +48,15 @@ type EdgeStaticSite struct {
 	Entries     map[string]EdgeStaticEntry `json:"entries"`
 }
 
-// EdgeAppBackend 描述单个应用在某台算力节点上的多实例后端快照，供边缘网关做负载均衡、一致性哈希与直连 L4 转发。
+// EdgeAppBackend 描述单个应用在某台算力节点上的多实例后端快照，供边缘网关做负载均衡与一致性哈希转发。
 type EdgeAppBackend struct {
-	NodeUID       string         `json:"node_uid"`
-	Region        string         `json:"region,omitempty"` // 算力节点所属地域/分组（用于非粘性策略下的同区亲和转发）
-	Weight        int            `json:"weight"`
-	MaxReplicas   int            `json:"max_replicas"`
-	ReadyReplicas int            `json:"ready_replicas"`
-	ActiveConns   int            `json:"active_conns"`
-	Draining      bool           `json:"draining,omitempty"`
-	DirectL4Host  string         `json:"direct_l4_host,omitempty"` // 节点同内网/组网直连 IP（用于零封装直通 UDP/KCP 与 TCP）
-	L4Ports       map[string]int `json:"l4_ports,omitempty"`       // "<proto>:<container_port>" -> 宿主机映射端口
-}
-
-// EdgeAppL4Port 描述应用在边缘网关上暴露的四层裸 TCP / UDP(KCP) 端口规则。
-type EdgeAppL4Port struct {
-	ID            int64  `json:"id"`
-	Protocol      string `json:"protocol"`
-	ContainerPort int    `json:"container_port"`
-	PublicPort    int    `json:"public_port"`
-	Enabled       bool   `json:"enabled"`
+	NodeUID       string `json:"node_uid"`
+	Region        string `json:"region,omitempty"` // 算力节点所属地域/分组（用于非粘性策略下的同区亲和转发）
+	Weight        int    `json:"weight"`
+	MaxReplicas   int    `json:"max_replicas"`
+	ReadyReplicas int    `json:"ready_replicas"`
+	ActiveConns   int    `json:"active_conns"`
+	Draining      bool   `json:"draining,omitempty"`
 }
 
 // EdgeAppRoute 描述边缘网关热路径路由单个应用所需的完整内存快照（零查库）。
@@ -83,7 +72,6 @@ type EdgeAppRoute struct {
 	RoutingStrategy string           `json:"routing_strategy,omitempty"` // least_conn / round_robin / consistent_hash
 	StickyKey       string           `json:"sticky_key,omitempty"`       // 如 query:room_id / header:X-Room-ID / client_ip
 	Backends        []EdgeAppBackend `json:"backends,omitempty"`         // 跨节点多实例后端列表（为空时回落 AssignedNodeUID）
-	L4Ports         []EdgeAppL4Port  `json:"l4_ports,omitempty"`         // 四层 TCP / UDP(KCP) 暴露端口列表
 	ActiveReleaseID int64            `json:"active_release_id"`
 	AuthMode        string           `json:"auth_mode"`
 	AccessTokenHash string           `json:"access_token_hash,omitempty"`
@@ -157,17 +145,15 @@ type GatewayHeartbeatPayload struct {
 	Draining             bool           `json:"draining,omitempty"`
 	ConnectedAgents      int            `json:"connected_agents"`
 	ActiveConns          int            `json:"active_conns"`
-	ActiveLongConns      int            `json:"active_long_conns,omitempty"` // 实时 WS/SSE/L4 长连接数
+	ActiveLongConns      int            `json:"active_long_conns,omitempty"` // 实时 WS/SSE 长连接数
 	BlockedIPsCount      int            `json:"blocked_ips_count"`
 	PendingLogs          int            `json:"pending_logs"`
 	DroppedLogs          int64          `json:"dropped_logs"`
 	NodeUIDs             []string       `json:"node_uids,omitempty"`
-	NodeUIDsOmitted      bool           `json:"node_uids_omitted,omitempty"` // 为 true 时表示已连节点清单未变化，Hub 复用上次缓存以省流
+	NodeUIDsOmitted      bool           `json:"node_uids_omitted,omitempty"`       // 为 true 时表示已连节点清单未变化，Hub 复用上次缓存以省流
 	AdvertisedPublicURL  string         `json:"advertised_public_url,omitempty"`   // 网关编排通过 FNDECK_PUBLIC_URL 主动上报的公网入口
 	AdvertisedAgentWSURL string         `json:"advertised_agent_ws_url,omitempty"` // 网关编排主动上报或自动推导的 Agent 数据隧道地址
-	AdvertisedQuicAddr   string         `json:"advertised_quic_addr,omitempty"`    // 网关上报的 QUIC Datagram UDP 隧道监听地址（供 NAT 节点穿透 UDP/KCP）
 	AdvertisedPeerURL    string         `json:"advertised_peer_url,omitempty"`     // 网关编排主动上报的跨网关兜底转发地址
-	L4PortRange          string         `json:"l4_port_range,omitempty"`           // 网关开启的四层端口池范围（如 30000-39999）
 	ListenPort           int            `json:"listen_port,omitempty"`             // 网关实际监听端口（用于结合 HostIPs 自动发现）
 	HostIPs              []string       `json:"host_ips,omitempty"`                // 网关本机自动探测到的可达 IPv4 列表
 	Metrics              map[string]any `json:"metrics,omitempty"`

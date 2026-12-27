@@ -2,7 +2,6 @@ package edgegateway
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -60,51 +59,18 @@ func TestBackendSelectorStrategiesAndStickyHash(t *testing.T) {
 	}
 }
 
-func TestEdgeGatewayWebSocketHijackAndL4TCPUDP(t *testing.T) {
+func TestEdgeGatewayWebSocketHijackZeroCopy(t *testing.T) {
 	secguard.ResetLocalStateForTest()
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
 
-	// 1. 构建纯内存快照与模拟 Agent 并行数据隧道 + QUIC UDP 隧道
 	store := NewStore("", "", 8)
 	agentHub := tunnel.NewHub()
 
-	// 启动模拟本地 UDP/KCP 游戏容器
-	udpEcho, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udpEcho.Close()
-	go func() {
-		buf := make([]byte, 2048)
-		for {
-			n, addr, rErr := udpEcho.ReadFrom(buf)
-			if rErr != nil {
-				return
-			}
-			_, _ = udpEcho.WriteTo(append([]byte("kcp-ok:"), buf[:n]...), addr)
-		}
-	}()
-
-	// 启动 QUIC Datagram 服务端与 Agent 客户端
-	quicSrv := tunnel.NewQuicUDPServer("127.0.0.1:0", func(nodeUID, tok string) bool {
-		return nodeUID == "node-l4" && tok == "tok-l4"
-	})
-	quicAddr, err := quicSrv.Start(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		_ = tunnel.RunQuicUDPClient(ctx, quicAddr, "node-l4", "tok-l4", testUDPTarget(udpEcho.LocalAddr().String()))
-	}()
-
-	// 挂接模拟 Agent yamux 隧道，分别处理 HTTP/WS Upgrade 与裸 TCP 流量
 	p1, p2 := net.Pipe()
 	agentSess, _ := yamux.Server(p1, tunnel.NewYamuxConfig())
 	gwSess, _ := yamux.Client(p2, tunnel.NewYamuxConfig())
 	defer agentSess.Close()
 	defer gwSess.Close()
-	go agentHub.AttachExternalSession("node-l4", "127.0.0.1", gwSess)
+	go agentHub.AttachExternalSession("node-ws", "127.0.0.1", gwSess)
 
 	go func() {
 		for {
@@ -116,15 +82,7 @@ func TestEdgeGatewayWebSocketHijackAndL4TCPUDP(t *testing.T) {
 				defer stream.Close()
 				br := bufio.NewReader(stream)
 				_, _ = br.ReadByte() // StreamTypeProxy
-				line, _ := br.ReadBytes('\n')
-				if strings.Contains(string(line), `"protocol":"tcp"`) {
-					// 模拟裸 TCP 游戏服回声
-					buf := make([]byte, 256)
-					n, _ := br.Read(buf)
-					_, _ = stream.Write(append([]byte("tcp-ok:"), buf[:n]...))
-					return
-				}
-				// 模拟 WebSocket 101 握手并原样回显一帧数据
+				_, _ = br.ReadBytes('\n')
 				req, rErr := http.ReadRequest(br)
 				if rErr != nil {
 					return
@@ -136,85 +94,34 @@ func TestEdgeGatewayWebSocketHijackAndL4TCPUDP(t *testing.T) {
 		}
 	}()
 
-	// 选 2 个空闲端口给 L4 TCP 与 UDP 测试
-	tcpFreeLn, _ := net.Listen("tcp", "127.0.0.1:0")
-	pubTCPPort := tcpFreeLn.Addr().(*net.TCPAddr).Port
-	_ = tcpFreeLn.Close()
-	udpFreePC, _ := net.ListenPacket("udp", "127.0.0.1:0")
-	pubUDPPort := udpFreePC.LocalAddr().(*net.UDPAddr).Port
-	_ = udpFreePC.Close()
-	minP, maxP := pubTCPPort, pubUDPPort
-	if minP > maxP {
-		minP, maxP = maxP, minP
-	}
-
-	srvHandler := NewServer("gw-l4-test", store, agentHub, nil, nil)
-	l4Mgr := NewL4ProxyManager(ctx, fmt.Sprintf("%d-%d", minP, maxP), store, agentHub, quicSrv, srvHandler.Selector(), srvHandler.AddLongConns)
-	defer l4Mgr.CloseAll()
-	store.SetSnapshotCallback(l4Mgr.SyncFromSnapshot)
-
+	srvHandler := NewServer("gw-ws-test", store, agentHub, nil, nil)
 	store.ApplySnapshot(&tunnel.EdgeSnapshot{
 		Version:    1,
 		BaseDomain: "fn.test.local",
 		Nodes: map[string]tunnel.EdgeNodeInfo{
-			"node-l4": {NodeID: 1, NodeUID: "node-l4", DriverType: consts.DriverDocker, Status: "online"},
+			"node-ws": {NodeID: 1, NodeUID: "node-ws", DriverType: consts.DriverDocker, Status: "online"},
 		},
 		Apps: []tunnel.EdgeAppRoute{
 			{
 				AppID:           700,
 				WorkspaceSlug:   "game",
 				AppSlug:         "arena",
-				AssignedNodeUID: "node-l4",
+				AssignedNodeUID: "node-ws",
 				ActiveReleaseID: 1,
 				AuthMode:        consts.AppAuthPublic,
 				Status:          consts.AppStatusRunning,
-				Backends:        []tunnel.EdgeAppBackend{{NodeUID: "node-l4", Weight: 100}},
-				L4Ports: []tunnel.EdgeAppL4Port{
-					{ID: 1, Protocol: consts.ProtocolTCP, ContainerPort: 9001, PublicPort: pubTCPPort, Enabled: true},
-					{ID: 2, Protocol: consts.ProtocolUDP, ContainerPort: 7777, PublicPort: pubUDPPort, Enabled: true},
-				},
+				Backends:        []tunnel.EdgeAppBackend{{NodeUID: "node-ws", Weight: 100}},
 			},
 		},
 	})
 
-	waitUntil(t, 4*time.Second, "QUIC 与 L4 监听就绪", func() bool {
-		return quicSrv.HasNode("node-l4") && agentHub.HasLocalSession("node-l4")
+	waitUntil(t, 4*time.Second, "Agent 隧道会话就绪", func() bool {
+		return agentHub.HasLocalSession("node-ws")
 	})
-	time.Sleep(150 * time.Millisecond)
 
-	// 验证 1：L4 裸 TCP 零 HTTP 栈透传
-	tcpConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", pubTCPPort), 2*time.Second)
-	if err != nil {
-		t.Fatalf("连接 L4 TCP 端口失败: %v", err)
-	}
-	_, _ = tcpConn.Write([]byte("ping"))
-	_ = tcpConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 64)
-	n, err := tcpConn.Read(buf)
-	_ = tcpConn.Close()
-	if err != nil || string(buf[:n]) != "tcp-ok:ping" {
-		t.Fatalf("L4 TCP 透传结果异常: err=%v got=%q", err, string(buf[:n]))
-	}
-
-	// 验证 2：L4 UDP(KCP) 经 QUIC Datagram 零队头阻塞透传
-	uConn, err := net.DialTimeout("udp", fmt.Sprintf("127.0.0.1:%d", pubUDPPort), 2*time.Second)
-	if err != nil {
-		t.Fatalf("连接 L4 UDP 端口失败: %v", err)
-	}
-	_, _ = uConn.Write([]byte("frame1"))
-	_ = uConn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	un, err := uConn.Read(buf)
-	_ = uConn.Close()
-	if err != nil || string(buf[:un]) != "kcp-ok:frame1" {
-		t.Fatalf("L4 UDP/QUIC 透传结果异常: err=%v got=%q", err, string(buf[:un]))
-	}
-
-	// 验证 3：WebSocket Hijack 原生零拷贝直通（确认绕过 ReverseProxy 正常完成 101 升级与消息收发）
 	wsServer := httptest.NewServer(srvHandler)
 	defer wsServer.Close()
 	wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http") + "/room"
-	hdr := http.Header{}
-	hdr.Set("Host", "arena-game.fn.test.local")
 	rawConn, err := net.DialTimeout("tcp", strings.TrimPrefix(wsServer.URL, "http://"), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -233,10 +140,4 @@ func TestEdgeGatewayWebSocketHijackAndL4TCPUDP(t *testing.T) {
 		t.Fatalf("WebSocket Hijack 双向透传异常: err=%v got=%q", err, string(echoBuf))
 	}
 	_ = websocket.DefaultDialer
-}
-
-type testUDPTarget string
-
-func (u testUDPTarget) ResolveLocalUDPTarget(_ context.Context, _ int64, _ int) (string, error) {
-	return string(u), nil
 }

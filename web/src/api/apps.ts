@@ -7,7 +7,6 @@ import type {
   AppMemberItem,
   AppMembersRes,
   AppMigrationItem,
-  AppPortItem,
   AppAccessStats,
   KVItem,
   ReleaseItem,
@@ -144,29 +143,6 @@ export function updateAppApi(
 export function getAppEndpointsApi(ws: string, app: string) {
   return requestApi<AppEndpointsRes>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/endpoints`,
-  );
-}
-
-export function createAppPortApi(
-  ws: string,
-  app: string,
-  payload: {
-    protocol: 'tcp' | 'udp';
-    container_port: number;
-    public_port?: number;
-    note?: string;
-  },
-) {
-  return requestApi<{ port: AppPortItem }>(
-    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/ports`,
-    { method: 'POST', body: payload },
-  );
-}
-
-export function deleteAppPortApi(ws: string, app: string, portId: number) {
-  return requestApi<{ deleted: boolean }>(
-    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/ports/${portId}`,
-    { method: 'DELETE' },
   );
 }
 

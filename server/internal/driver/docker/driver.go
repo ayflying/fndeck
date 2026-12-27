@@ -522,7 +522,7 @@ func (d *Driver) resolveLogTargets(appID int64, filterInstance string) []logTarg
 	return out
 }
 
-// HandleProxyStream 承接隧道转发的七层 HTTP/WebSocket 与四层裸 TCP 流量：
+// HandleProxyStream 承接隧道转发的七层 HTTP/WebSocket 流量：
 // 支持显式 InstanceID 定向、StickyKey 同机一致性哈希与默认最少连接副本选择，同时维护精确活跃连接计数保护在线长连接不被回收。
 func (d *Driver) HandleProxyStream(ctx context.Context, hdr tunnel.ProxyHeader, stream net.Conn, buffered io.Reader) error {
 	rep, err := d.selectOrScaleReplica(ctx, hdr.AppID, strings.TrimSpace(hdr.InstanceID), strings.TrimSpace(hdr.StickyKey))
@@ -530,13 +530,6 @@ func (d *Driver) HandleProxyStream(ctx context.Context, hdr tunnel.ProxyHeader, 
 		return err
 	}
 	targetPort := rep.hostPort
-	if strings.EqualFold(strings.TrimSpace(hdr.Protocol), consts.ProtocolTCP) && hdr.ContainerPort > 0 {
-		if l4p := rep.l4HostPorts[fmt.Sprintf("%s:%d", consts.ProtocolTCP, hdr.ContainerPort)]; l4p > 0 {
-			targetPort = l4p
-		} else {
-			return gerror.Newf("应用 %d 未映射 TCP 端口 %d", hdr.AppID, hdr.ContainerPort)
-		}
-	}
 
 	rep.activeConns.Add(1)
 	defer func() {
@@ -666,14 +659,12 @@ func (d *Driver) ensureNetwork(ctx context.Context) error {
 	return d.ensureIsolatedNetwork(ctx)
 }
 
-func (d *Driver) createContainerWithL4(
+func (d *Driver) createContainer(
 	ctx context.Context,
 	name, instanceID, image string,
 	spec tunnel.ReleaseSpec,
 	codeDir, depsDir string,
 	hostPort int,
-	l4BindIP string,
-	l4Bindings map[string]int,
 ) error {
 	envs := make([]string, 0, len(spec.EnvVars)+5)
 	for k, v := range spec.EnvVars {
@@ -726,24 +717,6 @@ func (d *Driver) createContainerWithL4(
 		portKey: []map[string]string{
 			{"HostIp": "127.0.0.1", "HostPort": fmt.Sprintf("%d", hostPort)},
 		},
-	}
-	if strings.TrimSpace(l4BindIP) == "" {
-		l4BindIP = "127.0.0.1"
-	}
-	for _, p := range spec.L4Ports {
-		proto := strings.ToLower(strings.TrimSpace(p.Protocol))
-		if p.ContainerPort <= 0 || (proto != consts.ProtocolTCP && proto != consts.ProtocolUDP) {
-			continue
-		}
-		hp := l4Bindings[fmt.Sprintf("%s:%d", proto, p.ContainerPort)]
-		if hp <= 0 {
-			continue
-		}
-		k := fmt.Sprintf("%d/%s", p.ContainerPort, proto)
-		exposedPorts[k] = map[string]any{}
-		portBindings[k] = []map[string]string{
-			{"HostIp": l4BindIP, "HostPort": fmt.Sprintf("%d", hp)},
-		}
 	}
 
 	memBytes := int64(spec.MemoryMB) * 1024 * 1024

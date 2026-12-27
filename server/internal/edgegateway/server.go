@@ -24,14 +24,14 @@ import (
 const (
 	// defaultEdgeMaxConns 纯边缘网关单实例 HTTP 短请求并发硬上限（可通过 FNDECK_MAX_CONNS 调整）。
 	defaultEdgeMaxConns = 8192
-	// defaultEdgeMaxLongConns 纯边缘网关单实例 WebSocket / SSE / L4 TCP 长连接独立并发上限（可通过 FNDECK_MAX_LONG_CONNS 调整）。
+	// defaultEdgeMaxLongConns 纯边缘网关单实例 WebSocket / SSE 长连接独立并发上限（可通过 FNDECK_MAX_LONG_CONNS 调整）。
 	defaultEdgeMaxLongConns = 50000
 )
 
-// Server 为纯边缘零主库入口 HTTP/HTTPS 服务，与 proxy.go、ws_hijack.go、balancer.go、l4_proxy.go 按职责拆分：
+// Server 为纯边缘零主库入口 HTTP/HTTPS 单入口服务，与 proxy.go、ws_hijack.go、balancer.go 按职责拆分：
 // - server.go：入口鉴权、HTTP/长连接双闸门、/health 探针、/agent/connect 防爆破多通道隧道接管、域名路由、静态站点直出；
 // - proxy.go / ws_hijack.go：直连 Ingress、WebSocket Hijack 零拷贝直通、共享 Transport 池与跨网关兜底转发；
-// - balancer.go / l4_proxy.go：多节点路由与一致性哈希粘性路由、四层裸 TCP 与 UDP(KCP) 端口池转发。
+// - balancer.go：多节点路由、同区亲和与一致性哈希粘性路由。
 type Server struct {
 	gatewayUID      string
 	store           *Store
@@ -46,7 +46,6 @@ type Server struct {
 	maxPerIP        int
 	selector        *BackendSelector
 	tunnelTrPool    *tunnelTransportPool
-	l4PortRange     string
 
 	// hostedApps 记录本会话期间已确认托管的 "<node_uid>:<app_id>"，节点重连时清空以触发首包自愈。
 	hostedMu    sync.RWMutex
@@ -94,26 +93,11 @@ func (s *Server) SetConnLimits(maxTotal int64, maxPerIP int) {
 	}
 }
 
-// SetLongConnLimit 配置 WebSocket / SSE / L4 TCP 长连接独立全局并发上限。
+// SetLongConnLimit 配置 WebSocket / SSE 长连接独立全局并发上限。
 func (s *Server) SetLongConnLimit(maxLong int64) {
 	if maxLong > 0 {
 		s.maxLongConns = maxLong
 	}
-}
-
-// SetL4PortRange 记录当前网关启用的四层端口池文本，供 /health 观测输出。
-func (s *Server) SetL4PortRange(r string) {
-	s.l4PortRange = strings.TrimSpace(r)
-}
-
-// Selector 返回当前边缘网关复用的多后端路由选择器（供四层代理复用）。
-func (s *Server) Selector() *BackendSelector {
-	return s.selector
-}
-
-// AddLongConns 增减活跃长连接计数（供四层 TCP 与 WS 长连接共用观测口径）。
-func (s *Server) AddLongConns(delta int64) {
-	s.activeLongConns.Add(delta)
 }
 
 // ActiveConns 返回当前边缘网关正在处理的 HTTP 并发请求数。
@@ -121,7 +105,7 @@ func (s *Server) ActiveConns() int {
 	return int(s.activeConns.Load())
 }
 
-// ActiveLongConns 返回当前边缘网关承载的活跃 WebSocket / L4 长连接总数。
+// ActiveLongConns 返回当前边缘网关承载的活跃 WebSocket / SSE 长连接总数。
 func (s *Server) ActiveLongConns() int {
 	return int(s.activeLongConns.Load())
 }
@@ -220,7 +204,6 @@ func (s *Server) handleHealth(w http.ResponseWriter) {
 		"connected_agents":  len(s.agentHub.OnlineLocalNodeUIDs()),
 		"active_conns":      s.ActiveConns(),
 		"active_long_conns": s.ActiveLongConns(),
-		"l4_port_range":     s.l4PortRange,
 		"blocked_ips":       secguard.LocalBanCount(),
 		"pending_logs":      pendingLogs,
 		"dropped_logs":      droppedLogs,

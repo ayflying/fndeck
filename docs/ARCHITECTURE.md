@@ -1,6 +1,6 @@
 # fndeck 系统架构总览
 
-> 文档状态：已同步当前生产实现（迁移 `000020`；涵盖 Hub 控数分离、纯边缘零主库网关、纯 Docker 跨机 `0 → N` 多实例、零停机逐个滚动更新、万级长连接零拷贝、粘性一致性哈希、L4 TCP/UDP(KCP) + QUIC Datagram 穿透、O(1) Lua 原子 KV 与 Token 内存缓存、节点地域亲和与内网白名单、自定义 OCI 镜像兼容、空间/应用双层协作与 PAT 跨空间操作、CC 全网联防与分级数据池）  
+> 文档状态：已同步当前生产实现（迁移 `000021`；涵盖 Hub 控数分离、纯边缘零主库单入口网关、纯 Docker 跨机 `0 → N` 多实例、零停机逐个滚动更新、万级 WebSocket 长连接零拷贝、粘性一致性哈希、O(1) Lua 原子 KV 与 Token 内存缓存、节点地域亲和与内网白名单、自定义 OCI 镜像兼容、空间/应用双层协作与 PAT 跨空间操作、CC 全网联防与分级数据池）  
 > 目标：为 AI 碎片化开发与中大型实时/游戏服务，提供一套可自托管、支持多用户强隔离、统一纳管 K3s 与纯 Docker 算力池的轻量云函数与弹性服务底座。
 
 ---
@@ -11,10 +11,10 @@
 2. **异构基础设施统一纳管（双引擎均支持 `0 → N` 多实例弹缩）**：
    - **K3s + Knative Serving 算力池**：基于标准并发指标实现容器级 `0 → N` 自动扩缩容与 Revision 秒级回滚。
    - **纯 Docker / 边缘算力池（无需 K3s）**：通过极薄 Go Agent 接入，支持单机 `0 → N` 自动弹缩 + 零停机滚动更新（旧副本 30s 优雅排空），并在多台 Docker 服务器组成的算力池中由 Hub 按负载水位自动跨机扩缩节点，且无需在设备本地暴露公网端口。
-3. **面向大型项目与实时/游戏长连接的高并发数据面**：
-   - Agent ↔ 边缘网关建立并行多通道 `yamux` 数据池，边缘网关对 WebSocket 采用原生 `Hijack()` 零拷贝直通并拆分独立 5 万+ 长连接并发配额。
+3. **面向大型项目与实时/游戏长连接的单入口高并发数据面**：
+   - 全平台收敛至**单一 HTTP/HTTPS/WebSocket 公网入口**（不开放额外裸四层端口池，彻底规避宿主机/网关端口冲突与暴露面风险）；
+   - Agent ↔ 边缘网关建立并行多通道 `yamux` 数据池，边缘网关对 WebSocket 采用原生 `Hijack()` 零拷贝直通并拆分独立 5 万+ 长连接并发配额；
    - 支持应用级粘性一致性哈希路由（如按 `query:room_id` / `header:X-Room-ID` 定向分房）与运行期 `/data/v1/endpoints` 实例自发现。
-   - 支持四层裸 TCP 与 UDP（如 KCP 游戏服）公网端口池，直连节点走原生 UDP 旁路，NAT 节点经 QUIC Unreliable Datagrams 实现零队头阻塞穿透。
 4. **代码与底层解耦**：同一份热加载业务代码不绑定单机环境，可在纯 Docker 节点池与 K3s 弹性池之间平滑一键迁移。
 5. **多用户与安全隔离**：原生支持多用户注册、工作空间隔离、空间级 + 应用级双层协作者 RBAC（基于角色的访问控制）、PAT 全空间/单空间动态作用域、节点池权限边界、边缘 WAF/CC 全网联防与 Docker 双链主机防火墙，避免租户越权或失控代码拖垮宿主机。
 
@@ -23,20 +23,20 @@
 ## 2. 总体拓扑与数据流
 
 ```text
-                公网用户 / 前端应用 / 游戏客户端(HTTP·WS·TCP·UDP/KCP)
+                公网用户 / 前端应用 / 实时客户端(HTTP · HTTPS · WebSocket)
                                │
                  ┌─────────────▼─────────────┐
-                 │ 前置反代/LB (Nginx/Caddy) │  (可选，亦支持网关原生 SNI HTTPS 与 L4 端口直出)
+                 │ 前置反代/LB (Nginx/Caddy) │  (可选，亦支持网关原生 SNI HTTPS 单入口直出)
                  └─────────────┬─────────────┘
-                               │ L7 泛域名/自定义域名 + L4 TCP/UDP(KCP) 端口池
+                               │ 单一七层泛域名 / 自定义域名入口 (HTTP / HTTPS / WSS)
                  ┌─────────────▼─────────────┐
                  │  纯边缘入口网关 1..N 台     │  (fndeck-gateway，零主库/零 Redis)
                  │ • 全内存路由/SNI/静态 LRU  │  • WS Hijack 零拷贝 + 独立 5 万长连接配额
-                 │ • 粘性一致性哈希(分房路由)  │  • L4 TCP/UDP 代理 + QUIC Datagram UDP 隧道
+                 │ • 粘性一致性哈希(分房路由)  │  • 多实例实例级精准路由与同区亲和调度
                  │ • WAF/CC 清洗与全网联防    │  • 日志优先级队列削峰 & 预聚合上报
                  └──────┬─────────────┬──────┘
-         WSS+yamux 控制面│             │ Agent 多通道并行 yamux 池 + QUIC UDP 穿透
-         (快照/联防/上报)│             │ (Hub 自动下发调度，直连节点可走原生 UDP 旁路)
+         WSS+yamux 控制面│             │ Agent 多通道并行 yamux 数据隧道池
+         (快照/联防/上报)│             │ (Hub 自动下发调度，按需懒扩与空闲回收)
         ┌───────────────▼───────┐     │
         │     fndeck Hub 总控    │     │   (GoFrame v2 + PG + Redis)
         │ • FNDECK_ROLE=all|ctrl│     │   • 单一总控，支持控数分离与多副本水平扩容
@@ -75,10 +75,10 @@
 - **双底层弹性驱动（均支持 `0 → N` 多实例）**：
   - `docker` 驱动：支持单机 `0 → N` 并发自动弹缩、零停机滚动更新（30s 长连接优雅排空）、多台纯 Docker 服务器自动跨机扩缩节点及双链宿主防火墙隔离。
   - `k3s-knative` 驱动：基于 Knative Serving 实现 `0 → N` 并发弹缩与 Revision 秒级灰度/回滚。
-- **高并发七层/四层流量与粘性路由**：
+- **单入口高并发七层流量与粘性路由**：
+  - 全平台统一走 HTTP / HTTPS / WebSocket 单一入口（不额外暴露裸四层端口，减少端口冲突与安全暴露面）；
   - WebSocket 原生 `Hijack()` 零拷贝转发 + 多通道并行 `yamux` 隧道池 + 独立 5 万+ 长连接配额；
-  - 应用级 `least_conn` / `round_robin` / `consistent_hash`（Jump Consistent Hash 粘性分房路由）与运行期 `/data/v1/endpoints` 自发现；
-  - 四层裸 TCP 与 UDP（含 KCP 游戏服）公网端口池 + QUIC Unreliable Datagram 无队头阻塞 NAT 穿透。
+  - 应用级 `least_conn` / `round_robin` / `consistent_hash`（Jump Consistent Hash 粘性分房路由）与运行期 `/data/v1/endpoints` 自发现。
 - **分级内置数据层与独立数据池**：
   1. **KV 存储**：优先对接 Redis / Valkey（支持单机/哨兵/Cluster 分片），未配置自动降级回 PG `app_kv`。
   2. **轻量集合与独立 PG Schema**：支持免驱动 `/data/v1/sql` 与 `/data/v1/sql/batch` 事务代理（`SET LOCAL ROLE` 内核级隔离）及传统 `DATABASE_URL`，支持独立 PG/Redis 数据池纳管与跨算力池一键全量迁移。
@@ -104,10 +104,10 @@
 | **Hub 中心控制面** | **Go + GoFrame v2（`gf`）** | 严格遵守 GoFrame 脚手架与分层规范，支持 `FNDECK_ROLE=all|control` 控数分离，统一承担控制面、数据层、计费与边缘调度 |
 | **纯边缘入口网关** | Go（`fndeck-gateway`，零 PG / 零 Redis） | 仅凭 Hub 地址与令牌启动，容器编排配 `FNDECK_PUBLIC_URL` 自动上报（未配自动探测本机 IP+端口），纯内存热路径路由、SNI 证书与 WAF/CC 联防 |
 | **Agent 节点代理** | Go（Docker Official SDK / Kubernetes `client-go`） | 轻量单二进制，仅需配置单个 Hub 地址即可自动并行挂载多台边缘网关隧道，支持 `linux/amd64` 与 `linux/arm64` |
-| **长连接与四层隧道** | 多通道并行 `WSS + yamux` + **QUIC Unreliable Datagrams（`quic-go`）** | 七层与裸 TCP 经多通道并行 `yamux`（默认 4 条）打散消除单 TCP 队头阻塞；WebSocket 走原生 `Hijack()` 零拷贝直通；NAT 节点 UDP/KCP 走 RFC 9221 QUIC Datagram 杜绝 TCP-over-TCP 退化 |
+| **长连接数据隧道** | 多通道并行 `WSS + yamux` | 全部业务流量统一收敛至七层 HTTP/HTTPS/WebSocket 单入口，经多通道并行 `yamux`（默认上限 4 条、按需懒扩）打散消除单 TCP 队头阻塞；WebSocket 走原生 `Hijack()` 零拷贝直通 |
 | **主数据库与内置数据层** | **PostgreSQL（主库/SQL/集合）+ Redis（可选/推荐 KV 与分布式协调）** + `golang-migrate` 迁移 | PG 承载 Hub 元数据、轻量集合与应用独立 Schema；KV 抽象可插拔驱动，接入 Redis（兼容 Valkey / Redis Cluster）卸载高并发缓存压力并支持横向扩容，未配置 Redis 时自动降级回 PG |
 | **K3s 弹性引擎** | K3s + Knative Serving + Kourier（轻量网关） | CNCF 成熟方案，提供标准并发驱动的 `0 → N` 扩缩容与请求队列唤醒 |
-| **前端控制台** | **Vue 3（`<script setup>` + TypeScript + Vite）** | 全屏 Web 管理台，覆盖实时仪表盘、节点与边缘网关调度、多实例与 L4 端口管理、数据池运维、日志观测与账单治理 |
+| **前端控制台** | **Vue 3（`<script setup>` + TypeScript + Vite）** | 全屏 Web 管理台，覆盖实时仪表盘、节点与边缘网关调度、多实例管理、数据池运维、日志观测与账单治理 |
 
 ### 4.2 GoFrame v2 脚手架开发规范
 1. **标准脚手架初始化**：后端工程使用 GoFrame CLI（`gf init`）初始化，严格遵循 GoFrame v2 标准目录分层与工具链（`gf gen dao`、`gf gen ctrl`、`gf build`）。
@@ -144,10 +144,10 @@
 - **双引擎均已支持 `0 → N` 自动多实例弹缩**：
   - **K3s 节点池**：基于 Knative Serving 按并发自动弹缩；
   - **纯 Docker 节点池（已升级）**：解除单实例限制，支持**单机按并发阈值自动拉起/回收多容器 + 零停机滚动发版（旧副本优雅排空）**，并在多机纯 Docker 池中由 Hub 巡检按负载水位（扩容 15s 防抖、缩容 5min 防抖）**自动跨机扩缩节点**。
-- **高并发长连接与四层协议（TCP / UDP / KCP）支持（已落地）**：
+- **单入口高并发长连接与粘性路由（已落地）**：
+  - 全平台统一采用 HTTP / HTTPS / WebSocket 单入口（已移除高风险的裸四层端口池暴露，避免端口冲突与非预期公网暴露）；
   - 边缘网关 WebSocket 走原生 `Hijack()` 零拷贝直通、普通 HTTP 复用共享 `Transport` 与缓冲池，HTTP 与长连接使用独立并发配额（单网关默认支持 5 万长连接）；
   - Agent ↔ 边缘网关默认维护多条并行 `yamux` 数据通道消除单 TCP 队头阻塞；
-  - 边缘网关支持可配四层端口池（`FNDECK_L4_PORT_RANGE`，默认 `30000-39999`）暴露裸 TCP 与 UDP（含 KCP 游戏服），直连/组网节点走原生 UDP→UDP 透传，NAT 节点经 **QUIC Unreliable Datagrams（`quic-go`）** 实现零队头阻塞穿透；
   - 应用级支持 `least_conn` / `round_robin` / `consistent_hash`（按 `query:room_id` / `header:X-Room-ID` / `client_ip` 实现跨机与同机多副本实例级 Jump Consistent Hash，支持 `X-Fndeck-Instance` 定向与 `min_scale == max_scale` 锁定固定副本防脑裂），单实例并发上限放开至 `50000`，容器显式注入 `FNDECK_NODE_UID` / `FNDECK_INSTANCE_ID`、配置 `nofile=65535` 与可配排空宽限期 + `/__drain` 提前通知，并支持边缘网关与算力节点按 `region` 同区亲和调度及可信代理/标准 CDN 源 IP 头防伪造提取。
 - **Hub 多副本水平扩容（已落地）**：多副本部署时通过共享 Redis 承担 **Agent 归属路由、分布式 Lua QPS 限流、分布式任务/结算防重锁、网关 60 分钟流量指标全局聚合、以及 Pub/Sub 热配置与缓存失效跨副本广播**，配合共享 S3 兼容对象存储存放代码包、云存储文件与静态站点产物，彻底消除控制面与网关进程内单点状态。
 - **Hub 中枢总控 + 纯边缘零主库 Gateway 架构（已落地）**：
@@ -237,8 +237,8 @@ fndeck/
 │   │   │   ├── do/                  # 数据操作对象（由 gf gen dao 生成，严禁手改）
 │   │   │   └── entity/              # 数据表实体模型（由 gf gen dao 生成，严禁手改）
 │   │   ├── gateway/                 # Hub 内置泛域名网关、响应安全清洗、限流与隧道转发
-│   │   ├── edgegateway/             # 纯边缘零主库网关引擎（内存快照、balancer 粘性哈希、ws_hijack 零拷贝、l4_proxy 四层代理、自上报发现、排队上报）
-│   │   ├── tunnel/                  # Hub ↔ Agent / Gateway 加密长连接、多通道 yamux 连接池、quic_udp 数据报隧道与自动调度
+│   │   ├── edgegateway/             # 纯边缘零主库网关引擎（内存快照、balancer 粘性哈希、ws_hijack 零拷贝、自上报发现、排队上报）
+│   │   ├── tunnel/                  # Hub ↔ Agent / Gateway 加密长连接、多通道 yamux 连接池与自动调度
 │   │   ├── hostmetrics/             # 宿主机 CPU/内存/磁盘/网络与可达 IP 探测公共模块
 │   │   └── driver/                  # Agent 侧统一驱动接口与 docker（replicas 多实例弹缩、双链防火墙与装包守卫）/ knative 双实现
 │   └── manifest/

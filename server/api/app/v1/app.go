@@ -27,9 +27,8 @@ type AppReplicaEndpoint struct {
 	Container   string         `json:"container,omitempty"    dc:"容器名称"`
 	Running     bool           `json:"running"                dc:"是否处于运行态"`
 	Draining    bool           `json:"draining,omitempty"     dc:"是否正在排空等待旧连接退出"`
-	ActiveConns int64          `json:"active_conns"           dc:"当前活跃连接数（含长连接）"`
-	LocalPort   int            `json:"local_port,omitempty"   dc:"宿主机本地回环端口"`
-	L4Ports     map[string]int `json:"l4_ports,omitempty"     dc:"容器四层端口到宿主机映射端口（如 udp:7777 -> 41234）"`
+	ActiveConns int64  `json:"active_conns"           dc:"当前活跃连接数（含长连接）"`
+	LocalPort   int    `json:"local_port,omitempty"   dc:"宿主机本地回环端口"`
 }
 
 // AppDeploymentItem 描述应用在某台算力节点上的多实例部署与健康概览。
@@ -46,16 +45,6 @@ type AppDeploymentItem struct {
 	Status          string               `json:"status"           dc:"部署状态"`
 	Draining        bool                 `json:"draining"         dc:"是否排空中"`
 	Instances       []AppReplicaEndpoint `json:"instances,omitempty" dc:"本节点容器实例实时清单"`
-}
-
-// AppPortItem 描述应用暴露的四层裸 TCP / UDP(KCP) 端口映射。
-type AppPortItem struct {
-	Id            int64  `json:"id"             dc:"端口映射 ID"`
-	Protocol      string `json:"protocol"       dc:"协议：tcp 或 udp（KCP 选 udp）"`
-	ContainerPort int    `json:"container_port" dc:"容器内部端口"`
-	PublicPort    int    `json:"public_port"    dc:"边缘网关公网监听端口"`
-	Enabled       bool   `json:"enabled"        dc:"是否启用"`
-	Note          string `json:"note"           dc:"备注"`
 }
 
 // AppItem 应用摘要信息。
@@ -81,7 +70,6 @@ type AppItem struct {
 	StickyKey       string                   `json:"sticky_key"        dc:"粘性路由提取键（如 query:room_id、header:X-Room-ID、client_ip）"`
 	ScaleConfig     ScaleConfig              `json:"scale_config"      dc:"扩缩容与资源上限配置"`
 	Deployments     []AppDeploymentItem      `json:"deployments,omitempty" dc:"跨节点多实例部署分布"`
-	Ports           []AppPortItem            `json:"ports,omitempty"       dc:"四层裸 TCP / UDP(KCP) 暴露端口清单"`
 	ActivePlan      *billing.ActivePlanBrief `json:"active_plan,omitempty" dc:"当前生效的应用包月套餐摘要"`
 	CreatedAt       string                   `json:"created_at"        dc:"创建时间"`
 }
@@ -627,49 +615,19 @@ type ListMigrationsRes struct {
 	Items  []AppMigrationItem `json:"items"`
 }
 
-// ==================== 多实例端点发现与四层 TCP / UDP(KCP) 端口管理 ====================
+// ==================== 多实例端点发现 ====================
 
-// ListEndpointsReq 查询应用的多节点实例分布与四层暴露端点（供控制台与游戏大厅/匹配服发现实例）。
+// ListEndpointsReq 查询应用的多节点实例分布与实时容器清单（供控制台与多实例服务发现）。
 type ListEndpointsReq struct {
-	g.Meta `path:"/workspaces/{ws}/apps/{app}/endpoints" method:"get" tags:"多实例与四层端口" summary:"查询应用多实例分布与四层端点"`
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/endpoints" method:"get" tags:"多实例调度" summary:"查询应用多实例分布"`
 	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
 	App    string `in:"path" v:"required" dc:"应用 slug"`
 }
 
-// ListEndpointsRes 应用多实例分布与四层端点响应。
+// ListEndpointsRes 应用多实例分布响应。
 type ListEndpointsRes struct {
 	RoutingStrategy string              `json:"routing_strategy" dc:"当前路由策略"`
 	StickyKey       string              `json:"sticky_key"       dc:"粘性路由键"`
 	Deployments     []AppDeploymentItem `json:"deployments"      dc:"跨节点部署与容器实例列表"`
-	Ports           []AppPortItem       `json:"ports"            dc:"四层裸 TCP / UDP(KCP) 暴露端口列表"`
 	GatewayHosts    []string            `json:"gateway_hosts"    dc:"当前在线边缘网关公网入口主机列表"`
-}
-
-// CreatePortReq 为应用新增四层裸 TCP 或 UDP(KCP) 公网端口映射。
-type CreatePortReq struct {
-	g.Meta        `path:"/workspaces/{ws}/apps/{app}/ports" method:"post" tags:"多实例与四层端口" summary:"新增应用四层 TCP/UDP 暴露端口"`
-	Ws            string `in:"path" v:"required"                 dc:"工作空间 slug"`
-	App           string `in:"path" v:"required"                 dc:"应用 slug"`
-	Protocol      string `json:"protocol"       v:"required|in:tcp,udp" dc:"协议：tcp 或 udp（KCP 游戏服选 udp）"`
-	ContainerPort int    `json:"container_port" v:"required|min:1|max:65535" dc:"容器内部监听端口"`
-	PublicPort    int    `json:"public_port"    v:"min:0|max:65535"          dc:"可选：指定边缘公网端口（0 表示由端口池自动分配）"`
-	Note          string `json:"note"           v:"max-length:128"           dc:"用途备注"`
-}
-
-// CreatePortRes 新增四层端口映射响应。
-type CreatePortRes struct {
-	Port AppPortItem `json:"port" dc:"新建的四层端口映射"`
-}
-
-// DeletePortReq 移除应用四层端口映射。
-type DeletePortReq struct {
-	g.Meta `path:"/workspaces/{ws}/apps/{app}/ports/{portId}" method:"delete" tags:"多实例与四层端口" summary:"删除应用四层暴露端口"`
-	Ws     string `in:"path" v:"required"       dc:"工作空间 slug"`
-	App    string `in:"path" v:"required"       dc:"应用 slug"`
-	PortId int64  `in:"path" v:"required|min:1" dc:"端口映射 ID"`
-}
-
-// DeletePortRes 移除四层端口映射响应。
-type DeletePortRes struct {
-	Deleted bool `json:"deleted" dc:"是否已删除"`
 }

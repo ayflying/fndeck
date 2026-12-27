@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,14 +47,12 @@ func instanceOrderKey(id string) int {
 	return 1<<30 - 1
 }
 
-// managedReplica 表示纯 Docker 节点上单个应用容器副本的运行态，支撑单机 0→N 自动弹缩、滚动更新与四层端口映射。
+// managedReplica 表示纯 Docker 节点上单个应用容器副本的运行态，支撑单机 0→N 自动弹缩与零停机滚动更新。
 type managedReplica struct {
-	instanceID    string         // r0 / r1 / ...
-	containerName string         // fndeck-app-<appID>-v<ver>-r<seq>（带版本与序号避免滚动发版命名冲突）
+	instanceID    string // r0 / r1 / ...
+	containerName string // fndeck-app-<appID>-v<ver>-r<seq>（带版本与序号避免滚动发版命名冲突）
 	releaseID     int64
-	hostPort      int            // 宿主机本地回环端口（承载主 HTTP/WS 端口）
-	l4BindIP      string         // 四层端口实际绑定的宿主机 IP（默认 127.0.0.1）
-	l4HostPorts   map[string]int // "<proto>:<containerPort>" -> 宿主机映射端口（TCP/UDP）
+	hostPort      int // 宿主机本地回环端口（仅绑定 127.0.0.1，承载主 HTTP/WS 单入口流量）
 	running       bool
 	draining      bool
 	lastActiveAt  time.Time
@@ -64,13 +60,6 @@ type managedReplica struct {
 }
 
 func (r *managedReplica) runtimeInfo() tunnel.ReplicaRuntimeInfo {
-	var l4Copy map[string]int
-	if len(r.l4HostPorts) > 0 {
-		l4Copy = make(map[string]int, len(r.l4HostPorts))
-		for k, v := range r.l4HostPorts {
-			l4Copy[k] = v
-		}
-	}
 	return tunnel.ReplicaRuntimeInfo{
 		InstanceID:  r.instanceID,
 		Container:   r.containerName,
@@ -78,44 +67,7 @@ func (r *managedReplica) runtimeInfo() tunnel.ReplicaRuntimeInfo {
 		Draining:    r.draining,
 		ActiveConns: r.activeConns.Load(),
 		LocalPort:   r.hostPort,
-		L4BindIP:    r.l4BindIP,
-		L4Ports:     l4Copy,
 	}
-}
-
-func resolveL4BindIP() string {
-	// 默认仅绑定 127.0.0.1（由 Agent 隧道或 QUIC Datagram 转发，不裸露宿主机公网口）；
-	// 若节点位于受控内网/P2P 组网且希望边缘网关零封装直通 UDP/TCP，可通过 FNDECK_AGENT_L4_BIND_IP 指定内网组网 IP。
-	if ip := strings.TrimSpace(os.Getenv("FNDECK_AGENT_L4_BIND_IP")); ip != "" {
-		if parsed := net.ParseIP(ip); parsed != nil {
-			return parsed.String()
-		}
-	}
-	return "127.0.0.1"
-}
-
-func pickFreeLocalUDPPort(bindIP string) (int, error) {
-	if strings.TrimSpace(bindIP) == "" {
-		bindIP = "127.0.0.1"
-	}
-	pc, err := net.ListenPacket("udp", net.JoinHostPort(bindIP, "0"))
-	if err != nil {
-		return 0, gerror.Wrap(err, "分配本地空闲 UDP 端口失败")
-	}
-	defer pc.Close()
-	return pc.LocalAddr().(*net.UDPAddr).Port, nil
-}
-
-func pickFreeLocalTCPPortOn(bindIP string) (int, error) {
-	if strings.TrimSpace(bindIP) == "" {
-		bindIP = "127.0.0.1"
-	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(bindIP, "0"))
-	if err != nil {
-		return 0, gerror.Wrap(err, "分配本地空闲 TCP 端口失败")
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
 // spawnReplica 使用应用当前已提交的 spec 创建单个新副本容器（供冷启动唤醒与并发自动扩容复用）。
@@ -152,30 +104,12 @@ func (d *Driver) spawnReplicaForSpec(
 	if err != nil {
 		return nil, err
 	}
-	bindIP := resolveL4BindIP()
-	l4Bindings := make(map[string]int, len(spec.L4Ports))
-	for _, p := range spec.L4Ports {
-		proto := strings.ToLower(strings.TrimSpace(p.Protocol))
-		if p.ContainerPort <= 0 || (proto != consts.ProtocolTCP && proto != consts.ProtocolUDP) {
-			continue
-		}
-		var hp int
-		if proto == consts.ProtocolUDP {
-			hp, err = pickFreeLocalUDPPort(bindIP)
-		} else {
-			hp, err = pickFreeLocalTCPPortOn(bindIP)
-		}
-		if err != nil {
-			return nil, err
-		}
-		l4Bindings[fmt.Sprintf("%s:%d", proto, p.ContainerPort)] = hp
-	}
 
 	instanceID := fmt.Sprintf("r%d", seq)
 	containerName := fmt.Sprintf("fndeck-app-%d-v%d-%s", spec.AppID, spec.VersionNo, instanceID)
 	_ = d.removeContainer(ctx, containerName)
 
-	if err = d.createContainerWithL4(ctx, containerName, instanceID, imageRef, spec, codeDir, depsDir, hostPort, bindIP, l4Bindings); err != nil {
+	if err = d.createContainer(ctx, containerName, instanceID, imageRef, spec, codeDir, depsDir, hostPort); err != nil {
 		return nil, err
 	}
 
@@ -184,8 +118,6 @@ func (d *Driver) spawnReplicaForSpec(
 		containerName: containerName,
 		releaseID:     spec.ReleaseID,
 		hostPort:      hostPort,
-		l4BindIP:      bindIP,
-		l4HostPorts:   l4Bindings,
 		running:       false,
 		lastActiveAt:  time.Now(),
 	}
@@ -198,22 +130,9 @@ func (d *Driver) spawnReplicaForSpec(
 		if spec.Mode == consts.AppModeImage {
 			readyTimeout = 30 * time.Second
 		}
-		// 若仅暴露四层纯 TCP/UDP 自定义镜像且无 HTTP 探针时，仍先尝试 HTTP 探针，若主端口是标准 HTTP 则等就绪
 		if err = d.waitContainerReady(ctx, containerName, hostPort, spec.Mode, readyTimeout); err != nil {
-			if spec.Mode == consts.AppModeCode || len(spec.L4Ports) == 0 {
-				_ = d.removeContainer(ctx, containerName)
-				return nil, err
-			}
-			// 自定义镜像纯 L4 服务在短暂等待后复核容器未异常退出才放行，防止崩溃镜像被误判为就绪
-			time.Sleep(500 * time.Millisecond)
-			if exited, exitCode, oomKilled := d.inspectContainerExited(ctx, containerName); exited {
-				_ = d.removeContainer(ctx, containerName)
-				reason := fmt.Sprintf("应用容器启动后异常退出（exit_code=%d", exitCode)
-				if oomKilled {
-					reason += ", OOMKilled"
-				}
-				return nil, gerror.New(reason + "）")
-			}
+			_ = d.removeContainer(ctx, containerName)
+			return nil, err
 		}
 		rep.running = true
 		rep.lastActiveAt = time.Now()
@@ -332,9 +251,7 @@ func (d *Driver) selectOrScaleReplica(ctx context.Context, appID int64, preferre
 				readyTimeout = 30 * time.Second
 			}
 			if err := d.waitContainerReady(ctx, coldTarget.containerName, coldTarget.hostPort, cur.spec.Mode, readyTimeout); err != nil {
-				if cur.spec.Mode == consts.AppModeCode || len(cur.spec.L4Ports) == 0 {
-					return nil, err
-				}
+				return nil, err
 			}
 			d.mu.Lock()
 			coldTarget.running = true
@@ -389,7 +306,7 @@ func (d *Driver) scaleOutOneAsync(appID int64) {
 				readyTimeout = 30 * time.Second
 			}
 			if err := d.startContainer(sCtx, cold.containerName); err == nil {
-				if d.waitContainerReady(sCtx, cold.containerName, cold.hostPort, st.spec.Mode, readyTimeout) == nil || len(st.spec.L4Ports) > 0 {
+				if d.waitContainerReady(sCtx, cold.containerName, cold.hostPort, st.spec.Mode, readyTimeout) == nil {
 					d.mu.Lock()
 					cold.running = true
 					cold.lastActiveAt = time.Now()
@@ -540,18 +457,4 @@ func (d *Driver) notifyReplicaDrain(appID int64, r *managedReplica, graceSec int
 	if err == nil && resp != nil {
 		_ = resp.Body.Close()
 	}
-}
-
-// ResolveLocalUDPTarget 实现 tunnel.UDPProxyHandler：供 QUIC Datagram 隧道定位目标应用本地 UDP 容器端口。
-func (d *Driver) ResolveLocalUDPTarget(ctx context.Context, appID int64, containerPort int) (string, error) {
-	rep, err := d.selectOrScaleReplica(ctx, appID, "", "")
-	if err != nil {
-		return "", err
-	}
-	key := fmt.Sprintf("%s:%d", consts.ProtocolUDP, containerPort)
-	hostPort := rep.l4HostPorts[key]
-	if hostPort <= 0 {
-		return "", gerror.Newf("应用 %d 未暴露 UDP 端口 %d", appID, containerPort)
-	}
-	return fmt.Sprintf("127.0.0.1:%d", hostPort), nil
 }

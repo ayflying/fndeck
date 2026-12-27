@@ -2,7 +2,6 @@ package gatewaymgr
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 
@@ -45,8 +44,7 @@ func (s *Service) BuildEdgeSnapshot(gatewayUID string) (*tunnel.EdgeSnapshot, er
 	}
 	staticByApp := loadActiveStaticMap(ctx)
 	deploymentsByApp := loadAppDeploymentsMap(ctx, nodeByID)
-	portsByApp := loadAppPortsMap(ctx)
-	edgeApps, err := buildEdgeAppRoutes(ctx, wsMap, nodeByID, staticByApp, deploymentsByApp, portsByApp)
+	edgeApps, err := buildEdgeAppRoutes(ctx, wsMap, nodeByID, staticByApp, deploymentsByApp)
 	if err != nil {
 		return nil, err
 	}
@@ -201,27 +199,6 @@ func loadAppDeploymentsMap(ctx context.Context, nodeByID map[int64]*entity.Nodes
 		if n == nil {
 			continue
 		}
-		// 仅当 Agent 显式通过 FNDECK_AGENT_L4_BIND_IP 将容器四层端口绑定到非回环内网/组网 IP 时才填充 DirectL4Host；
-		// 默认绑定 127.0.0.1 时必须留空 DirectL4Host，确保边缘网关直接走并行 yamux / QUIC Datagram 穿透，避免直连黑洞或 3s 超时。
-		var (
-			l4Ports    map[string]int
-			directHost string
-		)
-		if strings.TrimSpace(r.EndpointsJson) != "" && strings.TrimSpace(r.EndpointsJson) != "[]" {
-			var instances []tunnel.ReplicaRuntimeInfo
-			if json.Unmarshal([]byte(r.EndpointsJson), &instances) == nil {
-				for _, inst := range instances {
-					if inst.Running && !inst.Draining && len(inst.L4Ports) > 0 {
-						l4Ports = inst.L4Ports
-						bindIP := strings.TrimSpace(inst.L4BindIP)
-						if bindIP != "" && bindIP != "127.0.0.1" && bindIP != "::1" && bindIP != "localhost" {
-							directHost = bindIP
-						}
-						break
-					}
-				}
-			}
-		}
 		out[r.AppId] = append(out[r.AppId], tunnel.EdgeAppBackend{
 			NodeUID:       n.NodeUid,
 			Region:        strings.TrimSpace(n.Region),
@@ -230,24 +207,6 @@ func loadAppDeploymentsMap(ctx context.Context, nodeByID map[int64]*entity.Nodes
 			ReadyReplicas: r.ReadyReplicas,
 			ActiveConns:   r.ActiveConns,
 			Draining:      r.Draining,
-			DirectL4Host:  directHost,
-			L4Ports:       l4Ports,
-		})
-	}
-	return out
-}
-
-func loadAppPortsMap(ctx context.Context) map[int64][]tunnel.EdgeAppL4Port {
-	var rows []*entity.AppPorts
-	_ = dao.AppPorts.Ctx(ctx).Where(do.AppPorts{Enabled: true}).OrderAsc(dao.AppPorts.Columns().Id).Scan(&rows)
-	out := make(map[int64][]tunnel.EdgeAppL4Port)
-	for _, p := range rows {
-		out[p.AppId] = append(out[p.AppId], tunnel.EdgeAppL4Port{
-			ID:            p.Id,
-			Protocol:      strings.ToLower(strings.TrimSpace(p.Protocol)),
-			ContainerPort: p.ContainerPort,
-			PublicPort:    p.PublicPort,
-			Enabled:       p.Enabled,
 		})
 	}
 	return out
@@ -259,7 +218,6 @@ func buildEdgeAppRoutes(
 	nodeByID map[int64]*entity.Nodes,
 	staticByApp map[int64]*tunnel.EdgeStaticSite,
 	deploymentsByApp map[int64][]tunnel.EdgeAppBackend,
-	portsByApp map[int64][]tunnel.EdgeAppL4Port,
 ) ([]tunnel.EdgeAppRoute, error) {
 	var apps []*entity.Apps
 	if err := dao.Apps.Ctx(ctx).Scan(&apps); err != nil {
@@ -296,7 +254,6 @@ func buildEdgeAppRoutes(
 			RoutingStrategy: strings.TrimSpace(a.RoutingStrategy),
 			StickyKey:       strings.TrimSpace(a.StickyKey),
 			Backends:        deploymentsByApp[a.Id],
-			L4Ports:         portsByApp[a.Id],
 			ActiveReleaseID: a.ActiveReleaseId,
 			AuthMode:        a.AuthMode,
 			AccessTokenHash: strings.TrimSpace(a.AccessTokenHash),

@@ -316,7 +316,6 @@ export interface AppReplicaEndpoint {
   draining?: boolean;
   active_conns: number;
   local_port?: number;
-  l4_ports?: Record<string, number>;
 }
 
 export interface AppDeploymentItem {
@@ -334,20 +333,10 @@ export interface AppDeploymentItem {
   instances?: AppReplicaEndpoint[];
 }
 
-export interface AppPortItem {
-  id: number;
-  protocol: 'tcp' | 'udp' | string;
-  container_port: number;
-  public_port: number;
-  enabled: boolean;
-  note: string;
-}
-
 export interface AppEndpointsRes {
   routing_strategy: string;
   sticky_key: string;
   deployments: AppDeploymentItem[];
-  ports: AppPortItem[];
   gateway_hosts: string[];
 }
 
@@ -371,7 +360,6 @@ export interface AppItem {
   sticky_key?: string;
   scale_config: ScaleConfig;
   deployments?: AppDeploymentItem[];
-  ports?: AppPortItem[];
   active_plan?: ActivePlanBrief | null;
   created_at: string;
 }

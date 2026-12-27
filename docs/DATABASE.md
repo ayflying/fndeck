@@ -1,6 +1,6 @@
 # fndeck 主数据库表结构设计（PostgreSQL）
 
-> 文档状态：已迁移至 `000016` 并落地生产（涵盖核心元数据、边缘网关、跨节点多实例部署、四层 TCP/UDP 端口池、用户数据资源池、跨池迁移、计费与云开发全量表结构）  
+> 文档状态：已迁移至 `000021` 并落地生产（涵盖核心元数据、边缘网关、节点地域亲和、跨节点多实例部署、自定义镜像启动命令、应用级协作者、KV 乐观锁版本、用户数据资源池、跨池迁移、计费与云开发全量表结构；原四层端口池表 `app_ports` 已在 `000021` 中移除，全平台统一收敛至单一 HTTP/HTTPS/WebSocket 入口）  
 > 数据库：PostgreSQL 16+（优先）+ Redis / Valkey（KV 推荐后端，未配置时降级回 PG）  
 > 迁移工具：`golang-migrate`（脚本目录：`server/manifest/migrations/`）
 
@@ -169,19 +169,7 @@
 - **索引**：`UNIQUE(app_id, node_id) WHERE deleted_at IS NULL`、`INDEX(node_id, status) WHERE deleted_at IS NULL`。
 - **兼容迁移**：`000016` 自动将存量应用的 `assigned_node_id` 平滑回填为初始 `app_deployments` 记录，保持向后兼容。
 
-#### 6.7 `app_ports`（应用四层裸 TCP / UDP(KCP) 公网端口暴露映射表，迁移 `000016`）
-| 字段 | 类型 | 约束 | 中文注释 |
-| :--- | :--- | :--- | :--- |
-| `id` | `BIGSERIAL` | PK | 端口映射主键 ID |
-| `app_id` | `BIGINT` | NOT NULL | 所属应用 ID |
-| `protocol` | `VARCHAR(16)` | NOT NULL | 传输层协议：`tcp` 或 `udp`（KCP/游戏服选 `udp`） |
-| `container_port` | `INT` | NOT NULL | 容器内部业务监听端口（1~65535） |
-| `public_port` | `INT` | NOT NULL | 边缘网关公网端口池自动分配或指定的对外端口（默认从 `30000-39999` 分配） |
-| `enabled` | `BOOLEAN` | NOT NULL DEFAULT TRUE | 是否启用对外转发 |
-| `note` | `VARCHAR(128)` | NOT NULL DEFAULT '' | 端口用途备注（如 KCP 战斗服、TCP 游戏网关） |
-| `created_at` / `updated_at` / `deleted_at` | `TIMESTAMPTZ` | 标准字段 | 创建/更新/软删除时间 |
-
-- **索引**：`UNIQUE(protocol, public_port) WHERE deleted_at IS NULL`、`UNIQUE(app_id, protocol, container_port) WHERE deleted_at IS NULL`、`INDEX(app_id, enabled) WHERE deleted_at IS NULL`。
+> 说明：迁移 `000016` 曾新增四层端口暴露映射表 `app_ports`；为收敛公网暴露面并避免端口冲突，迁移 `000021_drop_app_ports` 已安全删除该表，全平台统一走单一 HTTP / HTTPS / WebSocket 边缘入口。
 
 ---
 

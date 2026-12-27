@@ -1,7 +1,7 @@
 # fndeck 实施路线图与验收标准
 
-> 文档状态：M1~M11 已全部实现并完成真机/生产验收（当前数据库迁移版本 `000016`）  
-> 目标：按“最小闭环 → K3s 弹性与数据层 → 多副本无状态扩容 → 控数分离纯边缘网关 → 纯 Docker 跨机多实例与四层长连接升级”的节奏推进，每阶段均有端到端可量化验收标准。
+> 文档状态：M1~M11 已全部实现并完成真机/生产验收（当前数据库迁移版本 `000021`）  
+> 目标：按“最小闭环 → K3s 弹性与数据层 → 多副本无状态扩容 → 控数分离纯边缘网关 → 纯 Docker 跨机多实例与单入口高并发长连接升级”的节奏推进，每阶段均有端到端可量化验收标准。
 
 ---
 
@@ -20,7 +20,7 @@
 | **M9（云开发核心补齐：云存储 + 静态托管 + 主动告警）** | 已实现并完成线上验收（见 [CLOUD-DEV.md](CLOUD-DEV.md)） | 补齐应用级文件云存储、纯静态/函数同域一体前端托管、监控与计费 Webhook 主动告警通知 | 000005 迁移（4 张新表）、`/data/v1/files` 与 `/files` 直链、静态站点发版与网关同域融合、告警渠道/冷却防重/事件历史、MCP 扩展工具与 Vue 3 管理页 |
 | **M9.5（多副本分布式一致性补齐）** | 已验收 | 消除多副本 Hub 进程内残留状态，补齐跨副本配置广播、全局网关指标聚合与多 PG 实例池存储采样 | Redis Pub/Sub 集群事件总线（热配置/计费/静态站点/自定义域名缓存秒级同步）、网关 60 分钟指标 Redis 跨副本聚合、多 PG 租户实例池容量精准采样 |
 | **M10（控数分离 + 纯边缘零主库网关 + CC 全网联防 + 排队削峰）** | 已验收上线 | Hub 支持 `FNDECK_ROLE=control` 纯中枢总控，公网可独立部署 1~N 台零主库/零 Redis 边缘网关；Agent 单 Hub 配置自动调度多隧道，内置 CC 清洗全网联防、Docker 双链主机防火墙与有界优先级日志队列 | `000015` 迁移（`edge_gateways`）、`server/cmd/gateway` 与 `internal/edgegateway`（编排自上报/自动发现地址、纯内存快照与 SNI）、全网 IP 黑名单广播、Docker `FNDECK-APP-EGRESS`/`INPUT` 双链防护 |
-| **M11（纯 Docker 跨机 `0→N` 多实例 + 万级长连接 + 粘性哈希 + L4 TCP/UDP(KCP) 与 QUIC Datagram）** | 已验收上线 | 解除纯 Docker 单实例限制，支持大型项目与实时/游戏服所需的跨机多实例、万级 WebSocket 长连接、粘性分房路由与四层 TCP/UDP(KCP) 无队头阻塞穿透 | `000016` 迁移（`app_deployments` / `app_ports`）、Docker 副本池与零停机滚动更新、Hub 跨节点自动扩缩巡检、多通道并行 `yamux` 连接池、WS `Hijack` 零拷贝、Jump Consistent Hash、四层端口池 + `quic-go` QUIC Datagram 穿透、`/data/v1/endpoints` 自发现 |
+| **M11（纯 Docker 跨机 `0→N` 多实例 + 万级长连接 + 粘性哈希 + 单入口收敛）** | 已验收上线 | 解除纯 Docker 单实例限制，支持大型项目与实时服务所需的跨机多实例、万级 WebSocket 长连接、粘性分房路由、零停机滚动更新与 O(1) Lua 原子 KV，并统一收敛为单入口边缘网关 | `000016`~`000021` 迁移、Docker 副本池与零停机滚动更新、Hub 跨节点自动扩缩巡检、多通道并行 `yamux` 连接池、WS `Hijack` 零拷贝、Jump Consistent Hash、`/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与单入口安全收口 |
 | **M12+（远期规划清单，按需立项）** | 远期留档规划 | 1. 商业化在线支付插件（应用包月套餐 `000011`~`000014` 已落地，待按需补齐在线充值订单流）；<br>2. 云开发进阶：异步任务队列与失败延时重试、云数据库集合可视化表浏览与导入导出、内置应用终端用户认证服务、同空间函数内网安全互调、托管式长连接推送（Push） | 按业务需求分批评审与立项 |
 
 ---
@@ -137,6 +137,7 @@
 - [x] **细粒度应用协作与 PAT/MCP 跨空间体验补齐（`000019` 迁移）**：新增 `app_members` 表支持单应用级直接协作者（`developer` / `viewer`，不暴露同空间其他应用）；新增 `/api/v1/users/search` 按昵称/用户名/邮箱模糊搜索选人与移除工作空间成员接口；新增 `PATCH /api/v1/tokens/{id}` 支持既有 PAT 在「全部有权访问的工作空间」与「单空间限定」间原地切换，新建 PAT 默认全空间生效，并新增 MCP 工具 `list_workspaces`（共 12 个核心工具）打通多工作空间 AI 协作闭环。
 - [x] **容器版本不停机多实例滚动更新加固**：纯 Docker 驱动落地严格「先启新、健康就绪再停旧」逐个滚动替换（`maxSurge=1, maxUnavailable=0`、串行发版防重、`MinScale=0` 在跑旧容器热接管、首副本失败零污染回滚与 `deploy_image` 同标签 `PullAlways` 强制拉取）；Hub 升级跨节点「首节点金丝雀验证 → 逐批滚动推进」并在旧版本在线时保护 `apps.status` 不被失败发版误覆写；K3s/Knative 驱动补齐 `readinessProbe`、`imagePullPolicy` 与新 Revision `observedGeneration`/`Ready` 轮询校验。
 - [x] **内置 KV 性能与原子并发全面升级（`000020` 迁移）**：彻底移除 Redis KV 新建键全量 `SCAN` 与 1 万键硬上限，改由同槽位 `fnd:kvmeta:{app:<id>}:bytes` + 4 段极短 O(1) Lua（`EVALSHA` 1 次 RTT）按总容量字节与 RU/WU 调用次数计量限额（仅触顶冷却期后按需精准校准 TTL 过期空间）；`FNDECK_DATA_TOKEN` 鉴权增加 60s 内存 TTL 缓存与 `clusterbus` 跨副本失效广播消除高频 PG 查询；双后端统一补齐 `version` 乐观锁 CAS、`nx` 租约锁、`PATCH /kv/{key}` 字段级原子合并、`POST /kv/{key}/incr` 原子增减与 `DELETE ?expected_version` 安全解锁（冲突返回 HTTP `409`）。
+- [x] **单入口安全收口（`000021` 迁移）**：基于降低公网暴露面与规避宿主机/网关端口冲突的考虑，彻底移除四层裸 TCP/UDP 公网端口池（`app_ports` 表、`FNDECK_L4_PORT_RANGE`、`/apps/{app}/ports` 接口、前端端口管理面板）与 QUIC Datagram UDP 隧道（移除 `quic-go` 依赖），全平台统一收敛至单一 HTTP / HTTPS / WebSocket 边缘入口；完整保留纯 Docker/K3s 跨机多实例、粘性一致性哈希、WebSocket 零拷贝、多通道 `yamux` 隧道、零停机滚动更新与 `/data/v1/endpoints` 实例自发现能力。
 
 ---
 

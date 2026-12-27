@@ -475,7 +475,6 @@ func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
 	scaleCfg := parseScaleConfig(appRec.ScaleConfigJson, targetNode.DriverType)
 	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel)
 	allowedEgress := s.collectControlledEgressEndpoints(ctx, appRec)
-	l4Ports := s.loadAppL4PortSpecs(ctx, appRec.Id)
 
 	artifactURL := ""
 	if rel.ArtifactPath != "" {
@@ -518,7 +517,6 @@ func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
 		TimeoutSec:             scaleCfg.TimeoutSec,
 		DrainGraceSec:          scaleCfg.DrainGraceSec,
 		AllowedEgressEndpoints: allowedEgress,
-		L4Ports:                l4Ports,
 	}
 
 	// 首次发布可能触发运行时镜像自动拉取与依赖安装，放宽控制流超时至 4 分钟避免 30 秒默认超时中断

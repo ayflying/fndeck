@@ -451,7 +451,6 @@ func (s *Service) buildDetailRes(ctx context.Context, ws *entity.Workspaces, app
 	}
 	appItem := s.toAppItem(appRec, ws.Slug, pool.Slug, pool.DriverType)
 	appItem.Deployments = s.loadAppDeploymentItems(ctx, appRec.Id)
-	appItem.Ports = s.loadAppPortItems(ctx, appRec.Id)
 	appItem.ActivePlan = billing.New().GetAppActivePlanBrief(ctx, appRec.Id)
 	return &v1.DetailRes{
 		App:      appItem,
@@ -593,7 +592,6 @@ func (s *Service) Update(ctx context.Context, req *v1.UpdateReq) (*v1.UpdateRes,
 
 	updatedItem := s.toAppItem(refreshed, ws.Slug, newPool.Slug, newPool.DriverType)
 	updatedItem.Deployments = s.loadAppDeploymentItems(ctx, refreshed.Id)
-	updatedItem.Ports = s.loadAppPortItems(ctx, refreshed.Id)
 	updatedItem.ActivePlan = billing.New().GetAppActivePlanBrief(ctx, refreshed.Id)
 	return &v1.UpdateRes{
 		App:         updatedItem,

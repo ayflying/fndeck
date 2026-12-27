@@ -58,15 +58,6 @@ type Store struct {
 	staticBlobs    map[string]*cachedStaticBlob // "<app_id>:<storage_key>" -> bytes
 	staticBytes    int64
 	staticMaxBytes int64
-
-	onSnapshot func(*tunnel.EdgeSnapshot) // 快照更新后同步刷新四层 TCP/UDP 监听端口
-}
-
-// SetSnapshotCallback 注册快照生效后的异步通知钩子（供四层端口池管理器实时增删端口）。
-func (s *Store) SetSnapshotCallback(fn func(*tunnel.EdgeSnapshot)) {
-	s.mu.Lock()
-	s.onSnapshot = fn
-	s.mu.Unlock()
 }
 
 // NewStore 初始化边缘纯内存路由与缓存存储。
@@ -173,12 +164,6 @@ func (s *Store) ApplySnapshot(snap *tunnel.EdgeSnapshot) {
 			FullSync: true,
 			Bans:     snap.Bans,
 		})
-	}
-	s.mu.RLock()
-	cb := s.onSnapshot
-	s.mu.RUnlock()
-	if cb != nil {
-		go cb(snap)
 	}
 }
 

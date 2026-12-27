@@ -1,6 +1,6 @@
 # fndeck REST API、内置数据接口与 MCP 契约
 
-> 文档状态：已同步当前生产实现（迁移 `000020`；含纯边缘网关自上报、纯 Docker 跨机多实例与粘性路由、四层 TCP/UDP 端口池、运行期 `/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与 Token 内存缓存、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 MCP 工具集）  
+> 文档状态：已同步当前生产实现（迁移 `000021`；含纯边缘单入口网关自上报、纯 Docker 跨机多实例与粘性路由、运行期 `/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与 Token 内存缓存、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 MCP 工具集）  
 > 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向项目代码的内置数据与服务发现 API 契约。  
 > 实现约定：全部 REST 接口按 GoFrame v2 规范在 `server/api/*/v1/*.go` 定义请求/响应结构体（含 `g.Meta` 路由、HTTP 方法与 `v:` 校验规则），通过 `gf gen ctrl` 生成接口与控制器骨架，并使用 GoFrame 标准响应中间件统一包装返回。
 
@@ -52,7 +52,7 @@
 | `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发 Agent 接入令牌并登记新节点（指定归属节点池、名称、所属地域 `region`、架构与直连地址） | `super_admin` |
 | `POST` | `/api/v1/admin/nodes/{id}/bootstrap-token` | 再次获取尚未连接成功节点的接入令牌与编排（支持主动重置；首次连接成功后自动焚毁密文并禁止回显） | `super_admin` |
 | `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、所属地域 `region`、归属节点池、CPU 架构、直连入口地址；修改 `region` 即时触发边缘网关亲和重调度；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
-| `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关（实时返回生效地址与来源、`quic_addr`、`l4_port_range`、`active_conns`、`active_long_conns`、`connected_agents`），或注册新边缘网关并一次性签发 `fng_` 接入令牌（仅 `name` 必填，`agent_ws_url`/`public_url`/`peer_url` 均可留空以自动采用网关容器编排上报或网卡自动发现地址） | `super_admin` |
+| `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关（实时返回生效地址与来源、`active_conns`、`active_long_conns`、`connected_agents`），或注册新边缘网关并一次性签发 `fng_` 接入令牌（仅 `name` 必填，`agent_ws_url`/`public_url`/`peer_url` 均可留空以自动采用网关容器编排上报或网卡自动发现地址） | `super_admin` |
 | `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关名称/区域/权重/可选覆盖地址/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/drain` | 一键切换边缘网关排空维护状态（网关 `/health` 即时返回 `503` 且通知 Agent 摘除隧道） | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/reset-token` | 重置边缘网关接入令牌并主动断开旧会话 | `super_admin` |
@@ -91,8 +91,7 @@
 | `GET` | `/apps/{app}` | 查看应用详情、版本历史、配额与存储连接状态 | `viewer+` |
 | `GET` | `/apps/{app}/usage-overview` | 查询应用自然月与今日的四栏资源概况（云函数、云数据库、内置云存储、前端网页托管）及生效防刷上限 | `viewer+` |
 | `PATCH` | `/apps/{app}` | 修改扩缩容策略（纯 Docker 与 K3s 均支持 `1~20` 多实例）、路由策略（`least_conn`/`round_robin`/`consistent_hash` + `sticky_key`）、访问控制与**后期补开独立 PG Schema（`enable_postgres: true`）** | `developer+` |
-| `GET` | `/apps/{app}/endpoints` | 查询应用跨节点多实例分布、逐容器实时连接数、四层暴露端口与在线边缘网关主机列表（另提供运行期免 JWT 入口 `GET /data/v1/endpoints`，凭 `FNDECK_DATA_TOKEN` 供大厅/匹配服自发现） | `viewer+` / 数据令牌 |
-| `POST/DELETE` | `/apps/{app}/ports[/{portId}]` | 为应用新增或移除四层裸 `tcp` / `udp`（KCP）公网端口映射（支持自动从平台端口池 `30000~39999` 分配并秒级同步边缘网关） | `developer+` |
+| `GET` | `/apps/{app}/endpoints` | 查询应用跨节点多实例分布、逐容器实时连接数与在线边缘网关主机列表（另提供运行期免 JWT 入口 `GET /data/v1/endpoints`，凭 `FNDECK_DATA_TOKEN` 供大厅/匹配服自发现） | `viewer+` / 数据令牌 |
 | `POST` | `/apps/{app}/migrate` | 发起应用跨节点池异步一键迁移（仅需传 `target_pool_slug`，系统自动匹配目标 PG/Redis 数据节点，迁移中锁定写操作，出错自动重试最多 3 次，重试耗尽自动回退且不丢失源数据） | `developer+` |
 | `GET` | `/apps/{app}/migrations` | 查询应用当前进行中的迁移任务实时进度/阶段日志以及历史迁移审计记录 | `viewer+` |
 | `GET/POST/DELETE` | `/apps/{app}/members[/{userId}]` | 查询、添加/更新或移除单个应用的直接协作者（`developer` / `viewer`），仅授予当前应用访问权限且不暴露同空间其他应用 | `viewer+` / `workspace_owner` |
@@ -112,7 +111,7 @@
 | `DELETE` | `/api/v1/admin/nodes/{id}` | 移除已下线或废弃的计算节点（仍绑定应用时拒绝并提示先迁移） | `super_admin` |
 | `GET` | `/api/v1/admin/audit-logs` | 查询平台关键操作脱敏审计日志（支持按动作/资源类型/操作人筛选） | `super_admin` |
 
-### 3.1 多实例路由策略与四层 TCP/UDP(KCP) 端口契约
+### 3.1 多实例路由策略与实例自发现契约
 
 1. **配置多实例弹缩与粘性路由（`PATCH /api/v1/workspaces/{ws}/apps/{app}`）**：
    - 请求示例：
@@ -125,14 +124,8 @@
      ```
    - `routing_strategy` 支持 `least_conn`（默认最少连接）、`round_robin`（轮询）、`consistent_hash`（跨机+同机实例级 Jump Consistent Hash 粘性路由）；支持通过 `X-Fndeck-Instance` 或 `?instance_id=` 精准定向 `r0` / `<node_uid>/r0`；
    - `sticky_key` 支持 `query:<参数名>`、`header:<请求头名>`、`cookie:<Cookie名>`、`client_ip`；`concurrency` 上限 `50000`，`drain_grace_sec` 范围 `5~300`（发版排空先推送 `POST /__drain`）。
-2. **新增/删除四层裸 TCP / UDP(KCP) 端口（`POST /apps/{app}/ports`、`DELETE /apps/{app}/ports/{portId}`）**：
-   - 请求示例（`public_port` 传 `0` 或省略时自动从 `30000-39999` 端口池分配）：
-     ```json
-     { "protocol": "udp", "container_port": 7777, "public_port": 0, "note": "KCP 战斗服入口" }
-     ```
-   - 变更提交后自动下发目标算力节点 Agent 绑定容器端口，并秒级同步全网在线边缘网关开启/关闭对应四层监听。
-3. **查询跨节点实例分布与四层端点（`GET /api/v1/workspaces/{ws}/apps/{app}/endpoints`）**：
-   - 返回 `{ routing_strategy, sticky_key, deployments[], ports[], gateway_hosts[] }`，其中 `deployments[]` 包含每台算力节点的 `node_uid`、`node_name`、`desired_replicas`、`max_replicas`、`ready_replicas`、`active_conns`、`draining` 及逐容器实例清单 `endpoints[]`（含 `instance_id`、`container`、`active_conns`、`local_port`、`l4_ports`）。
+2. **查询跨节点实例分布与网关入口（`GET /api/v1/workspaces/{ws}/apps/{app}/endpoints`）**：
+   - 返回 `{ routing_strategy, sticky_key, deployments[], gateway_hosts[] }`，其中 `deployments[]` 包含每台算力节点的 `node_uid`、`node_name`、`desired_replicas`、`max_replicas`、`ready_replicas`、`active_conns`、`draining` 及逐容器实例清单 `endpoints[]`（含 `instance_id`、`container`、`active_conns`、`local_port`）。
 
 ---
 
@@ -168,8 +161,8 @@
 2. **兼容传统 ORM（同内网/直连场景）：标准 `DATABASE_URL` 环境变量**
    - Hub 仍自动向容器注入隔离后的标准 PostgreSQL `DATABASE_URL`，兼容 `pg` / `Prisma` / `Drizzle` / `psycopg` / `SQLAlchemy` 等原生驱动。
 
-### 4.3 运行期多实例与四层端口自发现接口
-面向游戏大厅、匹配服或有状态服务集群，应用容器在运行期可凭自动注入的 `FNDECK_DATA_URL` 与 `Authorization: Bearer $FNDECK_DATA_TOKEN` 直接查询本应用的跨节点实例分布、实时连接负载与对外暴露的 TCP/UDP 端口：
+### 4.3 运行期多实例自发现接口
+面向游戏大厅、匹配服或有状态服务集群，应用容器在运行期可凭自动注入的 `FNDECK_DATA_URL` 与 `Authorization: Bearer $FNDECK_DATA_TOKEN` 直接查询本应用的跨节点实例分布、实时连接负载与在线边缘网关主机列表：
 
 - `GET /data/v1/endpoints`
 - 响应体结构与管理台 `GET /api/v1/workspaces/{ws}/apps/{app}/endpoints` 一致：
@@ -185,12 +178,9 @@
         "active_conns": 420,
         "draining": false,
         "endpoints": [
-          { "instance_id": "r0", "container": "fndeck-app-12-v3-r0", "running": true, "active_conns": 140, "local_port": 41234, "l4_ports": { "udp:7777": 52100 } }
+          { "instance_id": "r0", "container": "fndeck-app-12-v3-r0", "running": true, "active_conns": 140, "local_port": 41234 }
         ]
       }
-    ],
-    "ports": [
-      { "id": 1, "protocol": "udp", "container_port": 7777, "public_port": 30001, "enabled": true, "note": "KCP 战斗服入口" }
     ],
     "gateway_hosts": ["gw1.example.com"]
   }

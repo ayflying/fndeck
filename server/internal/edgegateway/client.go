@@ -173,9 +173,7 @@ func (s *gwHeartbeatDeltaState) slim(hb *tunnel.GatewayHeartbeatPayload, now tim
 	staticHash := hashGatewayValue([]any{
 		hb.AdvertisedPublicURL,
 		hb.AdvertisedAgentWSURL,
-		hb.AdvertisedQuicAddr,
 		hb.AdvertisedPeerURL,
-		hb.L4PortRange,
 		hb.ListenPort,
 		hb.HostIPs,
 	})
@@ -195,9 +193,7 @@ func (s *gwHeartbeatDeltaState) slim(hb *tunnel.GatewayHeartbeatPayload, now tim
 	if staticHash == s.lastStaticHash {
 		hb.AdvertisedPublicURL = ""
 		hb.AdvertisedAgentWSURL = ""
-		hb.AdvertisedQuicAddr = ""
 		hb.AdvertisedPeerURL = ""
-		hb.L4PortRange = ""
 		hb.ListenPort = 0
 		hb.HostIPs = nil
 	} else {

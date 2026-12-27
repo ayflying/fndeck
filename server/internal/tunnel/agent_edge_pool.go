@@ -40,7 +40,6 @@ type laneSlot struct {
 type edgeGatewayConn struct {
 	uid      string
 	wsURL    string
-	quicAddr string
 	minLanes int
 	maxLanes int
 	rootCtx  context.Context
@@ -140,10 +139,10 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 		desired[uid] = gw
 	}
 
-	// 1. 移除已下线、被排空或地址/QUIC 端口变更的旧网关连接
+	// 1. 移除已下线、被排空或地址变更的旧网关连接
 	for uid, cur := range p.conns {
 		next, ok := desired[uid]
-		if !ok || strings.TrimSpace(next.AgentWSURL) != cur.wsURL || strings.TrimSpace(next.QuicAddr) != cur.quicAddr {
+		if !ok || strings.TrimSpace(next.AgentWSURL) != cur.wsURL {
 			cur.cancel()
 			delete(p.conns, uid)
 			fmt.Printf("[%s] 已按 Hub 调度摘除边缘网关数据隧道：gateway=%s\n",
@@ -158,12 +157,10 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 			continue
 		}
 		wsURL := strings.TrimSpace(gw.AgentWSURL)
-		quicAddr := strings.TrimSpace(gw.QuicAddr)
 		cCtx, cancel := context.WithCancel(p.rootCtx)
 		conn := &edgeGatewayConn{
 			uid:      uid,
 			wsURL:    wsURL,
-			quicAddr: quicAddr,
 			minLanes: minLanes,
 			maxLanes: maxLanes,
 			rootCtx:  cCtx,
@@ -176,11 +173,6 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 		}
 		if maxLanes > minLanes {
 			go p.runLazyLaneScaler(conn)
-		}
-		if quicAddr != "" {
-			if udpHandler, ok := p.parent.Handler.(UDPProxyHandler); ok {
-				go p.runQuicUDPLoop(cCtx, uid, quicAddr, udpHandler)
-			}
 		}
 	}
 }
@@ -291,38 +283,6 @@ func (p *edgeGatewayPool) runGatewayLoop(ctx context.Context, conn *edgeGatewayC
 		if err != nil && slot.lane == 0 {
 			fmt.Fprintf(os.Stderr, "[%s] 边缘网关(%s)数据隧道断开：%v（%s 后自动重连）\n",
 				time.Now().Format("2006-01-02 15:04:05"), conn.uid, err, backoff)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-			if backoff < 30*time.Second {
-				backoff *= 2
-				if backoff > 30*time.Second {
-					backoff = 30 * time.Second
-				}
-			}
-		}
-	}
-}
-
-func (p *edgeGatewayPool) runQuicUDPLoop(ctx context.Context, gwUID, quicAddr string, udpHandler UDPProxyHandler) {
-	backoff := time.Second
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		start := time.Now()
-		err := RunQuicUDPClient(ctx, quicAddr, p.parent.NodeUID, p.parent.AgentToken, udpHandler)
-		if ctx.Err() != nil {
-			return
-		}
-		if time.Since(start) > 30*time.Second {
-			backoff = time.Second
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[%s] 边缘网关(%s) QUIC UDP 隧道断开：%v（%s 后重连）\n",
-				time.Now().Format("2006-01-02 15:04:05"), gwUID, err, backoff)
 		}
 		select {
 		case <-ctx.Done():

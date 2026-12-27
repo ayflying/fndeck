@@ -42,8 +42,6 @@ type IAppV1 interface {
 	Migrate(ctx context.Context, req *v1.MigrateReq) (res *v1.MigrateRes, err error)
 	ListMigrations(ctx context.Context, req *v1.ListMigrationsReq) (res *v1.ListMigrationsRes, err error)
 	ListEndpoints(ctx context.Context, req *v1.ListEndpointsReq) (res *v1.ListEndpointsRes, err error)
-	CreatePort(ctx context.Context, req *v1.CreatePortReq) (res *v1.CreatePortRes, err error)
-	DeletePort(ctx context.Context, req *v1.DeletePortReq) (res *v1.DeletePortRes, err error)
 	ListMembers(ctx context.Context, req *v1.ListMembersReq) (res *v1.ListMembersRes, err error)
 	UpsertMember(ctx context.Context, req *v1.UpsertMemberReq) (res *v1.UpsertMemberRes, err error)
 	RemoveMember(ctx context.Context, req *v1.RemoveMemberReq) (res *v1.RemoveMemberRes, err error)

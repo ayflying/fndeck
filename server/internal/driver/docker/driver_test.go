@@ -217,9 +217,9 @@ func TestCreateContainerPayloadCodeVsImage(t *testing.T) {
 	}
 
 	// 1. Node code 模式：必须同时挂载 /app/deps/node_modules 与 /app/code/node_modules，且保持只读根层与 10001 非 root
-	err := drv.createContainerWithL4(ctx, "c-node", "r0", defaultNodeImage, tunnel.ReleaseSpec{
+	err := drv.createContainer(ctx, "c-node", "r0", defaultNodeImage, tunnel.ReleaseSpec{
 		AppID: 3, Mode: consts.AppModeCode, Runtime: consts.RuntimeNode, ContainerPort: 8080,
-	}, codeDir, depsDir, 38080, "127.0.0.1", nil)
+	}, codeDir, depsDir, 38080)
 	if err != nil {
 		t.Fatalf("create code container failed: %v", err)
 	}
@@ -248,9 +248,9 @@ func TestCreateContainerPayloadCodeVsImage(t *testing.T) {
 	}
 
 	// 2. Custom OCI image 模式：允许可写根层 + 最小运行能力集 + 保留 Cmd 与自定义端口
-	err = drv.createContainerWithL4(ctx, "c-img", "r0", "nginx:alpine", tunnel.ReleaseSpec{
+	err = drv.createContainer(ctx, "c-img", "r0", "nginx:alpine", tunnel.ReleaseSpec{
 		AppID: 99, Mode: consts.AppModeImage, ImageRef: "nginx:alpine", ContainerPort: 80, Command: []string{"nginx", "-g", "daemon off;"},
-	}, "", "", 38081, "127.0.0.1", nil)
+	}, "", "", 38081)
 	if err != nil {
 		t.Fatalf("create image container failed: %v", err)
 	}

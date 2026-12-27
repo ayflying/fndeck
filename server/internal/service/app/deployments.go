@@ -158,26 +158,6 @@ func (s *Service) loadAppDeploymentItems(ctx context.Context, appID int64) []v1.
 	return out
 }
 
-// loadAppL4PortSpecs 加载应用当前全部启用的四层 TCP / UDP(KCP) 端口配置，下发给容器运行时绑定。
-func (s *Service) loadAppL4PortSpecs(ctx context.Context, appID int64) []tunnel.AppL4PortSpec {
-	var rows []*entity.AppPorts
-	if err := dao.AppPorts.Ctx(ctx).
-		Where(do.AppPorts{AppId: appID, Enabled: true}).
-		OrderAsc(dao.AppPorts.Columns().Id).
-		Scan(&rows); err != nil || len(rows) == 0 {
-		return nil
-	}
-	out := make([]tunnel.AppL4PortSpec, 0, len(rows))
-	for _, p := range rows {
-		out = append(out, tunnel.AppL4PortSpec{
-			Protocol:      strings.ToLower(strings.TrimSpace(p.Protocol)),
-			ContainerPort: p.ContainerPort,
-			PublicPort:    p.PublicPort,
-		})
-	}
-	return out
-}
-
 // dispatchReleaseToDeployments 将发布版本按「首节点金丝雀验证 → 逐批滚动推进」顺序下发至该应用的全部活跃部署节点。
 func (s *Service) dispatchReleaseToDeployments(
 	ctx context.Context,
@@ -730,6 +710,5 @@ func (s *Service) deleteAppFromAllDeployments(ctx context.Context, ws *entity.Wo
 		}
 	}
 	_, _ = dao.AppDeployments.Ctx(ctx).Where(do.AppDeployments{AppId: appRec.Id}).Delete()
-	_, _ = dao.AppPorts.Ctx(ctx).Where(do.AppPorts{AppId: appRec.Id}).Delete()
 	tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
 }
