@@ -27,6 +27,7 @@ type IAppV1 interface {
 	AccessStats(ctx context.Context, req *v1.AccessStatsReq) (res *v1.AccessStatsRes, err error)
 	AccessLogs(ctx context.Context, req *v1.AccessLogsReq) (res *v1.AccessLogsRes, err error)
 	AppKVList(ctx context.Context, req *v1.AppKVListReq) (res *v1.AppKVListRes, err error)
+	AppKVGet(ctx context.Context, req *v1.AppKVGetReq) (res *v1.AppKVGetRes, err error)
 	AppKVPut(ctx context.Context, req *v1.AppKVPutReq) (res *v1.AppKVPutRes, err error)
 	AppKVDelete(ctx context.Context, req *v1.AppKVDeleteReq) (res *v1.AppKVDeleteRes, err error)
 	AppSQLQuery(ctx context.Context, req *v1.AppSQLQueryReq) (res *v1.AppSQLQueryRes, err error)

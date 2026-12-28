@@ -368,7 +368,11 @@ func (r *redisKVStore) List(ctx context.Context, appID int64, prefix string, lim
 	pattern := nsPrefix + escapeRedisGlob(prefix) + "*"
 
 	// 使用兼容 Cluster 全主分片的增量 SCAN，避免随机落点漏键并限制扫描上限防长尾阻塞
-	matchedKeys, err := redisclient.ScanKeys(ctx, rc, pattern, limit*4, 200)
+	maxScan := limit * 4
+	if maxScan > 500 {
+		maxScan = 500
+	}
+	matchedKeys, err := redisclient.ScanKeys(ctx, rc, pattern, maxScan, 200)
 	if err != nil {
 		return nil, gerror.Wrap(err, "扫描 Redis KV 失败")
 	}

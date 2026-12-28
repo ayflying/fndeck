@@ -2,12 +2,15 @@
 import { onMounted, reactive, ref } from 'vue';
 import { Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next';
 import type { KVItem } from '@/types/api';
-import { deleteAppKVApi, listAppKVApi, putAppKVApi } from '@/api/apps';
+import { deleteAppKVApi, getAppKVApi, listAppKVApi, putAppKVApi } from '@/api/apps';
 import { useToast } from '@/composables/useToast';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
+
+const KV_PREVIEW_MAX_LIMIT = 50;
+const KV_VALUE_PREVIEW_CHARS = 180;
 
 const props = defineProps<{
   workspace: string;
@@ -18,18 +21,33 @@ const toast = useToast();
 const backend = ref('');
 const items = ref<KVItem[]>([]);
 const prefix = ref('');
+const limit = ref(50);
+const truncated = ref(false);
+const truncatedKeys = ref<Set<string>>(new Set());
 const loading = ref(false);
+const loadingKey = ref('');
 
 const modalOpen = ref(false);
 const saving = ref(false);
 const form = reactive({ key: '', valueText: '{}', ttlSeconds: 0 });
 
+function formatValuePreview(val: unknown): string {
+  const s = typeof val === 'string' ? val : JSON.stringify(val);
+  if (!s) return '';
+  if (s.length <= KV_VALUE_PREVIEW_CHARS) return s;
+  return `${s.slice(0, KV_VALUE_PREVIEW_CHARS)}…`;
+}
+
 async function loadKV() {
+  // 网页预览硬上限 50 条，防止海量键扫描或大值列表把后台与浏览器卡爆
+  limit.value = Math.min(Math.max(1, Math.floor(Number(limit.value) || KV_PREVIEW_MAX_LIMIT)), KV_PREVIEW_MAX_LIMIT);
   loading.value = true;
   try {
-    const res = await listAppKVApi(props.workspace, props.appSlug, prefix.value.trim(), 200);
+    const res = await listAppKVApi(props.workspace, props.appSlug, prefix.value.trim(), limit.value);
     backend.value = res.backend;
     items.value = res.items || [];
+    truncated.value = Boolean(res.truncated);
+    truncatedKeys.value = new Set(res.truncated_keys || []);
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '读取 KV 列表失败');
   } finally {
@@ -37,16 +55,33 @@ async function loadKV() {
   }
 }
 
-function openEdit(item?: KVItem) {
-  if (item) {
-    form.key = item.key;
-    form.valueText = JSON.stringify(item.value, null, 2);
-    form.ttlSeconds = 0;
-  } else {
+async function openEdit(item?: KVItem) {
+  if (!item) {
     form.key = '';
     form.valueText = '{\n  "ok": true\n}';
     form.ttlSeconds = 0;
+    modalOpen.value = true;
+    return;
   }
+
+  let fullValue: unknown = item.value;
+  // 若该键在列表阶段因体积过大被截断预览，编辑前必须按需拉取完整值，避免误用截断文本覆盖原数据
+  if (truncatedKeys.value.has(item.key)) {
+    loadingKey.value = item.key;
+    try {
+      const detail = await getAppKVApi(props.workspace, props.appSlug, item.key);
+      fullValue = detail.item.value;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加载完整 KV 值失败');
+      return;
+    } finally {
+      loadingKey.value = '';
+    }
+  }
+
+  form.key = item.key;
+  form.valueText = JSON.stringify(fullValue, null, 2);
+  form.ttlSeconds = 0;
   modalOpen.value = true;
 }
 
@@ -101,16 +136,31 @@ onMounted(() => void loadKV());
             @keyup.enter="loadKV"
           />
         </div>
+        <select v-model.number="limit" class="deck-input !py-1.5 !w-28 font-mono-num text-xs" @change="loadKV">
+          <option :value="20">最多 20 条</option>
+          <option :value="50">最多 50 条</option>
+        </select>
         <button type="button" class="deck-btn deck-btn-sm" :disabled="loading" @click="loadKV">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           查询
         </button>
+        <span class="text-xs" style="color: var(--text-muted)">
+          预览上限 {{ KV_PREVIEW_MAX_LIMIT }} 条 · 大值自动截断（编辑时按需加载）
+        </span>
       </div>
 
       <button type="button" class="deck-btn deck-btn-primary deck-btn-sm" @click="openEdit()">
         <Plus class="w-3.5 h-3.5" />
         写入 KV 键
       </button>
+    </div>
+
+    <div
+      v-if="truncated"
+      class="px-4 py-2 text-xs border-b"
+      style="background: color-mix(in srgb, var(--warn) 10%, transparent); border-color: var(--border-line); color: var(--warn)"
+    >
+      当前前缀匹配超过 {{ limit }} 条，已自动限制仅预览前 {{ limit }} 条以防后台卡顿；请输入更精确的键名前缀缩小查询范围。
     </div>
 
     <EmptyState
@@ -134,7 +184,14 @@ onMounted(() => void loadKV());
           <tr v-for="item in items" :key="item.key">
             <td class="font-mono-num font-medium">{{ item.key }}</td>
             <td class="font-mono-num text-xs max-w-[420px] truncate" style="color: var(--text-secondary)">
-              {{ JSON.stringify(item.value) }}
+              <span
+                v-if="truncatedKeys.has(item.key)"
+                class="inline-block mr-1.5 px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                style="background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn)"
+              >
+                大值已截断
+              </span>
+              {{ formatValuePreview(item.value) }}
             </td>
             <td class="font-mono-num text-xs" style="color: var(--text-muted)">
               {{ item.expires_at ? item.expires_at.slice(0, 19).replace('T', ' ') : '永不过期' }}
@@ -144,7 +201,14 @@ onMounted(() => void loadKV());
             </td>
             <td>
               <div class="flex items-center gap-2">
-                <button type="button" class="deck-btn deck-btn-sm" @click="openEdit(item)">编辑</button>
+                <button
+                  type="button"
+                  class="deck-btn deck-btn-sm"
+                  :disabled="loadingKey === item.key"
+                  @click="openEdit(item)"
+                >
+                  {{ loadingKey === item.key ? '加载中...' : '编辑' }}
+                </button>
                 <button
                   type="button"
                   class="deck-btn deck-btn-sm deck-btn-danger !px-2"

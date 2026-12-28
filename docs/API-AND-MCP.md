@@ -106,8 +106,8 @@
 | `GET/POST/PATCH/DELETE` | `/apps/{app}/domains[/{domainId}]` | 绑定、启停或解绑应用自定义独立域名，支持按域名开关 HTTPS 并上传/加密保存 TLS 证书（支持原生 SNI 热加载，永不回显私钥明文） | `developer+` |
 | `GET/POST/PATCH/DELETE` | `/apps/{app}/crons[/{cronId}]` | 管理应用标准 5 段 Cron 定时任务触发器 | `developer+` |
 | `POST` | `/apps/{app}/crons/{cronId}/run` | 立即手动触发一次指定定时任务并返回状态码、耗时与响应预览 | `developer+` |
-| `GET/PUT/DELETE` | `/apps/{app}/kv[/{key}]` | 管理台调试读取、写入或删除应用内置 KV | `viewer+` / `developer+` |
-| `POST` | `/apps/{app}/sql` | 管理台在应用独立 PG Schema 中执行参数化 SQL | `developer+` |
+| `GET/PUT/DELETE` | `/apps/{app}/kv[/{key}]` | 管理台调试读取、写入或删除应用内置 KV（列表预览硬上限 50 条，单条 >2KB / 整页 >256KB 自动截断预览并返回 `truncated_keys`，编辑大值时调用 `GET /apps/{app}/kv/{key}` 按需拉取完整值；Redis 扫描上限 500 键） | `viewer+` / `developer+` |
+| `POST` | `/apps/{app}/sql` | 管理台在应用独立 PG Schema 中执行参数化 SQL 预览（强制限制最多 `LIMIT 50`：未写 `LIMIT` 自动追加 `LIMIT 50`，超过 50 / `LIMIT ALL` / 参数化 `$N>50` 强制改写为 50，且行扫描器二次硬截断） | `developer+` |
 | `DELETE` | `/api/v1/admin/nodes/{id}` | 移除已下线或废弃的计算节点（仍绑定应用时拒绝并提示先迁移） | `super_admin` |
 | `GET` | `/api/v1/admin/audit-logs` | 查询平台关键操作脱敏审计日志（支持按动作/资源类型/操作人筛选） | `super_admin` |
 

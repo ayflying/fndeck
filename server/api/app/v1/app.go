@@ -332,19 +332,35 @@ type AccessLogsRes struct {
 	Items []map[string]any `json:"items" dc:"访问日志明细"`
 }
 
-// AppKVListReq 管理台按前缀查看应用内置 KV 列表。
+// AppKVListReq 管理台按前缀查看应用内置 KV 列表（服务端强制最多返回 50 条并对大值做预览截断防卡死）。
 type AppKVListReq struct {
 	g.Meta `path:"/workspaces/{ws}/apps/{app}/kv" method:"get" tags:"应用数据调试" summary:"管理台查询应用 KV 列表"`
 	Ws     string `in:"path"  v:"required" dc:"工作空间 slug"`
 	App    string `in:"path"  v:"required" dc:"应用 slug"`
 	Prefix string `in:"query" json:"prefix" dc:"可选键名前缀"`
-	Limit  int    `in:"query" json:"limit"  v:"min:0|max:500" dc:"返回上限"`
+	Limit  int    `in:"query" json:"limit"  v:"min:0" dc:"返回上限（网页预览强制上限 50）"`
 }
 
 // AppKVListRes 管理台应用 KV 列表响应。
 type AppKVListRes struct {
-	Backend string          `json:"backend" dc:"当前 KV 存储后端（redis 或 postgres）"`
-	Items   []datav1.KVItem `json:"items"   dc:"KV 列表"`
+	Backend       string          `json:"backend"                  dc:"当前 KV 存储后端（redis 或 postgres）"`
+	Items         []datav1.KVItem `json:"items"                    dc:"KV 预览列表（最多 50 条）"`
+	Limit         int             `json:"limit"                    dc:"本次生效的最大返回条数"`
+	Truncated     bool            `json:"truncated"                dc:"是否存在超出上限未展示的更多键"`
+	TruncatedKeys []string        `json:"truncated_keys,omitempty" dc:"值体积过大在列表页已截断预览的键名集合（编辑时按需拉取完整值）"`
+}
+
+// AppKVGetReq 管理台按需读取单个应用 KV 键的完整值（用于编辑列表页已截断的大值键）。
+type AppKVGetReq struct {
+	g.Meta `path:"/workspaces/{ws}/apps/{app}/kv/{key}" method:"get" tags:"应用数据调试" summary:"管理台读取单个应用 KV 完整值"`
+	Ws     string `in:"path" v:"required" dc:"工作空间 slug"`
+	App    string `in:"path" v:"required" dc:"应用 slug"`
+	Key    string `in:"path" v:"required|max-length:255" dc:"键名"`
+}
+
+// AppKVGetRes 管理台读取单个应用 KV 响应。
+type AppKVGetRes struct {
+	Item datav1.KVItem `json:"item" dc:"完整 KV 记录"`
 }
 
 // AppKVPutReq 管理台写入或覆盖应用内置 KV 键。

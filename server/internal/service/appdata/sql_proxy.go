@@ -101,6 +101,15 @@ func (s *Service) SQLQueryByApp(ctx context.Context, appRec *entity.Apps, rawSQL
 
 // SQLBatchByApp 在 Hub 共享连接池上开启事务，通过 SET LOCAL ROLE 与 search_path 强隔离执行多条参数化 SQL。
 func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts []v1.SQLBatchStatement) ([]v1.SQLQueryRes, error) {
+	return s.sqlBatchByAppWithMaxRows(ctx, appRec, stmts, sqlMaxRows())
+}
+
+// sqlBatchByAppWithMaxRows 内部统一执行入口，允许网页预览入口传入更严格的行数上限（如 50 行），
+// 而不影响运行时 /data/v1/sql 与 MCP 的默认行数配置。
+func (s *Service) sqlBatchByAppWithMaxRows(ctx context.Context, appRec *entity.Apps, stmts []v1.SQLBatchStatement, maxRows int) ([]v1.SQLQueryRes, error) {
+	if maxRows <= 0 {
+		maxRows = sqlMaxRows()
+	}
 	if appRec == nil || !appRec.EnablePostgres || strings.TrimSpace(appRec.PgSchemaName) == "" {
 		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "当前应用尚未开启独立 PostgreSQL 数据库，请先在创建或更新应用时设置 enable_postgres=true")
 	}
@@ -202,7 +211,6 @@ func (s *Service) SQLBatchByApp(ctx context.Context, appRec *entity.Apps, stmts 
 		}
 	}()
 
-	maxRows := sqlMaxRows()
 	results := make([]v1.SQLQueryRes, 0, len(stmts))
 	for i, st := range stmts {
 		res, execErr := execOneStatementInTx(execCtx, tx, strings.TrimSpace(st.Sql), cleanedStmts[i], st.Params, maxRows)

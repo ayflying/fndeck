@@ -228,10 +228,23 @@ export function getAppLogsApi(ws: string, app: string, type: 'runtime' | 'build'
   );
 }
 
-export function listAppKVApi(ws: string, app: string, prefix = '', limit = 100) {
-  const qs = new URLSearchParams({ prefix, limit: String(limit) });
-  return requestApi<{ backend: string; items: KVItem[] }>(
+export function listAppKVApi(ws: string, app: string, prefix = '', limit = 50) {
+  const safeLimit = Math.min(Math.max(1, Math.floor(limit || 50)), 50);
+  const qs = new URLSearchParams({ prefix, limit: String(safeLimit) });
+  return requestApi<{
+    backend: string;
+    limit: number;
+    truncated: boolean;
+    truncated_keys?: string[];
+    items: KVItem[];
+  }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/kv?${qs.toString()}`,
+  );
+}
+
+export function getAppKVApi(ws: string, app: string, key: string) {
+  return requestApi<{ item: KVItem }>(
+    `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/kv/${encodeURIComponent(key)}`,
   );
 }
 
