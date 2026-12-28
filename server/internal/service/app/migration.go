@@ -462,20 +462,20 @@ func (s *Service) executeMigrationAsync(migID int64) {
 	if isDataOnlyMigration {
 		// 同计算池纯数据集群迁移（如 PG 16 -> PG 19 / Redis 7 -> Redis 8）：
 		// - 容器不搬家，不破坏多节点 app_deployments；
-		// - 仅当迁移了 PG 且应用当前处于运行中/常驻并开启了 PG 直连（容器持有 DATABASE_URL）时，就地滚动刷新容器连接串；
-		// - 其余场景（纯 Redis、仅走 HTTP SQL 代理或休眠态应用）零容器抖动，切流后立即生效。
-		needRefreshDirectEnv := mig.MigratePg &&
-			state.appRec.ActiveReleaseId > 0 &&
-			(mig.SourceStatus == consts.AppStatusRunning || newScaleCfg.MinScale > 0) &&
-			billing.New().IsAppPGDirectAllowed(ctx, state.appRec.Id)
+		// - 只要迁移了 PG、存在活跃版本且套餐允许 PG 直连，无论当前是运行态还是休眠冷备态，都必须就地刷新全部承载节点的
+		//   DATABASE_URL 与容器出网放行规则（Agent 侧 rollingUpdateApp 对运行态做零停机滚动替换，对休眠态仅重建冷备容器壳不冷启动，
+		//   避免旧冷备容器或进程缓存残留已下线旧 PG 的连接串导致下次唤醒连库报错）；
+		// - 仅纯 Redis 或未开启 PG 直连（纯 HTTP SQL 代理）时无需刷新容器。
+		needRefreshDirectEnv := shouldRefreshDirectEnvOnDataMigration(
+			mig.MigratePg,
+			state.appRec.ActiveReleaseId,
+			billing.New().IsAppPGDirectAllowed(ctx, state.appRec.Id),
+		)
 		if !needRefreshDirectEnv {
 			reason := "同计算池数据迁移无需重启容器（切流后代理与下次唤醒自动指向新数据集群）"
-			if mig.MigratePg && state.appRec.ActiveReleaseId > 0 && mig.SourceStatus != consts.AppStatusRunning && newScaleCfg.MinScale <= 0 {
-				reason = "应用当前处于休眠态，无需冷启动容器；下次唤醒将自动使用新 PG 集群连接串"
-			}
 			s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, reason)
 		} else {
-			s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 70, "应用已开启 PG 直连且正在运行，正在就地刷新容器 DATABASE_URL...")
+			s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 70, "应用已开启 PG 直连，正在同步刷新全部承载节点的 DATABASE_URL 与出网放行规则...")
 			var activeRel *entity.AppReleases
 			if err := dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: state.appRec.ActiveReleaseId}).Scan(&activeRel); err != nil || activeRel == nil {
 				s.rollbackMigration(ctx, mig, state, "加载应用当前活跃版本记录失败")
@@ -488,7 +488,7 @@ func (s *Service) executeMigrationAsync(migID int64) {
 			}
 			deployNodes := s.collectOnlineDeploymentNodesForDataRefresh(ctx, state.appRec, state.targetNode)
 			if len(deployNodes) == 0 {
-				s.appendMigLog(ctx, mig, "提示：当前无在线算力节点可立即滚动刷新，应用恢复唤醒时将自动注入新 DATABASE_URL")
+				s.appendMigLog(ctx, mig, "提示：当前无在线算力节点可立即刷新，节点恢复重连或下次自愈唤醒时将自动注入新 DATABASE_URL")
 				s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, "已跳过离线算力节点容器刷新，准备执行切流")
 			} else {
 				err := s.runStageWithRetry(ctx, mig, consts.MigrationStageDeployTarget, func(attempt int) error {
@@ -502,10 +502,10 @@ func (s *Service) executeMigrationAsync(migID int64) {
 					return nil
 				})
 				if err != nil {
-					s.rollbackMigration(ctx, mig, state, "刷新运行中容器 DATABASE_URL 多次重试后仍失败："+err.Error())
+					s.rollbackMigration(ctx, mig, state, "刷新容器 DATABASE_URL 多次重试后仍失败："+err.Error())
 					return
 				}
-				s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, fmt.Sprintf("已完成 %d 台在线算力节点的容器 DATABASE_URL 滚动刷新", len(deployNodes)))
+				s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, fmt.Sprintf("已完成 %d 台在线算力节点的容器 DATABASE_URL 与出网放行规则刷新", len(deployNodes)))
 			}
 		}
 	} else if state.appRec.ActiveReleaseId > 0 {

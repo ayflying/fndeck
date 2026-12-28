@@ -354,8 +354,14 @@ func (s *Service) ListDataNodeMigrations(ctx context.Context, req *dpv1.ListNode
 	}, nil
 }
 
-// collectOnlineDeploymentNodesForDataRefresh 收集应用当前部署的全部在线算力节点（支持跨机多实例），
-// 用于同计算池 PG 切换时就地刷新运行中容器的 DATABASE_URL。
+// shouldRefreshDirectEnvOnDataMigration 判定同计算池数据迁移时是否必须向承载节点下发 ApplyRelease 刷新 DATABASE_URL 与出网放行规则。
+// 无论应用处于运行态还是休眠冷备态，只要开启了 PG 直连且存在已发布版本就必须刷新，防止冷备容器残留旧 PG 连接串。
+func shouldRefreshDirectEnvOnDataMigration(migratePG bool, activeReleaseID int64, pgDirectAllowed bool) bool {
+	return migratePG && activeReleaseID > 0 && pgDirectAllowed
+}
+
+// collectOnlineDeploymentNodesForDataRefresh 收集应用当前部署或托管的全部在线算力节点（支持跨机多实例与同池冷备容器），
+// 用于同计算池 PG 切换时就地刷新全部容器的 DATABASE_URL 与出网放行规则。
 func (s *Service) collectOnlineDeploymentNodesForDataRefresh(ctx context.Context, appRec *entity.Apps, fallbackNode *entity.Nodes) []*entity.Nodes {
 	seen := make(map[int64]bool)
 	out := make([]*entity.Nodes, 0, 2)
@@ -372,6 +378,18 @@ func (s *Service) collectOnlineDeploymentNodesForDataRefresh(ctx context.Context
 	for _, d := range deps {
 		if d.NodeId > 0 {
 			appendIfOnline(s.getNodeByID(ctx, d.NodeId))
+		}
+	}
+	if appRec.AssignedNodeId > 0 {
+		appendIfOnline(s.getNodeByID(ctx, appRec.AssignedNodeId))
+	}
+	if appRec.PoolId > 0 {
+		var poolNodes []*entity.Nodes
+		_ = dao.Nodes.Ctx(ctx).Where(do.Nodes{PoolId: appRec.PoolId}).Scan(&poolNodes)
+		for _, pn := range poolNodes {
+			if pn != nil && s.hub.IsOnline(pn.NodeUid) && s.hub.IsAppHostedOnNode(pn.NodeUid, appRec.Id) {
+				appendIfOnline(pn)
+			}
 		}
 	}
 	if len(out) == 0 && fallbackNode != nil {

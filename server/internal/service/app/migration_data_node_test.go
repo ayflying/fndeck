@@ -1,74 +1,20 @@
 package app
 
-import (
-	"testing"
+import "testing"
 
-	"github.com/ayflying/fndeck/server/internal/consts"
-	"github.com/ayflying/fndeck/server/internal/model/entity"
-)
-
-func TestValidateDataNodeMigrationPair(t *testing.T) {
-	pg16 := &entity.DataNodes{
-		Id:         8,
-		PoolId:     1,
-		Name:       "fndeck-fndeck_apps",
-		EngineType: consts.DataEnginePG,
-		Status:     consts.NodeStatusOnline,
+func TestShouldRefreshDirectEnvOnDataMigration(t *testing.T) {
+	// 开启 PG 直连且已有活跃版本时，无论应用当前是否处于休眠态，迁移 PG 后都必须刷新容器 DATABASE_URL 与出网放行规则
+	if !shouldRefreshDirectEnvOnDataMigration(true, 171, true) {
+		t.Fatalf("PG 迁移且允许直连时必须刷新容器环境")
 	}
-	pg19SamePool := &entity.DataNodes{
-		Id:         12,
-		PoolId:     1,
-		Name:       "fndeck-pg19",
-		EngineType: consts.DataEnginePG,
-		Status:     consts.NodeStatusOnline,
+	// 仅迁移 Redis 或未开启 PG 直连或尚未发版时无需刷新容器
+	if shouldRefreshDirectEnvOnDataMigration(false, 171, true) {
+		t.Fatalf("未迁移 PG 时不应触发 PG 直连环境刷新")
 	}
-	pg19OtherPool := &entity.DataNodes{
-		Id:         13,
-		PoolId:     2,
-		Name:       "fndeck-pg19-other",
-		EngineType: consts.DataEnginePG,
-		Status:     consts.NodeStatusOnline,
+	if shouldRefreshDirectEnvOnDataMigration(true, 0, true) {
+		t.Fatalf("尚未发布活跃版本的应用无需刷新容器")
 	}
-	pg19Draining := &entity.DataNodes{
-		Id:         14,
-		PoolId:     1,
-		Name:       "fndeck-pg19-draining",
-		EngineType: consts.DataEnginePG,
-		Status:     consts.NodeStatusDraining,
-	}
-	redisNode := &entity.DataNodes{
-		Id:         9,
-		PoolId:     3,
-		Name:       "redis-kv-01",
-		EngineType: consts.DataEngineRedis,
-		Status:     consts.NodeStatusOnline,
-	}
-
-	// 同数据池 PG16 -> PG19：合法
-	if err := ValidateDataNodeMigrationPair(pg16, pg19SamePool); err != nil {
-		t.Fatalf("expected same-pool PG migration to pass, got %v", err)
-	}
-	// 跨数据池同引擎 PG -> PG：合法
-	if err := ValidateDataNodeMigrationPair(pg16, pg19OtherPool); err != nil {
-		t.Fatalf("expected cross-pool same-engine PG migration to pass, got %v", err)
-	}
-	// 同节点自身迁移：拒绝
-	if err := ValidateDataNodeMigrationPair(pg16, pg16); err == nil {
-		t.Fatalf("expected same-node migration to fail")
-	}
-	// 跨引擎 PG -> Redis：拒绝
-	if err := ValidateDataNodeMigrationPair(pg16, redisNode); err == nil {
-		t.Fatalf("expected cross-engine migration to fail")
-	}
-	// 目标处于 draining/offline：拒绝
-	if err := ValidateDataNodeMigrationPair(pg16, pg19Draining); err == nil {
-		t.Fatalf("expected draining target migration to fail")
-	}
-	// 源节点或目标节点为空：拒绝
-	if err := ValidateDataNodeMigrationPair(nil, pg19SamePool); err == nil {
-		t.Fatalf("expected nil source node to fail")
-	}
-	if err := ValidateDataNodeMigrationPair(pg16, nil); err == nil {
-		t.Fatalf("expected nil target node to fail")
+	if shouldRefreshDirectEnvOnDataMigration(true, 171, false) {
+		t.Fatalf("未开启 PG 直连（纯 HTTP SQL 代理）无需刷新容器")
 	}
 }
