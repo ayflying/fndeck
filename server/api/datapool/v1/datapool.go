@@ -392,3 +392,68 @@ type UpdateManagedNodeRes struct {
 	Message string       `json:"message"`
 	Node    DataNodeItem `json:"node"`
 }
+
+// DataNodeAppMigrationItem 数据节点级平滑迁移任务摘要（用于同池/跨集群批量迁移进度追踪）。
+type DataNodeAppMigrationItem struct {
+	Id                int64  `json:"id"                   dc:"迁移任务 ID"`
+	AppId             int64  `json:"app_id"               dc:"应用 ID"`
+	WorkspaceSlug     string `json:"workspace_slug"       dc:"所属工作空间标识"`
+	AppSlug           string `json:"app_slug"             dc:"应用标识"`
+	SourcePgNodeId    int64  `json:"source_pg_node_id"    dc:"源 PG 节点 ID"`
+	TargetPgNodeId    int64  `json:"target_pg_node_id"    dc:"目标 PG 节点 ID"`
+	SourceRedisNodeId int64  `json:"source_redis_node_id" dc:"源 Redis 节点 ID"`
+	TargetRedisNodeId int64  `json:"target_redis_node_id" dc:"目标 Redis 节点 ID"`
+	MigratePg         bool   `json:"migrate_pg"           dc:"是否迁移 PG Schema"`
+	MigrateRedis      bool   `json:"migrate_redis"        dc:"是否迁移 Redis KV"`
+	Status            string `json:"status"               dc:"状态（running / succeeded / rolled_back / failed）"`
+	Stage             string `json:"stage"                dc:"当前执行阶段"`
+	Progress          int    `json:"progress"             dc:"进度百分比（0-100）"`
+	RetryCount        int    `json:"retry_count"          dc:"已自动重试次数"`
+	MaxRetries        int    `json:"max_retries"          dc:"单阶段最大重试次数"`
+	ErrorMessage      string `json:"error_message"        dc:"失败或回退原因"`
+	LogsText          string `json:"logs_text"            dc:"阶段执行日志"`
+	StartedAt         string `json:"started_at"           dc:"开始时间"`
+	FinishedAt        string `json:"finished_at"          dc:"结束时间"`
+}
+
+// DataNodeAppMigrationSkipped 批量迁移中被跳过的应用说明。
+type DataNodeAppMigrationSkipped struct {
+	AppId         int64  `json:"app_id"         dc:"应用 ID"`
+	WorkspaceSlug string `json:"workspace_slug" dc:"所属空间标识"`
+	AppSlug       string `json:"app_slug"       dc:"应用标识"`
+	Reason        string `json:"reason"         dc:"跳过原因"`
+}
+
+// MigrateNodeAppsReq 将源数据节点/集群下的绑定应用平滑迁移至同引擎目标集群（支持同数据池跨集群升级如 PG16→PG19，也支持跨同引擎池）。
+type MigrateNodeAppsReq struct {
+	g.Meta       `path:"/admin/data-nodes/{id}/migrate-apps" method:"post" tags:"数据池管理" summary:"将数据集群下绑定应用平滑迁移至目标集群"`
+	Id           int64   `in:"path"           v:"required|min:1" dc:"源数据节点/集群 ID"`
+	TargetNodeId int64   `json:"target_node_id" v:"required|min:1" dc:"目标数据节点/集群 ID（必须同引擎且在线）"`
+	AppIds       []int64 `json:"app_ids"                         dc:"可选：仅迁移指定应用 ID 列表（留空则迁移该集群全部绑定应用）"`
+	DrainSource  *bool   `json:"drain_source"                    dc:"是否在迁移前自动将源集群切换为排空（draining）状态，默认 true"`
+}
+
+// MigrateNodeAppsRes 数据集群应用平滑迁移提交响应。
+type MigrateNodeAppsRes struct {
+	SourceNodeId   int64                         `json:"source_node_id"   dc:"源数据节点 ID"`
+	TargetNodeId   int64                         `json:"target_node_id"   dc:"目标数据节点 ID"`
+	SourceNodeName string                        `json:"source_node_name" dc:"源数据节点名称"`
+	TargetNodeName string                        `json:"target_node_name" dc:"目标数据节点名称"`
+	Drained        bool                          `json:"drained"          dc:"源节点当前是否已切换为排空状态"`
+	Started        []DataNodeAppMigrationItem    `json:"started"          dc:"已排队启动的迁移任务列表"`
+	Skipped        []DataNodeAppMigrationSkipped `json:"skipped"          dc:"跳过的应用列表"`
+	Message        string                        `json:"message"          dc:"操作摘要"`
+}
+
+// ListNodeMigrationsReq 查询与指定数据节点/集群相关的近期应用平滑迁移任务进度。
+type ListNodeMigrationsReq struct {
+	g.Meta `path:"/admin/data-nodes/{id}/migrations" method:"get" tags:"数据池管理" summary:"查询数据集群近期应用迁移进度"`
+	Id     int64 `in:"path"  v:"required|min:1"  dc:"数据节点/集群 ID"`
+	Limit  int   `in:"query" v:"min:0|max:100"   dc:"返回条数上限（默认 30，最大 100）"`
+}
+
+// ListNodeMigrationsRes 数据集群近期应用迁移任务列表响应。
+type ListNodeMigrationsRes struct {
+	Items        []DataNodeAppMigrationItem `json:"items"         dc:"迁移任务列表"`
+	RunningCount int                        `json:"running_count" dc:"当前运行中的任务数量"`
+}

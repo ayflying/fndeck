@@ -255,6 +255,51 @@ export interface DataNodeUpdateManagedRes {
   node: DataNodeItem;
 }
 
+export interface DataNodeAppMigrationItem {
+  id: number;
+  app_id: number;
+  workspace_slug: string;
+  app_slug: string;
+  source_pg_node_id: number;
+  target_pg_node_id: number;
+  source_redis_node_id: number;
+  target_redis_node_id: number;
+  migrate_pg: boolean;
+  migrate_redis: boolean;
+  status: 'running' | 'succeeded' | 'rolled_back' | 'failed' | string;
+  stage: string;
+  progress: number;
+  retry_count: number;
+  max_retries: number;
+  error_message: string;
+  logs_text: string;
+  started_at: string;
+  finished_at: string;
+}
+
+export interface DataNodeAppMigrationSkipped {
+  app_id: number;
+  workspace_slug: string;
+  app_slug: string;
+  reason: string;
+}
+
+export interface DataNodeMigrateAppsRes {
+  source_node_id: number;
+  target_node_id: number;
+  source_node_name: string;
+  target_node_name: string;
+  drained: boolean;
+  started: DataNodeAppMigrationItem[];
+  skipped: DataNodeAppMigrationSkipped[];
+  message: string;
+}
+
+export interface DataNodeMigrationsRes {
+  items: DataNodeAppMigrationItem[];
+  running_count: number;
+}
+
 export interface NodeItem {
   id: number;
   node_uid: string;

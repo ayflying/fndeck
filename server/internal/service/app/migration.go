@@ -20,6 +20,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	svcDataPool "github.com/ayflying/fndeck/server/internal/service/datapool"
@@ -453,11 +454,61 @@ func (s *Service) executeMigrationAsync(migID int64) {
 	}
 
 	// ==================== 阶段 4：在目标算力节点预热部署容器（自动重试） ====================
+	isDataOnlyMigration := mig.SourcePoolId == mig.TargetPoolId && (mig.SourceNodeId == mig.TargetNodeId || mig.TargetNodeId == 0)
 	newScaleCfg := parseScaleConfig(state.appRec.ScaleConfigJson, state.targetPool.DriverType)
 	newScaleBytes, _ := json.Marshal(newScaleCfg)
 	finalAppStatus := mig.SourceStatus
 
-	if state.appRec.ActiveReleaseId > 0 {
+	if isDataOnlyMigration {
+		// 同计算池纯数据集群迁移（如 PG 16 -> PG 19 / Redis 7 -> Redis 8）：
+		// - 容器不搬家，不破坏多节点 app_deployments；
+		// - 仅当迁移了 PG 且应用当前处于运行中/常驻并开启了 PG 直连（容器持有 DATABASE_URL）时，就地滚动刷新容器连接串；
+		// - 其余场景（纯 Redis、仅走 HTTP SQL 代理或休眠态应用）零容器抖动，切流后立即生效。
+		needRefreshDirectEnv := mig.MigratePg &&
+			state.appRec.ActiveReleaseId > 0 &&
+			(mig.SourceStatus == consts.AppStatusRunning || newScaleCfg.MinScale > 0) &&
+			billing.New().IsAppPGDirectAllowed(ctx, state.appRec.Id)
+		if !needRefreshDirectEnv {
+			reason := "同计算池数据迁移无需重启容器（切流后代理与下次唤醒自动指向新数据集群）"
+			if mig.MigratePg && state.appRec.ActiveReleaseId > 0 && mig.SourceStatus != consts.AppStatusRunning && newScaleCfg.MinScale <= 0 {
+				reason = "应用当前处于休眠态，无需冷启动容器；下次唤醒将自动使用新 PG 集群连接串"
+			}
+			s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, reason)
+		} else {
+			s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 70, "应用已开启 PG 直连且正在运行，正在就地刷新容器 DATABASE_URL...")
+			var activeRel *entity.AppReleases
+			if err := dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: state.appRec.ActiveReleaseId}).Scan(&activeRel); err != nil || activeRel == nil {
+				s.rollbackMigration(ctx, mig, state, "加载应用当前活跃版本记录失败")
+				return
+			}
+			candidate := *state.appRec
+			if state.newPgDsnCipher != "" {
+				candidate.PgDsnCipher = state.newPgDsnCipher
+				candidate.PgNodeId = mig.TargetPgNodeId
+			}
+			deployNodes := s.collectOnlineDeploymentNodesForDataRefresh(ctx, state.appRec, state.targetNode)
+			if len(deployNodes) == 0 {
+				s.appendMigLog(ctx, mig, "提示：当前无在线算力节点可立即滚动刷新，应用恢复唤醒时将自动注入新 DATABASE_URL")
+				s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, "已跳过离线算力节点容器刷新，准备执行切流")
+			} else {
+				err := s.runStageWithRetry(ctx, mig, consts.MigrationStageDeployTarget, func(attempt int) error {
+					for _, dn := range deployNodes {
+						cCopy := candidate
+						cCopy.AssignedNodeId = dn.Id
+						if _, dErr := s.dispatchReleaseToSpecificNode(ctx, state.ws, &cCopy, activeRel, dn, nil); dErr != nil {
+							return gerror.Wrapf(dErr, "在算力节点 %s 刷新容器 DATABASE_URL 失败", dn.Name)
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					s.rollbackMigration(ctx, mig, state, "刷新运行中容器 DATABASE_URL 多次重试后仍失败："+err.Error())
+					return
+				}
+				s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, fmt.Sprintf("已完成 %d 台在线算力节点的容器 DATABASE_URL 滚动刷新", len(deployNodes)))
+			}
+		}
+	} else if state.appRec.ActiveReleaseId > 0 {
 		s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 70, fmt.Sprintf("开始在目标节点池 %s 部署活跃版本...", state.targetPool.Slug))
 		var activeRel *entity.AppReleases
 		if err := dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: state.appRec.ActiveReleaseId}).Scan(&activeRel); err != nil || activeRel == nil {
@@ -525,12 +576,14 @@ func (s *Service) executeMigrationAsync(migID int64) {
 	}
 
 	cutoverData := do.Apps{
-		PoolId:          state.targetPool.Id,
-		ScaleConfigJson: string(newScaleBytes),
-		Status:          finalAppStatus,
+		Status: finalAppStatus,
 	}
-	if state.targetNode != nil {
-		cutoverData.AssignedNodeId = state.targetNode.Id
+	if !isDataOnlyMigration {
+		cutoverData.PoolId = state.targetPool.Id
+		cutoverData.ScaleConfigJson = string(newScaleBytes)
+		if state.targetNode != nil {
+			cutoverData.AssignedNodeId = state.targetNode.Id
+		}
 	}
 	if state.appRec.EnablePostgres {
 		cutoverData.PgNodeId = mig.TargetPgNodeId
@@ -546,8 +599,12 @@ func (s *Service) executeMigrationAsync(migID int64) {
 		s.rollbackMigration(ctx, mig, state, "原子切换应用路由落库失败："+err.Error())
 		return
 	}
-	// 同步替换 app_deployments 为目标池新节点并触发边缘网关路由快照刷新，防止边缘网关继续把流量发往源节点池
-	if state.targetNode != nil {
+	// 若本次切换了独立 PG 实例，立即关闭 Hub 内缓存的旧租户连接池，确保后续 HTTP SQL 与计费采样直指新 PG 集群
+	if mig.MigratePg && strings.TrimSpace(state.appRec.PgDsnCipher) != "" {
+		pgschema.CloseTenantPool(state.appRec.PgDsnCipher)
+	}
+	// 跨计算节点池迁移时同步替换 app_deployments；纯数据集群迁移保留原有多节点算力拓扑不变
+	if !isDataOnlyMigration && state.targetNode != nil {
 		s.replacePrimaryDeployment(ctx, state.appRec.Id, state.targetNode.Id, newScaleCfg, finalAppStatus)
 	} else {
 		tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
@@ -558,8 +615,18 @@ func (s *Service) executeMigrationAsync(migID int64) {
 		s.setMigDataFrozen(ctx, mig, false)
 	}
 	svcDataPool.InvalidateAppCache(state.appRec.Id)
+	if mig.TargetPgNodeId > 0 {
+		svcDataPool.InvalidateCache(mig.TargetPgNodeId)
+	}
+	if mig.SourcePgNodeId > 0 {
+		svcDataPool.InvalidateCache(mig.SourcePgNodeId)
+	}
 	clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(mig.TargetRedisNodeId, 10))
-	s.appendMigLog(ctx, mig, "原子切流完成，应用流量与数据访问已切换至目标节点池并恢复正常服务")
+	if isDataOnlyMigration {
+		s.appendMigLog(ctx, mig, "原子切流完成，应用数据访问已切换至目标数据集群并恢复正常服务")
+	} else {
+		s.appendMigLog(ctx, mig, "原子切流完成，应用流量与数据访问已切换至目标节点池并恢复正常服务")
+	}
 
 	// ==================== 阶段 6：清理源侧旧资源（尽力而为，绝不回退已成功切流的应用） ====================
 	s.updateMigStage(ctx, mig, consts.MigrationStageCleanup, 95, "开始清理源节点池残留容器与旧数据副本...")
@@ -610,7 +677,11 @@ func (s *Service) executeMigrationAsync(migID int64) {
 	}
 
 	// 标记迁移任务全部圆满完成
-	s.appendMigLog(ctx, mig, fmt.Sprintf("跨节点池迁移全部完成：%s -> %s", mig.SourcePoolSlug, mig.TargetPoolSlug))
+	if isDataOnlyMigration {
+		s.appendMigLog(ctx, mig, fmt.Sprintf("数据集群平滑迁移全部完成（PG: #%d -> #%d，Redis: #%d -> #%d）", mig.SourcePgNodeId, mig.TargetPgNodeId, mig.SourceRedisNodeId, mig.TargetRedisNodeId))
+	} else {
+		s.appendMigLog(ctx, mig, fmt.Sprintf("跨节点池迁移全部完成：%s -> %s", mig.SourcePoolSlug, mig.TargetPoolSlug))
+	}
 	_, _ = dao.AppMigrations.Ctx(ctx).
 		Where(do.AppMigrations{Id: mig.Id}).
 		Data(do.AppMigrations{

@@ -3,6 +3,8 @@ import type {
   DataNodeItem,
   DataNodeJoinMemberRes,
   DataNodeMemberComposeRes,
+  DataNodeMigrateAppsRes,
+  DataNodeMigrationsRes,
   DataNodeProvisionRes,
   DataNodeRemoveMemberRes,
   DataNodeSwitchRoleRes,
@@ -230,4 +232,22 @@ export function updateManagedDataNodeApi(
     method: 'POST',
     body: payload,
   });
+}
+
+export function migrateDataNodeAppsApi(
+  nodeId: number,
+  payload: {
+    target_node_id: number;
+    app_ids?: number[];
+    drain_source?: boolean;
+  },
+) {
+  return requestApi<DataNodeMigrateAppsRes>(`/api/v1/admin/data-nodes/${nodeId}/migrate-apps`, {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function listDataNodeMigrationsApi(nodeId: number, limit = 30) {
+  return requestApi<DataNodeMigrationsRes>(`/api/v1/admin/data-nodes/${nodeId}/migrations?limit=${limit}`);
 }

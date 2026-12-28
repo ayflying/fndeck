@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { appDetailPath } from '@/router';
 import {
   Activity,
   ArrowLeftRight,
+  ArrowRightLeft,
   Cpu,
   Database,
   GitBranchPlus,
@@ -15,8 +16,8 @@ import {
   SlidersHorizontal,
   Trash2,
 } from 'lucide-vue-next';
-import type { DataNodeDetailRes, DataNodeMemberDetail } from '@/types/api';
-import { getDataNodeDetailApi, removeDataNodeMemberApi } from '@/api/datapools';
+import type { DataNodeAppMigrationItem, DataNodeDetailRes, DataNodeMemberDetail } from '@/types/api';
+import { getDataNodeDetailApi, listDataNodeMigrationsApi, removeDataNodeMemberApi } from '@/api/datapools';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
@@ -24,6 +25,7 @@ import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import DataNodeMemberModal from '@/components/nodes/DataNodeMemberModal.vue';
+import DataNodeMigrateModal from '@/components/nodes/DataNodeMigrateModal.vue';
 import ManagedNodeConfigModal from '@/components/nodes/ManagedNodeConfigModal.vue';
 import SwitchRoleModal from '@/components/nodes/SwitchRoleModal.vue';
 
@@ -49,6 +51,12 @@ const removing = ref(false);
 const switchRoleTarget = ref<DataNodeMemberDetail | null>(null);
 const configModalOpen = ref(false);
 const configTargetAddr = ref('');
+const migrateModalOpen = ref(false);
+const migrateInitialAppId = ref<number | undefined>(undefined);
+const migrations = ref<DataNodeAppMigrationItem[]>([]);
+const expandedMigId = ref<number>(0);
+let migPollTimer: number | null = null;
+let lastRunningCount = 0;
 
 const selectedMember = computed<DataNodeMemberDetail | null>(() => {
   const list = detail.value?.members || [];
@@ -86,6 +94,58 @@ function selectMember(addr: string) {
 function openConfigModal(targetAddr = '') {
   configTargetAddr.value = targetAddr;
   configModalOpen.value = true;
+}
+
+function openMigrateModal(appId?: number) {
+  migrateInitialAppId.value = appId;
+  migrateModalOpen.value = true;
+}
+
+function migStageLabel(stage: string) {
+  const map: Record<string, string> = {
+    preflight: '环境预检',
+    migrate_pg: '搬迁 PG Schema 与行数校验',
+    migrate_redis: '搬迁 Redis KV',
+    deploy_target: '刷新直连环境',
+    cutover: '原子切流',
+    cleanup: '清理源库副本',
+    rolling_back: '自动回退中',
+    done: '已结束',
+  };
+  return map[stage] || stage || '-';
+}
+
+function stopMigPolling() {
+  if (migPollTimer !== null) {
+    window.clearInterval(migPollTimer);
+    migPollTimer = null;
+  }
+}
+
+async function loadMigrations() {
+  if (!nodeId.value || !isSuperAdmin.value) return;
+  try {
+    const res = await listDataNodeMigrationsApi(nodeId.value, 20);
+    migrations.value = res.items || [];
+    const curRunning = res.running_count || 0;
+    if (curRunning > 0 && migPollTimer === null) {
+      migPollTimer = window.setInterval(() => void loadMigrations(), 3000);
+    } else if (curRunning === 0 && migPollTimer !== null) {
+      stopMigPolling();
+    }
+    // 任意一批/单个任务刚完成时自动刷新节点详情，让绑定应用数实时归零
+    if (lastRunningCount > curRunning) {
+      void loadDetail();
+    }
+    lastRunningCount = curRunning;
+  } catch {
+    // 忽略迁移历史查询失败，不影响节点详情展示
+  }
+}
+
+function handleMigrationStarted() {
+  void loadDetail();
+  void loadMigrations();
 }
 
 function openRemoveConfirm(m: DataNodeMemberDetail) {
@@ -179,11 +239,18 @@ watch([nodeId, () => route.query.member], ([id, qMember]) => {
     selectedAddr.value = String(qMember);
   }
   if (id && (!detail.value || detail.value.node.id !== id)) {
+    stopMigPolling();
     void loadDetail();
+    void loadMigrations();
   }
 });
 
-onMounted(() => void loadDetail());
+onMounted(() => {
+  void loadDetail();
+  void loadMigrations();
+});
+
+onBeforeUnmount(() => stopMigPolling());
 </script>
 
 <template>
@@ -219,6 +286,15 @@ onMounted(() => void loadDetail());
         <button type="button" class="deck-btn" :disabled="loading" @click="loadDetail">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新指标
+        </button>
+        <button
+          v-if="isSuperAdmin && detail && detail.bound_apps.length > 0"
+          type="button"
+          class="deck-btn"
+          @click="openMigrateModal()"
+        >
+          <ArrowRightLeft class="w-3.5 h-3.5" />
+          排空并迁移应用
         </button>
         <button
           v-if="isSuperAdmin && detail?.node.managed"
@@ -533,16 +609,87 @@ onMounted(() => void loadDetail());
         </div>
       </section>
 
+      <!-- 近期应用平滑迁移进度 -->
+      <section v-if="isSuperAdmin && migrations.length > 0" class="deck-panel overflow-hidden">
+        <div class="px-4 py-3 border-b flex items-center justify-between gap-2" style="border-color: var(--border-line)">
+          <div class="flex items-center gap-2">
+            <ArrowRightLeft class="w-4 h-4" style="color: var(--accent)" />
+            <h2 class="text-sm font-semibold">数据集群平滑迁移任务进度</h2>
+          </div>
+          <button type="button" class="deck-btn deck-btn-sm" @click="loadMigrations">
+            <RefreshCw class="w-3 h-3" />
+            刷新进度
+          </button>
+        </div>
+        <div class="divide-y" style="border-color: var(--border-line)">
+          <div v-for="m in migrations" :key="m.id" class="px-4 py-3 flex flex-col gap-2 text-xs">
+            <div class="flex items-center justify-between gap-3 flex-wrap">
+              <div class="flex items-center gap-2 flex-wrap font-mono-num">
+                <StatusBadge :value="m.status" />
+                <span class="font-semibold">{{ m.app_slug || `app#${m.app_id}` }}</span>
+                <span style="color: var(--text-muted)">({{ m.workspace_slug || '-' }})</span>
+                <span style="color: var(--text-secondary)">
+                  {{
+                    m.migrate_pg
+                      ? `PG #${m.source_pg_node_id} → #${m.target_pg_node_id}`
+                      : `Redis #${m.source_redis_node_id} → #${m.target_redis_node_id}`
+                  }}
+                </span>
+                <span class="px-1.5 py-0.5 rounded text-[11px]" style="background: var(--bg-subtle); color: var(--text-secondary)">
+                  {{ migStageLabel(m.stage) }} · {{ m.progress }}%
+                </span>
+              </div>
+              <button
+                type="button"
+                class="underline cursor-pointer"
+                style="color: var(--accent)"
+                @click="expandedMigId = expandedMigId === m.id ? 0 : m.id"
+              >
+                {{ expandedMigId === m.id ? '收起日志' : '查看日志' }}
+              </button>
+            </div>
+            <div class="w-full h-1.5 rounded-full overflow-hidden" style="background: var(--bg-subtle)">
+              <div
+                class="h-full transition-all"
+                :style="{
+                  width: `${Math.min(Math.max(m.progress, 0), 100)}%`,
+                  background: m.status === 'succeeded' ? 'var(--ok)' : m.status === 'running' ? 'var(--accent)' : 'var(--danger)',
+                }"
+              />
+            </div>
+            <div v-if="m.error_message" class="text-[11px]" style="color: var(--danger)">
+              {{ m.error_message }}
+            </div>
+            <pre
+              v-if="expandedMigId === m.id && m.logs_text"
+              class="m-0 p-2.5 rounded text-[11px] font-mono-num overflow-x-auto max-h-48"
+              style="background: var(--bg-subtle); color: var(--text-secondary)"
+            >{{ m.logs_text }}</pre>
+          </div>
+        </div>
+      </section>
+
       <!-- 绑定在此集群的应用列表 -->
       <section class="deck-panel overflow-hidden">
-        <div class="px-4 py-3 border-b flex items-center justify-between" style="border-color: var(--border-line)">
+        <div class="px-4 py-3 border-b flex items-center justify-between gap-2 flex-wrap" style="border-color: var(--border-line)">
           <h2 class="text-sm font-semibold">绑定到此数据集群的应用</h2>
-          <span class="text-xs" style="color: var(--text-muted)">共 {{ detail.bound_apps.length }} 个应用</span>
+          <div class="flex items-center gap-2.5">
+            <span class="text-xs" style="color: var(--text-muted)">共 {{ detail.bound_apps.length }} 个应用</span>
+            <button
+              v-if="isSuperAdmin && detail.bound_apps.length > 0"
+              type="button"
+              class="deck-btn deck-btn-sm deck-btn-primary"
+              @click="openMigrateModal()"
+            >
+              <ArrowRightLeft class="w-3 h-3" />
+              一键全部平滑迁移
+            </button>
+          </div>
         </div>
         <EmptyState
           v-if="detail.bound_apps.length === 0"
           title="暂未绑定任何应用"
-          description="新建应用选择本数据池（或本池设为默认池）后，将自动落到此数据集群"
+          description="新建应用选择本数据池（或本池设为默认池）后，将自动落到此数据集群；若为旧版本排空集群，现在可安全停机删除"
         />
         <div v-else class="deck-table-wrap">
           <table class="deck-table">
@@ -552,6 +699,7 @@ onMounted(() => void loadDetail());
                 <th>所属空间</th>
                 <th v-if="engineType === 'pg'">独立 PG Schema</th>
                 <th v-if="engineType === 'pg'">Schema 空间占用</th>
+                <th v-if="isSuperAdmin">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -572,6 +720,12 @@ onMounted(() => void loadDetail());
                 <td v-if="engineType === 'pg'" class="font-mono-num text-xs">
                   {{ formatBytes(app.schema_size_bytes) }}
                 </td>
+                <td v-if="isSuperAdmin">
+                  <button type="button" class="deck-btn deck-btn-sm" @click="openMigrateModal(app.app_id)">
+                    <ArrowRightLeft class="w-3 h-3" />
+                    平滑迁移
+                  </button>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -587,6 +741,16 @@ onMounted(() => void loadDetail());
       :initial-node-id="detail.node.id"
       @close="memberModalOpen = false"
       @joined="loadDetail"
+    />
+
+    <DataNodeMigrateModal
+      v-if="detail"
+      :open="migrateModalOpen"
+      :source-node="detail.node"
+      :bound-apps="detail.bound_apps"
+      :initial-app-id="migrateInitialAppId"
+      @close="migrateModalOpen = false"
+      @started="handleMigrationStarted"
     />
 
     <ManagedNodeConfigModal

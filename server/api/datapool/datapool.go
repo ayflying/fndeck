@@ -26,4 +26,6 @@ type IDatapoolV1 interface {
 	ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (res *v1.ProvisionNodeRes, err error)
 	ProvisionMember(ctx context.Context, req *v1.ProvisionMemberReq) (res *v1.ProvisionMemberRes, err error)
 	UpdateManagedNode(ctx context.Context, req *v1.UpdateManagedNodeReq) (res *v1.UpdateManagedNodeRes, err error)
+	MigrateNodeApps(ctx context.Context, req *v1.MigrateNodeAppsReq) (res *v1.MigrateNodeAppsRes, err error)
+	ListNodeMigrations(ctx context.Context, req *v1.ListNodeMigrationsReq) (res *v1.ListNodeMigrationsRes, err error)
 }

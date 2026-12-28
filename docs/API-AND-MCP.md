@@ -77,6 +77,8 @@
 | `POST` | `/api/v1/admin/data-nodes/provision` | 通过在线 Docker 算力节点一键自动部署并纳管 PG / Redis 托管节点（自动生成强密码、挂载独立数据卷、探测就绪并加密入池） | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/{id}/provision-member` | 通过在线 Docker 算力节点一键自动扩容 PG 只读从库或 Redis 哨兵/分片集群新成员（复用原集群密码并自动完成流复制或 `CLUSTER MEET` 并入） | `super_admin` |
 | `POST` | `/api/v1/admin/data-nodes/{id}/update-managed` | 在线修改算力托管 PG / Redis 节点的运行参数（内存上限/淘汰策略/AOF/最大连接数/端口/镜像）及在线切换部署模式（如 `standalone` ↔ `sentinel` ↔ `cluster`，保留数据卷原地无损重建） | `super_admin` |
+| `POST` | `/api/v1/admin/data-nodes/{id}/migrate-apps` | 将源数据集群下绑定的全部或指定应用平滑迁移至同引擎目标集群（支持同数据池跨版本集群升级如 PG 16 → PG 19、Redis 7 → Redis 8 或跨同引擎池；默认自动将源集群设为 `draining` 排空，后台串行复用逐表校验与失败回退引擎，算力容器不搬家） | `super_admin` |
+| `GET` | `/api/v1/admin/data-nodes/{id}/migrations` | 查询指定数据集群作为源或目标的近期应用平滑迁移进度、阶段状态、运行中数量与完整日志 | `super_admin` |
 
 ---
 
