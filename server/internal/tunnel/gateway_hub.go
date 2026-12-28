@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/net/ghttp"
 	"github.com/gorilla/websocket"
@@ -25,6 +26,16 @@ const (
 	banBroadcastDebounce       = 800 * time.Millisecond
 	snapshotPushDebounce       = 600 * time.Millisecond
 )
+
+// GatewayRuntimeMeta 保存内存中枢最近一次从在线边缘网关观测到的版本与自更新能力元信息。
+type GatewayRuntimeMeta struct {
+	Version           string
+	BuildCommit       string
+	RunningImage      string
+	SelfUpdateCapable bool
+	SelfUpdateMethod  string
+	SelfUpdateHint    string
+}
 
 // gatewaySession 维护单台在线纯边缘网关的控制会话与运行态指标。
 // 高频并发读取的 draining 与 activeConns 使用原子变量，避免调度与心跳读写产生数据竞争。
@@ -42,6 +53,7 @@ type gatewaySession struct {
 	advertised   GatewayAdvertisedEndpoint // 网关握手头与心跳上报的编排地址及本机探测 IP
 	meta         AssignedGateway           // 合并后的最终生效元信息（用于 Agent 调度与 Peer 兜底转发）
 	metaSource   string                    // 生效地址来源：manual / reported / auto
+	runtimeMeta  GatewayRuntimeMeta        // 网关上报的版本与自更新能力快照
 	nodeUIDs     map[string]struct{}       // 该边缘网关最近心跳上报的已连 Agent 集合
 	lastSnapHash string                    // 最近一次已成功下发给该网关的快照内容 SHA-256（防周期重复全量推送）
 }
@@ -220,6 +232,51 @@ func (gh *GatewayHub) EffectiveEndpoint(gatewayUID string) (effectiveWS, source,
 	}
 	effectiveWS, source, effectivePeer, reportedPublic, hostIPs = gs.endpointSnapshot()
 	return effectiveWS, source, effectivePeer, reportedPublic, hostIPs, true
+}
+
+// IsOnline 判断指定边缘网关当前是否保持活跃控制长连接。
+func (gh *GatewayHub) IsOnline(gatewayUID string) bool {
+	gh.mu.RLock()
+	gs := gh.sessions[strings.TrimSpace(gatewayUID)]
+	gh.mu.RUnlock()
+	return gs != nil && gs.session != nil && !gs.session.IsClosed()
+}
+
+// GatewayMeta 返回指定在线边缘网关最近一次心跳上报的版本与自更新能力。
+func (gh *GatewayHub) GatewayMeta(gatewayUID string) (GatewayRuntimeMeta, bool) {
+	gh.mu.RLock()
+	gs := gh.sessions[strings.TrimSpace(gatewayUID)]
+	gh.mu.RUnlock()
+	if gs == nil || gs.session == nil || gs.session.IsClosed() {
+		return GatewayRuntimeMeta{}, false
+	}
+	gs.mu.RLock()
+	rm := gs.runtimeMeta
+	gs.mu.RUnlock()
+	return rm, true
+}
+
+// CallGatewayControl 向指定在线边缘网关发送下行控制指令并等待 JSON 回执。
+func (gh *GatewayHub) CallGatewayControl(ctx context.Context, gatewayUID string, timeout time.Duration, command string, payload any, out any) error {
+	gh.mu.RLock()
+	gs := gh.sessions[strings.TrimSpace(gatewayUID)]
+	gh.mu.RUnlock()
+	if gs == nil || gs.session == nil || gs.session.IsClosed() {
+		return gerror.NewCode(gcode.CodeNotFound, "目标边缘网关当前不在线："+gatewayUID)
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	return CallControlStreamWithOptions(ctx, gs.session, timeout, command, payload, out, gs.supportsGzip)
+}
+
+// CallGatewaySelfUpdate 向目标在线边缘网关下发自更新指令（允许最长 210 秒用于镜像拉取与 Helper 启动）。
+func (gh *GatewayHub) CallGatewaySelfUpdate(ctx context.Context, gatewayUID string, req SelfUpdateRequest) (*SelfUpdateResult, error) {
+	var res SelfUpdateResult
+	if err := gh.CallGatewayControl(ctx, gatewayUID, 210*time.Second, GwCmdSelfUpdate, req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
 // PeerGatewayMap 返回每个 node_uid 对应的任意一台健康活跃边缘网关 PeerURL，供未直连网关一跳兜底。
@@ -437,6 +494,33 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		hb.Metrics["active_long_conns"] = hb.ActiveLongConns
 		if len(hb.HostIPs) > 0 {
 			hb.Metrics["host_ips"] = hb.HostIPs
+		}
+		if hb.Version != "" || hb.BuildCommit != "" || hb.RunningImage != "" || hb.SelfUpdateMethod != "" || hb.SelfUpdateHint != "" {
+			gs.mu.Lock()
+			if hb.Version != "" {
+				gs.runtimeMeta.Version = strings.TrimSpace(hb.Version)
+			}
+			if hb.BuildCommit != "" {
+				gs.runtimeMeta.BuildCommit = strings.TrimSpace(hb.BuildCommit)
+			}
+			if hb.RunningImage != "" {
+				gs.runtimeMeta.RunningImage = strings.TrimSpace(hb.RunningImage)
+			}
+			gs.runtimeMeta.SelfUpdateCapable = hb.SelfUpdateCapable
+			gs.runtimeMeta.SelfUpdateMethod = strings.TrimSpace(hb.SelfUpdateMethod)
+			gs.runtimeMeta.SelfUpdateHint = strings.TrimSpace(hb.SelfUpdateHint)
+			gs.mu.Unlock()
+		}
+		if v := strings.TrimSpace(hb.BuildCommit); v != "" {
+			hb.Metrics["_build_commit"] = v
+		}
+		if v := strings.TrimSpace(hb.RunningImage); v != "" {
+			hb.Metrics["_running_image"] = v
+		}
+		if hb.SelfUpdateMethod != "" || hb.SelfUpdateCapable || hb.SelfUpdateHint != "" {
+			hb.Metrics["_self_update_capable"] = hb.SelfUpdateCapable
+			hb.Metrics["_self_update_method"] = strings.TrimSpace(hb.SelfUpdateMethod)
+			hb.Metrics["_self_update_hint"] = strings.TrimSpace(hb.SelfUpdateHint)
 		}
 		// 先回执释放流再异步持久化，避免主库抖动拖慢网关心跳
 		_ = WriteControlResponseEnvelope(st, resp, gs.supportsGzip)

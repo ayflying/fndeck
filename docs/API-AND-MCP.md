@@ -56,6 +56,11 @@
 | `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关名称/区域/权重/可选覆盖地址/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/drain` | 一键切换边缘网关排空维护状态（网关 `/health` 即时返回 `503` 且通知 Agent 摘除隧道） | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/reset-token` | 重置边缘网关接入令牌并主动断开旧会话 | `super_admin` |
+| `POST` | `/api/v1/admin/nodes/{id}/upgrade` | 触发单台在线算力节点 Agent 在线自更新（Docker 短命 Helper 安全回滚重建 / K3s Deployment 滚动升级，默认保留原镜像仓库前缀） | `super_admin` |
+| `POST` | `/api/v1/admin/nodes/upgrade-all` | 触发全部待更新在线算力节点金丝雀顺序滚动更新（单台上线核验后再推进下一台，失败自动熔断） | `super_admin` |
+| `POST` | `/api/v1/admin/gateways/{id}/upgrade` | 触发单台在线边缘网关先排空再自更新（需挂载 `/var/run/docker.sock`） | `super_admin` |
+| `POST` | `/api/v1/admin/gateways/upgrade-all` | 触发全部待更新在线边缘网关顺序滚动更新（每台确认重连后再推进下一台） | `super_admin` |
+| `GET/PUT` | `/api/v1/admin/auto-update/config` | 查询或保存并热生效算力节点与边缘网关自动更新策略（Agent/Gateway 自动更新开关、巡检周期、金丝雀等待上限与可选镜像覆盖） | `super_admin` |
 | `GET` | `/api/v1/admin/settings` | 读取系统动态配置快照（平台基础策略 / 防刷保护 / OTLP / S3 / Casdoor，敏感密钥脱敏，附平台今日防刷消耗汇总） | `super_admin` |
 | `PUT` | `/api/v1/admin/settings/otlp` | 保存并热生效 OTLP 日志与指标上报配置（独立 `stream_name` 字段指定日志流名，对应 OpenObserve 的 `stream-name` 请求头，兼容旧版自定义 Headers 中的同名项；统一异步批量上报云函数、定时任务、静态托管、数据读写与云存储四类扣费事件，超过 1KB 自动 gzip 压缩并附带 `fndeck.user_id`、`fndeck.workspace_id`、`fndeck.app_id` 归属属性） | `super_admin` |
 | `GET` | `/api/v1/workspaces/{ws}/apps/{app}/access-stats` | 通过 Hub 代理直接向 OpenObserve 执行租户隔离 SQL 聚合，返回应用在 `15m`/`1h`/`6h`/`24h`/`7d` 内的分类汇总、趋势分桶与流量/耗时/读写 Top 10 费用去向榜 | `viewer` + `logs:read` |

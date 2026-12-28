@@ -267,6 +267,13 @@ onBeforeUnmount(() => stopMigPolling());
       <template #badges>
         <StatusBadge v-if="detail" :value="detail.node.status" />
         <span
+          v-if="detail?.node.version"
+          class="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono-num font-medium"
+          style="background: var(--bg-subtle); color: var(--text-primary); border: 1px solid var(--border-line)"
+        >
+          {{ detail.node.version }}
+        </span>
+        <span
           v-if="detail?.node.managed"
           class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium"
           style="background: var(--accent-soft); color: var(--accent)"

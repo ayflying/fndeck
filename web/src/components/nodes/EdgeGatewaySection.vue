@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import {
+  ArrowUpCircle,
   KeyRound,
   PauseCircle,
   Pencil,
   PlayCircle,
   Plus,
   Radio,
+  Settings,
   ShieldAlert,
   Trash2,
 } from 'lucide-vue-next';
@@ -17,6 +19,8 @@ import {
   resetGatewayTokenApi,
   setGatewayDrainingApi,
   updateGatewayApi,
+  upgradeAllGatewaysApi,
+  upgradeGatewayApi,
 } from '@/api/gateways';
 import { useToast } from '@/composables/useToast';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
@@ -24,16 +28,25 @@ import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import FormField from '@/components/ui/FormField.vue';
+import HelpTip from '@/components/ui/HelpTip.vue';
 import EdgeGatewayDeployModal, { type GatewayTokenInfo } from './EdgeGatewayDeployModal.vue';
 
-defineProps<{
+const props = defineProps<{
   gateways: EdgeGatewayItem[];
   loading: boolean;
   isSuperAdmin: boolean;
+  hubVersion?: string;
+  hubBuildCommit?: string;
+  autoUpdateEnabled?: boolean;
+  autoUpdateBusy?: boolean;
+  rolloutRunning?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'refresh'): void;
+  (e: 'toggleAutoUpdate', enabled: boolean): void;
+  (e: 'openAutoUpdateSettings'): void;
+  (e: 'upgradeStarted'): void;
 }>();
 
 const toast = useToast();
@@ -56,6 +69,84 @@ const issuedTokenInfo = ref<GatewayTokenInfo | null>(null);
 const deleteTarget = ref<EdgeGatewayItem | null>(null);
 const deleting = ref(false);
 const busyId = ref<number>(0);
+const upgradingId = ref<number>(0);
+const upgradingAll = ref(false);
+
+const upgradableCount = computed(
+  () =>
+    props.gateways.filter(
+      (gw) => gw.status === 'online' && gw.update_available && gw.self_update_capable !== false,
+    ).length,
+);
+
+const onlineCapableCount = computed(
+  () => props.gateways.filter((gw) => gw.status === 'online' && gw.self_update_capable !== false).length,
+);
+
+function formatVersion(ver?: string) {
+  const raw = (ver || '').trim();
+  if (!raw) return '-';
+  return raw.startsWith('v') ? raw : `v${raw}`;
+}
+
+function gatewayVersionTipLines(gw: EdgeGatewayItem): string[] {
+  const lines: string[] = [];
+  if (props.hubVersion) {
+    lines.push(
+      `当前 Hub 版本：${formatVersion(props.hubVersion)}${props.hubBuildCommit ? ` (${props.hubBuildCommit})` : ''}`,
+    );
+  }
+  if (gw.running_image) {
+    lines.push(`当前镜像：${gw.running_image}`);
+  }
+  if (gw.self_update_capable) {
+    lines.push(`自更新方式：${gw.self_update_method || 'docker'}（保留原镜像源前缀，先排空后重建）`);
+  } else if (gw.self_update_hint) {
+    lines.push(`未启用自更新：${gw.self_update_hint}`);
+  }
+  if (gw.update_message) {
+    lines.push(`最近状态：${gw.update_message}`);
+  }
+  return lines;
+}
+
+async function handleUpgradeGateway(gw: EdgeGatewayItem) {
+  upgradingId.value = gw.id;
+  try {
+    const res = await upgradeGatewayApi(gw.id);
+    if (res.status === 'updating') {
+      toast.success(res.message || `已向网关「${gw.name}」下发在线更新指令`);
+      emit('upgradeStarted');
+    } else if (res.status === 'up_to_date') {
+      toast.info(res.message || `网关「${gw.name}」已是最新镜像`);
+    } else {
+      toast.error(res.message || `网关「${gw.name}」暂不支持在线更新`);
+    }
+    emit('refresh');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '触发边缘网关更新失败');
+  } finally {
+    upgradingId.value = 0;
+  }
+}
+
+async function handleUpgradeAllGateways() {
+  upgradingAll.value = true;
+  try {
+    const res = await upgradeAllGatewaysApi({ force_restart: upgradableCount.value === 0 });
+    if (res.started) {
+      toast.success(res.message || `已启动 ${res.total} 台边缘网关顺序滚动更新`);
+      emit('upgradeStarted');
+    } else {
+      toast.info(res.message || '当前无可更新的在线边缘网关');
+    }
+    emit('refresh');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '触发边缘网关批量更新失败');
+  } finally {
+    upgradingAll.value = false;
+  }
+}
 
 function openCreateModal() {
   editingGateway.value = null;
@@ -206,20 +297,74 @@ function endpointSourceLabel(gw: EdgeGatewayItem): string {
 
 <template>
   <section class="w-full flex flex-col gap-3.5">
-    <div class="deck-panel p-4 flex flex-wrap items-center justify-between gap-3">
-      <div class="flex flex-col gap-1">
-        <div class="text-sm font-semibold flex items-center gap-2">
-          <Radio class="w-4 h-4" style="color: var(--accent)" />
-          <span>纯边缘入口网关（零主库依赖 · Hub 自动调度）</span>
-        </div>
-        <div class="text-xs" style="color: var(--text-muted)">
-          独立边缘网关不连数据库与 Redis，仅连 Hub 接收内存路由与联防黑名单；上线后 Hub 自动通知所有算力节点 Agent 并行建连，某台网关清洗的恶意 CC IP 将秒级同步至全网网关与全部 Agent。
-        </div>
+    <div class="deck-panel px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-2 flex-wrap">
+        <Radio class="w-4 h-4" style="color: var(--accent)" />
+        <span class="text-sm font-semibold">边缘入口网关</span>
+        <span
+          v-if="hubVersion"
+          class="text-[11px] font-mono-num px-1.5 py-0.5 rounded"
+          style="background: var(--bg-subtle); color: var(--text-muted)"
+        >
+          Hub {{ formatVersion(hubVersion) }}{{ hubBuildCommit ? ` · ${hubBuildCommit}` : '' }}
+        </span>
+        <HelpTip
+          title="纯边缘零主库入口网关"
+          :lines="[
+            '独立边缘网关不连数据库与 Redis，仅连 Hub 同步内存路由快照与联防黑名单。',
+            '网关挂载 /var/run/docker.sock 后支持自动与一键在线滚动更新：更新前自动进入排空，单台确认重连后再推进下一台，失败自动回滚。',
+          ]"
+        />
       </div>
-      <button v-if="isSuperAdmin" type="button" class="deck-btn deck-btn-primary" @click="openCreateModal">
-        <Plus class="w-3.5 h-3.5" />
-        接入边缘网关
-      </button>
+      <div v-if="isSuperAdmin" class="flex items-center gap-2 flex-wrap">
+        <label
+          class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs cursor-pointer select-none"
+          style="border-color: var(--border-line); background: var(--bg-subtle)"
+        >
+          <input
+            type="checkbox"
+            :checked="!!autoUpdateEnabled"
+            :disabled="autoUpdateBusy"
+            @change="emit('toggleAutoUpdate', ($event.target as HTMLInputElement).checked)"
+          />
+          <span>自动更新</span>
+          <HelpTip
+            title="边缘网关自动更新"
+            :lines="[
+              '开启后 Hub 定期巡检：当在线网关版本或提交号落后于 Hub 时，按金丝雀顺序逐台排空并拉取原仓库最新镜像升级。',
+              '单台未在等待窗口内重连会立即熔断暂停，保障入口高可用。',
+            ]"
+          />
+        </label>
+        <button
+          type="button"
+          class="deck-btn deck-btn-sm !px-2"
+          title="自动更新策略设置"
+          @click="emit('openAutoUpdateSettings')"
+        >
+          <Settings class="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          class="deck-btn deck-btn-sm"
+          :disabled="upgradingAll || rolloutRunning || onlineCapableCount === 0"
+          :title="
+            onlineCapableCount === 0
+              ? '暂无支持自更新的在线网关（需挂载 /var/run/docker.sock）'
+              : upgradableCount > 0
+                ? `顺序滚动更新 ${upgradableCount} 台待更新网关`
+                : '拉取最新镜像并顺序滚动更新全部在线网关'
+          "
+          @click="handleUpgradeAllGateways"
+        >
+          <ArrowUpCircle class="w-3.5 h-3.5" :class="{ 'animate-pulse': upgradingAll || rolloutRunning }" />
+          <span>{{ rolloutRunning ? '滚动更新中' : upgradableCount > 0 ? `滚动更新 (${upgradableCount})` : '检查更新' }}</span>
+        </button>
+        <button type="button" class="deck-btn deck-btn-primary" @click="openCreateModal">
+          <Plus class="w-3.5 h-3.5" />
+          接入边缘网关
+        </button>
+      </div>
     </div>
 
     <div class="deck-panel overflow-hidden">
@@ -291,11 +436,68 @@ function endpointSourceLabel(gw: EdgeGatewayItem): string {
                 </div>
               </td>
               <td class="font-mono-num text-xs">
-                <div>{{ gw.version || '-' }} {{ gw.arch ? `(${gw.arch})` : '' }}</div>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span>{{ formatVersion(gw.version) }}</span>
+                  <span v-if="gw.build_commit" class="text-[11px]" style="color: var(--text-muted)">
+                    {{ gw.build_commit }}
+                  </span>
+                  <span v-if="gw.arch" class="text-[11px]" style="color: var(--text-muted)">({{ gw.arch }})</span>
+                  <span
+                    v-if="gw.update_status === 'updating'"
+                    class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    style="background: var(--accent-soft); color: var(--accent)"
+                  >
+                    更新中
+                  </span>
+                  <span
+                    v-else-if="gw.update_available"
+                    class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    style="background: var(--warn-soft); color: var(--warn)"
+                  >
+                    可更新
+                  </span>
+                  <span
+                    v-else-if="gw.update_status === 'failed'"
+                    class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    style="background: var(--danger-soft); color: var(--danger)"
+                  >
+                    失败
+                  </span>
+                  <span
+                    v-else-if="gw.update_status === 'succeeded'"
+                    class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    style="background: var(--ok-soft); color: var(--ok)"
+                  >
+                    已更新
+                  </span>
+                  <HelpTip
+                    v-if="gatewayVersionTipLines(gw).length > 0"
+                    :title="`网关「${gw.name}」版本与更新`"
+                    :lines="gatewayVersionTipLines(gw)"
+                  />
+                </div>
                 <div class="text-[11px]" style="color: var(--text-muted)">{{ gw.last_heartbeat_at || '从未连入' }}</div>
               </td>
               <td class="text-right">
                 <div v-if="isSuperAdmin" class="inline-flex items-center justify-end gap-1.5">
+                  <button
+                    v-if="gw.status === 'online'"
+                    type="button"
+                    class="deck-btn deck-btn-sm !px-2"
+                    :disabled="upgradingId === gw.id || gw.update_status === 'updating' || gw.self_update_capable === false"
+                    :title="
+                      gw.self_update_capable === false
+                        ? gw.self_update_hint || '未挂载 /var/run/docker.sock，无法在线更新'
+                        : '先排空并在线更新此网关至最新镜像'
+                    "
+                    @click="handleUpgradeGateway(gw)"
+                  >
+                    <ArrowUpCircle
+                      class="w-3.5 h-3.5"
+                      :class="{ 'animate-pulse': upgradingId === gw.id || gw.update_status === 'updating' }"
+                    />
+                    <span>更新</span>
+                  </button>
                   <button
                     type="button"
                     class="deck-btn deck-btn-sm !px-2"

@@ -28,6 +28,8 @@ import (
 
 type nodeExtra struct {
 	MasterName     string                 `json:"master_name,omitempty"`
+	EngineVersion  string                 `json:"engine_version,omitempty"`
+	MemberVersions map[string]string      `json:"member_versions,omitempty"`
 	ManagedMembers []v1.ManagedMemberMeta `json:"managed_members,omitempty"`
 }
 
@@ -95,44 +97,76 @@ func MaskEndpointPreview(engineType, rawDSN string) string {
 
 // ProbeConnection 真实探测 PG（含可选只读从库）或 Redis（单机/哨兵/集群）连通性与延迟。
 func ProbeConnection(ctx context.Context, engineType, mode, dsn, readDsn, masterName string) (int64, string, error) {
+	latency, msg, _, _, err := ProbeConnectionWithVersion(ctx, engineType, mode, dsn, readDsn, masterName)
+	return latency, msg, err
+}
+
+// ProbeConnectionWithVersion 真实探测 PG / Redis 连通性、延迟，并顺带返回主版本及各成员版本号。
+func ProbeConnectionWithVersion(ctx context.Context, engineType, mode, dsn, readDsn, masterName string) (int64, string, string, map[string]string, error) {
 	started := time.Now()
 	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
+	memberVersions := make(map[string]string)
+
 	switch engineType {
 	case consts.DataEnginePG:
 		if strings.TrimSpace(dsn) == "" {
-			return 0, "", gerror.NewCode(gcode.CodeValidationFailed, "PostgreSQL 主连接串不能为空")
+			return 0, "", "", nil, gerror.NewCode(gcode.CodeValidationFailed, "PostgreSQL 主连接串不能为空")
 		}
-		if err := probePG(pCtx, dsn); err != nil {
-			return time.Since(started).Milliseconds(), "", gerror.Wrap(err, "PostgreSQL 主库连通性检测失败")
+		primaryVer, err := probePGVersion(pCtx, dsn)
+		if err != nil {
+			return time.Since(started).Milliseconds(), "", "", nil, gerror.Wrap(err, "PostgreSQL 主库连通性检测失败")
+		}
+		if addr := strings.ToLower(extractSingleHostPort(dsn, 5432)); addr != "" && primaryVer != "" {
+			memberVersions[addr] = primaryVer
 		}
 		msg := "PostgreSQL 主库连通性验证通过"
 		if strings.TrimSpace(readDsn) != "" {
-			if err := probePG(pCtx, readDsn); err != nil {
-				return time.Since(started).Milliseconds(), "", gerror.Wrap(err, "PostgreSQL 只读副本连通性检测失败")
+			readVer, rErr := probePGVersion(pCtx, readDsn)
+			if rErr != nil {
+				return time.Since(started).Milliseconds(), "", "", nil, gerror.Wrap(rErr, "PostgreSQL 只读副本连通性检测失败")
+			}
+			if addr := strings.ToLower(extractSingleHostPort(readDsn, 5432)); addr != "" && readVer != "" {
+				memberVersions[addr] = readVer
 			}
 			msg = "PostgreSQL 主库与只读副本连通性均验证通过"
 		}
-		return time.Since(started).Milliseconds(), msg, nil
+		if primaryVer != "" {
+			msg += "（" + primaryVer + "）"
+		}
+		return time.Since(started).Milliseconds(), msg, primaryVer, memberVersions, nil
 
 	case consts.DataEngineRedis:
 		opts, err := redisclient.ParseUniversalOptions(dsn, masterName)
 		if err != nil {
-			return 0, "", gerror.NewCode(gcode.CodeValidationFailed, err.Error())
+			return 0, "", "", nil, gerror.NewCode(gcode.CodeValidationFailed, err.Error())
 		}
 		opts.PoolSize = 4
 		rc := redis.NewUniversalClient(opts)
 		defer rc.Close()
 		if err = rc.Ping(pCtx).Err(); err != nil {
 			if strings.Contains(strings.ToUpper(err.Error()), "CLUSTERDOWN") {
-				return time.Since(started).Milliseconds(), "", gerror.New("Redis Cluster 节点已连通但尚未完成 16384 槽位分配，请继续通过「+ 加成员」加入主节点以自动分槽")
+				return time.Since(started).Milliseconds(), "", "", nil, gerror.New("Redis Cluster 节点已连通但尚未完成 16384 槽位分配，请继续通过「+ 加成员」加入主节点以自动分槽")
 			}
-			return time.Since(started).Milliseconds(), "", gerror.Wrap(err, "Redis 连通性探测失败")
+			return time.Since(started).Milliseconds(), "", "", nil, gerror.Wrap(err, "Redis 连通性探测失败")
+		}
+		var primaryVer string
+		if infoRaw, iErr := rc.Info(pCtx, "server").Result(); iErr == nil {
+			primaryVer = formatRedisServerVersion(parseRedisInfoKV(infoRaw), false)
 		}
 		label := "单机"
 		if opts.MasterName != "" || mode == consts.DataModeSentinel {
 			label = "哨兵"
+			for _, addr := range opts.Addrs {
+				sVer := probeRedisAddrVersion(pCtx, addr, "", "", opts.TLSConfig, true)
+				if sVer != "" {
+					memberVersions[strings.ToLower(addr)] = sVer
+					if primaryVer == "" {
+						primaryVer = strings.Replace(sVer, " Sentinel", "", 1)
+					}
+				}
+			}
 		} else if len(opts.Addrs) > 1 || mode == consts.DataModeCluster {
 			// Cluster 模式下 PING 可能在 0 槽位时依然返回 PONG，必须核验 cluster_state 与已分配槽位数，防止将未分槽集群误判为可用
 			probeClient := redis.NewClient(&redis.Options{
@@ -142,30 +176,87 @@ func ProbeConnection(ctx context.Context, engineType, mode, dsn, readDsn, master
 				TLSConfig: opts.TLSConfig,
 			})
 			cInfo, cErr := probeClient.ClusterInfo(pCtx).Result()
+			if primaryVer == "" {
+				if infoRaw, iErr := probeClient.Info(pCtx, "server").Result(); iErr == nil {
+					primaryVer = formatRedisServerVersion(parseRedisInfoKV(infoRaw), false)
+				}
+			}
 			_ = probeClient.Close()
 			if cErr != nil {
-				return time.Since(started).Milliseconds(), "", gerror.Wrap(cErr, "Redis Cluster 拓扑状态探测失败")
+				return time.Since(started).Milliseconds(), "", "", nil, gerror.Wrap(cErr, "Redis Cluster 拓扑状态探测失败")
 			}
 			if !strings.Contains(cInfo, "cluster_state:ok") {
-				return time.Since(started).Milliseconds(), "", gerror.New("Redis Cluster 节点已连通但 cluster_state 非 ok（可能尚未完成 16384 槽位分配或部分分片离线）")
+				return time.Since(started).Milliseconds(), "", "", nil, gerror.New("Redis Cluster 节点已连通但 cluster_state 非 ok（可能尚未完成 16384 槽位分配或部分分片离线）")
+			}
+			for _, addr := range opts.Addrs {
+				if primaryVer != "" {
+					memberVersions[strings.ToLower(addr)] = primaryVer
+				}
 			}
 			label = fmt.Sprintf("集群(%d节点)", len(opts.Addrs))
+		} else if len(opts.Addrs) == 1 && primaryVer != "" {
+			memberVersions[strings.ToLower(opts.Addrs[0])] = primaryVer
 		}
-		return time.Since(started).Milliseconds(), fmt.Sprintf("Redis %s连通性验证通过", label), nil
+		msg := fmt.Sprintf("Redis %s连通性验证通过", label)
+		if primaryVer != "" {
+			msg += "（" + primaryVer + "）"
+		}
+		return time.Since(started).Milliseconds(), msg, primaryVer, memberVersions, nil
 
 	default:
-		return 0, "", gerror.NewCode(gcode.CodeValidationFailed, "不支持的数据引擎类型")
+		return 0, "", "", nil, gerror.NewCode(gcode.CodeValidationFailed, "不支持的数据引擎类型")
 	}
 }
 
-func probePG(ctx context.Context, dsn string) error {
+func probePGVersion(ctx context.Context, dsn string) (string, error) {
 	db, err := sql.Open("postgres", strings.TrimSpace(dsn))
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer db.Close()
-	var one int
-	return db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+	var fullVer string
+	if err = db.QueryRowContext(ctx, "SELECT version()").Scan(&fullVer); err != nil {
+		return "", err
+	}
+	return shortenPGVersion(fullVer), nil
+}
+
+func probeRedisAddrVersion(ctx context.Context, addr, username, password string, tlsCfg any, isSentinel bool) string {
+	_ = tlsCfg
+	c := redis.NewClient(&redis.Options{
+		Addr:     addr,
+		Username: username,
+		Password: password,
+	})
+	defer c.Close()
+	infoRaw, err := c.Info(ctx, "server").Result()
+	if err != nil {
+		return ""
+	}
+	return formatRedisServerVersion(parseRedisInfoKV(infoRaw), isSentinel)
+}
+
+// probeNodeVersionQuick 对尚未缓存 engine_version 的在线数据节点执行短超时版本探测（用于列表首次展示自动回填）。
+func probeNodeVersionQuick(ctx context.Context, n *entity.DataNodes) (string, map[string]string) {
+	if n == nil {
+		return "", nil
+	}
+	plainDSN, err := crypto.DecryptSecret(n.DsnCipher)
+	if err != nil || strings.TrimSpace(plainDSN) == "" {
+		return "", nil
+	}
+	readDSN := ""
+	if strings.TrimSpace(n.ReadDsnCipher) != "" {
+		readDSN, _ = crypto.DecryptSecret(n.ReadDsnCipher)
+	}
+	extra := parseNodeExtra(n.ExtraJson)
+	pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	_, _, ver, memberVers, pErr := ProbeConnectionWithVersion(pCtx, n.EngineType, n.Mode, plainDSN, readDSN, extra.MasterName)
+	if pErr != nil {
+		return "", nil
+	}
+	return ver, memberVers
 }
 
 // InvalidateCache 清理指定数据节点（<=0 时清理全部）的本地连接池与路由缓存。

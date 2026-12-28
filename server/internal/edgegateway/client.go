@@ -21,6 +21,7 @@ import (
 
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/hostmetrics"
+	"github.com/ayflying/fndeck/server/internal/selfupdate"
 	"github.com/ayflying/fndeck/server/internal/service/secguard"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -40,8 +41,12 @@ type HubClient struct {
 	ActiveConns     func() int
 	ActiveLongConns func() int
 	QueueStats      func() (pending int, dropped int64)
+	Updater         *selfupdate.Manager
 
-	sampler *hostmetrics.Sampler
+	sampler  *hostmetrics.Sampler
+	capMu    sync.Mutex
+	capCache selfupdate.Capability
+	capAt    time.Time
 
 	mu           sync.RWMutex
 	session      *yamux.Session
@@ -262,6 +267,7 @@ func (c *HubClient) sendHeartbeat(ctx context.Context, state *gwHeartbeatDeltaSt
 
 	hb := tunnel.GatewayHeartbeatPayload{
 		Version:         consts.CurrentVersion(),
+		BuildCommit:     consts.CurrentBuildCommit(),
 		Arch:            runtime.GOARCH,
 		Draining:        c.Store.IsDraining(),
 		ConnectedAgents: len(nodeUIDs),
@@ -272,6 +278,13 @@ func (c *HubClient) sendHeartbeat(ctx context.Context, state *gwHeartbeatDeltaSt
 		DroppedLogs:     droppedLogs,
 		NodeUIDs:        nodeUIDs,
 		Metrics:         metrics,
+	}
+	if c.Updater != nil {
+		capInfo := c.cachedSelfUpdateCapability(ctx)
+		hb.RunningImage = capInfo.RunningImage
+		hb.SelfUpdateCapable = capInfo.Capable
+		hb.SelfUpdateMethod = capInfo.Method
+		hb.SelfUpdateHint = capInfo.Hint
 	}
 	c.Advertised.FillHeartbeat(&hb, CollectAdvertisedHostIPs())
 	if state != nil {
@@ -314,10 +327,43 @@ func (c *HubClient) handleHubStream(st *yamux.Stream, supportsGzip bool) {
 		} else {
 			c.Store.SetDraining(req.Draining)
 		}
+	case tunnel.GwCmdSelfUpdate:
+		if c.Updater == nil {
+			resp.Error = "当前边缘网关未启用远程自更新管理器"
+		} else {
+			var req tunnel.SelfUpdateRequest
+			if err = tunnel.ParseRawJSON(env.Payload, &req); err != nil {
+				resp.Error = "解析自更新指令失败：" + err.Error()
+			} else if res, uErr := c.Updater.Trigger(context.Background(), req); uErr != nil {
+				resp.Error = uErr.Error()
+			} else if res != nil {
+				resp.Payload, _ = json.Marshal(res)
+			}
+		}
 	default:
 		resp.Error = "边缘网关不支持的下行指令：" + env.Command
 	}
 	_ = tunnel.WriteControlResponseEnvelope(st, resp, supportsGzip)
+}
+
+func (c *HubClient) cachedSelfUpdateCapability(ctx context.Context) selfupdate.Capability {
+	c.capMu.Lock()
+	if !c.capAt.IsZero() && time.Since(c.capAt) < 60*time.Second {
+		cached := c.capCache
+		c.capMu.Unlock()
+		return cached
+	}
+	c.capMu.Unlock()
+
+	detectCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	capInfo := c.Updater.DetectCapability(detectCtx)
+	cancel()
+
+	c.capMu.Lock()
+	c.capCache = capInfo
+	c.capAt = time.Now()
+	c.capMu.Unlock()
+	return capInfo
 }
 
 func (c *HubClient) callHub(ctx context.Context, command string, payload any, out any) error {

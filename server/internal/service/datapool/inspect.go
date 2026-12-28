@@ -169,6 +169,14 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 	// 将已先保存托管元数据、但仍在后台初始化/拉取快照尚未并入连接串的成员也补入详情列表，便于观测与一键清理
 	members = appendPendingManagedMemberDetails(target, members, extra.ManagedMembers)
 
+	// 顺带将实时探测到的数据库真实版本同步落库至 extra_json，确保列表页与详情页版本号始终一致
+	if syncExtraVersionsFromDetails(&extra, members) {
+		if rawExtra, mErr := json.Marshal(extra); mErr == nil {
+			target.ExtraJson = string(rawExtra)
+			_ = saveNodeExtra(ctx, target.Id, extra)
+		}
+	}
+
 	return &v1.DetailNodeRes{
 		Node:      toDataNodeItem(target, pool.Slug, len(boundApps)),
 		Members:   members,
@@ -907,7 +915,7 @@ func probeSingleRedisMember(ctx context.Context, t redisProbeTarget, username, p
 		_ = infoClient.Close()
 		if iErr == nil {
 			kv := parseRedisInfoKV(infoRaw)
-			detail.Version = "Redis Sentinel " + kv["redis_version"]
+			detail.Version = formatRedisServerVersion(kv, true)
 			detail.Connections = parseInt64(kv["connected_clients"])
 			detail.UptimeSec = parseInt64(kv["uptime_in_seconds"])
 			if cpuPct := computeRedisProcessCPUPercent(t.addr, kv); cpuPct >= 0 {
@@ -945,8 +953,8 @@ func probeSingleRedisMember(ctx context.Context, t redisProbeTarget, username, p
 		return detail
 	}
 	kv := parseRedisInfoKV(infoRaw)
-	if ver := kv["redis_version"]; ver != "" {
-		detail.Version = "Redis " + ver
+	if ver := formatRedisServerVersion(kv, false); ver != "" {
+		detail.Version = ver
 	}
 	detail.UptimeSec = parseInt64(kv["uptime_in_seconds"])
 	detail.Connections = parseInt64(kv["connected_clients"])
@@ -1253,6 +1261,66 @@ func shortenPGVersion(full string) string {
 		return fields[0] + " " + fields[1]
 	}
 	return truncateStr(full, 40)
+}
+
+// formatRedisServerVersion 从 Redis/Valkey 的 INFO server 字段格式化可读数据库版本号。
+func formatRedisServerVersion(kv map[string]string, isSentinel bool) string {
+	if len(kv) == 0 {
+		return ""
+	}
+	if v := strings.TrimSpace(kv["valkey_version"]); v != "" {
+		if isSentinel {
+			return "Valkey Sentinel " + v
+		}
+		return "Valkey " + v
+	}
+	if v := strings.TrimSpace(kv["redis_version"]); v != "" {
+		if isSentinel {
+			return "Redis Sentinel " + v
+		}
+		return "Redis " + v
+	}
+	return ""
+}
+
+// syncExtraVersionsFromDetails 将实时详情探测到的成员版本号汇总更新到 extra_json 结构中，返回是否有变化。
+func syncExtraVersionsFromDetails(extra *nodeExtra, members []v1.DataNodeMemberDetail) bool {
+	if extra == nil || len(members) == 0 {
+		return false
+	}
+	changed := false
+	var primaryVer string
+	if extra.MemberVersions == nil {
+		extra.MemberVersions = make(map[string]string)
+	}
+	for _, m := range members {
+		ver := strings.TrimSpace(m.Version)
+		if ver == "" {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(m.Addr))
+		if key != "" && extra.MemberVersions[key] != ver {
+			extra.MemberVersions[key] = ver
+			changed = true
+		}
+		// 主版本号优先采用非哨兵数据实例版本
+		if primaryVer == "" && m.Role != "sentinel" {
+			primaryVer = ver
+		}
+	}
+	if primaryVer == "" {
+		for _, m := range members {
+			if ver := strings.TrimSpace(m.Version); ver != "" {
+				primaryVer = strings.Replace(ver, " Sentinel", "", 1)
+				break
+			}
+		}
+	}
+	if primaryVer != "" && extra.EngineVersion != primaryVer {
+		extra.EngineVersion = primaryVer
+		changed = true
+	}
+	return changed
 }
 
 func parseInt64(s string) int64 {

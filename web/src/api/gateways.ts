@@ -1,4 +1,4 @@
-import type { EdgeGatewayItem } from '@/types/api';
+import type { EdgeGatewayItem, UpgradeAllRes, UpgradeSingleRes } from '@/types/api';
 import { requestApi } from './http';
 
 export interface EdgeGatewayTokenResult {
@@ -9,7 +9,11 @@ export interface EdgeGatewayTokenResult {
 }
 
 export function listGatewaysApi() {
-  return requestApi<{ gateways: EdgeGatewayItem[] }>('/api/v1/admin/gateways');
+  return requestApi<{
+    hub_version?: string;
+    hub_build_commit?: string;
+    gateways: EdgeGatewayItem[];
+  }>('/api/v1/admin/gateways');
 }
 
 export function createGatewayApi(payload: {
@@ -62,5 +66,19 @@ export function resetGatewayTokenApi(id: number) {
 export function deleteGatewayApi(id: number) {
   return requestApi<{ deleted: boolean }>(`/api/v1/admin/gateways/${id}`, {
     method: 'DELETE',
+  });
+}
+
+export function upgradeGatewayApi(id: number, payload?: { target_image?: string; force_restart?: boolean }) {
+  return requestApi<UpgradeSingleRes>(`/api/v1/admin/gateways/${id}/upgrade`, {
+    method: 'POST',
+    body: payload || {},
+  });
+}
+
+export function upgradeAllGatewaysApi(payload?: { force_restart?: boolean }) {
+  return requestApi<UpgradeAllRes>('/api/v1/admin/gateways/upgrade-all', {
+    method: 'POST',
+    body: payload || {},
   });
 }

@@ -19,6 +19,8 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/selfupdate"
+	"github.com/ayflying/fndeck/server/internal/service/autoupdate"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -40,10 +42,18 @@ type GatewayView struct {
 	ConnectedAgents int            `json:"connected_agents"`
 	ActiveConns     int            `json:"active_conns"`
 	BlockedIpsCount int            `json:"blocked_ips_count"`
-	Version         string         `json:"version"`
-	Arch            string         `json:"arch"`
-	Metrics         map[string]any `json:"metrics,omitempty"`
-	LastHeartbeatAt string         `json:"last_heartbeat_at"`
+	Version           string         `json:"version"`
+	BuildCommit       string         `json:"build_commit"`
+	RunningImage      string         `json:"running_image"`
+	SelfUpdateCapable bool           `json:"self_update_capable"`
+	SelfUpdateMethod  string         `json:"self_update_method"`
+	SelfUpdateHint    string         `json:"self_update_hint"`
+	UpdateAvailable   bool           `json:"update_available"`
+	UpdateStatus      string         `json:"update_status"`
+	UpdateMessage     string         `json:"update_message"`
+	Arch              string         `json:"arch"`
+	Metrics           map[string]any `json:"metrics,omitempty"`
+	LastHeartbeatAt   string         `json:"last_heartbeat_at"`
 }
 
 // CreateInput 定义注册新边缘网关的参数。
@@ -389,24 +399,69 @@ func (s *Service) toGatewayView(row *entity.EdgeGateways, onlineSet map[string]s
 	if row.LastHeartbeatAt != nil {
 		hbAt = row.LastHeartbeatAt.Format("Y-m-d H:i:s")
 	}
+
+	persisted := autoupdate.ParseMetaFromMap(metrics)
+	version := strings.TrimSpace(row.Version)
+	buildCommit := persisted.BuildCommit
+	runningImage := persisted.RunningImage
+	selfCapable := persisted.SelfUpdateCapable
+	selfMethod := persisted.SelfUpdateMethod
+	selfHint := persisted.SelfUpdateHint
+
+	if s != nil && s.gwHub != nil {
+		if rtMeta, ok := s.gwHub.GatewayMeta(row.GatewayUid); ok {
+			if rtMeta.Version != "" {
+				version = rtMeta.Version
+			}
+			if rtMeta.BuildCommit != "" {
+				buildCommit = rtMeta.BuildCommit
+			}
+			if rtMeta.RunningImage != "" {
+				runningImage = rtMeta.RunningImage
+			}
+			if rtMeta.SelfUpdateMethod != "" || rtMeta.SelfUpdateCapable || rtMeta.SelfUpdateHint != "" {
+				selfCapable = rtMeta.SelfUpdateCapable
+				selfMethod = rtMeta.SelfUpdateMethod
+				selfHint = rtMeta.SelfUpdateHint
+			}
+		}
+	}
+	isLive := status == consts.GatewayStatusOnline || status == consts.GatewayStatusDraining
+	if isLive && !selfCapable && selfHint == "" {
+		selfHint = "旧版网关或未挂载 /var/run/docker.sock，请在容器编排中挂载 docker.sock 并升级一次最新镜像后即可开启自动更新"
+	}
+	updateAvailable := false
+	if isLive {
+		updateAvailable = selfupdate.NeedsUpdate(version, buildCommit, consts.CurrentVersion(), consts.CurrentBuildCommit())
+	}
+	st := autoupdate.SnapshotGatewayStatus(row.GatewayUid, version, buildCommit)
+
 	return GatewayView{
-		Id:              row.Id,
-		GatewayUid:      row.GatewayUid,
-		Name:            row.Name,
-		Region:          row.Region,
-		PublicUrl:       row.PublicUrl,
-		AgentWsUrl:      row.AgentWsUrl,
-		PeerUrl:         row.PeerUrl,
-		Weight:          row.Weight,
-		MaxAgents:       row.MaxAgents,
-		Status:          status,
-		Draining:        row.Draining,
-		ConnectedAgents: row.ConnectedAgents,
-		ActiveConns:     row.ActiveConns,
-		BlockedIpsCount: row.BlockedIpsCount,
-		Version:         row.Version,
-		Arch:            row.Arch,
-		Metrics:         metrics,
-		LastHeartbeatAt: hbAt,
+		Id:                row.Id,
+		GatewayUid:        row.GatewayUid,
+		Name:              row.Name,
+		Region:            row.Region,
+		PublicUrl:         row.PublicUrl,
+		AgentWsUrl:        row.AgentWsUrl,
+		PeerUrl:           row.PeerUrl,
+		Weight:            row.Weight,
+		MaxAgents:         row.MaxAgents,
+		Status:            status,
+		Draining:          row.Draining,
+		ConnectedAgents:   row.ConnectedAgents,
+		ActiveConns:       row.ActiveConns,
+		BlockedIpsCount:   row.BlockedIpsCount,
+		Version:           version,
+		BuildCommit:       buildCommit,
+		RunningImage:      runningImage,
+		SelfUpdateCapable: selfCapable,
+		SelfUpdateMethod:  selfMethod,
+		SelfUpdateHint:    selfHint,
+		UpdateAvailable:   updateAvailable,
+		UpdateStatus:      st.Status,
+		UpdateMessage:     st.Message,
+		Arch:              row.Arch,
+		Metrics:           metrics,
+		LastHeartbeatAt:   hbAt,
 	}
 }

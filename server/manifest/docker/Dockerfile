@@ -9,14 +9,17 @@ RUN pnpm run build
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
+ARG BUILD_COMMIT=""
 WORKDIR /src/server
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY VERSION /src/VERSION
 COPY server/ ./
 RUN APP_VERSION="$(tr -d '\r\n ' < /src/VERSION)" \
- && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-hub . \
- && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION}" -o /out/fndeck-migrate ./cmd/migrate
+ && SHORT_COMMIT="$(printf '%s' "${BUILD_COMMIT}" | cut -c1-7)" \
+ && LDFLAGS="-s -w -X github.com/ayflying/fndeck/server/internal/consts.Version=${APP_VERSION} -X github.com/ayflying/fndeck/server/internal/consts.BuildCommit=${SHORT_COMMIT}" \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "${LDFLAGS}" -o /out/fndeck-hub . \
+ && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "${LDFLAGS}" -o /out/fndeck-migrate ./cmd/migrate
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata

@@ -1,24 +1,93 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { appDetailPath } from '@/router';
-import { Activity, Cpu, HardDrive, Network, RefreshCw, Server } from 'lucide-vue-next';
+import { Activity, ArrowUpCircle, Cpu, HardDrive, Network, RefreshCw, Server } from 'lucide-vue-next';
 import type { EChartsCoreOption } from 'echarts/core';
 import type { ComputeNodeDetailRes } from '@/types/api';
-import { getComputeNodeDetailApi } from '@/api/nodes';
+import { getComputeNodeDetailApi, upgradeNodeApi } from '@/api/nodes';
+import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
+import HelpTip from '@/components/ui/HelpTip.vue';
 import MonitorChart from '@/components/monitor/MonitorChart.vue';
 
 const route = useRoute();
+const { isSuperAdmin } = useSession();
 const toast = useToast();
 
 const nodeId = computed(() => Number(route.params.id || 0));
 const minutes = ref<number>(60);
 const detail = ref<ComputeNodeDetailRes | null>(null);
 const loading = ref(false);
+const upgrading = ref(false);
+let updatePollTimer: ReturnType<typeof setInterval> | null = null;
+
+function formatVersion(ver?: string) {
+  const raw = (ver || '').trim();
+  if (!raw) return '-';
+  return raw.startsWith('v') ? raw : `v${raw}`;
+}
+
+const versionTipLines = computed(() => {
+  const d = detail.value;
+  if (!d) return [];
+  const lines: string[] = [];
+  if (d.hub_version) {
+    lines.push(
+      `当前 Hub 版本：${formatVersion(d.hub_version)}${d.hub_build_commit ? ` (${d.hub_build_commit})` : ''}`,
+    );
+  }
+  if (d.node.running_image) {
+    lines.push(`当前镜像：${d.node.running_image}`);
+  }
+  if (d.node.self_update_capable) {
+    lines.push(`自更新方式：${d.node.self_update_method || 'docker'}（保留原镜像源前缀，不中断宿主机业务容器）`);
+  } else if (d.node.self_update_hint) {
+    lines.push(`未启用自更新：${d.node.self_update_hint}`);
+  }
+  if (d.node.update_message) {
+    lines.push(`最近状态：${d.node.update_message}`);
+  }
+  return lines;
+});
+
+function stopUpdatePolling() {
+  if (updatePollTimer) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function ensureUpdatePolling() {
+  if (updatePollTimer) return;
+  updatePollTimer = setInterval(() => {
+    void loadDetail(true);
+  }, 4000);
+}
+
+async function handleUpgradeNode() {
+  if (!detail.value) return;
+  upgrading.value = true;
+  try {
+    const res = await upgradeNodeApi(detail.value.node.id);
+    if (res.status === 'updating') {
+      toast.success(res.message || '已下发 Agent 在线更新指令');
+      ensureUpdatePolling();
+    } else if (res.status === 'up_to_date') {
+      toast.info(res.message || 'Agent 已是最新镜像');
+    } else {
+      toast.error(res.message || '当前节点暂不支持在线更新');
+    }
+    await loadDetail(true);
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '触发 Agent 更新失败');
+  } finally {
+    upgrading.value = false;
+  }
+}
 
 const windowOptions = [
   { value: 60, label: '最近 1 小时' },
@@ -109,20 +178,32 @@ const chartOption = computed<EChartsCoreOption>(() => {
   };
 });
 
-async function loadDetail() {
+async function loadDetail(silent = false) {
   if (!nodeId.value) return;
-  loading.value = true;
+  if (!silent) {
+    loading.value = true;
+  }
   try {
     detail.value = await getComputeNodeDetailApi(nodeId.value, minutes.value);
+    if (detail.value?.node.update_status === 'updating') {
+      ensureUpdatePolling();
+    } else {
+      stopUpdatePolling();
+    }
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '加载算力节点详情失败');
+    if (!silent) {
+      toast.error(err instanceof Error ? err.message : '加载算力节点详情失败');
+    }
   } finally {
-    loading.value = false;
+    if (!silent) {
+      loading.value = false;
+    }
   }
 }
 
 watch([nodeId, minutes], () => void loadDetail());
 onMounted(() => void loadDetail());
+onBeforeUnmount(() => stopUpdatePolling());
 </script>
 
 <template>
@@ -139,8 +220,56 @@ onMounted(() => void loadDetail());
       <template #badges>
         <StatusBadge v-if="detail" :value="detail.node.status" />
         <StatusBadge v-if="detail" :value="detail.node.driver_type" />
+        <span
+          v-if="detail?.node.agent_version"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono-num"
+          style="background: var(--bg-subtle); color: var(--text-primary); border: 1px solid var(--border-line)"
+        >
+          <span>Agent {{ formatVersion(detail.node.agent_version) }}</span>
+          <span v-if="detail.node.build_commit" style="color: var(--text-muted)">{{ detail.node.build_commit }}</span>
+          <HelpTip v-if="versionTipLines.length > 0" title="Agent 版本与自动更新" :lines="versionTipLines" />
+        </span>
+        <span
+          v-if="detail?.node.update_status === 'updating'"
+          class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium"
+          style="background: var(--accent-soft); color: var(--accent)"
+        >
+          更新中
+        </span>
+        <span
+          v-else-if="detail?.node.update_available"
+          class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium"
+          style="background: var(--warn-soft); color: var(--warn)"
+        >
+          有新版本
+        </span>
+        <span
+          v-else-if="detail?.node.update_status === 'failed'"
+          class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium"
+          style="background: var(--danger-soft); color: var(--danger)"
+        >
+          更新失败
+        </span>
       </template>
       <template #actions>
+        <button
+          v-if="isSuperAdmin && detail?.node.status === 'online'"
+          type="button"
+          class="deck-btn"
+          :disabled="upgrading || detail.node.update_status === 'updating' || detail.node.self_update_capable === false"
+          :title="
+            detail.node.self_update_capable === false
+              ? detail.node.self_update_hint || '当前节点不支持在线自更新'
+              : '在线拉取最新镜像并更新 Agent'
+          "
+          @click="handleUpgradeNode"
+        >
+          <ArrowUpCircle
+            class="w-3.5 h-3.5"
+            :class="{ 'animate-pulse': upgrading || detail.node.update_status === 'updating' }"
+          />
+          <span>{{ detail.node.update_status === 'updating' ? '更新中...' : '更新 Agent' }}</span>
+        </button>
         <div class="inline-flex items-center gap-1 rounded-md border p-0.5" style="border-color: var(--border-line)">
           <button
             v-for="opt in windowOptions"
@@ -157,7 +286,7 @@ onMounted(() => void loadDetail());
             {{ opt.label }}
           </button>
         </div>
-        <button type="button" class="deck-btn" :disabled="loading" @click="loadDetail">
+        <button type="button" class="deck-btn" :disabled="loading" @click="loadDetail()">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
         </button>

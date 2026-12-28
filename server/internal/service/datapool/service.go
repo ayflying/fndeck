@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gcode"
@@ -129,6 +130,9 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 	}
 
 	pgBound, redisBound := countBoundAppsByDataNode(ctx)
+	// 对存量尚未缓存 engine_version 的在线数据节点做一次有界并发轻量探测并落库，确保列表页首屏即显真实数据库版本
+	backfillMissingDataNodeVersions(ctx, allNodes, poolIdxMap)
+
 	nodeItems := make([]v1.DataNodeItem, 0, len(allNodes))
 	for _, n := range allNodes {
 		idx, ok := poolIdxMap[n.PoolId]
@@ -288,17 +292,26 @@ func (s *Service) CreateNode(ctx context.Context, req *v1.CreateNodeReq) (*v1.Cr
 		}
 	}
 
-	extraBytes, _ := json.Marshal(nodeExtra{MasterName: strings.TrimSpace(req.MasterName)})
+	extra := nodeExtra{MasterName: strings.TrimSpace(req.MasterName)}
 	status := strings.TrimSpace(req.Status)
 	lastErr := ""
-	if _, _, probeErr := ProbeConnection(ctx, pool.EngineType, mode, dsn, readDsn, req.MasterName); probeErr != nil {
+	if _, _, detectedVer, memberVers, probeErr := ProbeConnectionWithVersion(ctx, pool.EngineType, mode, dsn, readDsn, req.MasterName); probeErr != nil {
 		lastErr = truncateStr(probeErr.Error(), 240)
 		if status == "" {
 			status = consts.NodeStatusOffline
 		}
-	} else if status == "" {
-		status = consts.NodeStatusOnline
+	} else {
+		if detectedVer != "" {
+			extra.EngineVersion = detectedVer
+		}
+		if len(memberVers) > 0 {
+			extra.MemberVersions = memberVers
+		}
+		if status == "" {
+			status = consts.NodeStatusOnline
+		}
 	}
+	extraBytes, _ := json.Marshal(extra)
 
 	preview := MaskEndpointPreview(pool.EngineType, dsn)
 	id, err := dao.DataNodes.Ctx(ctx).Data(do.DataNodes{
@@ -506,7 +519,7 @@ func (s *Service) TestNode(ctx context.Context, req *v1.TestNodeReq) (*v1.TestNo
 		}
 	}
 
-	latencyMs, msg, probeErr := ProbeConnection(ctx, engineType, mode, dsn, readDsn, masterName)
+	latencyMs, msg, detectedVer, memberVers, probeErr := ProbeConnectionWithVersion(ctx, engineType, mode, dsn, readDsn, masterName)
 	if existing != nil {
 		nextStatus := consts.NodeStatusOnline
 		lastErr := ""
@@ -517,13 +530,31 @@ func (s *Service) TestNode(ctx context.Context, req *v1.TestNodeReq) (*v1.TestNo
 		if existing.Status == consts.NodeStatusDraining && probeErr == nil {
 			nextStatus = consts.NodeStatusDraining
 		}
+		updateData := do.DataNodes{
+			Status:      nextStatus,
+			LastCheckAt: gtime.Now(),
+			LastError:   lastErr,
+		}
+		if probeErr == nil && (detectedVer != "" || len(memberVers) > 0) {
+			extra := parseNodeExtra(existing.ExtraJson)
+			if detectedVer != "" {
+				extra.EngineVersion = detectedVer
+			}
+			if len(memberVers) > 0 {
+				if extra.MemberVersions == nil {
+					extra.MemberVersions = make(map[string]string, len(memberVers))
+				}
+				for k, v := range memberVers {
+					extra.MemberVersions[k] = v
+				}
+			}
+			if rawExtra, mErr := json.Marshal(extra); mErr == nil {
+				updateData.ExtraJson = string(rawExtra)
+			}
+		}
 		_, _ = dao.DataNodes.Ctx(ctx).
 			Where(do.DataNodes{Id: existing.Id}).
-			Data(do.DataNodes{
-				Status:      nextStatus,
-				LastCheckAt: gtime.Now(),
-				LastError:   lastErr,
-			}).Update()
+			Data(updateData).Update()
 	}
 
 	if probeErr != nil {
@@ -687,6 +718,11 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 			members[i].Managed = true
 			members[i].AgentNodeName = mm.AgentNodeName
 		}
+		if ver := extra.MemberVersions[strings.ToLower(strings.TrimSpace(members[i].Addr))]; ver != "" {
+			members[i].Version = ver
+		} else if extra.EngineVersion != "" {
+			members[i].Version = extra.EngineVersion
+		}
 	}
 	members = appendPendingManagedMemberSummaries(n, members, managedList)
 	return v1.DataNodeItem{
@@ -696,6 +732,7 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 		Name:                n.Name,
 		EngineType:          n.EngineType,
 		Mode:                n.Mode,
+		Version:             extra.EngineVersion,
 		EndpointPreview:     n.EndpointPreview,
 		ReadEndpointPreview: readPreview,
 		HasReadReplica:      strings.TrimSpace(n.ReadDsnCipher) != "",
@@ -708,6 +745,55 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 		ManagedMembers:      managedList,
 		Members:             members,
 	}
+}
+
+func backfillMissingDataNodeVersions(ctx context.Context, nodes []*entity.DataNodes, visiblePoolIdx map[int64]int) {
+	need := make([]*entity.DataNodes, 0)
+	for _, n := range nodes {
+		if _, ok := visiblePoolIdx[n.PoolId]; !ok {
+			continue
+		}
+		if n.Status != consts.NodeStatusOnline && n.Status != consts.NodeStatusDraining {
+			continue
+		}
+		if strings.TrimSpace(parseNodeExtra(n.ExtraJson).EngineVersion) == "" {
+			need = append(need, n)
+		}
+	}
+	if len(need) == 0 {
+		return
+	}
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for _, n := range need {
+		wg.Add(1)
+		go func(node *entity.DataNodes) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ver, memberVers := probeNodeVersionQuick(ctx, node)
+			if ver == "" && len(memberVers) == 0 {
+				return
+			}
+			extra := parseNodeExtra(node.ExtraJson)
+			if ver != "" {
+				extra.EngineVersion = ver
+			}
+			if len(memberVers) > 0 {
+				if extra.MemberVersions == nil {
+					extra.MemberVersions = make(map[string]string, len(memberVers))
+				}
+				for k, v := range memberVers {
+					extra.MemberVersions[k] = v
+				}
+			}
+			if raw, err := json.Marshal(extra); err == nil {
+				node.ExtraJson = string(raw)
+				_ = saveNodeExtra(ctx, node.Id, extra)
+			}
+		}(n)
+	}
+	wg.Wait()
 }
 
 func truncateStr(s string, maxLen int) string {

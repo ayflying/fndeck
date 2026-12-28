@@ -5,6 +5,7 @@ import type { ActivePlanBrief } from './billing';
 export interface HealthInfo {
   status: string;
   version: string;
+  commit?: string;
   role?: string;
   hub_mode: string;
   online_gateways?: number;
@@ -29,6 +30,14 @@ export interface EdgeGatewayItem {
   active_conns: number;
   blocked_ips_count: number;
   version: string;
+  build_commit?: string;
+  running_image?: string;
+  self_update_capable?: boolean;
+  self_update_method?: string;
+  self_update_hint?: string;
+  update_available?: boolean;
+  update_status?: string;
+  update_message?: string;
   arch: string;
   metrics?: Record<string, unknown>;
   last_heartbeat_at: string;
@@ -114,6 +123,7 @@ export interface DataNodeMemberSummary {
   addr: string;
   role: string;
   role_label: string;
+  version?: string;
   removable: boolean;
   managed?: boolean;
   agent_node_name?: string;
@@ -152,6 +162,7 @@ export interface DataNodeItem {
   has_read_replica: boolean;
   master_name: string;
   status: 'online' | 'offline' | 'draining' | string;
+  version?: string;
   bound_apps: number;
   last_check_at: string;
   last_error: string;
@@ -317,6 +328,48 @@ export interface NodeItem {
   mem_percent?: number;
   disk_percent?: number;
   last_heartbeat_at: string;
+  agent_version?: string;
+  build_commit?: string;
+  running_image?: string;
+  self_update_capable?: boolean;
+  self_update_method?: string;
+  self_update_hint?: string;
+  update_available?: boolean;
+  update_status?: string;
+  update_message?: string;
+}
+
+export interface AutoUpdateConfigView {
+  auto_update_agent: boolean;
+  auto_update_gateway: boolean;
+  check_interval_min: number;
+  canary_wait_sec: number;
+  agent_image_override: string;
+  gateway_image_override: string;
+}
+
+export interface AutoUpdateConfigRes {
+  hub_version: string;
+  hub_build_commit: string;
+  config: AutoUpdateConfigView;
+  agent_rollout_running: boolean;
+  gateway_rollout_running: boolean;
+}
+
+export interface UpgradeSingleRes {
+  status: string;
+  method: string;
+  message: string;
+  target_image: string;
+}
+
+export interface UpgradeAllRes {
+  started: boolean;
+  total: number;
+  node_uids?: string[];
+  gateway_uids?: string[];
+  skipped: number;
+  message: string;
 }
 
 export interface NodeMetricPoint {
@@ -335,6 +388,8 @@ export interface NodeHostedAppItem {
 }
 
 export interface ComputeNodeDetailRes {
+  hub_version?: string;
+  hub_build_commit?: string;
   node: NodeItem;
   pool: NodePoolItem;
   metrics: Record<string, number>;

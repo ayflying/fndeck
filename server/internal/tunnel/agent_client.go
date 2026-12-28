@@ -18,6 +18,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/selfupdate"
 	"github.com/ayflying/fndeck/server/internal/service/secguard"
 )
 
@@ -36,6 +38,12 @@ type ControlHandler interface {
 type DataContainerHandler interface {
 	HandleDataContainerUp(ctx context.Context, spec DataContainerSpec) (*DataContainerUpResult, error)
 	HandleDataContainerRemove(ctx context.Context, req DataContainerRemoveRequest) error
+}
+
+// SelfUpdateHandler 为支持远程在线自更新的可选扩展接口（Docker 与 K3s Agent 均实现）。
+type SelfUpdateHandler interface {
+	CollectSelfUpdateCapability(ctx context.Context) selfupdate.Capability
+	HandleSelfUpdate(ctx context.Context, req SelfUpdateRequest) (*SelfUpdateResult, error)
 }
 
 // AgentClient 负责在节点侧主动维护与 Hub 的加密长连接、断线指数退避重连、心跳上报，
@@ -212,6 +220,15 @@ func (c *AgentClient) sendHeartbeat(ctx context.Context, session *yamux.Session,
 			hb.Arch = runtime.GOARCH
 		}
 	}
+	hb.AgentVersion = consts.CurrentVersion()
+	hb.BuildCommit = consts.CurrentBuildCommit()
+	if sh, ok := c.Handler.(SelfUpdateHandler); ok {
+		capInfo := sh.CollectSelfUpdateCapability(ctx)
+		hb.RunningImage = capInfo.RunningImage
+		hb.SelfUpdateCapable = capInfo.Capable
+		hb.SelfUpdateMethod = capInfo.Method
+		hb.SelfUpdateHint = capInfo.Hint
+	}
 	if state != nil {
 		state.slim(&hb, time.Now())
 	}
@@ -314,6 +331,15 @@ func (c *AgentClient) handleControl(ctx context.Context, streamType byte, br *bu
 		var req secguard.BanSyncPayload
 		if err = json.Unmarshal(env.Payload, &req); err == nil {
 			secguard.ApplySyncedBanList(req)
+		}
+	case CmdSelfUpdate:
+		if sh, ok := c.Handler.(SelfUpdateHandler); !ok {
+			err = gerror.New("当前 Agent 未启用远程自更新能力")
+		} else {
+			var req SelfUpdateRequest
+			if err = json.Unmarshal(env.Payload, &req); err == nil {
+				resObj, err = sh.HandleSelfUpdate(ctx, req)
+			}
 		}
 	default:
 		err = gerror.New("未知控制指令：" + env.Command)

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/ayflying/fndeck/server/internal/selfupdate"
 )
 
 // 多路复用流首字节类型标识
@@ -38,6 +40,7 @@ const (
 	CmdDataContainerRemove = "data_container_remove"
 	CmdSyncGateways        = "sync_gateways"
 	CmdSyncBanList         = "sync_ban_list"
+	CmdSelfUpdate          = "self_update"
 )
 
 // ControlEnvelope 表示控制流上的单次请求或响应消息。
@@ -60,14 +63,24 @@ type ReplicaRuntimeInfo struct {
 
 // HeartbeatPayload 为 Agent 定期上报的节点健康与运行概览。
 type HeartbeatPayload struct {
-	Arch           string                         `json:"arch"`
-	ActiveApps     int                            `json:"active_apps"`
-	AppReplicas    map[int64]int                  `json:"app_replicas,omitempty"`
-	AppActiveConns map[int64]int                  `json:"app_active_conns,omitempty"`
-	AppInstances   map[int64][]ReplicaRuntimeInfo `json:"app_instances,omitempty"`
-	Metrics        map[string]any                 `json:"metrics,omitempty"`
-	HostIPs        []string                       `json:"host_ips,omitempty"`
+	Arch              string                         `json:"arch"`
+	AgentVersion      string                         `json:"agent_version,omitempty"`
+	BuildCommit       string                         `json:"build_commit,omitempty"`
+	RunningImage      string                         `json:"running_image,omitempty"`
+	SelfUpdateCapable bool                           `json:"self_update_capable,omitempty"`
+	SelfUpdateMethod  string                         `json:"self_update_method,omitempty"`
+	SelfUpdateHint    string                         `json:"self_update_hint,omitempty"`
+	ActiveApps        int                            `json:"active_apps"`
+	AppReplicas       map[int64]int                  `json:"app_replicas,omitempty"`
+	AppActiveConns    map[int64]int                  `json:"app_active_conns,omitempty"`
+	AppInstances      map[int64][]ReplicaRuntimeInfo `json:"app_instances,omitempty"`
+	Metrics           map[string]any                 `json:"metrics,omitempty"`
+	HostIPs           []string                       `json:"host_ips,omitempty"`
 }
+
+// SelfUpdateRequest 与 SelfUpdateResult 复用 selfupdate 共享协议定义。
+type SelfUpdateRequest = selfupdate.Request
+type SelfUpdateResult = selfupdate.Result
 
 // ReleaseSpec 为 Hub 下发给 Agent 的目标版本完整运行规格。
 type ReleaseSpec struct {

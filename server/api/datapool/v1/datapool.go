@@ -22,6 +22,7 @@ type DataNodeMemberSummary struct {
 	Addr          string `json:"addr"            dc:"脱敏成员地址（host:port）"`
 	Role          string `json:"role"            dc:"成员角色（writer / reader / master / replica / sentinel）"`
 	RoleLabel     string `json:"role_label"      dc:"成员角色中文说明"`
+	Version       string `json:"version"         dc:"成员实例真实数据库版本号（如 PostgreSQL 19.x / Redis 8.x）"`
 	Removable     bool   `json:"removable"       dc:"是否支持单独移除此成员"`
 	Managed       bool   `json:"managed"         dc:"是否由算力节点自动托管部署"`
 	AgentNodeName string `json:"agent_node_name" dc:"承载此成员的算力节点名称"`
@@ -57,6 +58,7 @@ type DataNodeItem struct {
 	Name                string                  `json:"name"                  dc:"节点名称"`
 	EngineType          string                  `json:"engine_type"           dc:"引擎类型（pg / redis）"`
 	Mode                string                  `json:"mode"                  dc:"部署形态（standalone / primary_replica / sentinel / cluster）"`
+	Version             string                  `json:"version"               dc:"真实数据库引擎版本号（如 PostgreSQL 19.x / Redis 8.x）"`
 	EndpointPreview     string                  `json:"endpoint_preview"      dc:"脱敏后的主机端口摘要"`
 	ReadEndpointPreview string                  `json:"read_endpoint_preview" dc:"脱敏后的只读副本主机端口摘要（仅 PG 主从）"`
 	HasReadReplica      bool                    `json:"has_read_replica"      dc:"是否已配置只读从库"`

@@ -24,6 +24,7 @@ const (
 	GwCmdSyncSnapshot = "gw_sync_snapshot"
 	GwCmdSyncBanList  = "gw_sync_ban_list"
 	GwCmdSetDraining  = "gw_set_draining"
+	GwCmdSelfUpdate   = "gw_self_update"
 )
 
 // EdgeBlockReason 表示应用因欠费或配额触发拦截的快照信息。
@@ -141,6 +142,11 @@ func ComputeEdgeSnapshotHash(snap *EdgeSnapshot) string {
 // GatewayHeartbeatPayload 为边缘网关定期向 Hub 上报的实时运行指标、本机自动发现地址与已连 Agent 清单。
 type GatewayHeartbeatPayload struct {
 	Version              string         `json:"version,omitempty"`
+	BuildCommit          string         `json:"build_commit,omitempty"`
+	RunningImage         string         `json:"running_image,omitempty"`
+	SelfUpdateCapable    bool           `json:"self_update_capable,omitempty"`
+	SelfUpdateMethod     string         `json:"self_update_method,omitempty"`
+	SelfUpdateHint       string         `json:"self_update_hint,omitempty"`
 	Arch                 string         `json:"arch,omitempty"`
 	Draining             bool           `json:"draining,omitempty"`
 	ConnectedAgents      int            `json:"connected_agents"`

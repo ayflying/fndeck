@@ -33,6 +33,16 @@ type DisconnectCallback func(ctx context.Context, nodeUID string)
 // ConnectCallback 在 Agent 完成握手并登记上线后异步触发，供控制面执行常驻应用对账与僵尸容器清理。
 type ConnectCallback func(ctx context.Context, nodeUID string)
 
+// AgentRuntimeMeta 保存内存中枢最近一次从在线 Agent 心跳观测到的版本与自更新能力元信息。
+type AgentRuntimeMeta struct {
+	AgentVersion      string
+	BuildCommit       string
+	RunningImage      string
+	SelfUpdateCapable bool
+	SelfUpdateMethod  string
+	SelfUpdateHint    string
+}
+
 type agentSession struct {
 	nodeUID      string
 	clientIP     string
@@ -43,6 +53,7 @@ type agentSession struct {
 	mu           sync.Mutex
 	closed       chan struct{}
 	hostedApps   map[int64]bool // 当前会话已确认托管（心跳上报或本次已下发）的应用集合
+	meta         AgentRuntimeMeta
 }
 
 // isAlive 返回该节点是否至少持有 1 条活跃的底层控制或数据隧道。
@@ -187,6 +198,20 @@ func (h *Hub) ClientIP(nodeUID string) string {
 		return ""
 	}
 	return as.clientIP
+}
+
+// AgentMeta 返回在线 Agent 最近上报的版本与自更新能力元信息。
+func (h *Hub) AgentMeta(nodeUID string) (AgentRuntimeMeta, bool) {
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as == nil || !as.isAlive() {
+		return AgentRuntimeMeta{}, false
+	}
+	as.mu.Lock()
+	meta := as.meta
+	as.mu.Unlock()
+	return meta, true
 }
 
 // HostIPs 返回在线 Agent 上报的宿主机候选可达 IP 列表（自动将隧道来源 clientIP 置顶去重）。
@@ -375,6 +400,22 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 					as.hostIPs = append([]string(nil), hb.HostIPs...)
 					as.mu.Unlock()
 				}
+				if hb.AgentVersion != "" || hb.BuildCommit != "" || hb.RunningImage != "" || hb.SelfUpdateMethod != "" || hb.SelfUpdateHint != "" {
+					as.mu.Lock()
+					if hb.AgentVersion != "" {
+						as.meta.AgentVersion = strings.TrimSpace(hb.AgentVersion)
+					}
+					if hb.BuildCommit != "" {
+						as.meta.BuildCommit = strings.TrimSpace(hb.BuildCommit)
+					}
+					if hb.RunningImage != "" {
+						as.meta.RunningImage = strings.TrimSpace(hb.RunningImage)
+					}
+					as.meta.SelfUpdateCapable = hb.SelfUpdateCapable
+					as.meta.SelfUpdateMethod = strings.TrimSpace(hb.SelfUpdateMethod)
+					as.meta.SelfUpdateHint = strings.TrimSpace(hb.SelfUpdateHint)
+					as.mu.Unlock()
+				}
 				if len(hb.AppReplicas) > 0 {
 					as.mu.Lock()
 					for appID := range hb.AppReplicas {
@@ -554,23 +595,44 @@ func (h *Hub) SetAppReplicasHint(appID int64, replicas int) {
 
 // CallControl 向目标在线 Agent 发送一次控制指令并同步等待 JSON 回执（本地无连接时自动跨副本转发）。
 func (h *Hub) CallControl(ctx context.Context, nodeUID, command string, payload any, out any) error {
+	return h.CallControlWithTimeout(ctx, nodeUID, 30*time.Second, command, payload, out)
+}
+
+// CallControlWithTimeout 以指定超时向目标在线 Agent 发送控制指令（镜像拉取、自更新等长耗时操作使用）。
+func (h *Hub) CallControlWithTimeout(ctx context.Context, nodeUID string, timeout time.Duration, command string, payload any, out any) error {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
 	if h.HasLocalSession(nodeUID) {
-		return h.callLocalControl(ctx, nodeUID, command, payload, out)
+		return h.callLocalControlWithTimeout(ctx, nodeUID, timeout, command, payload, out)
 	}
 	if peerURL := h.FindNodeOwnerPeer(ctx, nodeUID); peerURL != "" {
-		return h.forwardControlToPeer(ctx, peerURL, nodeUID, command, payload, out)
+		return h.forwardControlToPeerWithTimeout(ctx, peerURL, nodeUID, timeout, command, payload, out)
 	}
 	return gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
 }
 
+// CallSelfUpdate 向目标在线算力节点下发自更新指令（允许最长 210 秒用于拉取最新镜像与拉起 Helper）。
+func (h *Hub) CallSelfUpdate(ctx context.Context, nodeUID string, req SelfUpdateRequest) (*SelfUpdateResult, error) {
+	var res SelfUpdateResult
+	if err := h.CallControlWithTimeout(ctx, nodeUID, 210*time.Second, CmdSelfUpdate, req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (h *Hub) callLocalControl(ctx context.Context, nodeUID, command string, payload any, out any) error {
+	return h.callLocalControlWithTimeout(ctx, nodeUID, 30*time.Second, command, payload, out)
+}
+
+func (h *Hub) callLocalControlWithTimeout(ctx context.Context, nodeUID string, timeout time.Duration, command string, payload any, out any) error {
 	h.mu.RLock()
 	as, ok := h.sessions[nodeUID]
 	h.mu.RUnlock()
 	if !ok || as.session == nil || as.session.IsClosed() {
 		return gerror.NewCode(gcode.CodeNotFound, "目标节点当前不在线："+nodeUID)
 	}
-	if err := CallControlStreamWithOptions(ctx, as.session, 30*time.Second, command, payload, out, as.supportsGzip); err != nil {
+	if err := CallControlStreamWithOptions(ctx, as.session, timeout, command, payload, out, as.supportsGzip); err != nil {
 		return gerror.Wrap(err, "Agent 控制指令执行失败")
 	}
 	return nil

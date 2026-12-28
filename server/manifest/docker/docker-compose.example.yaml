@@ -90,6 +90,9 @@ services:
     restart: unless-stopped
     ports:
       - "18080:8000"
+    # 挂载宿主机 Docker Socket 以支持控制台一键更新与自动滚动更新（无需自动更新可移除此项）
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       TZ: Asia/Shanghai
       FNDECK_HUB_WS_URL: ${FNDECK_GATEWAY_HUB_WS_URL:-ws://hub:8000/gateway/connect}

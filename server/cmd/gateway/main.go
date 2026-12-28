@@ -19,6 +19,7 @@ import (
 
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/edgegateway"
+	"github.com/ayflying/fndeck/server/internal/selfupdate"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
@@ -35,9 +36,11 @@ func main() {
 		defaultCert   string
 		defaultKey    string
 		staticCacheMB int
-		maxConns      int
-		maxLongConns  int
-		maxConnsPerIP int
+		maxConns         int
+		maxLongConns     int
+		maxConnsPerIP    int
+		dockerSock       string
+		selfUpdateHelper bool
 	)
 
 	flag.StringVar(&hubWSURL, "hub", envOr("FNDECK_HUB_WS_URL", ""), "Hub 边缘网关控制入口地址（如 wss://hub.example.com/gateway/connect）")
@@ -54,7 +57,17 @@ func main() {
 	flag.IntVar(&maxConns, "max-conns", envInt("FNDECK_MAX_CONNS", 8192), "单网关全局最大 HTTP 短请求并发上限（过载保护）")
 	flag.IntVar(&maxLongConns, "max-long-conns", envInt("FNDECK_MAX_LONG_CONNS", 50000), "单网关全局最大 WebSocket 长连接并发上限")
 	flag.IntVar(&maxConnsPerIP, "max-conns-per-ip", envInt("FNDECK_MAX_CONNS_PER_IP", 120), "单 IP HTTP 并发连接上限（WS 长连接自动放宽 8 倍）")
+	flag.StringVar(&dockerSock, "docker-sock", envOr("FNDECK_DOCKER_SOCK", "/var/run/docker.sock"), "可选：Docker Socket 路径或 HTTP 地址（挂载后支持控制台一键与自动更新）")
+	flag.BoolVar(&selfUpdateHelper, "self-update-helper", false, "内部模式：以短命自更新辅助容器身份执行容器替换")
 	flag.Parse()
+
+	if selfUpdateHelper {
+		if err := selfupdate.RunDockerHelper(context.Background()); err != nil {
+			fmt.Fprintf(os.Stderr, "fndeck 边缘网关自更新辅助进程失败：%v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if strings.TrimSpace(hubWSURL) == "" || strings.TrimSpace(gatewayUID) == "" || strings.TrimSpace(gatewayToken) == "" {
 		fmt.Fprintln(os.Stderr, "错误：必须通过参数或环境变量提供 -hub（FNDECK_HUB_WS_URL）、-gateway-id（FNDECK_GATEWAY_UID）与 -token（FNDECK_GATEWAY_TOKEN）")
@@ -81,6 +94,15 @@ func main() {
 	hubClient.ActiveConns = srvHandler.ActiveConns
 	hubClient.ActiveLongConns = srvHandler.ActiveLongConns
 	hubClient.QueueStats = reporter.Stats
+	hubClient.Updater = selfupdate.NewManager(selfupdate.Options{
+		Component:        "gateway",
+		UID:              gatewayUID,
+		DockerSocket:     dockerSock,
+		BinaryPath:       "/app/fndeck-gateway",
+		DefaultImage:     "ghcr.io/ayflying/fndeck-gateway:latest",
+		DefaultK8sDeploy: "fndeck-gateway",
+		PreUpdateDrainFn: func() { store.SetDraining(true) },
+	})
 
 	go hubClient.RunForever(ctx)
 	go reporter.Run(ctx)
@@ -117,8 +139,8 @@ func main() {
 	}
 
 	go func() {
-		fmt.Printf("fndeck 纯边缘网关启动成功：version=%s, gateway=%s, listen=%s, public_url=%s, hub=%s\n",
-			consts.CurrentVersion(), gatewayUID, listenAddr, publicURL, hubWSURL)
+		fmt.Printf("fndeck 纯边缘网关启动成功：version=%s, commit=%s, gateway=%s, listen=%s, public_url=%s, hub=%s\n",
+			consts.CurrentVersion(), consts.CurrentBuildCommit(), gatewayUID, listenAddr, publicURL, hubWSURL)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "HTTP 服务异常退出：%v\n", err)
 			stop()

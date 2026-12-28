@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
+  ArrowUpCircle,
   Cpu,
   Database,
   ExternalLink,
@@ -12,17 +13,29 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Settings,
   Terminal,
   Trash2,
 } from 'lucide-vue-next';
-import type { DataNodeItem, DataPoolItem, EdgeGatewayItem, NodeItem, NodePoolItem } from '@/types/api';
+import type {
+  AutoUpdateConfigView,
+  DataNodeItem,
+  DataPoolItem,
+  EdgeGatewayItem,
+  NodeItem,
+  NodePoolItem,
+} from '@/types/api';
 import {
   deleteNodeApi,
   deletePoolApi,
+  getAutoUpdateConfigApi,
   getNodeBootstrapTokenApi,
   issueBootstrapTokenApi,
   listNodesApi,
+  saveAutoUpdateConfigApi,
   updateNodeApi,
+  upgradeAllNodesApi,
+  upgradeNodeApi,
   upsertPoolApi,
   type BootstrapTokenResult,
 } from '@/api/nodes';
@@ -38,6 +51,7 @@ import BaseModal from '@/components/ui/BaseModal.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import CopyBlock from '@/components/ui/CopyBlock.vue';
+import HelpTip from '@/components/ui/HelpTip.vue';
 import DataPoolSection from '@/components/nodes/DataPoolSection.vue';
 import EdgeGatewaySection from '@/components/nodes/EdgeGatewaySection.vue';
 
@@ -68,7 +82,94 @@ const nodes = ref<NodeItem[]>([]);
 const gateways = ref<EdgeGatewayItem[]>([]);
 const dataPools = ref<DataPoolItem[]>([]);
 const dataNodes = ref<DataNodeItem[]>([]);
+const hubVersion = ref('');
+const hubBuildCommit = ref('');
 const loading = ref(false);
+
+// 自动更新策略与滚动更新状态
+const autoUpdateCfg = ref<AutoUpdateConfigView>({
+  auto_update_agent: true,
+  auto_update_gateway: true,
+  check_interval_min: 10,
+  canary_wait_sec: 90,
+  agent_image_override: '',
+  gateway_image_override: '',
+});
+const agentRolloutRunning = ref(false);
+const gatewayRolloutRunning = ref(false);
+const autoUpdateSaving = ref(false);
+const autoUpdateModalOpen = ref(false);
+const autoUpdateForm = reactive<AutoUpdateConfigView>({
+  auto_update_agent: true,
+  auto_update_gateway: true,
+  check_interval_min: 10,
+  canary_wait_sec: 90,
+  agent_image_override: '',
+  gateway_image_override: '',
+});
+const upgradingNodeId = ref(0);
+const upgradingAllNodes = ref(false);
+let updatePollTimer: ReturnType<typeof setInterval> | null = null;
+
+const upgradableNodeCount = computed(
+  () =>
+    nodes.value.filter(
+      (n) => n.status === 'online' && n.update_available && n.self_update_capable !== false,
+    ).length,
+);
+
+const onlineCapableNodeCount = computed(
+  () => nodes.value.filter((n) => n.status === 'online' && n.self_update_capable !== false).length,
+);
+
+const hasActiveUpdates = computed(
+  () =>
+    agentRolloutRunning.value ||
+    gatewayRolloutRunning.value ||
+    nodes.value.some((n) => n.update_status === 'updating') ||
+    gateways.value.some((g) => g.update_status === 'updating'),
+);
+
+function formatVersion(ver?: string) {
+  const raw = (ver || '').trim();
+  if (!raw) return '-';
+  return raw.startsWith('v') ? raw : `v${raw}`;
+}
+
+function nodeVersionTipLines(n: NodeItem): string[] {
+  const lines: string[] = [];
+  if (hubVersion.value) {
+    lines.push(
+      `当前 Hub 版本：${formatVersion(hubVersion.value)}${hubBuildCommit.value ? ` (${hubBuildCommit.value})` : ''}`,
+    );
+  }
+  if (n.running_image) {
+    lines.push(`当前镜像：${n.running_image}`);
+  }
+  if (n.self_update_capable) {
+    lines.push(`自更新方式：${n.self_update_method || 'docker'}（保留原镜像源前缀，不中断宿主机业务容器）`);
+  } else if (n.self_update_hint) {
+    lines.push(`未启用自更新：${n.self_update_hint}`);
+  }
+  if (n.update_message) {
+    lines.push(`最近状态：${n.update_message}`);
+  }
+  return lines;
+}
+
+function stopUpdatePolling() {
+  if (updatePollTimer) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function ensureUpdatePolling() {
+  if (updatePollTimer) return;
+  updatePollTimer = setInterval(() => {
+    void loadData(true);
+  }, 4000);
+}
 
 const pgPools = computed(() => dataPools.value.filter((p) => p.engine_type === 'pg'));
 const pgNodes = computed(() => dataNodes.value.filter((n) => n.engine_type === 'pg'));
@@ -147,26 +248,132 @@ const joinManifestView = computed(() => {
   return buildNodeJoinManifest(r, wsUrl);
 });
 
-async function loadData() {
-  loading.value = true;
+async function loadData(silent = false) {
+  if (!silent) {
+    loading.value = true;
+  }
   try {
-    const [nodeRes, dataRes, gwRes] = await Promise.all([
+    const [nodeRes, dataRes, gwRes, cfgRes] = await Promise.all([
       listNodesApi(currentWorkspace.value),
       listDataPoolsApi({ workspace: currentWorkspace.value }),
-      isSuperAdmin.value ? listGatewaysApi().catch(() => ({ gateways: [] })) : Promise.resolve({ gateways: [] }),
+      isSuperAdmin.value
+        ? listGatewaysApi().catch(() => ({ gateways: [] as EdgeGatewayItem[], hub_version: '', hub_build_commit: '' }))
+        : Promise.resolve({ gateways: [] as EdgeGatewayItem[], hub_version: '', hub_build_commit: '' }),
+      isSuperAdmin.value ? getAutoUpdateConfigApi().catch(() => null) : Promise.resolve(null),
     ]);
     pools.value = nodeRes.pools || [];
     nodes.value = nodeRes.nodes || [];
     gateways.value = gwRes.gateways || [];
     dataPools.value = dataRes.pools || [];
     dataNodes.value = dataRes.nodes || [];
+    hubVersion.value = nodeRes.hub_version || gwRes.hub_version || cfgRes?.hub_version || hubVersion.value;
+    hubBuildCommit.value =
+      nodeRes.hub_build_commit || gwRes.hub_build_commit || cfgRes?.hub_build_commit || hubBuildCommit.value;
+    if (cfgRes) {
+      autoUpdateCfg.value = { ...cfgRes.config };
+      agentRolloutRunning.value = !!cfgRes.agent_rollout_running;
+      gatewayRolloutRunning.value = !!cfgRes.gateway_rollout_running;
+    }
     if (!joinForm.pool_slug && pools.value.length > 0) {
       joinForm.pool_slug = pools.value[0].slug;
     }
+    if (hasActiveUpdates.value) {
+      ensureUpdatePolling();
+    } else {
+      stopUpdatePolling();
+    }
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '加载节点与数据池信息失败');
+    if (!silent) {
+      toast.error(err instanceof Error ? err.message : '加载节点与数据池信息失败');
+    }
   } finally {
-    loading.value = false;
+    if (!silent) {
+      loading.value = false;
+    }
+  }
+}
+
+async function toggleAutoUpdate(target: 'agent' | 'gateway', enabled: boolean) {
+  autoUpdateSaving.value = true;
+  try {
+    const payload: AutoUpdateConfigView = {
+      ...autoUpdateCfg.value,
+      auto_update_agent: target === 'agent' ? enabled : autoUpdateCfg.value.auto_update_agent,
+      auto_update_gateway: target === 'gateway' ? enabled : autoUpdateCfg.value.auto_update_gateway,
+    };
+    const res = await saveAutoUpdateConfigApi(payload);
+    autoUpdateCfg.value = { ...res.config };
+    toast.success(
+      `${target === 'agent' ? '算力节点 Agent' : '边缘网关'}自动更新已${enabled ? '开启' : '关闭'}`,
+    );
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '更新自动更新开关失败');
+  } finally {
+    autoUpdateSaving.value = false;
+  }
+}
+
+function openAutoUpdateModal() {
+  Object.assign(autoUpdateForm, autoUpdateCfg.value);
+  autoUpdateModalOpen.value = true;
+}
+
+async function saveAutoUpdateModal() {
+  autoUpdateSaving.value = true;
+  try {
+    const res = await saveAutoUpdateConfigApi({
+      auto_update_agent: autoUpdateForm.auto_update_agent,
+      auto_update_gateway: autoUpdateForm.auto_update_gateway,
+      check_interval_min: Number(autoUpdateForm.check_interval_min) || 10,
+      canary_wait_sec: Number(autoUpdateForm.canary_wait_sec) || 90,
+      agent_image_override: autoUpdateForm.agent_image_override.trim(),
+      gateway_image_override: autoUpdateForm.gateway_image_override.trim(),
+    });
+    autoUpdateCfg.value = { ...res.config };
+    autoUpdateModalOpen.value = false;
+    toast.success('自动更新策略已保存并热生效');
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '保存自动更新策略失败');
+  } finally {
+    autoUpdateSaving.value = false;
+  }
+}
+
+async function handleUpgradeNode(n: NodeItem) {
+  upgradingNodeId.value = n.id;
+  try {
+    const res = await upgradeNodeApi(n.id);
+    if (res.status === 'updating') {
+      toast.success(res.message || `已向节点「${n.name}」下发 Agent 更新指令`);
+      ensureUpdatePolling();
+    } else if (res.status === 'up_to_date') {
+      toast.info(res.message || `节点「${n.name}」Agent 已是最新镜像`);
+    } else {
+      toast.error(res.message || `节点「${n.name}」暂不支持在线更新`);
+    }
+    await loadData(true);
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '触发节点 Agent 更新失败');
+  } finally {
+    upgradingNodeId.value = 0;
+  }
+}
+
+async function handleUpgradeAllNodes() {
+  upgradingAllNodes.value = true;
+  try {
+    const res = await upgradeAllNodesApi({ force_restart: upgradableNodeCount.value === 0 });
+    if (res.started) {
+      toast.success(res.message || `已启动 ${res.total} 台算力节点金丝雀滚动更新`);
+      ensureUpdatePolling();
+    } else {
+      toast.info(res.message || '当前无可更新的在线算力节点');
+    }
+    await loadData(true);
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '触发节点批量更新失败');
+  } finally {
+    upgradingAllNodes.value = false;
   }
 }
 
@@ -333,6 +540,7 @@ async function confirmDeleteNode() {
 
 watch(currentWorkspace, () => void loadData());
 onMounted(() => void loadData());
+onBeforeUnmount(() => stopUpdatePolling());
 </script>
 
 <template>
@@ -342,7 +550,7 @@ onMounted(() => void loadData());
       :subtitle="`算力 ${nodes.length} 台 · 边缘网关 ${gateways.length} 台 · PG 数据节点 ${pgNodes.length} 台 · Redis 数据节点 ${redisNodes.length} 台`"
     >
       <template #actions>
-        <button type="button" class="deck-btn" :disabled="loading" @click="loadData">
+        <button type="button" class="deck-btn" :disabled="loading" @click="loadData()">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
         </button>
@@ -469,8 +677,71 @@ onMounted(() => void loadData());
 
       <!-- 算力节点列表 -->
       <div class="deck-panel overflow-hidden">
-        <div class="px-4 py-3 border-b" style="border-color: var(--border-line)">
-          <h2 class="text-sm font-semibold">已接入计算节点</h2>
+        <div
+          class="px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2"
+          style="border-color: var(--border-line)"
+        >
+          <div class="flex items-center gap-2 flex-wrap">
+            <h2 class="text-sm font-semibold">已接入计算节点</h2>
+            <span
+              v-if="hubVersion"
+              class="text-[11px] font-mono-num px-1.5 py-0.5 rounded"
+              style="background: var(--bg-subtle); color: var(--text-muted)"
+            >
+              Hub {{ formatVersion(hubVersion) }}{{ hubBuildCommit ? ` · ${hubBuildCommit}` : '' }}
+            </span>
+          </div>
+          <div v-if="isSuperAdmin" class="flex items-center gap-2 flex-wrap">
+            <label
+              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs cursor-pointer select-none"
+              style="border-color: var(--border-line); background: var(--bg-subtle)"
+            >
+              <input
+                type="checkbox"
+                :checked="autoUpdateCfg.auto_update_agent"
+                :disabled="autoUpdateSaving"
+                @change="toggleAutoUpdate('agent', ($event.target as HTMLInputElement).checked)"
+              />
+              <span>自动更新</span>
+              <HelpTip
+                title="算力节点 Agent 自动更新"
+                :lines="[
+                  '开启后 Hub 定期巡检：当在线 Agent 版本或提交号落后于 Hub 时，按金丝雀顺序逐台拉取原镜像源更新。',
+                  'Docker 模式通过短命 Helper 安全替换并做存活校验，失败自动回滚，绝不删除宿主机数据卷与业务容器。',
+                ]"
+              />
+            </label>
+            <button
+              type="button"
+              class="deck-btn deck-btn-sm !px-2"
+              title="自动更新策略设置"
+              @click="openAutoUpdateModal"
+            >
+              <Settings class="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              class="deck-btn deck-btn-sm"
+              :disabled="upgradingAllNodes || agentRolloutRunning || onlineCapableNodeCount === 0"
+              :title="
+                onlineCapableNodeCount === 0
+                  ? '暂无支持自更新的在线算力节点'
+                  : upgradableNodeCount > 0
+                    ? `金丝雀顺序更新 ${upgradableNodeCount} 台待更新节点`
+                    : '拉取最新镜像并金丝雀顺序检查更新全部在线节点'
+              "
+              @click="handleUpgradeAllNodes"
+            >
+              <ArrowUpCircle class="w-3.5 h-3.5" :class="{ 'animate-pulse': upgradingAllNodes || agentRolloutRunning }" />
+              <span>{{
+                agentRolloutRunning
+                  ? '滚动更新中'
+                  : upgradableNodeCount > 0
+                    ? `滚动更新 (${upgradableNodeCount})`
+                    : '检查更新'
+              }}</span>
+            </button>
+          </div>
         </div>
         <EmptyState
           v-if="!loading && nodes.length === 0"
@@ -486,6 +757,7 @@ onMounted(() => void loadData());
                 <th>所属地域</th>
                 <th>所属节点池</th>
                 <th>驱动类型</th>
+                <th>Agent 版本</th>
                 <th>CPU / 内存</th>
                 <th>架构</th>
                 <th>状态</th>
@@ -508,6 +780,47 @@ onMounted(() => void loadData());
                 <td class="font-mono-num text-xs">{{ n.region || '-' }}</td>
                 <td class="font-mono-num text-xs">{{ n.pool_slug }}</td>
                 <td><StatusBadge :value="n.driver_type" /></td>
+                <td class="font-mono-num text-xs whitespace-nowrap">
+                  <div class="inline-flex items-center gap-1.5 flex-wrap">
+                    <span>{{ formatVersion(n.agent_version) }}</span>
+                    <span v-if="n.build_commit" class="text-[11px]" style="color: var(--text-muted)">
+                      {{ n.build_commit }}
+                    </span>
+                    <span
+                      v-if="n.update_status === 'updating'"
+                      class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                      style="background: var(--accent-soft); color: var(--accent)"
+                    >
+                      更新中
+                    </span>
+                    <span
+                      v-else-if="n.update_available"
+                      class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                      style="background: var(--warn-soft); color: var(--warn)"
+                    >
+                      可更新
+                    </span>
+                    <span
+                      v-else-if="n.update_status === 'failed'"
+                      class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                      style="background: var(--danger-soft); color: var(--danger)"
+                    >
+                      失败
+                    </span>
+                    <span
+                      v-else-if="n.update_status === 'succeeded'"
+                      class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                      style="background: var(--ok-soft); color: var(--ok)"
+                    >
+                      已更新
+                    </span>
+                    <HelpTip
+                      v-if="nodeVersionTipLines(n).length > 0"
+                      :title="`节点「${n.name}」Agent 版本`"
+                      :lines="nodeVersionTipLines(n)"
+                    />
+                  </div>
+                </td>
                 <td class="font-mono-num text-xs" style="color: var(--text-secondary)">
                   <template v-if="n.cpu_percent !== undefined && n.cpu_percent >= 0">
                     CPU {{ n.cpu_percent.toFixed(1) }}% · 内存
@@ -531,6 +844,24 @@ onMounted(() => void loadData());
                       <span>详情</span>
                     </RouterLink>
                     <template v-if="isSuperAdmin">
+                      <button
+                        v-if="n.status === 'online'"
+                        type="button"
+                        class="deck-btn deck-btn-sm !px-2"
+                        :disabled="upgradingNodeId === n.id || n.update_status === 'updating' || n.self_update_capable === false"
+                        :title="
+                          n.self_update_capable === false
+                            ? n.self_update_hint || '当前节点不支持在线自更新'
+                            : '在线拉取并更新此节点 Agent 至最新镜像'
+                        "
+                        @click="handleUpgradeNode(n)"
+                      >
+                        <ArrowUpCircle
+                          class="w-3.5 h-3.5"
+                          :class="{ 'animate-pulse': upgradingNodeId === n.id || n.update_status === 'updating' }"
+                        />
+                        <span>更新</span>
+                      </button>
                       <button
                         v-if="isPendingNode(n)"
                         type="button"
@@ -573,7 +904,15 @@ onMounted(() => void loadData());
       :gateways="gateways"
       :loading="loading"
       :is-super-admin="isSuperAdmin"
+      :hub-version="hubVersion"
+      :hub-build-commit="hubBuildCommit"
+      :auto-update-enabled="autoUpdateCfg.auto_update_gateway"
+      :auto-update-busy="autoUpdateSaving"
+      :rollout-running="gatewayRolloutRunning"
       @refresh="loadData"
+      @toggle-auto-update="(val) => toggleAutoUpdate('gateway', val)"
+      @open-auto-update-settings="openAutoUpdateModal"
+      @upgrade-started="ensureUpdatePolling"
     />
 
     <!-- PG 数据池视图 -->
@@ -779,6 +1118,74 @@ onMounted(() => void loadData());
         <button type="button" class="deck-btn" @click="editNodeOpen = false">取消</button>
         <button type="button" class="deck-btn deck-btn-primary" :disabled="savingNode" @click="saveNodeConfig">
           {{ savingNode ? '保存中...' : '保存修改' }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <!-- 自动更新策略配置弹框 -->
+    <BaseModal
+      :open="autoUpdateModalOpen"
+      title="自动更新策略"
+      subtitle="控制算力节点 Agent 与边缘网关的金丝雀顺序滚动更新行为"
+      width="md"
+      @close="autoUpdateModalOpen = false"
+    >
+      <div class="flex flex-col gap-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label
+            class="flex items-center gap-2 px-3 py-2.5 rounded-md border text-xs cursor-pointer"
+            style="border-color: var(--border-line); background: var(--bg-subtle)"
+          >
+            <input v-model="autoUpdateForm.auto_update_agent" type="checkbox" />
+            <span>算力节点 Agent 自动更新</span>
+          </label>
+          <label
+            class="flex items-center gap-2 px-3 py-2.5 rounded-md border text-xs cursor-pointer"
+            style="border-color: var(--border-line); background: var(--bg-subtle)"
+          >
+            <input v-model="autoUpdateForm.auto_update_gateway" type="checkbox" />
+            <span>边缘网关自动更新</span>
+          </label>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <FormField label="巡检间隔（分钟）" hint="2~1440，默认 10">
+            <input
+              v-model.number="autoUpdateForm.check_interval_min"
+              type="number"
+              min="2"
+              max="1440"
+              class="deck-input font-mono-num"
+            />
+          </FormField>
+          <FormField label="单台重连等待（秒）" hint="20~300，超时熔断暂停">
+            <input
+              v-model.number="autoUpdateForm.canary_wait_sec"
+              type="number"
+              min="20"
+              max="300"
+              class="deck-input font-mono-num"
+            />
+          </FormField>
+        </div>
+        <FormField label="Agent 镜像覆盖（可选）" hint="留空则保留各节点原镜像仓库前缀（含加速源）">
+          <input
+            v-model="autoUpdateForm.agent_image_override"
+            class="deck-input font-mono-num"
+            placeholder="留空按各节点原镜像自动拉取"
+          />
+        </FormField>
+        <FormField label="边缘网关镜像覆盖（可选）" hint="留空则保留各网关原镜像仓库前缀">
+          <input
+            v-model="autoUpdateForm.gateway_image_override"
+            class="deck-input font-mono-num"
+            placeholder="留空按各网关原镜像自动拉取"
+          />
+        </FormField>
+      </div>
+      <template #footer>
+        <button type="button" class="deck-btn" @click="autoUpdateModalOpen = false">取消</button>
+        <button type="button" class="deck-btn deck-btn-primary" :disabled="autoUpdateSaving" @click="saveAutoUpdateModal">
+          {{ autoUpdateSaving ? '保存中...' : '保存策略' }}
         </button>
       </template>
     </BaseModal>

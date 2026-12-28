@@ -30,10 +30,19 @@ type NodeItem struct {
 	Arch             string  `json:"arch"               dc:"CPU 架构"`
 	ClientIp         string   `json:"client_ip"          dc:"在线隧道来源 IP"`
 	HostIps          []string `json:"host_ips,omitempty" dc:"节点上报的候选可达 IP 列表"`
-	CpuPercent       float64 `json:"cpu_percent"        dc:"最近上报 CPU 使用率（-1 表示无数据）"`
-	MemPercent       float64 `json:"mem_percent"        dc:"最近上报内存使用率（-1 表示无数据）"`
-	DiskPercent      float64 `json:"disk_percent"       dc:"最近上报磁盘使用率（-1 表示无数据）"`
-	LastHeartbeatAt  string  `json:"last_heartbeat_at"  dc:"最近心跳时间"`
+	CpuPercent        float64  `json:"cpu_percent"         dc:"最近上报 CPU 使用率（-1 表示无数据）"`
+	MemPercent        float64  `json:"mem_percent"         dc:"最近上报内存使用率（-1 表示无数据）"`
+	DiskPercent       float64  `json:"disk_percent"        dc:"最近上报磁盘使用率（-1 表示无数据）"`
+	LastHeartbeatAt   string   `json:"last_heartbeat_at"   dc:"最近心跳时间"`
+	AgentVersion      string   `json:"agent_version"       dc:"Agent 当前运行版本号"`
+	BuildCommit       string   `json:"build_commit"        dc:"Agent 构建短提交号"`
+	RunningImage      string   `json:"running_image"       dc:"Agent 当前运行容器镜像"`
+	SelfUpdateCapable bool     `json:"self_update_capable" dc:"是否具备在线自动更新能力"`
+	SelfUpdateMethod  string   `json:"self_update_method"  dc:"自更新方式（docker / k3s / none）"`
+	SelfUpdateHint    string   `json:"self_update_hint"    dc:"不支持自更新时的原因提示"`
+	UpdateAvailable   bool     `json:"update_available"    dc:"是否存在新版本可更新"`
+	UpdateStatus      string   `json:"update_status"       dc:"最近自更新状态（updating / succeeded / up_to_date / failed / unsupported）"`
+	UpdateMessage     string   `json:"update_message"      dc:"最近自更新状态说明"`
 }
 
 // UpsertPoolReq 创建或更新节点池请求（仅 super_admin）。
@@ -125,8 +134,10 @@ type ListReq struct {
 
 // ListRes 节点池与节点列表响应。
 type ListRes struct {
-	Pools []NodePoolItem `json:"pools" dc:"可用节点池列表"`
-	Nodes []NodeItem     `json:"nodes" dc:"在线与已接入节点列表"`
+	HubVersion     string         `json:"hub_version"      dc:"当前 Hub 控制面版本号"`
+	HubBuildCommit string         `json:"hub_build_commit" dc:"当前 Hub 控制面构建短提交号"`
+	Pools          []NodePoolItem `json:"pools"            dc:"可用节点池列表"`
+	Nodes          []NodeItem     `json:"nodes"            dc:"在线与已接入节点列表"`
 }
 
 // DeleteNodeReq 超管移除离线或废弃计算节点。
@@ -166,10 +177,83 @@ type DetailNodeReq struct {
 
 // DetailNodeRes 算力节点详情响应。
 type DetailNodeRes struct {
-	Node        NodeItem            `json:"node"         dc:"节点基本信息"`
-	Pool        NodePoolItem        `json:"pool"         dc:"所属计算池信息"`
-	Metrics     map[string]float64  `json:"metrics"      dc:"最新一次完整宿主机心跳指标"`
-	History     []NodeMetricPoint   `json:"history"      dc:"时间窗口内资源历史趋势点"`
-	HostedApps  []NodeHostedAppItem `json:"hosted_apps"  dc:"所属池与当前节点托管的应用列表"`
-	TunnelAlive bool                `json:"tunnel_alive" dc:"当前 Hub 隧道会话是否在线"`
+	HubVersion     string              `json:"hub_version"      dc:"当前 Hub 控制面版本号"`
+	HubBuildCommit string              `json:"hub_build_commit" dc:"当前 Hub 控制面构建短提交号"`
+	Node           NodeItem            `json:"node"             dc:"节点基本信息"`
+	Pool           NodePoolItem        `json:"pool"             dc:"所属计算池信息"`
+	Metrics        map[string]float64  `json:"metrics"          dc:"最新一次完整宿主机心跳指标"`
+	History        []NodeMetricPoint   `json:"history"          dc:"时间窗口内资源历史趋势点"`
+	HostedApps     []NodeHostedAppItem `json:"hosted_apps"      dc:"所属池与当前节点托管的应用列表"`
+	TunnelAlive    bool                `json:"tunnel_alive"     dc:"当前 Hub 隧道会话是否在线"`
+}
+
+// UpgradeNodeReq 触发单台在线算力节点 Agent 自更新请求（仅 super_admin）。
+type UpgradeNodeReq struct {
+	g.Meta       `path:"/admin/nodes/{id}/upgrade" method:"post" tags:"节点管理" summary:"触发单台算力节点 Agent 在线更新"`
+	Id           int64  `in:"path"           v:"required|min:1"  dc:"节点主键 ID"`
+	TargetImage  string `json:"target_image" v:"max-length:255"  dc:"可选：显式指定目标镜像（留空保留节点原镜像仓库前缀）"`
+	ForceRestart bool   `json:"force_restart"                    dc:"即使本地镜像摘要一致也强制重建容器"`
+}
+
+// UpgradeNodeRes 单台算力节点自更新响应。
+type UpgradeNodeRes struct {
+	Status      string `json:"status"       dc:"触发状态（updating / up_to_date / unsupported）"`
+	Method      string `json:"method"       dc:"更新方式（docker / k3s / none）"`
+	Message     string `json:"message"      dc:"状态说明"`
+	TargetImage string `json:"target_image" dc:"实际拉取的目标镜像"`
+}
+
+// UpgradeAllNodesReq 触发全部待更新在线算力节点金丝雀顺序滚动更新请求（仅 super_admin）。
+type UpgradeAllNodesReq struct {
+	g.Meta       `path:"/admin/nodes/upgrade-all" method:"post" tags:"节点管理" summary:"金丝雀滚动更新全部待更新算力节点"`
+	ForceRestart bool `json:"force_restart" dc:"是否强制对全部在线具备自更新能力的节点执行拉取更新"`
+}
+
+// UpgradeAllNodesRes 批量金丝雀滚动更新启动响应。
+type UpgradeAllNodesRes struct {
+	Started   bool     `json:"started"    dc:"是否已启动后台顺序滚动更新"`
+	Total     int      `json:"total"      dc:"本批计划更新节点总数"`
+	NodeUids  []string `json:"node_uids"  dc:"本批待更新节点 UID 列表"`
+	Skipped   int      `json:"skipped"    dc:"跳过数量（离线/已是最新/不支持自更新）"`
+	Message   string   `json:"message"    dc:"执行说明"`
+}
+
+// AutoUpdateConfigView 算力节点与边缘网关自动更新策略配置。
+type AutoUpdateConfigView struct {
+	AutoUpdateAgent      bool   `json:"auto_update_agent"      dc:"是否开启算力节点 Agent 自动更新"`
+	AutoUpdateGateway    bool   `json:"auto_update_gateway"    dc:"是否开启边缘网关自动更新"`
+	CheckIntervalMin     int    `json:"check_interval_min"     dc:"自动巡检间隔（分钟，范围 2~1440）"`
+	CanaryWaitSec        int    `json:"canary_wait_sec"        dc:"金丝雀单台确认重连等待上限（秒，范围 20~300）"`
+	AgentImageOverride   string `json:"agent_image_override"   dc:"可选：全局覆盖 Agent 目标镜像（留空保留各节点原镜像源）"`
+	GatewayImageOverride string `json:"gateway_image_override" dc:"可选：全局覆盖边缘网关目标镜像（留空保留各网关原镜像源）"`
+}
+
+// GetAutoUpdateConfigReq 查询算力节点与边缘网关自动更新策略及当前滚动进度（仅 super_admin）。
+type GetAutoUpdateConfigReq struct {
+	g.Meta `path:"/admin/auto-update/config" method:"get" tags:"节点管理" summary:"查询节点与网关自动更新配置"`
+}
+
+// GetAutoUpdateConfigRes 查询自动更新策略响应。
+type GetAutoUpdateConfigRes struct {
+	HubVersion           string               `json:"hub_version"            dc:"当前 Hub 版本号"`
+	HubBuildCommit       string               `json:"hub_build_commit"       dc:"当前 Hub 构建短提交号"`
+	Config               AutoUpdateConfigView `json:"config"                 dc:"当前生效的自动更新策略"`
+	AgentRolloutRunning  bool                 `json:"agent_rollout_running"  dc:"当前是否有 Agent 批量滚动更新任务运行中"`
+	GatewayRolloutRunning bool                `json:"gateway_rollout_running" dc:"当前是否有边缘网关批量滚动更新任务运行中"`
+}
+
+// SaveAutoUpdateConfigReq 保存并热生效算力节点与边缘网关自动更新策略（仅 super_admin）。
+type SaveAutoUpdateConfigReq struct {
+	g.Meta               `path:"/admin/auto-update/config" method:"put" tags:"节点管理" summary:"保存节点与网关自动更新配置"`
+	AutoUpdateAgent      bool   `json:"auto_update_agent"                       dc:"是否开启算力节点 Agent 自动更新"`
+	AutoUpdateGateway    bool   `json:"auto_update_gateway"                     dc:"是否开启边缘网关自动更新"`
+	CheckIntervalMin     int    `json:"check_interval_min"   v:"min:0|max:1440" dc:"巡检间隔（分钟，默认 10）"`
+	CanaryWaitSec        int    `json:"canary_wait_sec"      v:"min:0|max:300"  dc:"金丝雀单台等待上限（秒，默认 90）"`
+	AgentImageOverride   string `json:"agent_image_override" v:"max-length:255" dc:"可选：全局覆盖 Agent 目标镜像"`
+	GatewayImageOverride string `json:"gateway_image_override" v:"max-length:255" dc:"可选：全局覆盖边缘网关目标镜像"`
+}
+
+// SaveAutoUpdateConfigRes 保存自动更新策略响应。
+type SaveAutoUpdateConfigRes struct {
+	Config AutoUpdateConfigView `json:"config" dc:"已热生效的自动更新策略"`
 }

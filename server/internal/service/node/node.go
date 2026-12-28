@@ -332,8 +332,10 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 	}
 
 	return &v1.ListRes{
-		Pools: visiblePools,
-		Nodes: nodeItems,
+		HubVersion:     consts.CurrentVersion(),
+		HubBuildCommit: consts.CurrentBuildCommit(),
+		Pools:          visiblePools,
+		Nodes:          nodeItems,
 	}, nil
 }
 

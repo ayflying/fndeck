@@ -43,9 +43,10 @@ return 0
 `)
 
 type peerControlRequest struct {
-	NodeUID string          `json:"node_uid"`
-	Command string          `json:"command"`
-	Payload json.RawMessage `json:"payload"`
+	NodeUID    string          `json:"node_uid"`
+	Command    string          `json:"command"`
+	Payload    json.RawMessage `json:"payload"`
+	TimeoutSec int             `json:"timeout_sec,omitempty"`
 }
 
 type peerControlResponse struct {
@@ -215,14 +216,23 @@ func computePeerHMACWithSecret(secret, tsStr, method, path, scope string) string
 
 // forwardControlToPeer 将控制指令安全转发给实际持有该 Agent 隧道的远端 Hub 副本。
 func (h *Hub) forwardControlToPeer(ctx context.Context, peerURL, nodeUID, command string, payload any, out any) error {
+	return h.forwardControlToPeerWithTimeout(ctx, peerURL, nodeUID, 30*time.Second, command, payload, out)
+}
+
+func (h *Hub) forwardControlToPeerWithTimeout(ctx context.Context, peerURL, nodeUID string, timeout time.Duration, command string, payload any, out any) error {
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
 		return gerror.Wrap(err, "序列化跨副本控制指令载荷失败")
 	}
+	timeoutSec := int(timeout / time.Second)
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
 	reqBody, err := json.Marshal(peerControlRequest{
-		NodeUID: nodeUID,
-		Command: command,
-		Payload: rawPayload,
+		NodeUID:    nodeUID,
+		Command:    command,
+		Payload:    rawPayload,
+		TimeoutSec: timeoutSec,
 	})
 	if err != nil {
 		return gerror.Wrap(err, "编码跨副本控制请求失败")
@@ -239,7 +249,11 @@ func (h *Hub) forwardControlToPeer(ctx context.Context, peerURL, nodeUID, comman
 	httpReq.Header.Set(HeaderPeerTs, ts)
 	httpReq.Header.Set(HeaderPeerSig, sig)
 
-	client := &http.Client{Timeout: 60 * time.Second}
+	httpTimeout := 60 * time.Second
+	if timeout+15*time.Second > httpTimeout {
+		httpTimeout = timeout + 15*time.Second
+	}
+	client := &http.Client{Timeout: httpTimeout}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return gerror.Wrapf(err, "跨副本转发控制指令至 %s 失败", peerURL)
@@ -283,7 +297,11 @@ func (h *Hub) HandlePeerControl(r *ghttp.Request) {
 		return
 	}
 	var rawResult json.RawMessage
-	if err := h.callLocalControl(r.Context(), req.NodeUID, req.Command, req.Payload, &rawResult); err != nil {
+	timeout := 30 * time.Second
+	if req.TimeoutSec > 0 && req.TimeoutSec <= 300 {
+		timeout = time.Duration(req.TimeoutSec) * time.Second
+	}
+	if err := h.callLocalControlWithTimeout(r.Context(), req.NodeUID, timeout, req.Command, req.Payload, &rawResult); err != nil {
 		r.Response.WriteHeader(http.StatusBadGateway)
 		r.Response.WriteJson(peerControlResponse{Error: err.Error()})
 		return

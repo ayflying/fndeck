@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	v1 "github.com/ayflying/fndeck/server/api/datapool/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 )
@@ -95,5 +96,43 @@ func TestParseRedisClusterSlotRangesAndShortPGVersion(t *testing.T) {
 	}
 	if got := shortenPGVersion("PostgreSQL 16.16 on x86_64-pc-linux-musl"); got != "PostgreSQL 16.16" {
 		t.Fatalf("PG 版本精简异常: %q", got)
+	}
+}
+
+func TestFormatRedisServerVersionAndSyncExtraVersions(t *testing.T) {
+	if got := formatRedisServerVersion(map[string]string{"redis_version": "8.0.2"}, false); got != "Redis 8.0.2" {
+		t.Fatalf("Redis 版本格式化异常: %q", got)
+	}
+	if got := formatRedisServerVersion(map[string]string{"redis_version": "8.0.2"}, true); got != "Redis Sentinel 8.0.2" {
+		t.Fatalf("Redis Sentinel 版本格式化异常: %q", got)
+	}
+	if got := formatRedisServerVersion(map[string]string{"valkey_version": "8.1.0", "redis_version": "7.2.4"}, false); got != "Valkey 8.1.0" {
+		t.Fatalf("Valkey 应优先于 redis_version 展示，实际: %q", got)
+	}
+	if got := formatRedisServerVersion(map[string]string{"valkey_version": "8.1.0"}, true); got != "Valkey Sentinel 8.1.0" {
+		t.Fatalf("Valkey Sentinel 版本格式化异常: %q", got)
+	}
+	if got := formatRedisServerVersion(nil, false); got != "" {
+		t.Fatalf("空 INFO 应返回空字符串，实际: %q", got)
+	}
+
+	extra := &nodeExtra{}
+	members := []v1.DataNodeMemberDetail{
+		{Addr: "10.0.0.1:26379", Role: "sentinel", Version: "Redis Sentinel 8.0.2"},
+		{Addr: "10.0.0.1:6379", Role: "master", Version: "Redis 8.0.2"},
+		{Addr: "10.0.0.2:6379", Role: "replica", Version: "Redis 8.0.2"},
+	}
+	if !syncExtraVersionsFromDetails(extra, members) {
+		t.Fatalf("首次同步版本号应返回 changed=true")
+	}
+	if extra.EngineVersion != "Redis 8.0.2" {
+		t.Fatalf("主版本号应优先取非哨兵实例，实际: %q", extra.EngineVersion)
+	}
+	if extra.MemberVersions["10.0.0.1:26379"] != "Redis Sentinel 8.0.2" || extra.MemberVersions["10.0.0.2:6379"] != "Redis 8.0.2" {
+		t.Fatalf("成员版本映射异常: %+v", extra.MemberVersions)
+	}
+	// 幂等检查：再次同步相同版本应返回 changed=false
+	if syncExtraVersionsFromDetails(extra, members) {
+		t.Fatalf("重复同步相同版本不应标记变更")
 	}
 }

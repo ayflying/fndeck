@@ -36,6 +36,9 @@ const dockerComposeSnippet = computed(() => {
     restart: unless-stopped
     ports:
       - "8000:8000"
+    # 挂载宿主机 Docker Socket 以支持控制台一键与自动滚动更新（无需自动更新可移除此项）
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       TZ: Asia/Shanghai
       FNDECK_HUB_WS_URL: "${hubGatewayWsUrl.value}"
@@ -60,6 +63,7 @@ const dockerRunSnippet = computed(() => {
   const publicUrl = info.public_url?.trim() || 'http://<网关外网IP或域名>:8000';
   return `docker run -d --name fndeck-gateway-${info.gateway_uid} --restart unless-stopped \\
   -p 8000:8000 \\
+  -v /var/run/docker.sock:/var/run/docker.sock \\
   -e FNDECK_HUB_WS_URL="${hubGatewayWsUrl.value}" \\
   -e FNDECK_GATEWAY_UID="${info.gateway_uid}" \\
   -e FNDECK_GATEWAY_TOKEN="${info.gateway_token}" \\

@@ -15,6 +15,8 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/selfupdate"
+	"github.com/ayflying/fndeck/server/internal/service/autoupdate"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/policy"
 	"github.com/ayflying/fndeck/server/internal/service/resourcehistory"
@@ -126,7 +128,9 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 	}
 
 	return &v1.DetailNodeRes{
-		Node: s.buildNodeItem(target, pool.Slug, status),
+		HubVersion:     consts.CurrentVersion(),
+		HubBuildCommit: consts.CurrentBuildCommit(),
+		Node:           s.buildNodeItem(target, pool.Slug, status),
 		Pool: v1.NodePoolItem{
 			Id:                 pool.Id,
 			Slug:               pool.Slug,
@@ -146,30 +150,74 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 	}, nil
 }
 
-// buildNodeItem 统一拼装算力节点列表/详情概览，附带最近一次心跳的 CPU/内存/磁盘百分比与在线隧道来源 IP。
+// buildNodeItem 统一拼装算力节点列表/详情概览，附带最近一次心跳的 CPU/内存/磁盘百分比、Agent 版本及自更新状态。
 func (s *Service) buildNodeItem(n *entity.Nodes, poolSlug, status string) v1.NodeItem {
 	lastHB := ""
 	if n.LastHeartbeatAt != nil && !n.LastHeartbeatAt.IsZero() {
 		lastHB = n.LastHeartbeatAt.Time.Format(time.RFC3339)
 	}
 	metrics := parseNodeMetricsMap(n.MetricsJson)
+	persisted := autoupdate.ParseMetaFromJSON(n.MetricsJson)
+
+	agentVer := persisted.Version
+	buildCommit := persisted.BuildCommit
+	runningImage := persisted.RunningImage
+	selfCapable := persisted.SelfUpdateCapable
+	selfMethod := persisted.SelfUpdateMethod
+	selfHint := persisted.SelfUpdateHint
+
+	if rtMeta, ok := s.hub.AgentMeta(n.NodeUid); ok {
+		if rtMeta.AgentVersion != "" {
+			agentVer = rtMeta.AgentVersion
+		}
+		if rtMeta.BuildCommit != "" {
+			buildCommit = rtMeta.BuildCommit
+		}
+		if rtMeta.RunningImage != "" {
+			runningImage = rtMeta.RunningImage
+		}
+		if rtMeta.SelfUpdateMethod != "" || rtMeta.SelfUpdateCapable || rtMeta.SelfUpdateHint != "" {
+			selfCapable = rtMeta.SelfUpdateCapable
+			selfMethod = rtMeta.SelfUpdateMethod
+			selfHint = rtMeta.SelfUpdateHint
+		}
+	}
+	if status == consts.NodeStatusOnline && agentVer == "" && selfHint == "" {
+		selfHint = "旧版 Agent 尚未上报版本号，请先在宿主机手动拉取一次最新镜像以开启在线与自动更新"
+	}
+
+	updateAvailable := false
+	if status == consts.NodeStatusOnline {
+		updateAvailable = selfupdate.NeedsUpdate(agentVer, buildCommit, consts.CurrentVersion(), consts.CurrentBuildCommit())
+	}
+	st := autoupdate.SnapshotNodeStatus(n.NodeUid, agentVer, buildCommit)
+
 	return v1.NodeItem{
-		Id:               n.Id,
-		NodeUid:          n.NodeUid,
-		PoolId:           n.PoolId,
-		PoolSlug:         poolSlug,
-		Name:             n.Name,
-		Region:           n.Region,
-		DriverType:       n.DriverType,
-		DirectIngressUrl: n.DirectIngressUrl,
-		Status:           status,
-		Arch:             n.Arch,
-		ClientIp:         s.hub.ClientIP(n.NodeUid),
-		HostIps:          s.hub.HostIPs(n.NodeUid),
-		CpuPercent:       metricOrNeg1(metrics, "cpu_percent"),
-		MemPercent:       metricOrNeg1(metrics, "mem_percent"),
-		DiskPercent:      metricOrNeg1(metrics, "disk_percent"),
-		LastHeartbeatAt:  lastHB,
+		Id:                n.Id,
+		NodeUid:           n.NodeUid,
+		PoolId:            n.PoolId,
+		PoolSlug:          poolSlug,
+		Name:              n.Name,
+		Region:            n.Region,
+		DriverType:        n.DriverType,
+		DirectIngressUrl:  n.DirectIngressUrl,
+		Status:            status,
+		Arch:              n.Arch,
+		ClientIp:          s.hub.ClientIP(n.NodeUid),
+		HostIps:           s.hub.HostIPs(n.NodeUid),
+		CpuPercent:        metricOrNeg1(metrics, "cpu_percent"),
+		MemPercent:        metricOrNeg1(metrics, "mem_percent"),
+		DiskPercent:       metricOrNeg1(metrics, "disk_percent"),
+		LastHeartbeatAt:   lastHB,
+		AgentVersion:      agentVer,
+		BuildCommit:       buildCommit,
+		RunningImage:      runningImage,
+		SelfUpdateCapable: selfCapable,
+		SelfUpdateMethod:  selfMethod,
+		SelfUpdateHint:    selfHint,
+		UpdateAvailable:   updateAvailable,
+		UpdateStatus:      st.Status,
+		UpdateMessage:     st.Message,
 	}
 }
 

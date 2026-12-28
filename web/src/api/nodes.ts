@@ -1,4 +1,12 @@
-import type { ComputeNodeDetailRes, NodeItem, NodePoolItem } from '@/types/api';
+import type {
+  AutoUpdateConfigRes,
+  AutoUpdateConfigView,
+  ComputeNodeDetailRes,
+  NodeItem,
+  NodePoolItem,
+  UpgradeAllRes,
+  UpgradeSingleRes,
+} from '@/types/api';
 import { requestApi } from './http';
 
 export interface BootstrapTokenResult {
@@ -11,7 +19,12 @@ export interface BootstrapTokenResult {
 
 export function listNodesApi(workspaceSlug?: string) {
   const qs = workspaceSlug ? `?workspace=${encodeURIComponent(workspaceSlug)}` : '';
-  return requestApi<{ pools: NodePoolItem[]; nodes: NodeItem[] }>(`/api/v1/nodes${qs}`);
+  return requestApi<{
+    hub_version?: string;
+    hub_build_commit?: string;
+    pools: NodePoolItem[];
+    nodes: NodeItem[];
+  }>(`/api/v1/nodes${qs}`);
 }
 
 export function getComputeNodeDetailApi(id: number, minutes = 60) {
@@ -80,5 +93,30 @@ export function updateNodeApi(
 export function deleteNodeApi(id: number) {
   return requestApi<{ deleted: boolean }>(`/api/v1/admin/nodes/${id}`, {
     method: 'DELETE',
+  });
+}
+
+export function upgradeNodeApi(id: number, payload?: { target_image?: string; force_restart?: boolean }) {
+  return requestApi<UpgradeSingleRes>(`/api/v1/admin/nodes/${id}/upgrade`, {
+    method: 'POST',
+    body: payload || {},
+  });
+}
+
+export function upgradeAllNodesApi(payload?: { force_restart?: boolean }) {
+  return requestApi<UpgradeAllRes>('/api/v1/admin/nodes/upgrade-all', {
+    method: 'POST',
+    body: payload || {},
+  });
+}
+
+export function getAutoUpdateConfigApi() {
+  return requestApi<AutoUpdateConfigRes>('/api/v1/admin/auto-update/config');
+}
+
+export function saveAutoUpdateConfigApi(payload: AutoUpdateConfigView) {
+  return requestApi<{ config: AutoUpdateConfigView }>('/api/v1/admin/auto-update/config', {
+    method: 'PUT',
+    body: payload,
   });
 }

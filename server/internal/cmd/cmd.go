@@ -32,6 +32,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	svcAuth "github.com/ayflying/fndeck/server/internal/service/auth"
+	"github.com/ayflying/fndeck/server/internal/service/autoupdate"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/cronsched"
@@ -118,6 +119,7 @@ func RegisterRoutes(s *ghttp.Server) {
 		r.Response.WriteJson(g.Map{
 			"status":           "ok",
 			"version":          consts.CurrentVersion(),
+			"commit":           consts.CurrentBuildCommit(),
 			"role":             hubRole,
 			"hub_mode":         tunnelHub.HubMode(),
 			"online_gateways":  len(gwHub.OnlineGatewayUIDs()),
@@ -340,6 +342,8 @@ var (
 			alert.StartMonitor(ctx)
 			// 启动边缘网关路由快照低频兜底同步（每 30 秒，实时变更由事件防抖秒级触发）
 			gatewaymgr.Default().StartPeriodicSync(ctx)
+			// 启动算力节点 Agent 与边缘网关自动更新后台巡检（金丝雀顺序滚动 + 冷却熔断）
+			autoupdate.Start(ctx)
 			s := g.Server()
 			RegisterRoutes(s)
 			// 可选启用原生 SNI HTTPS 监听（配置 FNDECK_HTTPS_ADDR 如 :8443 时直接按自定义域名上传的证书完成 TLS 握手）

@@ -230,6 +230,11 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 	cancelProbe()
 
 	if waitErr == nil {
+		if _, _, detectedVer, memberVers, pErr := ProbeConnectionWithVersion(context.Background(), pool.EngineType, mode, dsn, "", masterName); pErr == nil && (detectedVer != "" || len(memberVers) > 0) {
+			extra.EngineVersion = detectedVer
+			extra.MemberVersions = memberVers
+			_ = saveNodeExtra(context.Background(), id, extra)
+		}
 		_, _ = dao.DataNodes.Ctx(context.Background()).Where(do.DataNodes{Id: id}).Data(do.DataNodes{
 			Status:      consts.NodeStatusOnline,
 			LastCheckAt: gtime.Now(),
@@ -574,6 +579,12 @@ func (s *Service) UpdateManagedNode(ctx context.Context, req *v1.UpdateManagedNo
 	}
 	if err != nil {
 		return nil, err
+	}
+	// 容器镜像或配置重建后清空旧版本缓存，以便刷新列表或详情时立即采集最新数据库版本
+	if strings.TrimSpace(req.Image) != "" {
+		extra.EngineVersion = ""
+		extra.MemberVersions = nil
+		_ = saveNodeExtra(ctx, target.Id, extra)
 	}
 
 	InvalidateCache(target.Id)
@@ -1193,6 +1204,16 @@ func continueProvisionNodeReadyAsync(nodeID int64, nodeName, engineType, dsn, ho
 	var fresh *entity.DataNodes
 	if err := dao.DataNodes.Ctx(bgCtx).Where(do.DataNodes{Id: nodeID}).Scan(&fresh); err != nil || fresh == nil {
 		return
+	}
+	if ver, memberVers := probeNodeVersionQuick(bgCtx, fresh); ver != "" || len(memberVers) > 0 {
+		ex := parseNodeExtra(fresh.ExtraJson)
+		if ver != "" {
+			ex.EngineVersion = ver
+		}
+		if len(memberVers) > 0 {
+			ex.MemberVersions = memberVers
+		}
+		_ = saveNodeExtra(bgCtx, nodeID, ex)
 	}
 	_, _ = dao.DataNodes.Ctx(bgCtx).Where(do.DataNodes{Id: nodeID}).Data(do.DataNodes{
 		Status:      consts.NodeStatusOnline,

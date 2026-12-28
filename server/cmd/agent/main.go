@@ -9,28 +9,32 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/driver"
 	dockerDriver "github.com/ayflying/fndeck/server/internal/driver/docker"
 	knativeDriver "github.com/ayflying/fndeck/server/internal/driver/knative"
 	"github.com/ayflying/fndeck/server/internal/hostmetrics"
+	"github.com/ayflying/fndeck/server/internal/selfupdate"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
 func main() {
 	var (
-		hubWSURL    string
-		nodeUID     string
-		agentToken  string
-		driverType  string
-		dockerSock  string
-		workDir     string
-		kubeAPI     string
-		kubeToken   string
-		kourierAddr string
-		kubeInsec   bool
+		hubWSURL         string
+		nodeUID          string
+		agentToken       string
+		driverType       string
+		dockerSock       string
+		workDir          string
+		kubeAPI          string
+		kubeToken        string
+		kourierAddr      string
+		kubeInsec        bool
+		selfUpdateHelper bool
 	)
 
 	flag.StringVar(&hubWSURL, "hub", os.Getenv("FNDECK_HUB_WS_URL"), "Hub WebSocket 隧道地址（如 wss://fn.example.com/agent/connect）")
@@ -44,7 +48,16 @@ func main() {
 	flag.StringVar(&kubeToken, "kube-token", os.Getenv("FNDECK_KUBE_TOKEN"), "可选：Kubernetes Bearer Token")
 	flag.StringVar(&kourierAddr, "kourier-addr", envOr("FNDECK_KOURIER_ADDR", "kourier-internal.kourier-system.svc.cluster.local:80"), "K3s 集群内 Knative 内部入口地址")
 	flag.BoolVar(&kubeInsec, "kube-insecure", false, "是否跳过 K8s API TLS 证书校验（仅测试用）")
+	flag.BoolVar(&selfUpdateHelper, "self-update-helper", false, "内部模式：以短命自更新辅助容器身份执行容器替换")
 	flag.Parse()
+
+	if selfUpdateHelper {
+		if err := selfupdate.RunDockerHelper(context.Background()); err != nil {
+			fmt.Fprintf(os.Stderr, "fndeck Agent 自更新辅助进程失败：%v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if strings.TrimSpace(hubWSURL) == "" || strings.TrimSpace(nodeUID) == "" || strings.TrimSpace(agentToken) == "" {
 		fmt.Fprintln(os.Stderr, "错误：必须通过参数或环境变量提供 -hub、-node-id 与 -token")
@@ -91,12 +104,29 @@ func main() {
 		_ = drv.Stop(context.Background())
 	}()
 
-	fmt.Printf("fndeck Agent 启动成功：node=%s, driver=%s, hub=%s\n", nodeUID, driverType, hubWSURL)
+	updater := selfupdate.NewManager(selfupdate.Options{
+		Component:        "agent",
+		UID:              nodeUID,
+		DockerSocket:     dockerSock,
+		BinaryPath:       "/app/fndeck-agent",
+		DefaultImage:     "ayflying/fndeck-agent:latest",
+		DefaultK8sDeploy: "fndeck-agent",
+		KubeAPIServer:    kubeAPI,
+		KubeBearerToken:  kubeToken,
+		KubeInsecureTLS:  kubeInsec,
+	})
+
+	fmt.Printf("fndeck Agent 启动成功：version=%s, commit=%s, node=%s, driver=%s, hub=%s\n",
+		consts.CurrentVersion(), consts.CurrentBuildCommit(), nodeUID, driverType, hubWSURL)
 	client := &tunnel.AgentClient{
 		HubWSURL:   hubWSURL,
 		NodeUID:    nodeUID,
 		AgentToken: agentToken,
-		Handler:    &monitoredDriver{ControlHandler: drv, sampler: hostmetrics.New()},
+		Handler: &monitoredDriver{
+			ControlHandler: drv,
+			sampler:        hostmetrics.New(),
+			updater:        updater,
+		},
 	}
 	if err = client.RunForever(ctx); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "Agent 异常退出：%v\n", err)
@@ -105,10 +135,49 @@ func main() {
 	fmt.Println("fndeck Agent 已优雅停止")
 }
 
-// 在 Agent 入口统一补充主机指标，不改变驱动原有的副本、架构及扩展信息。
+// 在 Agent 入口统一补充主机指标与远程自更新能力，不改变驱动原有的副本、架构及扩展信息。
 type monitoredDriver struct {
 	tunnel.ControlHandler
 	sampler *hostmetrics.Sampler
+	updater *selfupdate.Manager
+
+	capMu    sync.Mutex
+	capCache selfupdate.Capability
+	capAt    time.Time
+}
+
+func (d *monitoredDriver) CollectSelfUpdateCapability(ctx context.Context) selfupdate.Capability {
+	if d.updater == nil {
+		return selfupdate.Capability{Method: selfupdate.MethodNone}
+	}
+	d.capMu.Lock()
+	if !d.capAt.IsZero() && time.Since(d.capAt) < 60*time.Second {
+		cached := d.capCache
+		d.capMu.Unlock()
+		return cached
+	}
+	d.capMu.Unlock()
+
+	detectCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	capInfo := d.updater.DetectCapability(detectCtx)
+	cancel()
+
+	d.capMu.Lock()
+	d.capCache = capInfo
+	d.capAt = time.Now()
+	d.capMu.Unlock()
+	return capInfo
+}
+
+func (d *monitoredDriver) HandleSelfUpdate(ctx context.Context, req tunnel.SelfUpdateRequest) (*tunnel.SelfUpdateResult, error) {
+	if d.updater == nil {
+		return &tunnel.SelfUpdateResult{
+			Status:  selfupdate.StatusUnsupported,
+			Method:  selfupdate.MethodNone,
+			Message: "Agent 未初始化自更新管理器",
+		}, nil
+	}
+	return d.updater.Trigger(ctx, req)
 }
 
 func (d *monitoredDriver) CollectHeartbeat(ctx context.Context) tunnel.HeartbeatPayload {

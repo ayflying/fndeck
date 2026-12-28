@@ -119,7 +119,7 @@ function membersForNode(n: DataNodeItem): DataNodeMemberDetail[] {
     role_label: m.role_label,
     status: n.status === 'online' ? 'online' : 'offline',
     latency_ms: 0,
-    version: '',
+    version: m.version || n.version || '',
     removable: m.removable,
     managed: m.managed,
     agent_node_name: m.agent_node_name,
@@ -229,6 +229,7 @@ function handleRoleSwitched() {
           <tr>
             <th>集群 / 成员实例</th>
             <th>状态</th>
+            <th>数据库版本</th>
             <th>角色 / 形态</th>
             <th>CPU 使用率</th>
             <th>{{ engineType === 'pg' ? '连接 / 库体积' : '内存 / 吞吐' }}</th>
@@ -285,6 +286,10 @@ function handleRoleSwitched() {
                 </div>
               </td>
               <td><StatusBadge :value="n.status" /></td>
+              <td class="text-xs font-mono-num whitespace-nowrap">
+                <span v-if="n.version" style="color: var(--text-primary)">{{ n.version }}</span>
+                <span v-else style="color: var(--text-muted)">-</span>
+              </td>
               <td class="text-xs">
                 <span class="font-medium">{{ modeLabel(n.mode) }}</span>
                 <span v-if="n.master_name" class="ml-1 text-[11px] font-mono-num" style="color: var(--text-muted)">
@@ -394,6 +399,10 @@ function handleRoleSwitched() {
                   </div>
                 </td>
                 <td><StatusBadge :value="m.status" /></td>
+                <td class="font-mono-num whitespace-nowrap">
+                  <span v-if="m.version || n.version" style="color: var(--text-primary)">{{ m.version || n.version }}</span>
+                  <span v-else style="color: var(--text-muted)">-</span>
+                </td>
                 <td>
                   <span
                     class="inline-flex items-center px-2 py-0.5 rounded text-[11px]"
@@ -433,7 +442,7 @@ function handleRoleSwitched() {
                   :style="{ color: m.error ? 'var(--danger)' : 'var(--text-muted)' }"
                   :title="m.error || m.repl_state"
                 >
-                  {{ m.error || m.repl_state || m.version || '-' }}
+                  {{ m.error || m.repl_state || '-' }}
                 </td>
                 <td>
                   <div class="inline-flex items-center gap-1.5 flex-wrap">

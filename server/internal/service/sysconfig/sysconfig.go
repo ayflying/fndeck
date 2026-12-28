@@ -17,6 +17,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/autoupdate"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/casdoor"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
@@ -30,9 +31,10 @@ const (
 	KeyS3        = "s3"
 	KeyGeneral   = "general"
 	KeyBilling   = "billing"
-	KeyCasdoor   = "casdoor"
-	KeyAntiAbuse = "anti_abuse"
-	KeySecurity  = "security"
+	KeyCasdoor    = "casdoor"
+	KeyAntiAbuse  = "anti_abuse"
+	KeySecurity   = "security"
+	KeyAutoUpdate = "auto_update"
 
 	maskedPlaceholder = "********"
 )
@@ -219,6 +221,10 @@ func (s *Service) Bootstrap(ctx context.Context) {
 		secguard.ApplyConfig(secCfg)
 		g.Log().Infof(ctx, "已从系统管理加载安全防护配置（enabled=%v, ip_qps=%d, auto_ban=%v, cold_start_max=%d）", secCfg.Enabled, secCfg.IPPerSecQPS, secCfg.AutoBanEnabled, secCfg.ColdStartMaxConcurrent)
 	}
+	if auCfg, ok := s.loadAutoUpdate(ctx); ok {
+		autoupdate.ApplyConfig(auCfg)
+		g.Log().Infof(ctx, "已从系统管理加载自动更新配置（agent=%v, gateway=%v, interval=%dm）", auCfg.AutoUpdateAgent, auCfg.AutoUpdateGateway, auCfg.CheckIntervalMin)
+	}
 }
 
 // ReloadKey 根据集群广播按需热重载单个配置分片（多副本下确保全部 Hub 实例内存配置实时一致）。
@@ -251,6 +257,10 @@ func (s *Service) ReloadKey(ctx context.Context, key string) {
 	case KeySecurity:
 		if secCfg, ok := s.loadSecurity(ctx); ok {
 			secguard.ApplyConfig(secCfg)
+		}
+	case KeyAutoUpdate:
+		if auCfg, ok := s.loadAutoUpdate(ctx); ok {
+			autoupdate.ApplyConfig(auCfg)
 		}
 	default:
 		s.Bootstrap(ctx)
@@ -465,6 +475,31 @@ func (s *Service) SaveSecurity(ctx context.Context, userID int64, incoming secgu
 func (s *Service) loadSecurity(ctx context.Context) (secguard.SecurityConfig, bool) {
 	cfg := secguard.DefaultConfig()
 	ok := s.loadEncrypted(ctx, KeySecurity, &cfg)
+	return cfg, ok
+}
+
+// GetAutoUpdateConfig 读取当前生效的算力节点与边缘网关自动更新策略。
+func (s *Service) GetAutoUpdateConfig(ctx context.Context) autoupdate.Config {
+	if cfg, ok := s.loadAutoUpdate(ctx); ok {
+		return autoupdate.NormalizeConfig(cfg)
+	}
+	return autoupdate.CurrentConfig()
+}
+
+// SaveAutoUpdateConfig 保存并热生效算力节点与边缘网关自动更新策略，并广播多副本集群。
+func (s *Service) SaveAutoUpdateConfig(ctx context.Context, userID int64, incoming autoupdate.Config) (autoupdate.Config, error) {
+	norm := autoupdate.NormalizeConfig(incoming)
+	if err := s.saveEncrypted(ctx, KeyAutoUpdate, userID, norm); err != nil {
+		return autoupdate.Config{}, err
+	}
+	autoupdate.ApplyConfig(norm)
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyAutoUpdate)
+	return norm, nil
+}
+
+func (s *Service) loadAutoUpdate(ctx context.Context) (autoupdate.Config, bool) {
+	cfg := autoupdate.DefaultConfig()
+	ok := s.loadEncrypted(ctx, KeyAutoUpdate, &cfg)
 	return cfg, ok
 }
 

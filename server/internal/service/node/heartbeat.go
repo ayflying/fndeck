@@ -51,6 +51,12 @@ type nodeWriteSlot struct {
 	lastPersisted    string
 	lastHasMetrics   bool
 	lastArch         string
+	lastVersion      string
+	lastCommit       string
+	lastImage        string
+	lastCapable      bool
+	lastMethod       string
+	lastHint         string
 	bootstrapCleared bool
 }
 
@@ -155,10 +161,31 @@ func (c *heartbeatCoordinator) SubmitHeartbeat(nodeUID string, hb tunnel.Heartbe
 
 	c.mu.Lock()
 	slot := c.slotLocked(uid)
-	// 状态从未上线/离线转为在线、指标从无到有（如建连空心跳紧跟首帧指标）或从有到无、架构变更时均立即落库
+	// 状态从未上线/离线转为在线、指标从无到有（如建连空心跳紧跟首帧指标）或从有到无、架构或版本变更时均立即落库
+	verChanged := (hb.AgentVersion != "" && hb.AgentVersion != slot.lastVersion) ||
+		(hb.BuildCommit != "" && hb.BuildCommit != slot.lastCommit) ||
+		(hb.RunningImage != "" && hb.RunningImage != slot.lastImage) ||
+		(hb.SelfUpdateMethod != "" && (hb.SelfUpdateMethod != slot.lastMethod || hb.SelfUpdateCapable != slot.lastCapable))
 	force := slot.lastPersisted != consts.NodeStatusOnline ||
 		hasMetrics != slot.lastHasMetrics ||
-		(hb.Arch != "" && hb.Arch != slot.lastArch)
+		(hb.Arch != "" && hb.Arch != slot.lastArch) ||
+		verChanged
+
+	// 将最近观测到的非空版本/自更新元信息合并写入待落库副本，确保建连空心跳或后续周期不丢版本快照
+	if hb.AgentVersion == "" {
+		hb.AgentVersion = slot.lastVersion
+	}
+	if hb.BuildCommit == "" {
+		hb.BuildCommit = slot.lastCommit
+	}
+	if hb.RunningImage == "" {
+		hb.RunningImage = slot.lastImage
+	}
+	if hb.SelfUpdateMethod == "" && hb.SelfUpdateHint == "" && !hb.SelfUpdateCapable {
+		hb.SelfUpdateCapable = slot.lastCapable
+		hb.SelfUpdateMethod = slot.lastMethod
+		hb.SelfUpdateHint = slot.lastHint
+	}
 
 	ev := nodeWriteEvent{
 		kind:   nodeWriteHeartbeat,
@@ -244,6 +271,20 @@ func (c *heartbeatCoordinator) drain(nodeUID string, ev nodeWriteEvent, needClea
 				if ev.hb.Arch != "" {
 					slot.lastArch = ev.hb.Arch
 				}
+				if ev.hb.AgentVersion != "" {
+					slot.lastVersion = ev.hb.AgentVersion
+				}
+				if ev.hb.BuildCommit != "" {
+					slot.lastCommit = ev.hb.BuildCommit
+				}
+				if ev.hb.RunningImage != "" {
+					slot.lastImage = ev.hb.RunningImage
+				}
+				if ev.hb.SelfUpdateMethod != "" || ev.hb.SelfUpdateCapable || ev.hb.SelfUpdateHint != "" {
+					slot.lastCapable = ev.hb.SelfUpdateCapable
+					slot.lastMethod = ev.hb.SelfUpdateMethod
+					slot.lastHint = ev.hb.SelfUpdateHint
+				}
 				if bootstrapDone {
 					slot.bootstrapCleared = true
 				}
@@ -294,14 +335,30 @@ func persistNodeWriteToDB(ctx context.Context, nodeUID string, ev nodeWriteEvent
 	data := do.Nodes{
 		Status:          consts.NodeStatusOnline,
 		LastHeartbeatAt: ev.at,
-		// 无指标的心跳也要清空旧快照，避免旧值被误认为本次采样。
-		MetricsJson: "{}",
 	}
 	if ev.hb.Arch != "" {
 		data.Arch = ev.hb.Arch
 	}
-	if len(ev.hb.Metrics) > 0 {
-		if raw, err := json.Marshal(ev.hb.Metrics); err == nil {
+	mergedMetrics := make(map[string]any, len(ev.hb.Metrics)+6)
+	for k, v := range ev.hb.Metrics {
+		mergedMetrics[k] = v
+	}
+	if v := strings.TrimSpace(ev.hb.AgentVersion); v != "" {
+		mergedMetrics["_agent_version"] = v
+	}
+	if v := strings.TrimSpace(ev.hb.BuildCommit); v != "" {
+		mergedMetrics["_build_commit"] = v
+	}
+	if v := strings.TrimSpace(ev.hb.RunningImage); v != "" {
+		mergedMetrics["_running_image"] = v
+	}
+	if ev.hb.SelfUpdateMethod != "" || ev.hb.SelfUpdateCapable || ev.hb.SelfUpdateHint != "" {
+		mergedMetrics["_self_update_capable"] = ev.hb.SelfUpdateCapable
+		mergedMetrics["_self_update_method"] = strings.TrimSpace(ev.hb.SelfUpdateMethod)
+		mergedMetrics["_self_update_hint"] = strings.TrimSpace(ev.hb.SelfUpdateHint)
+	}
+	if len(mergedMetrics) > 0 {
+		if raw, err := json.Marshal(mergedMetrics); err == nil {
 			data.MetricsJson = string(raw)
 		}
 	}

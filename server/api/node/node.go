@@ -19,4 +19,8 @@ type INodeV1 interface {
 	List(ctx context.Context, req *v1.ListReq) (res *v1.ListRes, err error)
 	DeleteNode(ctx context.Context, req *v1.DeleteNodeReq) (res *v1.DeleteNodeRes, err error)
 	DetailNode(ctx context.Context, req *v1.DetailNodeReq) (res *v1.DetailNodeRes, err error)
+	UpgradeNode(ctx context.Context, req *v1.UpgradeNodeReq) (res *v1.UpgradeNodeRes, err error)
+	UpgradeAllNodes(ctx context.Context, req *v1.UpgradeAllNodesReq) (res *v1.UpgradeAllNodesRes, err error)
+	GetAutoUpdateConfig(ctx context.Context, req *v1.GetAutoUpdateConfigReq) (res *v1.GetAutoUpdateConfigRes, err error)
+	SaveAutoUpdateConfig(ctx context.Context, req *v1.SaveAutoUpdateConfigReq) (res *v1.SaveAutoUpdateConfigRes, err error)
 }
