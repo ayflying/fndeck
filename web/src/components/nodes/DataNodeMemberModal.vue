@@ -353,7 +353,15 @@ async function handleJoinMember() {
               </option>
             </select>
           </FormField>
-          <FormField label="宿主机对外可达 IP" required hint="默认带出节点隧道 IP；同局域网节点可点选内网 IP 提速">
+          <FormField
+            label="成员接入 IP（Hub 与集群互通）"
+            required
+            :hint="
+              engineType === 'pg'
+                ? '供 Hub 只读路由与主从监控访问，请填 Hub 与主库都能连通的组网/内网 IP（勿填 127.0.0.1）'
+                : '同时作为集群宣告地址（announce-ip），请填 Hub 与集群内所有节点都能互通的组网/内网 IP'
+            "
+          >
             <input v-model="form.host" class="deck-input font-mono-num" placeholder="例如 10.7.166.87" />
             <div v-if="hostIPOptions.length > 1" class="flex flex-wrap gap-1.5 mt-1.5">
               <button
@@ -379,9 +387,9 @@ async function handleJoinMember() {
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <FormField
           v-if="deployWay === 'manual'"
-          label="新成员服务器 IP"
+          label="新成员接入 IP（Hub 与集群互通）"
           required
-          hint="须填 Hub 与原集群可直连的内网/公网 IP"
+          hint="请填 Hub 与原集群各节点都能直连的组网/内网 IP（Redis 会同时用作 announce-ip，勿填 127.0.0.1）"
         >
           <input v-model="form.host" class="deck-input font-mono-num" placeholder="例如 192.168.50.243" />
         </FormField>

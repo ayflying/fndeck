@@ -783,7 +783,15 @@ async function confirmDeleteNode() {
                   </option>
                 </select>
               </FormField>
-              <FormField label="对外可达宿主机 IP" required hint="默认带出隧道 IP；同局域网可点选内网 IP">
+              <FormField
+                label="数据库接入 IP（Hub / 容器 / 集群互通）"
+                required
+                :hint="
+                  engineType === 'pg'
+                    ? '供 Hub、算力容器（DATABASE_URL）及主从节点连接，请填各方都能连通的组网/内网 IP（勿填 127.0.0.1）'
+                    : '供 Hub 与 Redis 集群成员互通（同时写入 announce-ip），请填各方都能连通的组网/内网 IP（勿填 127.0.0.1）'
+                "
+              >
                 <input v-model="autoForm.host" class="deck-input font-mono-num" placeholder="10.7.107.102" />
                 <div v-if="autoHostIPOptions.length > 1" class="flex flex-wrap gap-1.5 mt-1.5">
                   <button

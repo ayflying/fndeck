@@ -231,8 +231,12 @@ async function handleSave() {
         </FormField>
 
         <FormField
-          label="宿主机对外可达 IP"
-          :hint="isSingleMemberScope ? '改 IP 会同步更新连接串（Redis 集群/哨兵同步更新宣告地址）' : '修改单个成员时可调整 IP'"
+          label="数据库接入 IP（Hub / 容器 / 集群互通）"
+          :hint="
+            isSingleMemberScope
+              ? '供 Hub、算力容器及集群成员互连；改 IP 会同步更新连接串与 Redis announce-ip，请填各方可互通的组网/内网 IP'
+              : '修改单个成员时可调整该成员接入 IP'
+          "
         >
           <input
             v-model="form.host"
