@@ -315,17 +315,18 @@ func (s *Service) RecoverInterruptedMigrations(ctx context.Context) {
 
 // migrationExecState 记录单次后台迁移运行期产生的目标侧临时资源，便于任一阶段失败时精准彻底回退。
 type migrationExecState struct {
-	ws                *entity.Workspaces
-	appRec            *entity.Apps
-	targetPool        *entity.NodePools
-	targetNode        *entity.Nodes
-	srcPGAdminDSN     string
-	dstPGAdminDSN     string
-	newPgDsnCipher    string
-	srcPGRoleFrozen   bool
-	targetPGCreated   bool
-	targetRedisCopied bool
-	targetDeployed    bool
+	ws                 *entity.Workspaces
+	appRec             *entity.Apps
+	targetPool         *entity.NodePools
+	targetNode         *entity.Nodes
+	srcPGAdminDSN      string
+	dstPGAdminDSN      string
+	newPgDsnCipher     string
+	srcPGRoleFrozen    bool
+	targetPGCreated    bool
+	targetRedisCopied  bool
+	targetDeployed     bool
+	dataRefreshedNodes []*entity.Nodes
 }
 
 func (s *Service) executeMigrationAsync(migID int64) {
@@ -495,8 +496,13 @@ func (s *Service) executeMigrationAsync(migID int64) {
 					for _, dn := range deployNodes {
 						cCopy := candidate
 						cCopy.AssignedNodeId = dn.Id
-						if _, dErr := s.dispatchReleaseToSpecificNode(ctx, state.ws, &cCopy, activeRel, dn, nil); dErr != nil {
+						applyRes, dErr := s.dispatchReleaseToSpecificNode(ctx, state.ws, &cCopy, activeRel, dn, nil)
+						if dErr != nil {
 							return gerror.Wrapf(dErr, "在算力节点 %s 刷新容器 DATABASE_URL 失败", dn.Name)
+						}
+						state.dataRefreshedNodes = append(state.dataRefreshedNodes, dn)
+						if applyRes != nil && applyRes.Status == consts.AppStatusRunning {
+							finalAppStatus = consts.AppStatusRunning
 						}
 					}
 					return nil
@@ -603,6 +609,10 @@ func (s *Service) executeMigrationAsync(migID int64) {
 	if mig.MigratePg && strings.TrimSpace(state.appRec.PgDsnCipher) != "" {
 		pgschema.CloseTenantPool(state.appRec.PgDsnCipher)
 	}
+	// 先解除数据冻结窗口并失效本地/多副本缓存，再触发边缘网关快照广播，确保边缘快照携带未冻结状态
+	if mig.DataFrozen {
+		s.setMigDataFrozen(ctx, mig, false)
+	}
 	// 跨计算节点池迁移时同步替换 app_deployments；纯数据集群迁移保留原有多节点算力拓扑不变
 	if !isDataOnlyMigration && state.targetNode != nil {
 		s.replacePrimaryDeployment(ctx, state.appRec.Id, state.targetNode.Id, newScaleCfg, finalAppStatus)
@@ -610,16 +620,16 @@ func (s *Service) executeMigrationAsync(migID int64) {
 		tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
 	}
 
-	// 立即解除数据冻结窗口并广播失效数据节点路由缓存，令新节点与新数据层秒级对外生效
-	if mig.DataFrozen {
-		s.setMigDataFrozen(ctx, mig, false)
-	}
 	svcDataPool.InvalidateAppCache(state.appRec.Id)
 	if mig.TargetPgNodeId > 0 {
 		svcDataPool.InvalidateCache(mig.TargetPgNodeId)
 	}
 	if mig.SourcePgNodeId > 0 {
 		svcDataPool.InvalidateCache(mig.SourcePgNodeId)
+	}
+	if mig.SourceRedisNodeId > 0 {
+		svcDataPool.InvalidateCache(mig.SourceRedisNodeId)
+		clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(mig.SourceRedisNodeId, 10))
 	}
 	clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(mig.TargetRedisNodeId, 10))
 	if isDataOnlyMigration {
@@ -809,6 +819,26 @@ func (s *Service) rollbackMigration(ctx context.Context, mig *entity.AppMigratio
 			_ = s.pgSchemaSvc.SetRoleLogin(ctx, srcDSN, roleName, true)
 			s.appendMigLog(ctx, mig, "回退：已恢复源 PG 数据库角色登录权限")
 		}
+		// 若同计算池 PG 迁移在 Stage 4 已向部分承载节点刷新过目标 PG 连接串，回退时同步把原连接串刷回，防止容器指向已被销毁的目标库
+		if state != nil && len(state.dataRefreshedNodes) > 0 && appRec.ActiveReleaseId > 0 {
+			var activeRel *entity.AppReleases
+			if dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: appRec.ActiveReleaseId}).Scan(&activeRel) == nil && activeRel != nil {
+				seen := make(map[int64]bool, len(state.dataRefreshedNodes))
+				for _, dn := range state.dataRefreshedNodes {
+					if dn == nil || seen[dn.Id] || !s.hub.IsOnline(dn.NodeUid) {
+						continue
+					}
+					seen[dn.Id] = true
+					origCopy := *appRec
+					origCopy.AssignedNodeId = dn.Id
+					if _, rErr := s.dispatchReleaseToSpecificNode(ctx, ws, &origCopy, activeRel, dn, nil); rErr != nil {
+						s.appendMigLog(ctx, mig, fmt.Sprintf("回退提示：恢复节点 %s 原 DATABASE_URL 失败：%v", dn.Name, rErr))
+					} else {
+						s.appendMigLog(ctx, mig, fmt.Sprintf("回退：已恢复节点 %s 容器的原 DATABASE_URL", dn.Name))
+					}
+				}
+			}
+		}
 	}
 
 	// 3. 清理目标 Redis 实例上的残余 KV 键（仅在源/目标 Redis 实例确实不同时执行，绝不误删源数据）
@@ -894,6 +924,8 @@ func (s *Service) setMigDataFrozen(ctx context.Context, mig *entity.AppMigration
 		Data(do.AppMigrations{DataFrozen: frozen}).
 		Update()
 	migrationguard.SetAppDataFrozen(ctx, mig.AppId, frozen)
+	// 同步触发边缘入口网关快照推送，确保冻结/解冻窗口在纯边缘节点秒级一致
+	tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
 }
 
 func formatMigLog(msg string) string {

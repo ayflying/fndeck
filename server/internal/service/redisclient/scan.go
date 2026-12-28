@@ -71,6 +71,80 @@ func ScanKeys(ctx context.Context, rc redis.UniversalClient, pattern string, max
 	return scanSingleNode(ctx, rc, pattern, maxKeys, maxRoundsPerNode)
 }
 
+// ScanAllKeys 完整遍历单机、哨兵或 Redis Cluster 全部主分片上的匹配键直至游标归零，
+// 仅供数据迁移与清理等要求零遗漏的场景使用（受 ctx 超时控制，严禁静默截断）。
+func ScanAllKeys(ctx context.Context, rc redis.UniversalClient, pattern string) ([]string, error) {
+	if rc == nil {
+		return nil, nil
+	}
+	const migrationScanCount int64 = 500
+	scanAllOnNode := func(mCtx context.Context, node redis.Cmdable) ([]string, error) {
+		var (
+			cursor  uint64
+			matched []string
+			seen    = make(map[string]struct{})
+		)
+		for {
+			if err := mCtx.Err(); err != nil {
+				return nil, err
+			}
+			keys, nextCursor, err := node.Scan(mCtx, cursor, pattern, migrationScanCount).Result()
+			if err != nil {
+				return nil, err
+			}
+			for _, k := range keys {
+				if _, dup := seen[k]; dup {
+					continue
+				}
+				seen[k] = struct{}{}
+				matched = append(matched, k)
+			}
+			cursor = nextCursor
+			if cursor == 0 {
+				break
+			}
+		}
+		return matched, nil
+	}
+
+	if cc, ok := rc.(*redis.ClusterClient); ok {
+		var (
+			mu          sync.Mutex
+			seen        = make(map[string]struct{})
+			matched     []string
+			masterCount int
+		)
+		err := cc.ForEachMaster(ctx, func(mCtx context.Context, master *redis.Client) error {
+			mu.Lock()
+			masterCount++
+			mu.Unlock()
+			keys, scanErr := scanAllOnNode(mCtx, master)
+			if scanErr != nil {
+				return scanErr
+			}
+			mu.Lock()
+			for _, k := range keys {
+				if _, dup := seen[k]; dup {
+					continue
+				}
+				seen[k] = struct{}{}
+				matched = append(matched, k)
+			}
+			mu.Unlock()
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if masterCount == 0 {
+			return nil, gerror.New("redis: cluster has no nodes（集群尚未分配哈希槽或所有主节点不可达）")
+		}
+		return matched, nil
+	}
+
+	return scanAllOnNode(ctx, rc)
+}
+
 func scanSingleNode(ctx context.Context, rc redis.Cmdable, pattern string, maxKeys, maxRounds int) ([]string, error) {
 	var (
 		cursor  uint64

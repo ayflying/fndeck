@@ -108,6 +108,9 @@ func (s *Service) StartDataNodeAppsMigration(ctx context.Context, req *dpv1.Migr
 		}
 	}
 
+	// 在置为 draining 前先判定源 Redis 是否为当前默认路由节点，防止存量 redis_node_id=0 的应用被遗漏迁移
+	isDefaultRedisNode := srcNode.EngineType == consts.DataEngineRedis && svcDataPool.ResolveDefaultRedisNodeID(ctx) == srcNode.Id
+
 	// 默认自动将源集群切换为 draining（排空），确保迁移期间新创建应用全部自动分配至新集群
 	drainSource := true
 	if req.DrainSource != nil {
@@ -131,6 +134,8 @@ func (s *Service) StartDataNodeAppsMigration(ctx context.Context, req *dpv1.Migr
 	q := dao.Apps.Ctx(ctx).OrderAsc(dao.Apps.Columns().Id)
 	if srcNode.EngineType == consts.DataEnginePG {
 		q = q.Where(do.Apps{EnablePostgres: true, PgNodeId: srcNode.Id})
+	} else if isDefaultRedisNode {
+		q = q.WhereIn(dao.Apps.Columns().RedisNodeId, []int64{srcNode.Id, 0})
 	} else {
 		q = q.Where(do.Apps{RedisNodeId: srcNode.Id})
 	}

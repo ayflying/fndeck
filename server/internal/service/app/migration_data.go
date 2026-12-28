@@ -19,6 +19,10 @@ func appRedisKVPrefix(appID int64) string {
 	return fmt.Sprintf("fnd:kv:{app:%d}:", appID)
 }
 
+func appRedisKVBytesMetaKey(appID int64) string {
+	return fmt.Sprintf("fnd:kvmeta:{app:%d}:bytes", appID)
+}
+
 // resolvePGAdminDSNByNodeID 返回指定 PG 数据节点的管理写连接串；nodeID==0 时回落到应用主库/多实例环境 DSN。
 func resolvePGAdminDSNByNodeID(ctx context.Context, appID, pgNodeID int64) (string, error) {
 	if pgNodeID > 0 {
@@ -70,13 +74,13 @@ func shouldMigrateRedisKV(ctx context.Context, srcNodeID, dstNodeID int64) (bool
 	return true, effSrc, effDst
 }
 
-// copyRedisAppKV 将指定应用在源 Redis 中的全部 KV 键（含精确剩余 PTTL）批量搬迁至目标 Redis，并校验目标键数一致性。
+// copyRedisAppKV 将指定应用在源 Redis 中的全部 KV 键（含精确剩余 PTTL 与容量元键）完整搬迁至目标 Redis，并校验目标键数一致性。
 func copyRedisAppKV(ctx context.Context, srcRDB, dstRDB redis.UniversalClient, appID int64, onProgress func(string)) (int, error) {
 	if srcRDB == nil || dstRDB == nil {
 		return 0, gerror.New("源或目标 Redis 客户端未初始化，无法执行 KV 搬迁")
 	}
 	pattern := appRedisKVPrefix(appID) + "*"
-	keys, err := redisclient.ScanKeys(ctx, srcRDB, pattern, 0, 2000)
+	keys, err := redisclient.ScanAllKeys(ctx, srcRDB, pattern)
 	if err != nil {
 		return 0, gerror.Wrap(err, "扫描源 Redis KV 键列表失败")
 	}
@@ -92,6 +96,8 @@ func copyRedisAppKV(ctx context.Context, srcRDB, dstRDB redis.UniversalClient, a
 
 	const batchSize = 100
 	copied := 0
+	expectedStable := 0
+	var totalBytes int64
 	for i := 0; i < len(keys); i += batchSize {
 		end := i + batchSize
 		if end > len(keys) {
@@ -112,6 +118,8 @@ func copyRedisAppKV(ctx context.Context, srcRDB, dstRDB redis.UniversalClient, a
 
 		writePipe := dstRDB.Pipeline()
 		batchWrites := 0
+		batchStable := 0
+		var batchBytes int64
 		for j, k := range batch {
 			raw, gErr := getCmds[j].Bytes()
 			if gErr == redis.Nil {
@@ -122,8 +130,8 @@ func copyRedisAppKV(ctx context.Context, srcRDB, dstRDB redis.UniversalClient, a
 				return copied, gerror.Wrapf(gErr, "读取源 Redis 键 %s 失败", k)
 			}
 			pttl := ttlCmds[j].Val()
-			// PTTL == -2 表示键已过期消失；-1 表示永不过期；>0 为剩余毫秒数
-			if pttl == -2*time.Millisecond {
+			// go-redis 对 PTTL 的负数返回不乘以毫秒单位：-2(-2ns) 表示键已过期消失，-1(-1ns) 表示永不过期，>0 为剩余有效期
+			if pttl == -2 || pttl == -2*time.Millisecond {
 				continue
 			}
 			var exp time.Duration
@@ -132,36 +140,50 @@ func copyRedisAppKV(ctx context.Context, srcRDB, dstRDB redis.UniversalClient, a
 			}
 			writePipe.Set(ctx, k, raw, exp)
 			batchWrites++
+			// 仅将永不过期（pttl == -1）或剩余 TTL > 30s 的键计入严格校验下限，防止毫秒/秒级短 TTL 键在拷贝期间自然过期引发误报
+			if pttl == -1 || pttl == -1*time.Millisecond || pttl > 30*time.Second {
+				batchStable++
+			}
+			batchBytes += int64(len(raw))
 		}
 		if batchWrites > 0 {
 			if _, err = writePipe.Exec(ctx); err != nil {
 				return copied, gerror.Wrap(err, "批量写入目标 Redis KV 失败")
 			}
 			copied += batchWrites
+			expectedStable += batchStable
+			totalBytes += batchBytes
 		}
 	}
 
-	// 严格核验目标 Redis 键数量是否与实际搬迁数量匹配
-	dstKeys, err := redisclient.ScanKeys(ctx, dstRDB, pattern, 0, 2000)
+	// 同步写入同槽位字节容量计数元键，确保目标 Redis 侧 Lua 配额计数从切流起即精确一致
+	if copied > 0 {
+		if err = dstRDB.Set(ctx, appRedisKVBytesMetaKey(appID), totalBytes, 0).Err(); err != nil {
+			return copied, gerror.Wrap(err, "同步目标 Redis KV 容量计数元键失败")
+		}
+	}
+
+	// 严格核验目标 Redis 键数量是否覆盖全部稳定键（不因超短 TTL 自然过期误伤）
+	dstKeys, err := redisclient.ScanAllKeys(ctx, dstRDB, pattern)
 	if err != nil {
 		return copied, gerror.Wrap(err, "校验目标 Redis KV 键数量失败")
 	}
-	if len(dstKeys) < copied {
-		return copied, gerror.Newf("目标 Redis KV 键数校验不足：预期至少 %d 个，实际 %d 个", copied, len(dstKeys))
+	if len(dstKeys) < expectedStable {
+		return copied, gerror.Newf("目标 Redis KV 键数校验不足：预期至少 %d 个稳定键，实际 %d 个", expectedStable, len(dstKeys))
 	}
 	if onProgress != nil {
-		onProgress(fmt.Sprintf("Redis KV 搬迁与一致性校验通过（共 %d 个键）", copied))
+		onProgress(fmt.Sprintf("Redis KV 搬迁与一致性校验通过（共 %d 个键，总计 %d 字节）", copied, totalBytes))
 	}
 	return copied, nil
 }
 
-// purgeRedisAppKVOnClient 清理指定 Redis 实例上某应用的全部 KV 键（用于重试前清理残片、回退清理目标或切流后清理源实例）。
+// purgeRedisAppKVOnClient 清理指定 Redis 实例上某应用的全部 KV 数据键与容量元键（用于重试前清理残片、回退清理目标或切流后清理源实例）。
 func purgeRedisAppKVOnClient(ctx context.Context, rdb redis.UniversalClient, appID int64) error {
 	if rdb == nil || appID <= 0 {
 		return nil
 	}
 	pattern := appRedisKVPrefix(appID) + "*"
-	keys, err := redisclient.ScanKeys(ctx, rdb, pattern, 0, 2000)
+	keys, err := redisclient.ScanAllKeys(ctx, rdb, pattern)
 	if err != nil {
 		return gerror.Wrap(err, "扫描待清理 Redis KV 键失败")
 	}
@@ -175,5 +197,7 @@ func purgeRedisAppKVOnClient(ctx context.Context, rdb redis.UniversalClient, app
 			return gerror.Wrap(err, "批量移除 Redis KV 键失败")
 		}
 	}
+	// 同步清理同槽位容量计数元键，避免残留脏配额记录
+	_ = rdb.Unlink(ctx, appRedisKVBytesMetaKey(appID)).Err()
 	return nil
 }

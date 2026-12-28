@@ -412,7 +412,7 @@ func (r *redisKVStore) List(ctx context.Context, appID int64, prefix string, lim
 func (r *redisKVStore) PurgeApp(ctx context.Context, appID int64) error {
 	rc := r.clientFor(ctx, appID)
 	pattern := redisKVPrefix(appID) + "*"
-	keys, err := redisclient.ScanKeys(ctx, rc, pattern, 0, 2000)
+	keys, err := redisclient.ScanAllKeys(ctx, rc, pattern)
 	if err != nil {
 		return gerror.Wrap(err, "清理应用 Redis KV 失败")
 	}
