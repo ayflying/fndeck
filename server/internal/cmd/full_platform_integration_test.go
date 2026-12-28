@@ -581,7 +581,7 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 			"note":         "v3-paid-pg-direct",
 		},
 	})["result"].(map[string]any)["structuredContent"].(map[string]any)
-	if d3["release_id"] == nil {
+	if d3["release"] == nil {
 		t.Fatalf("升级付费套餐后重发失败: %+v", d3)
 	}
 	dockerFake.mu.Lock()
