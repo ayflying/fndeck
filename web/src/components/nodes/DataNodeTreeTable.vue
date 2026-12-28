@@ -48,7 +48,6 @@ const detailMap = reactive<Record<number, DataNodeDetailRes>>({});
 
 // 移除单个成员确认弹窗
 const removeMemberCtx = ref<{ node: DataNodeItem; member: DataNodeMemberDetail } | null>(null);
-const removeKeepVolume = ref(false);
 const removeKeepContainer = ref(false);
 const removingMember = ref(false);
 
@@ -170,7 +169,6 @@ watch(
 
 function openRemoveMember(node: DataNodeItem, member: DataNodeMemberDetail) {
   removeMemberCtx.value = { node, member };
-  removeKeepVolume.value = false;
   removeKeepContainer.value = false;
 }
 
@@ -183,7 +181,6 @@ async function confirmRemoveMember() {
       addr: ctx.member.addr,
       role: ctx.member.role,
       keep_container: ctx.member.managed ? removeKeepContainer.value : undefined,
-      keep_volume: ctx.member.managed ? removeKeepVolume.value : undefined,
     });
     toast.success(res.message || '成员已移除');
     removeMemberCtx.value = null;
@@ -499,10 +496,6 @@ function handleRoleSwitched() {
         class="mt-3 flex flex-col gap-2 text-xs rounded-md border px-3 py-2.5"
         style="border-color: var(--border-line); background: var(--bg-subtle)"
       >
-        <label class="flex items-center gap-2 cursor-pointer">
-          <input v-model="removeKeepVolume" type="checkbox" :disabled="removeKeepContainer" />
-          <span>保留持久化数据卷（仅删容器，不删历史数据）</span>
-        </label>
         <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-muted)">
           <input v-model="removeKeepContainer" type="checkbox" />
           <span>跳过宿主机清理，仅删除集群记录（宿主机已永久离线时勾选）</span>

@@ -44,7 +44,6 @@ const selectedAddr = ref('');
 const memberModalOpen = ref(false);
 
 const removeTarget = ref<DataNodeMemberDetail | null>(null);
-const removeKeepVolume = ref(false);
 const removeKeepContainer = ref(false);
 const removing = ref(false);
 
@@ -150,7 +149,6 @@ function handleMigrationStarted() {
 
 function openRemoveConfirm(m: DataNodeMemberDetail) {
   removeTarget.value = m;
-  removeKeepVolume.value = false;
   removeKeepContainer.value = false;
 }
 
@@ -222,7 +220,6 @@ async function confirmRemoveMember() {
       addr: removeTarget.value.addr,
       role: removeTarget.value.role,
       keep_container: removeTarget.value.managed ? removeKeepContainer.value : undefined,
-      keep_volume: removeTarget.value.managed ? removeKeepVolume.value : undefined,
     });
     toast.success(res.message || '成员已移除');
     removeTarget.value = null;
@@ -798,10 +795,6 @@ onBeforeUnmount(() => stopMigPolling());
         class="mt-3 flex flex-col gap-2 text-xs rounded-md border px-3 py-2.5"
         style="border-color: var(--border-line); background: var(--bg-subtle)"
       >
-        <label class="flex items-center gap-2 cursor-pointer">
-          <input v-model="removeKeepVolume" type="checkbox" :disabled="removeKeepContainer" />
-          <span>保留持久化数据卷（仅删容器，不删历史数据）</span>
-        </label>
         <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-muted)">
           <input v-model="removeKeepContainer" type="checkbox" />
           <span>跳过宿主机清理，仅删除集群记录（宿主机已永久离线时勾选）</span>

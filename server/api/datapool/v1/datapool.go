@@ -153,8 +153,7 @@ type UpdateNodeRes struct {
 type DeleteNodeReq struct {
 	g.Meta        `path:"/admin/data-nodes/{id}" method:"delete" tags:"数据池管理" summary:"移除数据节点"`
 	Id            int64 `in:"path"  v:"required|min:1" dc:"数据节点 ID"`
-	KeepContainer bool  `in:"query" json:"keep_container" dc:"为 true 时跳过宿主机容器清理、仅删平台记录（默认 false：自动删除托管容器）"`
-	KeepVolume    bool  `in:"query" json:"keep_volume"    dc:"为 true 时仅删容器保留命名数据卷（默认 false：同步清理数据卷不留残留）"`
+	KeepContainer bool  `in:"query" json:"keep_container" dc:"为 true 时跳过宿主机容器清理、仅删平台记录（默认 false：同步彻底删除托管容器与数据卷）"`
 }
 
 // DeleteNodeRes 移除数据节点响应。
@@ -293,8 +292,7 @@ type RemoveMemberReq struct {
 	Id            int64  `in:"path"          v:"required|min:1"           dc:"数据节点/集群 ID"`
 	Addr          string `json:"addr"        v:"required|max-length:128"  dc:"待移除的成员地址（host:port）"`
 	Role          string `json:"role"        v:"max-length:32"            dc:"可选：成员角色（reader / master / replica / sentinel）"`
-	KeepContainer bool   `json:"keep_container"                           dc:"为 true 时跳过宿主机容器清理、仅删集群记录（默认 false：自动删除托管容器）"`
-	KeepVolume    bool   `json:"keep_volume"                              dc:"为 true 时仅删容器保留命名数据卷（默认 false：同步清理数据卷不留残留）"`
+	KeepContainer bool   `json:"keep_container"                           dc:"为 true 时跳过宿主机容器清理、仅删集群记录（默认 false：同步彻底删除托管容器与数据卷）"`
 }
 
 // RemoveMemberRes 移除单个成员结果响应。

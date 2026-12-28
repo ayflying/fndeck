@@ -442,7 +442,7 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 
 // DeleteNode 移除未绑定任何应用的数据节点（仅 super_admin）；
 // 若为算力节点自动部署的托管节点，默认同步彻底删除宿主机上的容器（含哨兵容器）及数据卷，不留残留。
-func (s *Service) DeleteNode(ctx context.Context, nodeID int64, keepContainer, keepVolume bool) error {
+func (s *Service) DeleteNode(ctx context.Context, nodeID int64, keepContainer bool) error {
 	if _, err := requireSuperAdmin(ctx); err != nil {
 		return err
 	}
@@ -465,9 +465,8 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID int64, keepContainer, k
 	}
 	extra := parseNodeExtra(target.ExtraJson)
 	if !keepContainer && len(extra.ManagedMembers) > 0 {
-		removeVol := !keepVolume
 		for _, m := range extra.ManagedMembers {
-			if rmErr := cleanupManagedMemberContainers(ctx, m, removeVol); rmErr != nil {
+			if rmErr := cleanupManagedMemberContainers(ctx, m, true); rmErr != nil {
 				return gerror.Wrapf(rmErr, "清理算力节点「%s」上的托管容器 %s 失败（若该算力节点已永久下线，可勾选「仅删平台记录」强制移除）",
 					firstNonEmpty(m.AgentNodeName, m.AgentNodeUid), m.ContainerName)
 			}
@@ -481,7 +480,6 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID int64, keepContainer, k
 	audit.Record(ctx, "datanode.delete", "data_node", target.Name, map[string]any{
 		"node_id":        target.Id,
 		"keep_container": keepContainer,
-		"keep_volume":    keepVolume,
 		"managed_count":  len(extra.ManagedMembers),
 	})
 	return nil
