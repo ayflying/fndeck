@@ -20,6 +20,7 @@ import { getPublicBillingPlansApi } from '@/api/billing';
 import type { BillingPlanItem } from '@/types/billing';
 import HomeHeroShowcase from '@/components/home/HomeHeroShowcase.vue';
 import HomePlansSection from '@/components/home/HomePlansSection.vue';
+import HomeDocsSection from '@/components/home/HomeDocsSection.vue';
 
 const { user } = useSession();
 const { siteInfo, analyticsVisibleHtml, loadPublicSiteConfig, resolvePsbHref } = useSiteConfig();
@@ -138,6 +139,7 @@ onMounted(async () => {
           <button type="button" class="nav-link" @click="scrollToSection('capabilities')">产品能力</button>
           <button type="button" class="nav-link" @click="scrollToSection('workflow')">工作流程</button>
           <button type="button" class="nav-link" @click="scrollToSection('plans')">套餐方案</button>
+          <RouterLink to="/docs" class="nav-link">开发文档</RouterLink>
           <button type="button" class="nav-link" @click="scrollToSection('faq')">常见问题</button>
         </nav>
 
@@ -173,9 +175,9 @@ onMounted(async () => {
               <span>{{ user ? '进入控制台' : '免费开始使用' }}</span>
               <ArrowRight class="size-4" />
             </RouterLink>
-            <button type="button" class="btn-secondary" @click="scrollToSection('plans')">
-              查看全部套餐方案
-            </button>
+            <RouterLink to="/docs" class="btn-secondary">
+              查看开发文档
+            </RouterLink>
           </div>
           <div class="hero-highlights">
             <span>支持 Node / Bun / Python 与 OCI 镜像</span>
@@ -234,6 +236,9 @@ onMounted(async () => {
     <!-- 全量套餐展示区（展示全部 6 档） -->
     <HomePlansSection :plans="plans" :is-logged-in="Boolean(user)" />
 
+    <!-- 公开开发者文档速览区（无需登录即可直达完整开发文档） -->
+    <HomeDocsSection />
+
     <!-- 常见问题区 -->
     <section id="faq" class="section-band">
       <div class="section-container">
@@ -287,6 +292,7 @@ onMounted(async () => {
             <span class="brand-name brand-name-sm">{{ brandTitle }}</span>
           </RouterLink>
           <p class="footer-slogan">异构云函数与全栈应用控制甲板</p>
+          <RouterLink to="/docs" class="nav-link">开发文档</RouterLink>
           <span class="footer-copy">{{ footerCopyright }}</span>
         </div>
 
@@ -413,6 +419,7 @@ onMounted(async () => {
   font-size: 14px;
   font-weight: 500;
   color: #475569;
+  text-decoration: none;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease;
 }
@@ -582,6 +589,7 @@ onMounted(async () => {
   color: #0f172a;
   font-size: 15px;
   font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }

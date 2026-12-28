@@ -19,6 +19,7 @@ import AdminBillingView from '@/views/AdminBillingView.vue';
 import AlertsView from '@/views/AlertsView.vue';
 import AppReleaseEditorView from '@/views/AppReleaseEditorView.vue';
 import HomeView from '@/views/HomeView.vue';
+import DocsView from '@/views/DocsView.vue';
 
 export const APP_DETAIL_TABS = [
   'overview',
@@ -66,6 +67,7 @@ const router = createRouter({
   history: createWebHashHistory(),
   routes: [
     { path: '/', name: 'home', component: HomeView, meta: { public: true } },
+    { path: '/docs/:section?', name: 'docs', component: DocsView, meta: { public: true } },
     {
       path: '/login',
       name: 'login',
