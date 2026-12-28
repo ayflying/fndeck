@@ -11,7 +11,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Go-GoFrame%20v2-00ADD8.svg" alt="GoFrame v2" />
-  <img src="https://img.shields.io/badge/Database-PostgreSQL%2016+-336791.svg" alt="PostgreSQL 16+" />
+  <img src="https://img.shields.io/badge/Database-PostgreSQL%2019-336791.svg" alt="PostgreSQL 19" />
   <img src="https://img.shields.io/badge/Cache-Redis%20%2F%20Valkey-DC382D.svg" alt="Redis / Valkey" />
   <img src="https://img.shields.io/badge/Frontend-Vue%203-42B883.svg" alt="Vue 3" />
   <img src="https://img.shields.io/badge/AI-MCP%20Ready-6366F1.svg" alt="MCP Ready" />
@@ -73,7 +73,7 @@
 | **Hub 控制面** | Go + GoFrame v2（`gf`） | 严格遵循 GoFrame 脚手架分层，支持 `FNDECK_ROLE=all \| control` 与多副本水平扩展 |
 | **纯边缘入口网关** | Go（`fndeck-gateway`） | 零主库 / 零 Redis 依赖，独立公网水平扩展，原生 SNI / WS Hijack / 粘性哈希 / WAF 联防 |
 | **节点代理 Agent** | Go（Docker SDK + `client-go`） | 单二进制支持 `docker` 与 `k3s-knative` 双驱动，覆盖 `linux/amd64` 与 `linux/arm64` |
-| **主库与数据层** | PostgreSQL 16+ + Redis / Valkey | `golang-migrate` 版本化迁移（`000001`~`000022`），Redis 支持单机 / 哨兵 / Cluster，未配置可降级 PG |
+| **主库与数据层** | PostgreSQL 19 + Redis / Valkey | `golang-migrate` 版本化迁移（`000001`~`000022`），Redis 支持单机 / 哨兵 / Cluster，未配置可降级 PG |
 | **对象存储与观测** | S3 兼容存储 + OTLP | 零外部重型 SDK 标准 S3 v4 签名（MinIO / RustFS / 本地卷）+ 标准 OTLP 批量上报 |
 | **管理控制台** | Vue 3 + TypeScript + Vite | `<script setup>` 组合式架构，覆盖实时仪表盘、节点/网关调度、数据池、SQL/KV 调试、账单与审计 |
 

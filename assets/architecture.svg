@@ -254,7 +254,7 @@
 
     <!-- PG -->
     <rect x="672" y="712" width="134" height="102" rx="10" fill="#12172E" stroke="#34D399" stroke-opacity="0.5"/>
-    <text x="682" y="734" class="mini-title">PostgreSQL 16+</text>
+    <text x="682" y="734" class="mini-title">PostgreSQL 19</text>
     <text x="682" y="754" class="mini-desc">主库元数据与集合</text>
     <text x="682" y="772" class="mini-desc">独立 Schema + 角色</text>
     <text x="682" y="790" class="mini-desc">HTTP SQL 事务代理</text>

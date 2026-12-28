@@ -1,7 +1,7 @@
 # fndeck 主数据库表结构设计（PostgreSQL）
 
 > 文档状态：已迁移至 `000022` 并落地生产（涵盖核心元数据、边缘网关、节点地域亲和、跨节点多实例部署、自定义镜像启动命令、应用级协作者、KV 乐观锁版本、套餐 PG 直连门禁、用户数据资源池、跨池迁移、计费与云开发全量表结构；原四层端口池表 `app_ports` 已在 `000021` 中移除，全平台统一收敛至单一 HTTP/HTTPS/WebSocket 入口）  
-> 数据库：PostgreSQL 16+（优先）+ Redis / Valkey（KV 推荐后端，未配置时降级回 PG）  
+> 数据库：PostgreSQL 19（优先）+ Redis / Valkey（KV 推荐后端，未配置时降级回 PG）  
 > 迁移工具：`golang-migrate`（脚本目录：`server/manifest/migrations/`）
 
 ---

@@ -5,7 +5,7 @@
 # 使用前请创建同目录 .env 文件填入真实密钥与数据库密码（严禁提交 .env 到仓库）
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-fndeck}
@@ -13,7 +13,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-fndeck}
       TZ: Asia/Shanghai
     volumes:
-      - fndeck_pg_data:/var/lib/postgresql/data
+      # PostgreSQL 18+ 官方镜像统一要求数据卷挂载至 /var/lib/postgresql
+      - fndeck_pg_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fndeck} -d ${POSTGRES_DB:-fndeck}"]
       interval: 5s
