@@ -27,7 +27,7 @@ var (
 // ValidateDataContainerSpec 校验托管数据容器规格的安全红线：
 // 1. 仅允许 fndeck- 前缀容器名与 fndeck_ 前缀命名卷，严禁挂载宿主机任意目录；
 // 2. 仅允许官方或镜像加速源下的 postgres / redis 镜像；
-// 3. 挂载目标路径限定为 /var/lib/postgresql/data 或 /data。
+// 3. 挂载目标路径限定为 /var/lib/postgresql（PG 18+）、/var/lib/postgresql/data（PG 17 及以下）或 /data（Redis）。
 func ValidateDataContainerSpec(spec tunnel.DataContainerSpec) error {
 	name := strings.TrimSpace(spec.ContainerName)
 	if !strings.HasPrefix(name, "fndeck-") || !safeDataNameRe.MatchString(name) {
@@ -37,8 +37,8 @@ func ValidateDataContainerSpec(spec tunnel.DataContainerSpec) error {
 	if !strings.HasPrefix(vol, "fndeck_") || !safeDataNameRe.MatchString(vol) {
 		return gerror.New("托管数据卷名必须以 fndeck_ 开头且禁止包含路径分隔符")
 	}
-	if spec.MountPath != "/var/lib/postgresql/data" && spec.MountPath != "/data" {
-		return gerror.New("托管数据卷挂载路径仅允许 /var/lib/postgresql/data 或 /data")
+	if spec.MountPath != "/var/lib/postgresql" && spec.MountPath != "/var/lib/postgresql/data" && spec.MountPath != "/data" {
+		return gerror.New("托管数据卷挂载路径仅允许 /var/lib/postgresql、/var/lib/postgresql/data 或 /data")
 	}
 	img := strings.ToLower(strings.TrimSpace(spec.Image))
 	if img == "" || (!strings.Contains(img, "postgres") && !strings.Contains(img, "redis")) {
