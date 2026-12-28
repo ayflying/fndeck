@@ -354,12 +354,12 @@ async function handleJoinMember() {
             </select>
           </FormField>
           <FormField
-            label="成员接入 IP（Hub 与集群互通）"
+            label="成员接入 IP"
             required
-            :hint="
+            :help="
               engineType === 'pg'
-                ? '供 Hub 只读路由与主从监控访问，请填 Hub 与主库都能连通的组网/内网 IP（勿填 127.0.0.1）'
-                : '同时作为集群宣告地址（announce-ip），请填 Hub 与集群内所有节点都能互通的组网/内网 IP'
+                ? '用于 Hub 只读查询路由与主从监控探测，请填写 Hub 与主库都能连通的组网/内网 IP（不要填 127.0.0.1）。'
+                : '同时作为集群宣告地址（announce-ip），请填写 Hub 与集群内所有节点都能互通的组网/内网 IP（不要填 127.0.0.1）。'
             "
           >
             <input v-model="form.host" class="deck-input font-mono-num" placeholder="例如 10.7.166.87" />
@@ -387,9 +387,9 @@ async function handleJoinMember() {
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <FormField
           v-if="deployWay === 'manual'"
-          label="新成员接入 IP（Hub 与集群互通）"
+          label="新成员接入 IP"
           required
-          hint="请填 Hub 与原集群各节点都能直连的组网/内网 IP（Redis 会同时用作 announce-ip，勿填 127.0.0.1）"
+          help="请填写 Hub 与原集群各节点都能直连的组网/内网 IP；Redis 集群会同时将其写入 announce-ip（不要填 127.0.0.1）。"
         >
           <input v-model="form.host" class="deck-input font-mono-num" placeholder="例如 192.168.50.243" />
         </FormField>

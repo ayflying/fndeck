@@ -231,11 +231,11 @@ async function handleSave() {
         </FormField>
 
         <FormField
-          label="数据库接入 IP（Hub / 容器 / 集群互通）"
-          :hint="
+          label="数据库接入 IP"
+          :help="
             isSingleMemberScope
-              ? '供 Hub、算力容器及集群成员互连；改 IP 会同步更新连接串与 Redis announce-ip，请填各方可互通的组网/内网 IP'
-              : '修改单个成员时可调整该成员接入 IP'
+              ? '供 Hub、算力容器（DATABASE_URL）及集群成员互连；修改 IP 会同步更新连接串与 Redis announce-ip，请填各方可互通的组网/内网 IP（不要填 127.0.0.1）。'
+              : '仅在选择了单个成员范围时支持单独修改该成员接入 IP。'
           "
         >
           <input

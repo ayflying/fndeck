@@ -784,12 +784,12 @@ async function confirmDeleteNode() {
                 </select>
               </FormField>
               <FormField
-                label="数据库接入 IP（Hub / 容器 / 集群互通）"
+                label="数据库接入 IP"
                 required
-                :hint="
+                :help="
                   engineType === 'pg'
-                    ? '供 Hub、算力容器（DATABASE_URL）及主从节点连接，请填各方都能连通的组网/内网 IP（勿填 127.0.0.1）'
-                    : '供 Hub 与 Redis 集群成员互通（同时写入 announce-ip），请填各方都能连通的组网/内网 IP（勿填 127.0.0.1）'
+                    ? '此 IP 会同时用于三处访问：\n1. Hub 代理（/data/v1/sql）、探活与迁移\n2. 开启 PG 直连时，算力容器的 DATABASE_URL\n3. PG 从库流复制默认连接主库地址\n\n请填写 Hub、算力节点与集群成员都能互通的组网/内网 IP（如 10.7.x.x），不要填 127.0.0.1。'
+                    : '此 IP 会同时用于两处访问：\n1. Hub 代理（/data/v1/kv）、探活与迁移\n2. Redis 哨兵 / Cluster 对外宣告地址（announce-ip）\n\n请填写 Hub 与集群所有节点都能互通的组网/内网 IP（如 10.7.x.x），不要填 127.0.0.1。'
                 "
               >
                 <input v-model="autoForm.host" class="deck-input font-mono-num" placeholder="10.7.107.102" />
