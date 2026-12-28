@@ -230,11 +230,14 @@ func (s *Service) RemoveMember(ctx context.Context, req *v1.RemoveMemberReq) (*v
 			if match {
 				removedManaged = true
 				if !req.KeepContainer {
-					if rmErr := cleanupManagedMemberContainers(ctx, m, true); rmErr != nil {
+					cDone, _, rmErr := cleanupManagedMemberContainersSafely(ctx, target.Id, m, true)
+					if rmErr != nil {
 						return nil, gerror.Wrapf(rmErr, "清理算力节点「%s」上的托管容器 %s 失败（若宿主机已永久离线，可勾选「仅删平台记录」）",
 							firstNonEmpty(m.AgentNodeName, m.AgentNodeUid), m.ContainerName)
 					}
-					cleanedAny = true
+					if cDone {
+						cleanedAny = true
+					}
 				}
 				continue
 			}

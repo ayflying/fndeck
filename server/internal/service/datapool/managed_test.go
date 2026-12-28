@@ -48,10 +48,24 @@ func TestBuildManagedPGSpecs(t *testing.T) {
 		t.Fatalf("pg19 replica mountPath mismatch: %s", repSpec.MountPath)
 	}
 	repScript := strings.Join(repSpec.Entrypoint, " ")
-	for _, want := range []string{"pg_basebackup", "--compress=server-gzip", "-c fast", "/var/lib/postgresql/19/docker/standby.signal", "hot_standby=on", "max_connections=300"} {
+	for _, want := range []string{
+		"command -v gosu",
+		"gosu postgres pg_basebackup",
+		"command -v su-exec",
+		"su-exec postgres pg_basebackup",
+		"su -s /bin/sh postgres -c",
+		"--compress=server-gzip",
+		"-c fast",
+		"/var/lib/postgresql/19/docker/standby.signal",
+		"hot_standby=on",
+		"max_connections=300",
+	} {
 		if !strings.Contains(repScript, want) {
 			t.Fatalf("pg19 replica script missing %q: %s", want, repScript)
 		}
+	}
+	if strings.Contains(repScript, "$") {
+		t.Fatalf("pg19 replica script must not contain $ to stay compose-safe: %s", repScript)
 	}
 
 	// 兼容存量 PG 16 布局：卷继续挂在 /var/lib/postgresql/data 不破卷
@@ -186,5 +200,45 @@ func TestApplyManagedMemberEndpointUpdate(t *testing.T) {
 
 	if _, _, err = applyManagedMemberEndpointUpdate(&m, "192.168.50.140; rm -rf /", 0); err == nil {
 		t.Fatalf("非法主机名必须拦截报错")
+	}
+}
+
+func TestManagedContainerUniquenessAndSharedRefGuard(t *testing.T) {
+	// 1. 不同节点名即使同库名也必须生成独立容器名，不得撞车覆盖老主库
+	if got := buildManagedContainerName("fndeck-fndeck_apps2", "pg-fndeck_apps-5435"); got != "fndeck-fndeck_apps2" {
+		t.Fatalf("期望保留节点名 fndeck-fndeck_apps2，实际=%q", got)
+	}
+	if got := buildManagedContainerName("中文测试库", "pg-fndeck_apps-5435"); got != "fndeck-pg-fndeck_apps-5435" {
+		t.Fatalf("纯中文名回落 fallback 异常，实际=%q", got)
+	}
+
+	existing := []*entity.DataNodes{
+		{
+			Id:         1,
+			Name:       "fndeck-fndeck_apps",
+			EngineType: consts.DataEnginePG,
+			Mode:       consts.DataModePrimaryReplica,
+			ExtraJson:  `{"managed_members":[{"addr":"10.7.107.102:15435","agent_node_uid":"node-140","container_name":"fndeck-fndeck_apps","volume_name":"fndeck_fndeck_apps_data","host":"10.7.107.102","port":15435,"role":"writer"}]}`,
+		},
+	}
+
+	// 2. 同算力节点端口冲突必须拦截
+	if _, _, err := resolveUniqueManagedTarget(existing, 0, "", "node-140", "fndeck-fndeck_apps2", []int{15435}, false); err == nil {
+		t.Fatalf("同算力节点同端口必须被拦截")
+	}
+
+	// 3. 即使期望名与既有节点撞名（不同端口），也必须自动避让生成唯一容器名与卷名
+	cName, vName, err := resolveUniqueManagedTarget(existing, 0, "", "node-140", "fndeck-fndeck_apps", []int{5435}, false)
+	if err != nil {
+		t.Fatalf("合法不同端口不应报错: %v", err)
+	}
+	if cName == "fndeck-fndeck_apps" || vName == "fndeck_fndeck_apps_data" {
+		t.Fatalf("同名容器/卷必须自动避让，实际 container=%q volume=%q", cName, vName)
+	}
+
+	// 4. 跨节点共享容器/卷引用保护：删除撞车测试节点时绝不误删生产节点数据卷
+	cShared, vShared := findSharedManagedRefs(existing, 2, "node-140", "fndeck-fndeck_apps", "fndeck_fndeck_apps_data")
+	if cShared != "fndeck-fndeck_apps" || vShared != "fndeck-fndeck_apps" {
+		t.Fatalf("应识别到被 fndeck-fndeck_apps 共享引用，实际 cShared=%q vShared=%q", cShared, vShared)
 	}
 }

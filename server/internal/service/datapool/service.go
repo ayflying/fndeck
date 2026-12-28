@@ -466,7 +466,7 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID int64, keepContainer bo
 	extra := parseNodeExtra(target.ExtraJson)
 	if !keepContainer && len(extra.ManagedMembers) > 0 {
 		for _, m := range extra.ManagedMembers {
-			if rmErr := cleanupManagedMemberContainers(ctx, m, true); rmErr != nil {
+			if _, _, rmErr := cleanupManagedMemberContainersSafely(ctx, target.Id, m, true); rmErr != nil {
 				return gerror.Wrapf(rmErr, "清理算力节点「%s」上的托管容器 %s 失败（若该算力节点已永久下线，可勾选「仅删平台记录」强制移除）",
 					firstNonEmpty(m.AgentNodeName, m.AgentNodeUid), m.ContainerName)
 			}

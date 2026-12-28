@@ -157,6 +157,7 @@ type DataContainerSpec struct {
 	Entrypoint    []string          `json:"entrypoint,omitempty"`
 	Cmd           []string          `json:"cmd,omitempty"`
 	MemoryMB      int               `json:"memory_mb,omitempty"`
+	CreateOnly    bool              `json:"create_only,omitempty"` // 为 true 时若宿主机已存在同名容器则拒绝覆盖，防止新建节点误毁既有实例
 }
 
 // DataContainerUpResult 为托管数据容器拉起或原地重建后的回执。

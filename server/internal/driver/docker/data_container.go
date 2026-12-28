@@ -66,7 +66,14 @@ func (d *Driver) HandleDataContainerUp(ctx context.Context, spec tunnel.DataCont
 		return nil, err
 	}
 
-	// 2. 确保命名数据卷已存在（存在时 Docker API 幂等返回 201）
+	// 2. 新建模式下先校验宿主机不存在同名容器，严禁静默覆盖既有数据实例
+	if spec.CreateOnly {
+		if err := d.ensureDataContainerNotExists(ctx, spec.ContainerName); err != nil {
+			return nil, err
+		}
+	}
+
+	// 3. 确保命名数据卷已存在（存在时 Docker API 幂等返回 201）
 	if _, _, err := d.dockerJSON(ctx, http.MethodPost, "/volumes/create", map[string]any{
 		"Name": spec.VolumeName,
 		"Labels": map[string]string{
@@ -76,9 +83,11 @@ func (d *Driver) HandleDataContainerUp(ctx context.Context, spec tunnel.DataCont
 		return nil, gerror.Wrap(err, "创建托管数据卷失败")
 	}
 
-	// 3. 若同名容器已存在，先停止并删除旧容器（保留数据卷实现参数/模式无损原地变更）
-	if err := d.removeDataContainerIfExists(ctx, spec.ContainerName); err != nil {
-		return nil, err
+	// 4. 原地改配模式下，若同名容器已存在则先停止并删除旧容器（保留数据卷实现参数/模式无损原地变更）
+	if !spec.CreateOnly {
+		if err := d.removeDataContainerIfExists(ctx, spec.ContainerName); err != nil {
+			return nil, err
+		}
 	}
 
 	// 4. 构建标准 Docker 容器创建请求（严禁特权模式、严禁宿主机目录挂载）
@@ -170,6 +179,20 @@ func (d *Driver) HandleDataContainerRemove(ctx context.Context, req tunnel.DataC
 		}
 	}
 	return nil
+}
+
+func (d *Driver) ensureDataContainerNotExists(ctx context.Context, containerName string) error {
+	code, _, err := d.dockerJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(containerName)+"/json", nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound {
+		return nil
+	}
+	if code == http.StatusOK {
+		return gerror.Newf("宿主机已存在同名容器 %s，为防止覆盖既有数据已中止创建，请更换节点名称或先清理旧容器", containerName)
+	}
+	return gerror.Newf("校验宿主机容器 %s 状态失败（HTTP %d）", containerName, code)
 }
 
 func (d *Driver) removeDataContainerIfExists(ctx context.Context, containerName string) error {

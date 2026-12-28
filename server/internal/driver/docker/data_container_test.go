@@ -1,6 +1,10 @@
 package docker
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -42,5 +46,44 @@ func TestValidateDataContainerSpec_MountPaths(t *testing.T) {
 	bad.MountPath = "/etc"
 	if err := ValidateDataContainerSpec(bad); err == nil {
 		t.Fatalf("expected unsafe mount path /etc to be rejected")
+	}
+}
+
+func TestHandleDataContainerUp_CreateOnlyRejectsExisting(t *testing.T) {
+	deleted := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Id":"sha256:test"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/fndeck-fndeck_apps/json":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Id":"existing","Config":{"Labels":{"fndeck.managed":"data"}}}`))
+		case r.Method == http.MethodDelete:
+			deleted = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	drv := &Driver{
+		apiBase:    srv.URL,
+		httpClient: srv.Client(),
+	}
+	_, err := drv.HandleDataContainerUp(context.Background(), tunnel.DataContainerSpec{
+		ContainerName: "fndeck-fndeck_apps",
+		VolumeName:    "fndeck_fndeck_apps_data",
+		MountPath:     "/var/lib/postgresql",
+		Image:         "postgres:19-alpine",
+		Ports:         []tunnel.DataPortBinding{{HostPort: 5435, ContainerPort: 5432}},
+		CreateOnly:    true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "已存在同名容器") {
+		t.Fatalf("CreateOnly=true 面对宿主机已有同名容器时必须拒绝覆盖，实际 err=%v", err)
+	}
+	if deleted {
+		t.Fatalf("CreateOnly=true 绝不可删除既有同名容器")
 	}
 }

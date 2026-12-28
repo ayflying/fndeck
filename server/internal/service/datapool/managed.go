@@ -88,11 +88,11 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 		if img == "" {
 			img = defaultPGImage
 		}
-		containerName := "fndeck-" + safePGDBSlug(dbName)
-		if req.Port != 5435 {
-			containerName = fmt.Sprintf("fndeck-%s-%d", safePGDBSlug(dbName), req.Port)
+		desiredName := buildManagedContainerName(req.Name, fmt.Sprintf("pg-%s-%d", safePGDBSlug(dbName), req.Port))
+		containerName, volName, err := allocateUniqueManagedTarget(ctx, agentNode.NodeUid, desiredName, []int{req.Port}, false)
+		if err != nil {
+			return nil, err
 		}
-		volName := strings.ReplaceAll(containerName, "-", "_") + "_data"
 
 		memberMeta = v1.ManagedMemberMeta{
 			Addr:           net.JoinHostPort(host, strconv.Itoa(req.Port)),
@@ -109,6 +109,7 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 			DbName:         dbName,
 		}
 		spec := buildManagedPGPrimarySpec(memberMeta, pwd)
+		spec.CreateOnly = true
 		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
 			return nil, err
 		}
@@ -127,21 +128,24 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 		if img == "" {
 			img = defaultRedisImage
 		}
-		baseSlug := safeMemberServiceName(req.Name, fmt.Sprintf("redis-%d", req.Port))
-		containerName := baseSlug
-		if !strings.HasPrefix(containerName, "fndeck-") {
-			containerName = "fndeck-" + containerName
-		}
-		volName := strings.ReplaceAll(containerName, "-", "_") + "_data"
+		desiredName := buildManagedContainerName(req.Name, fmt.Sprintf("redis-%d", req.Port))
 		sentPort := req.SentinelPort
+		checkPorts := []int{req.Port}
 		if mode == consts.DataModeSentinel {
 			if sentPort <= 0 {
 				sentPort = 26380
 			}
+			checkPorts = append(checkPorts, sentPort)
 			masterName = strings.TrimSpace(req.MasterName)
 			if masterName == "" {
 				masterName = "mymaster"
 			}
+		} else if mode == consts.DataModeCluster {
+			checkPorts = append(checkPorts, req.Port+10000)
+		}
+		containerName, volName, err := allocateUniqueManagedTarget(ctx, agentNode.NodeUid, desiredName, checkPorts, mode == consts.DataModeSentinel)
+		if err != nil {
+			return nil, err
 		}
 
 		memberMeta = v1.ManagedMemberMeta{
@@ -165,11 +169,13 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 		}
 
 		spec := buildManagedRedisSpec(mode, memberMeta, pwd, "", 0)
+		spec.CreateOnly = true
 		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
 			return nil, err
 		}
 		if mode == consts.DataModeSentinel {
 			sentSpec := buildManagedRedisSentinelSpec(memberMeta, pwd, masterName, host, req.Port)
+			sentSpec.CreateOnly = true
 			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, sentSpec); err != nil {
 				// 哨兵启动失败时同步回滚刚创建的数据容器与数据卷，不留残留
 				_ = callAgentDataContainerRemove(ctx, agentNode.NodeUid, memberMeta.ContainerName, memberMeta.VolumeName, true)
@@ -323,12 +329,12 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 				img = defaultPGImage
 			}
 		}
-		defaultSvc := fmt.Sprintf("fndeck-%s-replica-%d", safePGDBSlug(pg.DBName), req.Port)
-		svcName := safeMemberServiceName(req.MemberName, defaultSvc)
-		if !strings.HasPrefix(svcName, "fndeck-") {
-			svcName = "fndeck-" + svcName
+		clusterSlug := buildManagedContainerName(target.Name, "pg-"+safePGDBSlug(pg.DBName))
+		desiredSvc := buildManagedContainerName(req.MemberName, fmt.Sprintf("%s-replica-%d", clusterSlug, req.Port))
+		svcName, volName, err := allocateUniqueManagedTarget(ctx, agentNode.NodeUid, desiredSvc, []int{req.Port}, false)
+		if err != nil {
+			return nil, err
 		}
-		volName := strings.ReplaceAll(svcName, "-", "_") + "_data"
 		maxConn := 200
 		sharedBuf := "128MB"
 		if len(extra.ManagedMembers) > 0 {
@@ -355,6 +361,7 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 			DbName:         pg.DBName,
 		}
 		spec := buildManagedPGReplicaSpec(newMeta, replPG)
+		spec.CreateOnly = true
 		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
 			return nil, err
 		}
@@ -406,16 +413,16 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 			maxMem = 512
 		}
 		policy := sanitizeRedisPolicy(req.MaxMemoryPolicy)
-		svcBase := safeMemberServiceName(req.MemberName, fmt.Sprintf("%s-n%d", target.Name, len(opts.Addrs)+1))
-		if !strings.HasPrefix(svcBase, "fndeck-") {
-			svcBase = "fndeck-" + svcBase
-		}
-		volName := strings.ReplaceAll(svcBase, "-", "_") + "_data"
+		desiredSvc := buildManagedContainerName(req.MemberName, fmt.Sprintf("%s-n%d", target.Name, len(opts.Addrs)+1))
 
 		if target.Mode == consts.DataModeSentinel {
 			sentPort := req.SentinelPort
 			if sentPort <= 0 {
 				sentPort = 26380
+			}
+			svcBase, volName, allocErr := allocateUniqueManagedTarget(ctx, agentNode.NodeUid, desiredSvc, []int{req.Port, sentPort}, true)
+			if allocErr != nil {
+				return nil, allocErr
 			}
 			masterName := strings.TrimSpace(extra.MasterName)
 			if masterName == "" {
@@ -443,10 +450,12 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 				AppendOnly:        appendOnly,
 			}
 			dataSpec := buildManagedRedisSpec(consts.DataModeSentinel, newMeta, opts.Password, primaryHost, primaryPort)
+			dataSpec.CreateOnly = true
 			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, dataSpec); err != nil {
 				return nil, err
 			}
 			sentSpec := buildManagedRedisSentinelSpec(newMeta, opts.Password, masterName, primaryHost, primaryPort)
+			sentSpec.CreateOnly = true
 			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, sentSpec); err != nil {
 				_ = cleanupManagedMemberContainers(ctx, newMeta, true)
 				return nil, err
@@ -474,6 +483,10 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 			if req.Port > 55535 {
 				return nil, gerror.NewCode(gcode.CodeValidationFailed, "Redis Cluster 端口需 <= 55535")
 			}
+			svcBase, volName, allocErr := allocateUniqueManagedTarget(ctx, agentNode.NodeUid, desiredSvc, []int{req.Port, req.Port + 10000}, false)
+			if allocErr != nil {
+				return nil, allocErr
+			}
 			role := strings.TrimSpace(req.Role)
 			if role == "" {
 				role = "master"
@@ -493,6 +506,7 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 				AppendOnly:      appendOnly,
 			}
 			spec := buildManagedRedisSpec(consts.DataModeCluster, newMeta, opts.Password, "", 0)
+			spec.CreateOnly = true
 			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
 				return nil, err
 			}
@@ -659,9 +673,14 @@ func updateManagedPGNode(ctx context.Context, target *entity.DataNodes, plainDSN
 		}
 		if (strings.TrimSpace(req.Host) != "" || req.Port > 0) && (targetAddr != "" || len(extra.ManagedMembers) == 1 || m.Role == "writer") {
 			if targetAddr != "" || m.Role == "writer" {
-				oldHost, oldPort := m.Host, m.Port
+				oldHost, oldPort, oldAddr := m.Host, m.Port, m.Addr
 				if _, _, epErr := applyManagedMemberEndpointUpdate(m, req.Host, req.Port); epErr != nil {
 					return "", epErr
+				}
+				if m.Port != oldPort {
+					if cErr := checkManagedPortsConflict(ctx, target.Id, oldAddr, m.AgentNodeUid, []int{m.Port}); cErr != nil {
+						return "", cErr
+					}
 				}
 				if m.Role == "writer" && (m.Host != oldHost || m.Port != oldPort) {
 					writerEndpointChanged = true
@@ -989,6 +1008,7 @@ func buildManagedPGReplicaSpec(m v1.ManagedMemberMeta, pg *parsedPGDSN) tunnel.D
 	mountPath, dataDir := pgImageLayout(m.Image)
 	// 始终通过命令行 -c primary_conninfo 覆盖 postgresql.auto.conf 中的旧连接串，确保主库改端口或换 IP 后从库无缝重连
 	primaryConnInfo := fmt.Sprintf("host=%s port=%d user=%s password=%s sslmode=prefer", pg.Host, pg.Port, pg.User, pg.Password)
+	basebackupCmd := strings.Join(pgReplicaBasebackupLines(pg.Host, pg.Port, pg.User, dataDir, "  "), "\n")
 	script := fmt.Sprintf(
 		`set -e
 mkdir -p %s
@@ -996,10 +1016,10 @@ chown -R postgres:postgres %s
 chmod 700 %s
 if [ ! -s %s/postgresql.conf ] || [ ! -f %s/standby.signal ]; then
   find %s -mindepth 1 -delete
-  su-exec postgres pg_basebackup -h %s -p %d -U %s -D %s -Fp --compress=server-gzip -Xs -c fast -P -R
+%s
 fi
 exec docker-entrypoint.sh postgres -c hot_standby=on -c max_connections=%d -c shared_buffers=%s -c "primary_conninfo=%s"`,
-		dataDir, dataDir, dataDir, dataDir, dataDir, dataDir, pg.Host, pg.Port, pg.User, dataDir, maxConn, sharedBuf, primaryConnInfo,
+		dataDir, dataDir, dataDir, dataDir, dataDir, dataDir, basebackupCmd, maxConn, sharedBuf, primaryConnInfo,
 	)
 	env := []string{
 		"TZ=Asia/Shanghai",
