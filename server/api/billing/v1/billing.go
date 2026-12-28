@@ -247,6 +247,7 @@ type AdminSavePlanReq struct {
 	QuotaMonthlyStorageEgressMb    int64   `json:"quota_monthly_storage_egress_mb"    v:"min:0"                 dc:"云存储月度出网 MB"`
 	QuotaStaticStorageMb           int64   `json:"quota_static_storage_mb"            v:"min:0"                 dc:"前端网页托管容量 MB"`
 	QuotaMonthlyStaticEgressMb     int64   `json:"quota_monthly_static_egress_mb"     v:"min:0"                 dc:"前端网页托管月度流量 MB"`
+	AllowPgDirect                  bool    `json:"allow_pg_direct"                                              dc:"是否允许容器通过 DATABASE_URL 直连独立 PostgreSQL Schema"`
 }
 
 // AdminSavePlanRes 保存套餐模板响应。

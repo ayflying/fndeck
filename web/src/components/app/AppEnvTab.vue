@@ -115,7 +115,7 @@ async function removeEnv(k: string) {
       <strong style="color: var(--text-secondary)">系统自动注入变量（只读参考）：</strong>
       <code class="font-mono-num ml-2">FNDECK_DATA_URL</code>、
       <code class="font-mono-num">FNDECK_DATA_TOKEN</code>、
-      <code class="font-mono-num">DATABASE_URL</code>（开启独立 PG 后自动注入）、
+      <code class="font-mono-num">DATABASE_URL</code>（开启独立 PG 且套餐允许直连时自动注入）、
       <code class="font-mono-num">PORT</code>
     </div>
 

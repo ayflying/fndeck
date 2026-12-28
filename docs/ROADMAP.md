@@ -1,6 +1,6 @@
 # fndeck 实施路线图与验收标准
 
-> 文档状态：M1~M11 已全部实现并完成真机/生产验收（当前数据库迁移版本 `000021`）  
+> 文档状态：M1~M11 已全部实现并完成真机/生产验收（当前数据库迁移版本 `000022`）  
 > 目标：按“最小闭环 → K3s 弹性与数据层 → 多副本无状态扩容 → 控数分离纯边缘网关 → 纯 Docker 跨机多实例与单入口高并发长连接升级”的节奏推进，每阶段均有端到端可量化验收标准。
 
 ---
@@ -138,6 +138,7 @@
 - [x] **容器版本不停机多实例滚动更新加固**：纯 Docker 驱动落地严格「先启新、健康就绪再停旧」逐个滚动替换（`maxSurge=1, maxUnavailable=0`、串行发版防重、`MinScale=0` 在跑旧容器热接管、首副本失败零污染回滚与 `deploy_image` 同标签 `PullAlways` 强制拉取）；Hub 升级跨节点「首节点金丝雀验证 → 逐批滚动推进」并在旧版本在线时保护 `apps.status` 不被失败发版误覆写；K3s/Knative 驱动补齐 `readinessProbe`、`imagePullPolicy` 与新 Revision `observedGeneration`/`Ready` 轮询校验。
 - [x] **内置 KV 性能与原子并发全面升级（`000020` 迁移）**：彻底移除 Redis KV 新建键全量 `SCAN` 与 1 万键硬上限，改由同槽位 `fnd:kvmeta:{app:<id>}:bytes` + 4 段极短 O(1) Lua（`EVALSHA` 1 次 RTT）按总容量字节与 RU/WU 调用次数计量限额（仅触顶冷却期后按需精准校准 TTL 过期空间）；`FNDECK_DATA_TOKEN` 鉴权增加 60s 内存 TTL 缓存与 `clusterbus` 跨副本失效广播消除高频 PG 查询；双后端统一补齐 `version` 乐观锁 CAS、`nx` 租约锁、`PATCH /kv/{key}` 字段级原子合并、`POST /kv/{key}/incr` 原子增减与 `DELETE ?expected_version` 安全解锁（冲突返回 HTTP `409`）。
 - [x] **单入口安全收口（`000021` 迁移）**：基于降低公网暴露面与规避宿主机/网关端口冲突的考虑，彻底移除四层裸 TCP/UDP 公网端口池（`app_ports` 表、`FNDECK_L4_PORT_RANGE`、`/apps/{app}/ports` 接口、前端端口管理面板）与 QUIC Datagram UDP 隧道（移除 `quic-go` 依赖），全平台统一收敛至单一 HTTP / HTTPS / WebSocket 边缘入口；完整保留纯 Docker/K3s 跨机多实例、粘性一致性哈希、WebSocket 零拷贝、多通道 `yamux` 隧道、零停机滚动更新与 `/data/v1/endpoints` 实例自发现能力。
+- [x] **PostgreSQL 直连计费与欠费自动封号闭环（`000022` 迁移）**：为 `billing_plans` 新增 `allow_pg_direct` 套餐级直连门禁（免费版默认关闭不注入 `DATABASE_URL` 且不放行 Docker PG 端口，付费套餐默认开启且超管可热调）；新增 `pg_direct_meter.go` 按分钟采样 PG 原生统计视图 `pg_stat_user_tables`（含主库与独立只读从库）折算 RU/WU 并扣除 `/data/v1/sql` 抵扣量防双算，同步写入账单与 OTLP 费用明细；新增 `pg_direct_guard.go` 联动欠费、冻结、套餐超限与防刷日总量超限自动 `ALTER ROLE NOLOGIN` 踢断直连，并在调账解冻、升级套餐或额度重置后自动 `LOGIN` 解锁（跨池迁移冻结期间自动跳过）；同步绘制高清 SVG 架构图并重构详尽版 `README.md`。
 
 ---
 

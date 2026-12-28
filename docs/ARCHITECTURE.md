@@ -1,6 +1,6 @@
 # fndeck 系统架构总览
 
-> 文档状态：已同步当前生产实现（迁移 `000021`；涵盖 Hub 控数分离、纯边缘零主库单入口网关、纯 Docker 跨机 `0 → N` 多实例、零停机逐个滚动更新、万级 WebSocket 长连接零拷贝、粘性一致性哈希、O(1) Lua 原子 KV 与 Token 内存缓存、节点地域亲和与内网白名单、自定义 OCI 镜像兼容、空间/应用双层协作与 PAT 跨空间操作、CC 全网联防与分级数据池）  
+> 文档状态：已同步当前生产实现（迁移 `000022`；涵盖 Hub 控数分离、纯边缘零主库单入口网关、纯 Docker 跨机 `0 → N` 多实例、零停机逐个滚动更新、万级 WebSocket 长连接零拷贝、粘性一致性哈希、O(1) Lua 原子 KV 与 Token 内存缓存、PG 直连原生增量计费与欠费自动封号、节点地域亲和与内网白名单、自定义 OCI 镜像兼容、空间/应用双层协作与 PAT 跨空间操作、CC 全网联防与分级数据池）  
 > 目标：为 AI 碎片化开发与中大型实时/游戏服务，提供一套可自托管、支持多用户强隔离、统一纳管 K3s 与纯 Docker 算力池的轻量云函数与弹性服务底座。
 
 ---
@@ -21,6 +21,10 @@
 ---
 
 ## 2. 总体拓扑与数据流
+
+<p align="center">
+  <img src="../assets/architecture.svg" alt="fndeck 系统总体架构图" width="100%" />
+</p>
 
 ```text
                 公网用户 / 前端应用 / 实时客户端(HTTP · HTTPS · WebSocket)
@@ -137,7 +141,7 @@
 | :--- | :--- | :--- |
 | **KV（高频键值 / 缓存）** | **Redis / Valkey**（配置 `FNDECK_REDIS_URL` 启用；未配置时自动降级回 PG `app_kv`） | 支持单机 → 主从哨兵 → **Redis Cluster 分片横向扩容**。Key 统一带 Hash Tag：`fnd:kv:{app:<app_id>}:<key>`，确保同应用数据落入同一槽位且不跨片报错；前缀列举采用增量 `SCAN`（禁止 `KEYS *`）；写入层限制单值体积（默认 256KB）与单应用键数配额。 |
 | **Collections（轻量文档）** | **PostgreSQL JSONB**（`app_collection_items`） | 随 PG 升级或读写分离扩展，适合免建表的轻量记录。 |
-| **云关系数据库（SQL）** | **PostgreSQL 独立 Schema + `/data/v1/sql` HTTP 代理** | **函数计算层可 0→N 自由扩容**而不打爆 PG 连接数：由 Hub 共享连接池统一执行，每次请求在事务内通过 `SET LOCAL ROLE` + `SET LOCAL search_path` + `SET LOCAL statement_timeout` 实现内核级租户强隔离与超时保护；同时内网节点仍保留 `DATABASE_URL` 兼容传统 ORM。数据库侧支持从单 PG 平滑演进为**多 PG 实例池 / 读写分离 / 外部托管 PostgreSQL 集群**，函数代码零改动。 |
+| **云关系数据库（SQL）** | **PostgreSQL 独立 Schema + `/data/v1/sql` HTTP 代理（及付费套餐 `DATABASE_URL` 直连）** | **函数计算层可 0→N 自由扩容**而不打爆 PG 连接数：HTTP 代理采用专属低权限租户角色连接池 + 事务级 `search_path` / 超时保护；免费版默认关闭 `DATABASE_URL` 直连（仅走 HTTP SQL 代理），付费套餐或超管开启 `allow_pg_direct` 的套餐支持容器直连并由 Hub 按分钟采样 `pg_stat_user_tables` 增量计入 RU/WU（扣除 HTTP SQL 抵扣量防双算），欠费/冻结/超限时自动 `ALTER ROLE NOLOGIN` 踢断直连并在恢复后自动解锁。 |
 | **大文件 / 代码包（三期按需）** | **S3 兼容对象存储**（如自托管 MinIO / RustFS 或任意兼容 S3 协议的对象存储） | 独立水平扩容，同时可替代 Hub 本地卷存放热加载代码包，为 Hub 多副本解除磁盘单点。 |
 
 **平台全链路自动扩容边界（如实对齐）：**

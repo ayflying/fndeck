@@ -18,6 +18,55 @@ type MigrateSummary struct {
 	ViewsCopied  int
 }
 
+// GetRoleCanLogin 查询目标 PG 实例中指定专属角色是否存在及其当前 rolcanlogin 状态。
+func GetRoleCanLogin(ctx context.Context, sqlDB *sql.DB, roleName string) (canLogin bool, exists bool, err error) {
+	if sqlDB == nil || strings.TrimSpace(roleName) == "" {
+		return false, false, nil
+	}
+	if !IsSafeIdentifier(roleName) {
+		return false, false, gerror.New("数据库角色标识符不合法")
+	}
+	err = sqlDB.QueryRowContext(ctx, `SELECT rolcanlogin FROM pg_roles WHERE rolname = $1`, roleName).Scan(&canLogin)
+	if err == sql.ErrNoRows {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return canLogin, true, nil
+}
+
+// SetRoleLoginOnDB 在已解析的管理连接池上切换应用专属 PG 角色的登录权限；
+// 关闭登录时会主动终止该角色残留连接，供数据搬迁冻结窗口与计费欠费/超限自动封号共用。
+func SetRoleLoginOnDB(ctx context.Context, sqlDB *sql.DB, roleName string, allowLogin bool) error {
+	if sqlDB == nil || strings.TrimSpace(roleName) == "" {
+		return nil
+	}
+	if !IsSafeIdentifier(roleName) {
+		return gerror.New("数据库角色标识符不合法")
+	}
+	if !allowLogin {
+		if _, err := sqlDB.ExecContext(ctx, fmt.Sprintf(`ALTER ROLE %s NOLOGIN`, roleName)); err != nil {
+			// 若角色尚未存在则忽略
+			if !strings.Contains(strings.ToLower(err.Error()), "does not exist") {
+				return gerror.Wrap(err, "冻结数据库角色登录失败")
+			}
+			return nil
+		}
+		_, _ = sqlDB.ExecContext(ctx,
+			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()`,
+			roleName,
+		)
+		return nil
+	}
+	if _, err := sqlDB.ExecContext(ctx, fmt.Sprintf(`ALTER ROLE %s LOGIN`, roleName)); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "does not exist") {
+			return gerror.Wrap(err, "恢复数据库角色登录失败")
+		}
+	}
+	return nil
+}
+
 // SetRoleLogin 切换应用专属 PG 角色的登录权限；关闭登录时会主动终止该角色残留连接，
 // 用于数据搬迁冻结窗口期间防止旧容器经由 DATABASE_URL 继续写入脏数据。
 func (s *Service) SetRoleLogin(ctx context.Context, adminDSN, roleName string, allowLogin bool) error {
@@ -31,26 +80,7 @@ func (s *Service) SetRoleLogin(ctx context.Context, adminDSN, roleName string, a
 	if err != nil {
 		return gerror.Wrap(err, "连接 PG 实例切换角色登录状态失败")
 	}
-	if !allowLogin {
-		if _, err = sqlDB.ExecContext(ctx, fmt.Sprintf(`ALTER ROLE %s NOLOGIN`, roleName)); err != nil {
-			// 若角色尚未存在则忽略
-			if !strings.Contains(strings.ToLower(err.Error()), "does not exist") {
-				return gerror.Wrap(err, "冻结源数据库角色登录失败")
-			}
-			return nil
-		}
-		_, _ = sqlDB.ExecContext(ctx,
-			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()`,
-			roleName,
-		)
-		return nil
-	}
-	if _, err = sqlDB.ExecContext(ctx, fmt.Sprintf(`ALTER ROLE %s LOGIN`, roleName)); err != nil {
-		if !strings.Contains(strings.ToLower(err.Error()), "does not exist") {
-			return gerror.Wrap(err, "恢复源数据库角色登录失败")
-		}
-	}
-	return nil
+	return SetRoleLoginOnDB(ctx, sqlDB, roleName, allowLogin)
 }
 
 // DropOnDSN 在指定管理连接串对应的 PG 实例上彻底删除独立 Schema 与专属角色（用于失败回退或切流后清理源实例）。

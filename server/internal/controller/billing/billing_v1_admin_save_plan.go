@@ -37,6 +37,7 @@ func (c *ControllerV1) AdminSavePlan(ctx context.Context, req *v1.AdminSavePlanR
 			QuotaMonthlyStorageEgressMB:    req.QuotaMonthlyStorageEgressMb,
 			QuotaStaticStorageMB:           req.QuotaStaticStorageMb,
 			QuotaMonthlyStaticEgressMB:     req.QuotaMonthlyStaticEgressMb,
+			AllowPGDirect:                  req.AllowPgDirect,
 		},
 	})
 	if err != nil {

@@ -38,4 +38,5 @@ type BillingPlans struct {
 	UpdatedAt                      *gtime.Time // 更新时间
 	DeletedAt                      *gtime.Time // 软删除时间
 	QuotaMonthlyVcpuSec            any         // 套餐包含云函数月度 CPU 使用量（vCPU·秒/月）
+	AllowPgDirect                  any         // 是否允许容器通过 DATABASE_URL 直连独立 PostgreSQL Schema（免费版默认关闭，付费套餐默认开启）
 }

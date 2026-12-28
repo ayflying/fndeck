@@ -19,6 +19,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
@@ -552,7 +553,9 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 	res["FNDECK_RELEASE_ID"] = fmt.Sprintf("%d", rel.Id)
 	res["FNDECK_WORKSPACE_ID"] = fmt.Sprintf("%d", ws.Id)
 	res["FNDECK_DATA_URL"] = hubDataURL + "/data/v1"
-	if appRec.EnablePostgres && appRec.PgDsnCipher != "" {
+	// 按应用当前生效套餐的 allow_pg_direct 门禁决定是否向容器注入 DATABASE_URL：
+	// 免费版默认关闭（统一走 Hub /data/v1/sql 代理），付费或显式开启直连的套餐注入专属低权限连接串。
+	if appRec.EnablePostgres && appRec.PgDsnCipher != "" && billing.New().IsAppPGDirectAllowed(ctx, appRec.Id) {
 		if plainDSN, err := crypto.DecryptSecret(appRec.PgDsnCipher); err == nil {
 			res["DATABASE_URL"] = plainDSN
 		}
@@ -562,16 +565,20 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 
 // collectControlledEgressEndpoints 从超管托管的 data_nodes 中提取该应用绑定 PG（含只读从库）与 Redis 的 host:port，
 // 供 Docker Agent 精确写入 DOCKER-USER 白名单；仅使用平台受控数据节点，严禁放行普通租户任意自填内网地址。
+// 仅当应用生效套餐允许 PG 直连（allow_pg_direct=true）时才放行 PG 数据节点端口，防止免费档绕过代理直连。
 func (s *Service) collectControlledEgressEndpoints(ctx context.Context, appRec *entity.Apps) []string {
 	if appRec == nil || (appRec.PgNodeId <= 0 && appRec.RedisNodeId <= 0) {
 		return nil
 	}
 	ids := make([]int64, 0, 2)
-	if appRec.PgNodeId > 0 {
+	if appRec.PgNodeId > 0 && appRec.EnablePostgres && billing.New().IsAppPGDirectAllowed(ctx, appRec.Id) {
 		ids = append(ids, appRec.PgNodeId)
 	}
 	if appRec.RedisNodeId > 0 && appRec.RedisNodeId != appRec.PgNodeId {
 		ids = append(ids, appRec.RedisNodeId)
+	}
+	if len(ids) == 0 {
+		return nil
 	}
 	var nodes []*entity.DataNodes
 	if err := dao.DataNodes.Ctx(ctx).WhereIn(dao.DataNodes.Columns().Id, ids).Scan(&nodes); err != nil || len(nodes) == 0 {

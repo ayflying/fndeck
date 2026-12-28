@@ -75,12 +75,20 @@ func runBackgroundLoop(ctx context.Context) {
 			DefaultMeter().FlushActiveApps(ctx)
 		case now := <-minTicker.C:
 			DefaultMeter().FlushActiveApps(ctx)
+			minSlot := now.Format("200601021504")
+
+			// 0. 每分钟巡检一次独立 PG 原生统计增量计量（防直连绕过 RU/WU）及欠费/超限角色封禁对账
+			if (CurrentConfig().Enabled || CurrentAntiAbuseConfig().Enabled) &&
+				claimDistLock(ctx, "fnd:bill:pgdirect:lock:"+minSlot, 90*time.Second) {
+				svc.SampleAllAppPGDirectUsage(ctx)
+				svc.ReconcileAllPGRoleLogins(ctx)
+			}
+
 			if !CurrentConfig().Enabled {
 				continue
 			}
 
 			// 1. 每分钟记录一次常驻保活实例用量（多副本通过分钟级分布式锁防重）
-			minSlot := now.Format("200601021504")
 			if claimDistLock(ctx, "fnd:bill:idle:lock:"+minSlot, 90*time.Second) {
 				svc.RecordIdleInstancesMinute(ctx)
 			}
@@ -250,6 +258,13 @@ func sampleAppRedisKVBytes(ctx context.Context, appID int64, sysRDB interface{})
 	}
 	if rdb == nil {
 		return 0
+	}
+	// 优先走 O(1) 同槽位容量元键 fnd:kvmeta:{app:<id>}:bytes，避免每 10 分钟全键 SCAN 拖慢 Redis
+	metaKey := fmt.Sprintf("fnd:kvmeta:{app:%d}:bytes", appID)
+	if raw, err := rdb.Get(ctx, metaKey).Result(); err == nil {
+		if n := parseInt64(raw); n >= 0 {
+			return n
+		}
 	}
 	prefix := fmt.Sprintf("fnd:kv:{app:%d}:*", appID)
 	keys, err := redisclient.ScanKeys(ctx, rdb, prefix, 2000, 100)
@@ -467,6 +482,7 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 			})
 			if cfg.EnforceMode == EnforceModeEnforce {
 				s.sleepUserAlwaysOnApps(ctx, userID)
+				s.SyncUserPGRoleLogins(ctx, userID)
 			}
 		}
 		if st := s.meter.getCachedAccountState(ctx, userID); st != nil {

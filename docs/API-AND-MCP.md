@@ -1,6 +1,6 @@
 # fndeck REST API、内置数据接口与 MCP 契约
 
-> 文档状态：已同步当前生产实现（迁移 `000021`；含纯边缘单入口网关自上报、纯 Docker 跨机多实例与粘性路由、运行期 `/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与 Token 内存缓存、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 MCP 工具集）  
+> 文档状态：已同步当前生产实现（迁移 `000022`；含纯边缘单入口网关自上报、纯 Docker 跨机多实例与粘性路由、运行期 `/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与 Token 内存缓存、PG 直连套餐门禁与原生增量计费/欠费自动封号、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 13 个 MCP 工具集）  
 > 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向项目代码的内置数据与服务发现 API 契约。  
 > 实现约定：全部 REST 接口按 GoFrame v2 规范在 `server/api/*/v1/*.go` 定义请求/响应结构体（含 `g.Meta` 路由、HTTP 方法与 `v:` 校验规则），通过 `gf gen ctrl` 生成接口与控制器骨架，并使用 GoFrame 标准响应中间件统一包装返回。
 
@@ -158,8 +158,9 @@
      - 请求体：`{"statements": [{"sql": "UPDATE accounts SET balance = balance - $1 WHERE id = $2", "params": [10, 1]}, {"sql": "INSERT INTO logs(msg) VALUES ($1)", "params": ["ok"]}]}`
      - 响应体：`{"results": [{"rows_affected": 1}, {"rows_affected": 1}]}`
    - **安全与限流护栏**：服务端共享连接池 + 事务内 `SET LOCAL ROLE` & `SET LOCAL search_path` 强制租户隔离；静态拦截 `set_config`、`DO`、`pg_sleep`、`dblink`、`pg_read_file`、`COPY ... PROGRAM` 等越权与 DoS 语句；单条超时默认 `5s`；单次返回行数上限默认 `1000` 行；按 `app_id` 限制在途 SQL 并发度。
-2. **兼容传统 ORM（同内网/直连场景）：标准 `DATABASE_URL` 环境变量**
-   - Hub 仍自动向容器注入隔离后的标准 PostgreSQL `DATABASE_URL`，兼容 `pg` / `Prisma` / `Drizzle` / `psycopg` / `SQLAlchemy` 等原生驱动。
+2. **兼容传统 ORM（套餐授权开启 `allow_pg_direct` 时注入）：标准 `DATABASE_URL` 环境变量**
+   - 免费版套餐默认关闭 PG 直连（发版不注入 `DATABASE_URL` 且 Docker 防火墙不放行 PG 节点端口，统一走 `/data/v1/sql` 代理）；付费套餐或超管显式开启 `allow_pg_direct` 的套餐自动注入隔离后的专属低权限 PostgreSQL `DATABASE_URL`，兼容 `pg` / `Prisma` / `Drizzle` / `GORM` / `psycopg` / `SQLAlchemy` 等原生驱动。
+   - 开启直连后由 Hub 每分钟按 PG 原生统计视图 `pg_stat_user_tables` 做增量 RU/WU 计量（自动扣除 `/data/v1/sql` 已计费量防双算），并在账户欠费、冻结或数据配额耗尽时自动执行 `ALTER ROLE NOLOGIN` 断开直连、额度恢复后自动解锁。
 
 ### 4.3 运行期多实例自发现接口
 面向游戏大厅、匹配服或有状态服务集群，应用容器在运行期可凭自动注入的 `FNDECK_DATA_URL` 与 `Authorization: Bearer $FNDECK_DATA_TOKEN` 直接查询本应用的跨节点实例分布、实时连接负载与在线边缘网关主机列表：

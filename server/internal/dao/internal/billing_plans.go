@@ -47,6 +47,7 @@ type BillingPlansColumns struct {
 	UpdatedAt                      string // 更新时间
 	DeletedAt                      string // 软删除时间
 	QuotaMonthlyVcpuSec            string // 套餐包含云函数月度 CPU 使用量（vCPU·秒/月）
+	AllowPgDirect                  string // 是否允许容器通过 DATABASE_URL 直连独立 PostgreSQL Schema（免费版默认关闭，付费套餐默认开启）
 }
 
 // billingPlansColumns holds the columns for the table billing_plans.
@@ -77,6 +78,7 @@ var billingPlansColumns = BillingPlansColumns{
 	UpdatedAt:                      "updated_at",
 	DeletedAt:                      "deleted_at",
 	QuotaMonthlyVcpuSec:            "quota_monthly_vcpu_sec",
+	AllowPgDirect:                  "allow_pg_direct",
 }
 
 // NewBillingPlansDao creates and returns a new DAO object for table data access.

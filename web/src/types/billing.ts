@@ -33,6 +33,7 @@ export interface ActivePlanBrief {
   overage_payg: boolean;
   auto_renew: boolean;
   paid_micro: number;
+  allow_pg_direct?: boolean;
 }
 
 export interface BillingAccountSummary {
@@ -135,6 +136,7 @@ export interface PlanQuota {
   quota_monthly_storage_egress_mb: number;
   quota_static_storage_mb: number;
   quota_monthly_static_egress_mb: number;
+  allow_pg_direct?: boolean;
 }
 
 export interface BillingPlanItem extends PlanQuota {

@@ -1,0 +1,292 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 860" width="1280" height="860" fill="none">
+  <defs>
+    <!-- 整体暗夜蓝背景渐变（与 logo.svg 视觉统一，适配浅色/深色 README 阅读） -->
+    <linearGradient id="canvas-bg" x1="0" y1="0" x2="1280" y2="860" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1226"/>
+      <stop offset="50%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#111C38"/>
+    </linearGradient>
+
+    <!-- 柔和背景网格与环境光 -->
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="0.7" stroke-opacity="0.45"/>
+    </pattern>
+    <radialGradient id="glow-cyan" cx="25%" cy="32%" r="36%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-indigo" cx="76%" cy="30%" r="36%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 卡片渐变 -->
+    <linearGradient id="card-edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0C2A42"/>
+      <stop offset="100%" stop-color="#0F1E3A"/>
+    </linearGradient>
+    <linearGradient id="card-hub" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1A1F47"/>
+      <stop offset="100%" stop-color="#131936"/>
+    </linearGradient>
+    <linearGradient id="card-agent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#10253A"/>
+      <stop offset="100%" stop-color="#111B33"/>
+    </linearGradient>
+    <linearGradient id="card-runtime" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D2832"/>
+      <stop offset="100%" stop-color="#0F1C2E"/>
+    </linearGradient>
+    <linearGradient id="card-data" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1D1B3F"/>
+      <stop offset="100%" stop-color="#131830"/>
+    </linearGradient>
+
+    <!-- 箭头标记 -->
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#818CF8"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#FBBF24"/>
+    </marker>
+
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif; }
+      .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 22px; font-weight: 700; fill: #F8FAFC; }
+      .subtitle { font-size: 12.5px; fill: #94A3B8; }
+      .layer-tag { font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+      .card-title { font-size: 15px; font-weight: 700; fill: #F8FAFC; }
+      .card-sub { font-size: 11.5px; fill: #94A3B8; }
+      .bullet { font-size: 12px; fill: #CBD5E1; }
+      .pill-text { font-size: 11px; font-weight: 600; }
+      .edge-label { font-size: 11px; font-weight: 600; }
+      .mini-title { font-size: 13px; font-weight: 700; fill: #F1F5F9; }
+      .mini-desc { font-size: 11px; fill: #94A3B8; }
+    </style>
+  </defs>
+
+  <!-- 画布背景 -->
+  <rect x="0" y="0" width="1280" height="860" rx="20" fill="url(#canvas-bg)"/>
+  <rect x="0" y="0" width="1280" height="860" rx="20" fill="url(#grid)"/>
+  <rect x="0" y="0" width="1280" height="860" rx="20" fill="url(#glow-cyan)"/>
+  <rect x="0" y="0" width="1280" height="860" rx="20" fill="url(#glow-indigo)"/>
+  <rect x="1" y="1" width="1278" height="858" rx="19" stroke="#334155" stroke-opacity="0.7" stroke-width="1.5"/>
+
+  <!-- 顶部标题栏 -->
+  <g class="font-sans">
+    <rect x="36" y="26" width="10" height="36" rx="5" fill="#38BDF8"/>
+    <text x="58" y="45" class="title">fndeck 系统总体架构图</text>
+    <text x="58" y="65" class="subtitle">控数分离纯边缘单入口网关 · 纯 Docker / K3s 双引擎 0→N 弹性算力池 · 三轨运行载体 · 分级数据与计费治理</text>
+
+    <!-- 图例 Legend -->
+    <g transform="translate(835, 34)">
+      <rect x="0" y="0" width="408" height="34" rx="10" fill="#0F172A" fill-opacity="0.85" stroke="#334155" stroke-width="1"/>
+      <line x1="16" y1="17" x2="38" y2="17" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrow-cyan)"/>
+      <text x="45" y="21" class="edge-label" fill="#E2E8F0">业务数据面</text>
+      <line x1="126" y1="17" x2="148" y2="17" stroke="#818CF8" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrow-indigo)"/>
+      <text x="155" y="21" class="edge-label" fill="#E2E8F0">控制与调度面</text>
+      <line x1="250" y1="17" x2="272" y2="17" stroke="#34D399" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+      <text x="279" y="21" class="edge-label" fill="#E2E8F0">数据/存储链路</text>
+    </g>
+  </g>
+
+  <!-- ==================== LAYER 1: 外部客户端与入口 ==================== -->
+  <g class="font-sans">
+    <!-- 左：公网用户 / 前端 / 实时客户端 -->
+    <rect x="36" y="92" width="576" height="68" rx="14" fill="#132238" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.4"/>
+    <rect x="52" y="106" width="96" height="22" rx="6" fill="#0EA5E9" fill-opacity="0.2" stroke="#38BDF8" stroke-opacity="0.6"/>
+    <text x="100" y="121" text-anchor="middle" class="layer-tag" fill="#7DD3FC">公网业务入口</text>
+    <text x="162" y="122" class="card-title">终端用户 / Web 前端 / 实时长连接客户端</text>
+    <text x="52" y="146" class="card-sub">统一收敛至单一 HTTP · HTTPS · WebSocket 入口（泛域名 *.fn.&lt;domain&gt; 与自定义域名 SNI，无额外裸端口暴露）</text>
+
+    <!-- 右：AI / 开发者 / 运维管理入口 -->
+    <rect x="668" y="92" width="576" height="68" rx="14" fill="#1A1E3E" stroke="#818CF8" stroke-opacity="0.55" stroke-width="1.4"/>
+    <rect x="684" y="106" width="96" height="22" rx="6" fill="#6366F1" fill-opacity="0.22" stroke="#818CF8" stroke-opacity="0.65"/>
+    <text x="732" y="121" text-anchor="middle" class="layer-tag" fill="#C7D2FE">AI 与控制入口</text>
+    <text x="794" y="122" class="card-title">AI 客户端 (MCP) · fndeckctl CLI · Vue 3 管理台</text>
+    <text x="684" y="146" class="card-sub">13 个核心 MCP 工具（Streamable HTTP / SSE / Stdio）· REST API · JWT / 多空间动态 PAT · OIDC 单点登录</text>
+  </g>
+
+  <!-- 连线：Layer 1 -> Layer 2 -->
+  <line x1="324" y1="160" x2="324" y2="206" stroke="#38BDF8" stroke-width="2.4" marker-end="url(#arrow-cyan)"/>
+  <rect x="218" y="170" width="212" height="22" rx="11" fill="#0B132B" stroke="#38BDF8" stroke-opacity="0.55"/>
+  <text x="324" y="185" text-anchor="middle" class="font-sans edge-label" fill="#7DD3FC">可选前置 LB / 原生 SNI 单入口直出</text>
+
+  <line x1="956" y1="160" x2="956" y2="206" stroke="#818CF8" stroke-width="2.2" stroke-dasharray="5 3" marker-end="url(#arrow-indigo)"/>
+  <rect x="850" y="170" width="212" height="22" rx="11" fill="#0B132B" stroke="#818CF8" stroke-opacity="0.55"/>
+  <text x="956" y="185" text-anchor="middle" class="font-sans edge-label" fill="#C7D2FE">HTTPS 控制 API / MCP / SSE 日志流</text>
+
+  <!-- ==================== LAYER 2: 纯边缘网关 & Hub 中枢 ==================== -->
+  <g class="font-sans">
+    <!-- 左：纯边缘零主库入口网关 -->
+    <rect x="36" y="210" width="548" height="186" rx="16" fill="url(#card-edge)" stroke="#22D3EE" stroke-opacity="0.7" stroke-width="1.6"/>
+    <rect x="54" y="226" width="136" height="24" rx="7" fill="#06B6D4" fill-opacity="0.22" stroke="#22D3EE" stroke-opacity="0.7"/>
+    <text x="122" y="242" text-anchor="middle" class="layer-tag" fill="#67E8F9">数据面 · 1..N 台水平扩展</text>
+    <text x="204" y="243" class="card-title">纯边缘入口网关  fndeck-gateway</text>
+    <text x="54" y="266" class="card-sub">零主库 / 零 Redis 依赖 · 容器编排自上报地址 · 支持排空摘流（/health 返回 503）</text>
+
+    <line x1="54" y1="278" x2="566" y2="278" stroke="#1E3A5F" stroke-width="1"/>
+    <text x="56" y="300" class="bullet">• 全内存路由快照 + 原生 SNI 证书热加载 + 静态站点内存 LRU 缓存</text>
+    <text x="56" y="322" class="bullet">• WebSocket 原生 Hijack 零拷贝直通（独立 50,000+ 长连接并发配额）</text>
+    <text x="56" y="344" class="bullet">• 粘性一致性哈希（Jump Hash 按 query/header/cookie 分房）与同区亲和调度</text>
+    <text x="56" y="366" class="bullet">• 内置 WAF / CC 清洗全网联防 + 有界优先级日志队列削峰 &amp; 预聚合上报</text>
+    <text x="56" y="384" class="card-sub">仅凭 Hub 地址与令牌启动，抗公网洪峰与泛域名攻击，彻底隔离保护中心总控</text>
+
+    <!-- 右：Hub 中枢总控 -->
+    <rect x="696" y="210" width="548" height="186" rx="16" fill="url(#card-hub)" stroke="#818CF8" stroke-opacity="0.75" stroke-width="1.6"/>
+    <rect x="714" y="226" width="146" height="24" rx="7" fill="#6366F1" fill-opacity="0.24" stroke="#818CF8" stroke-opacity="0.75"/>
+    <text x="787" y="242" text-anchor="middle" class="layer-tag" fill="#C7D2FE">控制面 · GoFrame v2</text>
+    <text x="874" y="243" class="card-title">fndeck Hub 中枢总控</text>
+    <text x="714" y="266" class="card-sub">FNDECK_ROLE=all | control 控数分离 · 支持无状态多副本水平扩容</text>
+
+    <line x1="714" y1="278" x2="1226" y2="278" stroke="#2E2F5E" stroke-width="1"/>
+    <text x="716" y="300" class="bullet">• 平台治理：多用户 / 空间+应用双层协作者 RBAC / 套餐计费 / 分布式 Cron / 审计</text>
+    <text x="716" y="322" class="bullet">• 智能调度：自动下发 sync_gateways 分配清单 · 跨机多实例自动扩缩巡检</text>
+    <text x="716" y="344" class="bullet">• 内置数据网关：/data/v1/kv (O(1) Lua) · /data/v1/sql · /data/v1/files · /endpoints</text>
+    <text x="716" y="366" class="bullet">• PG 直连治理：pg_stat_user_tables 增量计费（扣重）+ 欠费/超限自动封号解锁</text>
+    <text x="716" y="384" class="card-sub">SHA-256 快照判重（无变化 0 字节跳过）· &gt;1KB 自动 Gzip 压缩 · 低流量控制面</text>
+  </g>
+
+  <!-- 双向连线：Edge Gateway <-> Hub -->
+  <line x1="586" y1="292" x2="692" y2="292" stroke="#818CF8" stroke-width="2" stroke-dasharray="5 3" marker-start="url(#arrow-indigo)" marker-end="url(#arrow-indigo)"/>
+  <rect x="590" y="252" width="100" height="34" rx="8" fill="#0B132B" stroke="#818CF8" stroke-opacity="0.6"/>
+  <text x="640" y="267" text-anchor="middle" class="font-sans pill-text" fill="#C7D2FE">WSS+yamux</text>
+  <text x="640" y="281" text-anchor="middle" class="font-sans" font-size="9.5" fill="#94A3B8">快照 / 联防 / 上报</text>
+  <text x="640" y="310" text-anchor="middle" class="font-mono" font-size="9.5" fill="#94A3B8">/gateway/connect</text>
+
+  <!-- ==================== 隧道互联带 ==================== -->
+  <!-- Edge Gateway -> Docker Agent（实线数据面） -->
+  <path d="M 210 396 L 210 462" stroke="#38BDF8" stroke-width="2.6" marker-end="url(#arrow-cyan)"/>
+  <!-- Edge Gateway -> K3s Agent（实线数据面斜线/折线） -->
+  <path d="M 410 396 L 410 428 L 760 428 L 760 462" stroke="#38BDF8" stroke-width="2.2" fill="none" marker-end="url(#arrow-cyan)"/>
+  <!-- Hub -> Docker Agent（虚线控制面折线） -->
+  <path d="M 850 396 L 850 444 L 470 444 L 470 462" stroke="#818CF8" stroke-width="1.9" stroke-dasharray="5 3" fill="none" marker-end="url(#arrow-indigo)"/>
+  <!-- Hub -> K3s Agent（虚线控制面） -->
+  <path d="M 1030 396 L 1030 462" stroke="#818CF8" stroke-width="2.1" stroke-dasharray="5 3" marker-end="url(#arrow-indigo)"/>
+
+  <!-- 隧道标签胶囊 -->
+  <rect x="74" y="416" width="272" height="24" rx="12" fill="#0B132B" stroke="#38BDF8" stroke-opacity="0.65"/>
+  <text x="210" y="432" text-anchor="middle" class="font-sans edge-label" fill="#7DD3FC">多通道并行 WSS+yamux 懒扩数据隧道 (1..16 路)</text>
+
+  <rect x="892" y="416" width="276" height="24" rx="12" fill="#0B132B" stroke="#818CF8" stroke-opacity="0.65"/>
+  <text x="1030" y="432" text-anchor="middle" class="font-sans edge-label" fill="#C7D2FE">单 Hub 加密控制通道 /agent/connect（零公网端口）</text>
+
+  <!-- ==================== LAYER 3: 异构算力节点层（双驱动） ==================== -->
+  <g class="font-sans">
+    <!-- 左：纯 Docker / 边缘算力池 -->
+    <rect x="36" y="468" width="590" height="162" rx="16" fill="url(#card-agent)" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.5"/>
+    <rect x="54" y="484" width="124" height="22" rx="6" fill="#0284C7" fill-opacity="0.25" stroke="#38BDF8" stroke-opacity="0.65"/>
+    <text x="116" y="499" text-anchor="middle" class="layer-tag" fill="#7DD3FC">驱动 A · docker</text>
+    <text x="190" y="500" class="card-title">纯 Docker / 边缘算力池（无需 K3s）</text>
+    <text x="54" y="522" class="card-sub">轻量 Go Agent 仅配 1 个 Hub 地址，自动并行挂载多台边缘网关 · 支持 amd64 / arm64</text>
+    <line x1="54" y1="534" x2="608" y2="534" stroke="#1E3A5F" stroke-width="1"/>
+    <text x="56" y="556" class="bullet">• 单机 0→N 副本池并发自动弹缩 + 多台 Docker 服务器自动跨机扩缩节点</text>
+    <text x="56" y="578" class="bullet">• 零停机逐个滚动更新（maxSurge=1, maxUnavailable=0, /__drain 优雅排空）</text>
+    <text x="56" y="600" class="bullet">• 双链 iptables 宿主隔离（FNDECK-APP-EGRESS/INPUT）· 端口仅回环绑定 127.0.0.1</text>
+    <text x="56" y="618" class="card-sub">适配普通 Linux 服务器 / NAS / 内网算力机，不暴露宿主机公网端口</text>
+
+    <!-- 右：K3s + Knative 弹性池 -->
+    <rect x="654" y="468" width="590" height="162" rx="16" fill="url(#card-agent)" stroke="#60A5FA" stroke-opacity="0.65" stroke-width="1.5"/>
+    <rect x="672" y="484" width="144" height="22" rx="6" fill="#2563EB" fill-opacity="0.26" stroke="#60A5FA" stroke-opacity="0.7"/>
+    <text x="744" y="499" text-anchor="middle" class="layer-tag" fill="#93C5FD">驱动 B · k3s-knative</text>
+    <text x="828" y="500" class="card-title">K3s + Knative Serving 弹性池</text>
+    <text x="672" y="522" class="card-sub">单 Pod 接入集群 · 支持加密隧道回源或同机房 direct_ingress_url 直连旁路</text>
+    <line x1="672" y1="534" x2="1226" y2="534" stroke="#1E3A5F" stroke-width="1"/>
+    <text x="674" y="556" class="bullet">• Knative Serving 标准并发驱动 0→N 真弹性扩缩容与秒级冷启动唤醒</text>
+    <text x="674" y="578" class="bullet">• Revision 级 readinessProbe 就绪校验、零停机切流与历史版本秒级回滚</text>
+    <text x="674" y="600" class="bullet">• 空间独立 Namespace · ResourceQuota + LimitRange + NetworkPolicy 强隔离</text>
+    <text x="674" y="618" class="card-sub">与纯 Docker 池共享统一运行时契约，支持应用连同数据一键跨节点池迁移</text>
+  </g>
+
+  <!-- 连线：Layer 3 -> Layer 4 -->
+  <line x1="330" y1="630" x2="330" y2="668" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrow-cyan)"/>
+  <line x1="740" y1="630" x2="740" y2="652" stroke="#38BDF8" stroke-width="2"/>
+  <path d="M 740 652 L 500 652 L 500 668" stroke="#38BDF8" stroke-width="2" fill="none" marker-end="url(#arrow-cyan)"/>
+
+  <!-- 数据链路：Hub / 付费直连 -> 分级数据层 -->
+  <path d="M 1210 396 L 1210 452 L 1254 452 L 1254 745 L 1244 745" stroke="#34D399" stroke-width="2" fill="none" marker-end="url(#arrow-emerald)"/>
+  <line x1="940" y1="630" x2="940" y2="668" stroke="#34D399" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrow-emerald)"/>
+  <rect x="802" y="638" width="276" height="22" rx="11" fill="#0B132B" stroke="#34D399" stroke-opacity="0.6"/>
+  <text x="940" y="653" text-anchor="middle" class="font-sans edge-label" fill="#6EE7B7">HTTP /data/v1/* 代理 &amp; 付费套餐 PG 直连</text>
+
+  <!-- ==================== LAYER 4: 三轨运行载体 & 分级数据基础设施 ==================== -->
+  <g class="font-sans">
+    <!-- 左：统一运行载体（三轨） -->
+    <rect x="36" y="672" width="590" height="156" rx="16" fill="url(#card-runtime)" stroke="#2DD4BF" stroke-opacity="0.6" stroke-width="1.5"/>
+    <text x="54" y="698" class="card-title">统一业务运行载体（三轨融合）</text>
+    <text x="306" y="698" class="card-sub">自动注入 PORT · FNDECK_NODE_UID / INSTANCE_ID · FNDECK_DATA_URL / TOKEN</text>
+
+    <!-- 轨道 1 -->
+    <rect x="54" y="712" width="176" height="102" rx="10" fill="#0B1B2B" stroke="#2DD4BF" stroke-opacity="0.45"/>
+    <text x="66" y="734" class="mini-title">1. 代码热加载轨道</text>
+    <text x="66" y="754" class="mini-desc">Node / Bun / Python 通用镜像</text>
+    <text x="66" y="772" class="mini-desc">依赖哈希只读缓存 1~2s 上线</text>
+    <text x="66" y="790" class="mini-desc">只读根层 · 非 root · 兼容 ESM</text>
+    <text x="66" y="806" class="mini-desc">Fetch / Express / FastAPI / WS</text>
+
+    <!-- 轨道 2 -->
+    <rect x="242" y="712" width="176" height="102" rx="10" fill="#0B1B2B" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="254" y="734" class="mini-title">2. 自定义 OCI 镜像</text>
+    <text x="254" y="754" class="mini-desc">支持 Go/Rust/C++/重依赖应用</text>
+    <text x="254" y="772" class="mini-desc">支持覆盖启动命令持久化</text>
+    <text x="254" y="790" class="mini-desc">最小能力沙箱 · nofile=65535</text>
+    <text x="254" y="806" class="mini-desc">发布强制校验最新同标签镜像</text>
+
+    <!-- 轨道 3 -->
+    <rect x="430" y="712" width="180" height="102" rx="10" fill="#0B1B2B" stroke="#818CF8" stroke-opacity="0.45"/>
+    <text x="442" y="734" class="mini-title">3. 零容器静态托管</text>
+    <text x="442" y="754" class="mini-desc">纯边缘内存 LRU 直接响应</text>
+    <text x="442" y="772" class="mini-desc">不占计算容器 · 支持 SPA 回退</text>
+    <text x="442" y="790" class="mini-desc">/api/* 与 WS 自动同域透传后端</text>
+    <text x="442" y="806" class="mini-desc">大包直传 / 分片上传即刻上线</text>
+
+    <!-- 右：分级数据与可观测中间件（成熟开源中间件优先） -->
+    <rect x="654" y="672" width="590" height="156" rx="16" fill="url(#card-data)" stroke="#34D399" stroke-opacity="0.6" stroke-width="1.5"/>
+    <text x="672" y="698" class="card-title">分级内置数据层与可观测底座</text>
+    <text x="900" y="698" class="card-sub">成熟开源中间件 · 支持独立数据池物理隔离与跨池迁移</text>
+
+    <!-- PG -->
+    <rect x="672" y="712" width="134" height="102" rx="10" fill="#12172E" stroke="#34D399" stroke-opacity="0.5"/>
+    <text x="682" y="734" class="mini-title">PostgreSQL 16+</text>
+    <text x="682" y="754" class="mini-desc">主库元数据与集合</text>
+    <text x="682" y="772" class="mini-desc">独立 Schema + 角色</text>
+    <text x="682" y="790" class="mini-desc">HTTP SQL 事务代理</text>
+    <text x="682" y="806" class="mini-desc">付费套餐直连可计费</text>
+
+    <!-- Redis -->
+    <rect x="814" y="712" width="134" height="102" rx="10" fill="#12172E" stroke="#FBBF24" stroke-opacity="0.5"/>
+    <text x="824" y="734" class="mini-title">Redis / Valkey</text>
+    <text x="824" y="754" class="mini-desc">O(1) Lua 原子 KV</text>
+    <text x="824" y="772" class="mini-desc">NX 租约锁 / CAS</text>
+    <text x="824" y="790" class="mini-desc">Pub/Sub 集群总线</text>
+    <text x="824" y="806" class="mini-desc">单机/哨兵/Cluster</text>
+
+    <!-- S3 -->
+    <rect x="956" y="712" width="134" height="102" rx="10" fill="#12172E" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="966" y="734" class="mini-title">S3 兼容存储</text>
+    <text x="966" y="754" class="mini-desc">代码包与构建制品</text>
+    <text x="966" y="772" class="mini-desc">应用云存储 /files</text>
+    <text x="966" y="790" class="mini-desc">静态站点版本资产</text>
+    <text x="966" y="806" class="mini-desc">MinIO/RustFS/本地卷</text>
+
+    <!-- OTLP -->
+    <rect x="1098" y="712" width="132" height="102" rx="10" fill="#12172E" stroke="#A78BFA" stroke-opacity="0.5"/>
+    <text x="1108" y="734" class="mini-title">OTLP 可观测</text>
+    <text x="1108" y="754" class="mini-desc">访问与扣费日志流</text>
+    <text x="1108" y="772" class="mini-desc">费用去向 Top 聚合</text>
+    <text x="1108" y="790" class="mini-desc">节点 24h 资源曲线</text>
+    <text x="1108" y="806" class="mini-desc">Webhook 主动告警</text>
+  </g>
+
+  <!-- 底部版权与架构版本脚注 -->
+  <text x="640" y="848" text-anchor="middle" class="font-sans" font-size="11" fill="#64748B">
+    fndeck Architecture · Single-Entry Edge Gateway · Multi-Instance Zero-Downtime · O(1) Atomic KV · Metered PG Direct Access
+  </text>
+</svg>

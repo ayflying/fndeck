@@ -29,6 +29,7 @@ import (
 	tokenv1 "github.com/ayflying/fndeck/server/api/token/v1"
 	"github.com/ayflying/fndeck/server/internal/cmd"
 	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/bootstrap"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
@@ -556,10 +557,39 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	_ = artResp.Body.Close()
 
-	// 5. 验证真实 PostgreSQL 独立 Schema 隔离权限（专属账号只能在自己 Schema 建表，禁止读 public.users）
+	// 5. 验证独立 PostgreSQL 直连套餐门禁 + 权限隔离 + 原生增量计量 + 欠费封号解锁闭环
+	// 5.1 免费版套餐默认关闭 PG 直连，不应向容器注入 DATABASE_URL
+	if freeDSN := dispatchedSpec.EnvVars["DATABASE_URL"]; freeDSN != "" {
+		t.Fatalf("免费版套餐默认不应注入 DATABASE_URL，实际=%q", freeDSN)
+	}
+	if paidPlanID <= 0 {
+		t.Fatalf("未找到可用付费套餐验证 PG 直连能力")
+	}
+	// 5.2 切换至开启 allow_pg_direct 的付费套餐后重新发版，应注入隔离 DATABASE_URL
+	_, assignPaidRes := doJSON[map[string]any](t, baseURL, http.MethodPost, fmt.Sprintf("/api/v1/admin/billing/apps/%d/subscription", appID), aliceJWT, map[string]any{
+		"plan_id": paidPlanID, "duration_days": 30, "overage_payg": true, "remark": "集成测试开启 PG 直连",
+	})
+	if assignPaidRes.Code != 0 {
+		t.Fatalf("超管为测试应用分配付费套餐失败: %+v", assignPaidRes)
+	}
+	d3 := callMCP(t, baseURL, aiPAT, "tools/call", map[string]any{
+		"name": "deploy_code",
+		"arguments": map[string]any{
+			"app":          "score-board",
+			"files":        map[string]string{"index.js": "export default (req,res)=>res.end('v3')"},
+			"dependencies": `{"dependencies":{"nanoid":"^5.0.0"}}`,
+			"note":         "v3-paid-pg-direct",
+		},
+	})["result"].(map[string]any)["structuredContent"].(map[string]any)
+	if d3["release_id"] == nil {
+		t.Fatalf("升级付费套餐后重发失败: %+v", d3)
+	}
+	dockerFake.mu.Lock()
+	dispatchedSpec = dockerFake.lastSpecs[appID]
+	dockerFake.mu.Unlock()
 	tenantDSN := dispatchedSpec.EnvVars["DATABASE_URL"]
 	if tenantDSN == "" {
-		t.Fatalf("开启 enable_postgres 后未注入 DATABASE_URL")
+		t.Fatalf("付费套餐开启 enable_postgres 后未注入 DATABASE_URL")
 	}
 	tenantDB, err := sql.Open("postgres", tenantDSN)
 	if err != nil {
@@ -572,6 +602,73 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	if _, err = tenantDB.Exec(`SELECT id FROM public.users LIMIT 1`); err == nil {
 		t.Fatalf("安全红线失效：租户低权限账号竟然能读取 public.users！")
 	}
+	// 5.3 验证 PG 原生增量计量：先建基线，再经 DATABASE_URL 直连写入并强制统计落盘，二次采样应计入今日 WU
+	billSvc := billing.New()
+	billSvc.SampleAllAppPGDirectUsage(ctx)
+	beforeUsage := billing.DefaultMeter().GetTodayUsage(ctx, regAlice.Data.User.Id, appID)
+	for i := 0; i < 15; i++ {
+		if _, err = tenantDB.Exec(`INSERT INTO highscores (player) VALUES ($1)`, fmt.Sprintf("p-%d", i)); err != nil {
+			t.Fatalf("租户直连写入 highscores 失败: %v", err)
+		}
+	}
+	_, _ = tenantDB.Exec(`SELECT pg_stat_force_next_flush()`)
+	// 等待 PG 统计收集器刷新（通常毫秒级，最多轮询 1.5s）
+	var afterUsage billing.TodayUsageSnapshot
+	for retry := 0; retry < 15; retry++ {
+		billSvc.SampleAllAppPGDirectUsage(ctx)
+		afterUsage = billing.DefaultMeter().GetTodayUsage(ctx, regAlice.Data.User.Id, appID)
+		if afterUsage.DBWU > beforeUsage.DBWU {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if afterUsage.DBWU <= beforeUsage.DBWU {
+		t.Fatalf("PG 直连写入未计入原生增量 WU: before=%d after=%d", beforeUsage.DBWU, afterUsage.DBWU)
+	}
+	// 5.4 验证账户冻结/强制欠费自动封禁 PG 角色登录（NOLOGIN），解冻后自动解锁恢复直连
+	prevCfg := billing.CurrentConfig()
+	enforceCfg := prevCfg
+	enforceCfg.Enabled = true
+	enforceCfg.EnforceMode = billing.EnforceModeEnforce
+	billing.ApplyConfig(enforceCfg)
+	t.Cleanup(func() { billing.ApplyConfig(prevCfg) })
+
+	if _, err = billSvc.AdminAdjustAccount(ctx, regAlice.Data.User.Id, billing.AdjustInput{
+		EntryType:      billing.LedgerTypeAdminAdjust,
+		AmountMicro:    0,
+		Status:         billing.AccountStatusFrozen,
+		OperatorUserID: regAlice.Data.User.Id,
+		Remark:         "集成测试冻结验证 PG 封号",
+	}); err != nil {
+		t.Fatalf("冻结测试账户失败: %v", err)
+	}
+	blockedDB, _ := sql.Open("postgres", tenantDSN)
+	if pingErr := blockedDB.Ping(); pingErr == nil {
+		_ = blockedDB.Close()
+		t.Fatalf("账户冻结后 PG 专属角色应已切换 NOLOGIN 并拒绝直连登录")
+	}
+	_ = blockedDB.Close()
+
+	// 解冻并补充余额后应自动恢复 LOGIN 允许直连
+	if _, err = billSvc.AdminAdjustAccount(ctx, regAlice.Data.User.Id, billing.AdjustInput{
+		EntryType:      billing.LedgerTypeAdminAdjust,
+		AmountMicro:    10 * billing.MicroPerYuan,
+		Status:         billing.AccountStatusActive,
+		OperatorUserID: regAlice.Data.User.Id,
+		Remark:         "集成测试恢复账户验证 PG 解锁",
+	}); err != nil {
+		t.Fatalf("恢复测试账户失败: %v", err)
+	}
+	unblockedDB, err := sql.Open("postgres", tenantDSN)
+	if err != nil {
+		t.Fatalf("打开恢复后的租户 PG 连接失败: %v", err)
+	}
+	if pingErr := unblockedDB.Ping(); pingErr != nil {
+		_ = unblockedDB.Close()
+		t.Fatalf("账户恢复后 PG 专属角色应已自动解锁 LOGIN，实际错误: %v", pingErr)
+	}
+	_ = unblockedDB.Close()
+	billing.ApplyConfig(prevCfg)
 
 	// 6. 验证内置轻量 Data API（KV + Collection）与跨应用隔离
 	appADataToken := dispatchedSpec.EnvVars["FNDECK_DATA_TOKEN"]

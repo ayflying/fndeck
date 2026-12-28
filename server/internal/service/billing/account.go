@@ -675,6 +675,8 @@ func (s *Service) AdminAdjustAccount(ctx context.Context, targetUserID int64, in
 	}
 
 	s.meter.InvalidateUserCache(targetUserID)
+	// 账户调账/解冻/冻结后立即同步该用户名下所有独立 PG 角色的登录状态（秒级解锁或封号）
+	s.SyncUserPGRoleLogins(ctx, targetUserID)
 	audit.Record(ctx, "billing.account.adjust", "billing_account", fmt.Sprintf("u%d(%s)", targetUserID, targetUser.Username), map[string]any{
 		"entry_type":   entryType,
 		"amount_micro": in.AmountMicro,

@@ -48,6 +48,7 @@ type PlanQuota struct {
 	QuotaMonthlyStorageEgressMB    int64   `json:"quota_monthly_storage_egress_mb"`    // 内置云存储月度出网流量（MB/月）
 	QuotaStaticStorageMB           int64   `json:"quota_static_storage_mb"`            // 前端网页托管容量（MB）
 	QuotaMonthlyStaticEgressMB     int64   `json:"quota_monthly_static_egress_mb"`     // 前端网页托管月度出网流量（MB/月）
+	AllowPGDirect                  bool    `json:"allow_pg_direct"`                    // 是否允许容器通过 DATABASE_URL 直连独立 PostgreSQL Schema
 }
 
 // PlanView 表示面向前端展示的包月套餐模板视图。
@@ -91,15 +92,16 @@ type AppSubscriptionView struct {
 
 // ActivePlanBrief 用于应用列表与应用详情页轻量展示当前生效的应用套餐标签。
 type ActivePlanBrief struct {
-	PlanID      int64  `json:"plan_id"`
-	PlanCode    string `json:"plan_code"`
-	PlanName    string `json:"plan_name"`
-	PeriodStart string `json:"period_start"`
-	PeriodEnd   string `json:"period_end"`
-	DaysLeft    int    `json:"days_left"`
-	OveragePayg bool   `json:"overage_payg"`
-	AutoRenew   bool   `json:"auto_renew"`
-	PaidMicro   int64  `json:"paid_micro"`
+	PlanID        int64  `json:"plan_id"`
+	PlanCode      string `json:"plan_code"`
+	PlanName      string `json:"plan_name"`
+	PeriodStart   string `json:"period_start"`
+	PeriodEnd     string `json:"period_end"`
+	DaysLeft      int    `json:"days_left"`
+	OveragePayg   bool   `json:"overage_payg"`
+	AutoRenew     bool   `json:"auto_renew"`
+	PaidMicro     int64  `json:"paid_micro"`
+	AllowPGDirect bool   `json:"allow_pg_direct"`
 }
 
 // SavePlanInput 表示超管新建或更新套餐模板的参数。
@@ -156,6 +158,7 @@ func planQuotaFromEntity(p *entity.BillingPlans) PlanQuota {
 		QuotaMonthlyStorageEgressMB:    p.QuotaMonthlyStorageEgressMb,
 		QuotaStaticStorageMB:           p.QuotaStaticStorageMb,
 		QuotaMonthlyStaticEgressMB:     p.QuotaMonthlyStaticEgressMb,
+		AllowPGDirect:                  p.AllowPgDirect,
 	}
 }
 
@@ -364,15 +367,16 @@ func (s *Service) BindInitialAppSubscription(
 	s.meter.InvalidateAppSubscriptionCache(appID)
 	s.meter.InvalidateUserCache(ownerUserID)
 	return &ActivePlanBrief{
-		PlanID:      plan.Id,
-		PlanCode:    plan.Code,
-		PlanName:    plan.Name,
-		PeriodStart: gtime.New(now).Format("Y-m-d H:i:s"),
-		PeriodEnd:   gtime.New(periodEnd).Format("Y-m-d H:i:s"),
-		DaysLeft:    defaultPlanDurationDays,
-		OveragePayg: overagePayg,
-		AutoRenew:   autoRenew,
-		PaidMicro:   plan.PriceMonthMicro,
+		PlanID:        plan.Id,
+		PlanCode:      plan.Code,
+		PlanName:      plan.Name,
+		PeriodStart:   gtime.New(now).Format("Y-m-d H:i:s"),
+		PeriodEnd:     gtime.New(periodEnd).Format("Y-m-d H:i:s"),
+		DaysLeft:      defaultPlanDurationDays,
+		OveragePayg:   overagePayg,
+		AutoRenew:     autoRenew,
+		PaidMicro:     plan.PriceMonthMicro,
+		AllowPGDirect: plan.AllowPgDirect,
 	}, nil
 }
 
@@ -531,7 +535,14 @@ func (s *Service) GetAppActivePlanBrief(ctx context.Context, appID int64) *Activ
 	if err != nil || sub == nil {
 		return nil
 	}
-	return toActivePlanBrief(sub)
+	brief := toActivePlanBrief(sub)
+	if brief != nil && sub.PlanId > 0 {
+		var plan *entity.BillingPlans
+		if qErr := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Id: sub.PlanId}).Scan(&plan); qErr == nil && plan != nil {
+			brief.AllowPGDirect = plan.AllowPgDirect
+		}
+	}
+	return brief
 }
 
 // BatchGetAppActivePlanBriefs 批量获取多个应用的当前生效套餐轻量摘要（用于应用列表页，缺失自动补齐免费版）。
@@ -546,12 +557,17 @@ func (s *Service) BatchGetAppActivePlanBriefs(ctx context.Context, appIDs []int6
 		Where(do.AppSubscriptions{Status: SubStatusActive}).
 		Scan(&subs)
 
+	planDirectMap := s.loadPlanDirectMap(ctx)
 	now := time.Now()
 	for _, sub := range subs {
 		if sub.PeriodEnd != nil && now.After(sub.PeriodEnd.Time) {
 			continue
 		}
-		out[sub.AppId] = toActivePlanBrief(sub)
+		brief := toActivePlanBrief(sub)
+		if allow, ok := planDirectMap[sub.PlanId]; ok {
+			brief.AllowPGDirect = allow
+		}
+		out[sub.AppId] = brief
 	}
 	// 对缺失或已到期的应用逐一触发默认免费版刷新，确保前端永不出现“无套餐”空白
 	for _, appID := range appIDs {
@@ -560,6 +576,16 @@ func (s *Service) BatchGetAppActivePlanBriefs(ctx context.Context, appIDs []int6
 				out[appID] = brief
 			}
 		}
+	}
+	return out
+}
+
+func (s *Service) loadPlanDirectMap(ctx context.Context) map[int64]bool {
+	var plans []*entity.BillingPlans
+	_ = dao.BillingPlans.Ctx(ctx).Scan(&plans)
+	out := make(map[int64]bool, len(plans))
+	for _, p := range plans {
+		out[p.Id] = p.AllowPgDirect
 	}
 	return out
 }
@@ -577,20 +603,27 @@ func toActivePlanBrief(sub *entity.AppSubscriptions) *ActivePlanBrief {
 		pEnd = sub.PeriodEnd.Format("Y-m-d H:i:s")
 	}
 	return &ActivePlanBrief{
-		PlanID:      sub.PlanId,
-		PlanCode:    sub.PlanCode,
-		PlanName:    sub.PlanName,
-		PeriodStart: pStart,
-		PeriodEnd:   pEnd,
-		DaysLeft:    calcDaysLeft(sub.PeriodEnd),
-		OveragePayg: sub.OveragePayg,
-		AutoRenew:   sub.AutoRenew,
-		PaidMicro:   sub.PaidMicro,
+		PlanID:        sub.PlanId,
+		PlanCode:      sub.PlanCode,
+		PlanName:      sub.PlanName,
+		PeriodStart:   pStart,
+		PeriodEnd:     pEnd,
+		DaysLeft:      calcDaysLeft(sub.PeriodEnd),
+		OveragePayg:   sub.OveragePayg,
+		AutoRenew:     sub.AutoRenew,
+		PaidMicro:     sub.PaidMicro,
+		AllowPGDirect: parseQuotaSnapshot(sub.QuotaSnapshotJson).AllowPGDirect,
 	}
 }
 
 func (s *Service) buildAppSubscriptionView(ctx context.Context, sub *entity.AppSubscriptions, appRec *entity.Apps, wsSlug, username string, planPriceMap map[int64]int64) AppSubscriptionView {
 	quota := parseQuotaSnapshot(sub.QuotaSnapshotJson)
+	if sub.PlanId > 0 {
+		var planRec *entity.BillingPlans
+		if qErr := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Id: sub.PlanId}).Scan(&planRec); qErr == nil && planRec != nil {
+			quota.AllowPGDirect = planRec.AllowPgDirect
+		}
+	}
 	var periodStart, periodEnd time.Time
 	if sub.PeriodStart != nil {
 		periodStart = sub.PeriodStart.Time
@@ -946,6 +979,7 @@ func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, is
 
 	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
 	s.meter.InvalidateUserCache(ownerUserID)
+	s.SyncAppPGRoleLoginByID(ctx, appRec.Id)
 	audit.Record(ctx, "billing.app_subscription."+changeAction, "app_subscription", fmt.Sprintf("app%d(%s)/%s", appRec.Id, appLabel, plan.Code), map[string]any{
 		"app_id":        appRec.Id,
 		"plan_id":       plan.Id,
@@ -989,6 +1023,7 @@ func (s *Service) UpdateAppSubscriptionSettings(ctx context.Context, operatorUse
 	}
 	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
 	s.meter.InvalidateUserCache(ws.OwnerUserId)
+	s.SyncAppPGRoleLoginByID(ctx, appRec.Id)
 	audit.Record(ctx, "billing.app_subscription.settings", "app_subscription", fmt.Sprintf("app%d(%s/%s)", appRec.Id, ws.Slug, appRec.Slug), map[string]any{
 		"app_id":       appRec.Id,
 		"overage_payg": overagePayg,
@@ -1079,6 +1114,7 @@ func (s *Service) DowngradeAppSubscriptionToFree(ctx context.Context, operatorUs
 
 	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
 	s.meter.InvalidateUserCache(ownerUserID)
+	s.SyncAppPGRoleLoginByID(ctx, appRec.Id)
 	audit.Record(ctx, "billing.app_subscription.downgrade_free", "app_subscription", fmt.Sprintf("app%d(%s)/%s", appRec.Id, appLabel, sub.PlanCode), map[string]any{
 		"app_id":          appRec.Id,
 		"subscription_id": sub.Id,
@@ -1129,6 +1165,7 @@ func (s *Service) AdminSavePlan(ctx context.Context, operatorUserID int64, in Sa
 		QuotaMonthlyStorageEgressMb:    in.QuotaMonthlyStorageEgressMB,
 		QuotaStaticStorageMb:           in.QuotaStaticStorageMB,
 		QuotaMonthlyStaticEgressMb:     in.QuotaMonthlyStaticEgressMB,
+		AllowPgDirect:                  in.AllowPGDirect,
 	}
 
 	var targetID int64
@@ -1283,6 +1320,7 @@ func (s *Service) AdminAssignAppSubscription(ctx context.Context, operatorUserID
 
 	s.meter.InvalidateAppSubscriptionCache(targetAppID)
 	s.meter.InvalidateUserCache(ws.OwnerUserId)
+	s.SyncAppPGRoleLoginByID(ctx, targetAppID)
 	audit.Record(ctx, "billing.app_subscription.admin_assign", "app_subscription", fmt.Sprintf("app%d(%s/%s)/%s", targetAppID, ws.Slug, appRec.Slug, plan.Code), map[string]any{
 		"operator_id":   operatorUserID,
 		"app_id":        targetAppID,
