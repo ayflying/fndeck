@@ -303,10 +303,9 @@ onMounted(() => {
 }
 
 .header-inner {
-  max-width: 1240px;
+  width: 100%;
   height: 72px;
-  margin: 0 auto;
-  padding: 0 32px;
+  padding: 0 clamp(20px, 3vw, 48px);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -443,9 +442,8 @@ onMounted(() => {
 }
 
 .docs-banner-inner {
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 0 32px;
+  width: 100%;
+  padding: 0 clamp(20px, 3vw, 48px);
 }
 
 .banner-badge {
@@ -472,7 +470,6 @@ onMounted(() => {
 
 .docs-banner p {
   margin: 0;
-  max-width: 820px;
   font-size: 15px;
   line-height: 1.75;
   color: #475569;
@@ -505,11 +502,10 @@ onMounted(() => {
   font-weight: 600;
 }
 
-/* 主体两栏 */
+/* 主体两栏（全屏流式宽度，零 max-width 限制） */
 .docs-layout {
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 36px 32px 80px;
+  width: 100%;
+  padding: 36px clamp(20px, 3vw, 48px) 80px;
   display: grid;
   grid-template-columns: 276px minmax(0, 1fr);
   gap: 36px;

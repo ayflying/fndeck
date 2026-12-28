@@ -171,7 +171,7 @@ onMounted(() => {
     </PageHeader>
 
     <!-- 令牌模式创建成功回执卡片 -->
-    <div v-if="createdAccessToken" class="deck-panel p-6 flex flex-col gap-4 max-w-3xl">
+    <div v-if="createdAccessToken" class="w-full deck-panel p-6 flex flex-col gap-4">
       <div class="flex items-center gap-2 text-sm font-semibold" style="color: var(--ok)">
         <CheckCircle2 class="w-4 h-4 shrink-0" />
         <span>应用 {{ createdAppSlug }} 已创建成功！请立即保存一次性访问令牌（离开页面后不再明文展示）：</span>

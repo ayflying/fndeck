@@ -350,10 +350,9 @@ onMounted(async () => {
 }
 
 .header-inner {
-  max-width: 1240px;
+  width: 100%;
   height: 72px;
-  margin: 0 auto;
-  padding: 0 32px;
+  padding: 0 clamp(20px, 3vw, 48px);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -520,14 +519,12 @@ onMounted(async () => {
 .hero-inner {
   position: relative;
   z-index: 1;
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 0 32px;
+  width: 100%;
+  padding: 0 clamp(20px, 3vw, 48px);
 }
 
 .hero-copy {
-  max-width: 820px;
-  margin: 0 auto;
+  width: 100%;
   text-align: center;
 }
 
@@ -541,7 +538,6 @@ onMounted(async () => {
 }
 
 .hero-lead {
-  max-width: 680px;
   margin: 22px auto 0;
   font-size: 17px;
   line-height: 1.75;
@@ -628,11 +624,11 @@ onMounted(async () => {
 }
 
 .hero-showcase-wrap {
-  max-width: 1120px;
-  margin: 52px auto 0;
+  width: 100%;
+  margin: 52px 0 0;
 }
 
-/* 通用板块布局 */
+/* 通用板块布局（全屏流式宽度，零 max-width 限制） */
 .section-band {
   padding: 92px 0;
   background: #ffffff;
@@ -645,14 +641,13 @@ onMounted(async () => {
 }
 
 .section-container {
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 0 32px;
+  width: 100%;
+  padding: 0 clamp(20px, 3vw, 48px);
 }
 
 .section-head {
-  max-width: 720px;
-  margin: 0 auto 52px;
+  width: 100%;
+  margin: 0 0 52px;
   text-align: center;
 }
 
@@ -775,13 +770,12 @@ onMounted(async () => {
   color: #475569;
 }
 
-/* 常见问题 */
+/* 常见问题（宽屏双列铺满，窄屏单列） */
 .faq-grid {
-  max-width: 920px;
-  margin: 0 auto;
+  width: 100%;
   display: grid;
-  grid-template-columns: 1fr;
-  gap: 14px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
 }
 
 .faq-item {
@@ -883,9 +877,8 @@ onMounted(async () => {
 }
 
 .footer-inner {
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 26px 32px;
+  width: 100%;
+  padding: 26px clamp(20px, 3vw, 48px);
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -964,7 +957,8 @@ onMounted(async () => {
   }
 
   .cap-grid,
-  .workflow-grid {
+  .workflow-grid,
+  .faq-grid {
     grid-template-columns: 1fr;
   }
 

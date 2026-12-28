@@ -54,9 +54,8 @@ import { homeDocCards } from '@/data/devDocs';
 }
 
 .docs-container {
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 0 32px;
+  width: 100%;
+  padding: 0 clamp(20px, 3vw, 48px);
 }
 
 .docs-head {
@@ -69,7 +68,8 @@ import { homeDocCards } from '@/data/devDocs';
 }
 
 .docs-head-copy {
-  max-width: 720px;
+  flex: 1;
+  min-width: 280px;
 }
 
 .docs-kicker {

@@ -405,14 +405,13 @@ const formatMB = (mb: number) => formatQuotaMB(mb);
 }
 
 .band-container {
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 0 32px;
+  width: 100%;
+  padding: 0 clamp(20px, 3vw, 48px);
 }
 
 .band-head {
-  max-width: 720px;
-  margin: 0 auto 52px;
+  width: 100%;
+  margin: 0 0 52px;
   text-align: center;
 }
 
@@ -436,6 +435,18 @@ const formatMB = (mb: number) => formatQuotaMB(mb);
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 24px;
+}
+
+@media (min-width: 1520px) {
+  .plans-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1920px) {
+  .plans-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
 }
 
 .plan-card {
