@@ -44,9 +44,10 @@ type gatewaySession struct {
 	clientIP     string
 	session      *yamux.Session
 	supportsGzip bool
-	draining     atomic.Bool
-	activeConns  atomic.Int64
-	closed       chan struct{}
+	draining        atomic.Bool
+	activeConns     atomic.Int64
+	activeLongConns atomic.Int64
+	closed          chan struct{}
 
 	mu           sync.RWMutex
 	manualMeta   AssignedGateway           // 控制台 DB 人工配置（AgentWSURL / PeerURL 可留空）
@@ -126,14 +127,18 @@ func (gs *gatewaySession) hasNode(nodeUID string) bool {
 	return ok
 }
 
+// GatewayVersionCallback 在边缘网关携带版本与自更新能力心跳上报时触发，供自动更新引擎实现“重连即检版本”。
+type GatewayVersionCallback func(ctx context.Context, gatewayUID, version, commit string, selfUpdateCapable bool)
+
 // GatewayHub 维护 Hub 中枢与全部纯边缘 Gateway 的控制长连接，
-// 调度策略拆分在 gateway_scheduler.go，全网联防广播拆分在 gateway_ban_bus.go。
+// 调度策略拆分在 gateway_scheduler.go，全网联防广播拆分在 gateway_ban_bus.go，多副本转发拆分在 gateway_peer.go。
 type GatewayHub struct {
 	mu           sync.RWMutex
 	sessions     map[string]*gatewaySession
 	agentHub     *Hub
 	provider     GatewaySnapshotProvider
 	nodeRegionFn func(nodeUID string) string // 可选地域查询覆盖钩子（便于测试与扩展）
+	versionCb    GatewayVersionCallback      // 可选版本上报回调（供自动更新重连触发检查）
 	upgrader     websocket.Upgrader
 	schedVersion atomic.Int64
 
@@ -194,6 +199,13 @@ func (gh *GatewayHub) SetNodeRegionResolver(fn func(nodeUID string) string) {
 	gh.mu.Unlock()
 }
 
+// SetVersionCallback 注册边缘网关版本心跳观测回调，用于重连后及时触发版本对账与防抖滚动升级。
+func (gh *GatewayHub) SetVersionCallback(cb GatewayVersionCallback) {
+	gh.mu.Lock()
+	gh.versionCb = cb
+	gh.mu.Unlock()
+}
+
 func (gh *GatewayHub) resolveNodeRegion(nodeUID string) string {
 	gh.mu.RLock()
 	fn := gh.nodeRegionFn
@@ -234,40 +246,58 @@ func (gh *GatewayHub) EffectiveEndpoint(gatewayUID string) (effectiveWS, source,
 	return effectiveWS, source, effectivePeer, reportedPublic, hostIPs, true
 }
 
-// IsOnline 判断指定边缘网关当前是否保持活跃控制长连接。
+// IsOnline 判断指定边缘网关当前是否保持活跃控制长连接（多 Hub 集群下自动兼容远端副本）。
 func (gh *GatewayHub) IsOnline(gatewayUID string) bool {
-	gh.mu.RLock()
-	gs := gh.sessions[strings.TrimSpace(gatewayUID)]
-	gh.mu.RUnlock()
-	return gs != nil && gs.session != nil && !gs.session.IsClosed()
+	uid := strings.TrimSpace(gatewayUID)
+	if gh.hasLocalGatewaySession(uid) {
+		return true
+	}
+	return gh.FindGatewayOwnerPeer(context.Background(), uid) != ""
 }
 
-// GatewayMeta 返回指定在线边缘网关最近一次心跳上报的版本与自更新能力。
+// GatewayMeta 返回指定在线边缘网关最近一次心跳上报的版本与自更新能力（多 Hub 集群下回落读取 Redis 共享缓存）。
 func (gh *GatewayHub) GatewayMeta(gatewayUID string) (GatewayRuntimeMeta, bool) {
+	uid := strings.TrimSpace(gatewayUID)
 	gh.mu.RLock()
-	gs := gh.sessions[strings.TrimSpace(gatewayUID)]
+	gs := gh.sessions[uid]
 	gh.mu.RUnlock()
-	if gs == nil || gs.session == nil || gs.session.IsClosed() {
-		return GatewayRuntimeMeta{}, false
+	if gs != nil && gs.session != nil && !gs.session.IsClosed() {
+		gs.mu.RLock()
+		rm := gs.runtimeMeta
+		gs.mu.RUnlock()
+		return rm, true
 	}
-	gs.mu.RLock()
-	rm := gs.runtimeMeta
-	gs.mu.RUnlock()
-	return rm, true
+	if rt, ok := gh.loadGatewayPeerRuntime(context.Background(), uid); ok {
+		return rt.Meta, true
+	}
+	return GatewayRuntimeMeta{}, false
 }
 
-// CallGatewayControl 向指定在线边缘网关发送下行控制指令并等待 JSON 回执。
-func (gh *GatewayHub) CallGatewayControl(ctx context.Context, gatewayUID string, timeout time.Duration, command string, payload any, out any) error {
+// GatewayActiveLongConns 返回目标在线边缘网关当前的活跃长连接数（如 WebSocket 游戏房间），多 Hub 下自动查共享缓存。
+func (gh *GatewayHub) GatewayActiveLongConns(gatewayUID string) int64 {
+	uid := strings.TrimSpace(gatewayUID)
 	gh.mu.RLock()
-	gs := gh.sessions[strings.TrimSpace(gatewayUID)]
+	gs := gh.sessions[uid]
 	gh.mu.RUnlock()
-	if gs == nil || gs.session == nil || gs.session.IsClosed() {
-		return gerror.NewCode(gcode.CodeNotFound, "目标边缘网关当前不在线："+gatewayUID)
+	if gs != nil && gs.session != nil && !gs.session.IsClosed() {
+		return gs.activeLongConns.Load()
 	}
-	if timeout <= 0 {
-		timeout = 15 * time.Second
+	if rt, ok := gh.loadGatewayPeerRuntime(context.Background(), uid); ok {
+		return rt.ActiveLongConns
 	}
-	return CallControlStreamWithOptions(ctx, gs.session, timeout, command, payload, out, gs.supportsGzip)
+	return 0
+}
+
+// CallGatewayControl 向指定在线边缘网关发送下行控制指令并等待 JSON 回执（本地无会话时自动跨 Hub 副本转发）。
+func (gh *GatewayHub) CallGatewayControl(ctx context.Context, gatewayUID string, timeout time.Duration, command string, payload any, out any) error {
+	uid := strings.TrimSpace(gatewayUID)
+	if gh.hasLocalGatewaySession(uid) {
+		return gh.callLocalGatewayControl(ctx, uid, timeout, command, payload, out)
+	}
+	if peerURL := gh.FindGatewayOwnerPeer(ctx, uid); peerURL != "" {
+		return gh.forwardGatewayControlToPeer(ctx, peerURL, uid, timeout, command, payload, out)
+	}
+	return gerror.NewCode(gcode.CodeNotFound, "目标边缘网关当前不在线："+uid)
 }
 
 // CallGatewaySelfUpdate 向目标在线边缘网关下发自更新指令（允许最长 210 秒用于镜像拉取与 Helper 启动）。
@@ -394,6 +424,7 @@ func (gh *GatewayHub) HandleGatewayConnect(r *ghttp.Request) {
 	}
 	gh.sessions[gwUID] = gs
 	gh.mu.Unlock()
+	gh.registerGatewayPeer(context.Background(), gs)
 
 	// 上线后立即强制推送完整路由与联防封禁快照，并重新调度所有在线 Agent 自动接入新网关
 	go func() {
@@ -412,11 +443,14 @@ func (gh *GatewayHub) HandleGatewayConnect(r *ghttp.Request) {
 	}
 	gh.mu.Unlock()
 
-	if provider != nil {
+	takenOver := gh.unregisterGatewayPeer(context.Background(), gwUID)
+	if !takenOver && provider != nil {
 		provider.OnGatewayDisconnect(gwUID)
 	}
 	// 网关离线后立刻通知在线 Agent 摘除失效隧道
-	go gh.ReconcileAllAgents(context.Background())
+	if !takenOver {
+		go gh.ReconcileAllAgents(context.Background())
+	}
 }
 
 func (gh *GatewayHub) acceptGatewayStreams(gs *gatewaySession) {
@@ -446,6 +480,7 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		var hb GatewayHeartbeatPayload
 		_ = ParseRawJSON(env.Payload, &hb)
 		gs.activeConns.Store(int64(hb.ActiveConns))
+		gs.activeLongConns.Store(int64(hb.ActiveLongConns))
 		if hb.NodeUIDsOmitted {
 			// 网关差量心跳省略未变化的 NodeUIDs 时，从内存会话回填给指标持久化，避免误清空已连节点表
 			gs.mu.RLock()
@@ -525,8 +560,20 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 		// 先回执释放流再异步持久化，避免主库抖动拖慢网关心跳
 		_ = WriteControlResponseEnvelope(st, resp, gs.supportsGzip)
 		_ = st.Close()
+		gh.registerGatewayPeer(context.Background(), gs)
 		if provider != nil {
 			provider.OnGatewayHeartbeat(gs.gatewayUID, hb)
+		}
+		gh.mu.RLock()
+		verCb := gh.versionCb
+		gh.mu.RUnlock()
+		if verCb != nil {
+			gs.mu.RLock()
+			rm := gs.runtimeMeta
+			gs.mu.RUnlock()
+			if rm.Version != "" || rm.BuildCommit != "" {
+				go verCb(context.Background(), gs.gatewayUID, rm.Version, rm.BuildCommit, rm.SelfUpdateCapable)
+			}
 		}
 		if endpointChanged {
 			go gh.ReconcileAllAgents(context.Background())

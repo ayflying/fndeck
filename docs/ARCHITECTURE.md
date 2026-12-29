@@ -172,6 +172,80 @@
 | **扩展纯边缘网关档（可选）** | `docker compose --profile gateway up -d` 或独立服务器运行 `fndeck-gateway` | 仅 `gateway`（零主库依赖） | 配合 `FNDECK_ROLE=control` 实现控数分离；仅需配置 `FNDECK_HUB_WS_URL`、令牌与 `FNDECK_PUBLIC_URL`，连上 Hub 后自动上报并调度全网 Agent 建连。 |
 | **外接托管/集群档** | 修改 `.env` 连接串 | 仅 `hub`（可多副本） | 将 `FNDECK_DB_DSN` / `FNDECK_REDIS_URL` 指向外部高可用 PostgreSQL 集群与 Redis Cluster，编排与业务代码零改动平滑扩容。 |
 
+### 4.6 双 Hub + 多边缘网关零停机平滑滚动升级与 Nginx 前置参考
+
+当生产环境部署 **≥ 2 台 Hub + ≥ 2 台边缘网关 + ≥ 2 台同池算力节点** 时，可实现端到端平滑升级流水线：
+
+1. **阶段一：双 Hub 顺序升级（前置 Nginx 零报错摘流）**
+   - 每台 Hub 配置唯一的 `FNDECK_HUB_PEER_URL`（如 `http://10.0.0.11:18000`、`http://10.0.0.12:18000`）、相同的 `FNDECK_HUB_REPLICAS=2` 与共享 Redis / PostgreSQL；
+   - Hub 收到 `SIGTERM` 停机信号时自动将 `/health` 置为 `503`（`status: "draining"`）并维持 `FNDECK_HUB_SHUTDOWN_DRAIN_SEC`（默认 5 秒）供前置反代摘流与在途请求排空；
+   - 外层部署先升级 `hub-1` 至 `/health` 返回 `200`，再升级 `hub-2` 至 `/health` 返回 `200`。
+2. **阶段二：多 Hub 版本共识门禁 + 重连即检版本**
+   - 各 Hub 持续向 Redis 登记集群成员（5 分钟 TTL）与实时版本心跳（25 秒 TTL）；
+   - 仅当**全部 Hub 副本均在线、非排空、且版本与 commit 完全一致并稳定保持 20 秒**时，才放行下游自动滚动升级；
+   - 旧版 Gateway / Agent 重连上报版本不符后，通过 15 秒防抖窗口自动聚合成同一批队列，无需干等定时巡检周期。
+3. **阶段三：严格串行滚动（先边缘网关 → 后算力节点，含 60 秒长连接排空）**
+   - **边缘网关逐台滚动**（支持跨 Hub 副本控制转发）：先下发 `draining=true`（`/health` 变 `503`）→ 等待前置反代摘流缓冲（默认 10 秒）→ 等待活跃长连接 `active_long_conns` 自然归零（默认上限 60 秒）→ 容器替换重连确认健康 → 自动解除 `draining`；
+   - **算力节点逐台滚动**：自动标记 `draining` → 同池健康节点预热就绪并原子切流（同步推送网关快照）→ 等待源节点旧容器活跃长连接自然归零（默认上限 60 秒）→ 清理旧容器并重建 Agent → 重连确认健康后自动解除 `draining`；
+   - 可在控制台「节点与资源池 → 自动更新策略」中配置可选维护时间窗（如 `03:00-06:00`）与「单副本组件有活跃长连接时延后自动更新」。
+
+**Nginx 前置参考配置（双 Hub + 双边缘网关）：**
+
+```nginx
+upstream fndeck_hub {
+    server 10.0.0.11:18000 max_fails=2 fail_timeout=10s;
+    server 10.0.0.12:18000 max_fails=2 fail_timeout=10s;
+    keepalive 64;
+}
+
+upstream fndeck_gateway {
+    server 10.0.0.11:18080 max_fails=2 fail_timeout=10s;
+    server 10.0.0.12:18080 max_fails=2 fail_timeout=10s;
+    keepalive 128;
+}
+
+# 1. 控制面与隧道入口（fn.example.com）
+server {
+    listen 443 ssl http2;
+    server_name fn.example.com;
+
+    location / {
+        proxy_pass http://fndeck_hub;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+        # Hub 排空返回 503 或重启瞬间自动无感切到另一台健康 Hub
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+    }
+}
+
+# 2. 业务泛域名入口（*.fn.example.com，指向多活边缘网关）
+server {
+    listen 443 ssl http2;
+    server_name *.fn.example.com;
+
+    location / {
+        proxy_pass http://fndeck_gateway;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+    }
+}
+```
+
+> 提示：若前置反向代理支持主动健康检查（如带 `nginx_upstream_check_module` 的 Nginx / OpenResty、Caddy 或 HAProxy），建议每 2 秒探测 `/health`（连续 2 次非 200 即摘除），配合网关 `gateway_pre_drain_sec=10s` 与 `long_conn_drain_timeout_sec=60s` 可实现更快的零报错摘流。
+
 ---
 
 ## 5. 多用户、工作空间与 RBAC 权限模型

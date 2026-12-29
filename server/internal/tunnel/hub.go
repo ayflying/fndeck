@@ -33,6 +33,9 @@ type DisconnectCallback func(ctx context.Context, nodeUID string)
 // ConnectCallback 在 Agent 完成握手并登记上线后异步触发，供控制面执行常驻应用对账与僵尸容器清理。
 type ConnectCallback func(ctx context.Context, nodeUID string)
 
+// AgentVersionCallback 在 Agent 上报版本与自更新能力心跳时触发，供自动更新引擎实现“重连即检版本”。
+type AgentVersionCallback func(ctx context.Context, nodeUID, version, commit string, selfUpdateCapable bool)
+
 // AgentRuntimeMeta 保存内存中枢最近一次从在线 Agent 心跳观测到的版本与自更新能力元信息。
 type AgentRuntimeMeta struct {
 	AgentVersion      string
@@ -52,8 +55,10 @@ type agentSession struct {
 	dataSessions []*yamux.Session // 并行数据隧道会话池（多条独立底层 TCP/WSS 连接，消除单连接 TCP 队头阻塞与锁竞争）
 	mu           sync.Mutex
 	closed       chan struct{}
-	hostedApps   map[int64]bool // 当前会话已确认托管（心跳上报或本次已下发）的应用集合
-	meta         AgentRuntimeMeta
+	hostedApps       map[int64]bool // 当前会话已确认托管（心跳上报或本次已下发）的应用集合
+	appActiveConns   map[int64]int  // 最近一次心跳上报的各应用活跃连接数
+	totalActiveConns int64          // 最近一次心跳上报的本节点总活跃连接数
+	meta             AgentRuntimeMeta
 }
 
 // isAlive 返回该节点是否至少持有 1 条活跃的底层控制或数据隧道。
@@ -113,6 +118,7 @@ type Hub struct {
 	heartbeatCb  HeartbeatCallback
 	disconnectCb DisconnectCallback
 	connectCb    ConnectCallback
+	versionCb    AgentVersionCallback
 	upgrader     websocket.Upgrader
 }
 
@@ -155,6 +161,13 @@ func (h *Hub) SetConnectCallback(cb ConnectCallback) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.connectCb = cb
+}
+
+// SetVersionCallback 注册 Agent 版本心跳观测回调，用于重连后及时触发版本对账与防抖滚动升级。
+func (h *Hub) SetVersionCallback(cb AgentVersionCallback) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.versionCb = cb
 }
 
 // MarkAppHosted 记录指定节点当前已托管某应用（版本下发成功或心跳确认后调用）。
@@ -200,18 +213,120 @@ func (h *Hub) ClientIP(nodeUID string) string {
 	return as.clientIP
 }
 
-// AgentMeta 返回在线 Agent 最近上报的版本与自更新能力元信息。
+// AgentMeta 返回在线 Agent 最近上报的版本与自更新能力元信息（多 Hub 集群下自动回落读取 Redis 共享缓存）。
 func (h *Hub) AgentMeta(nodeUID string) (AgentRuntimeMeta, bool) {
 	h.mu.RLock()
 	as := h.sessions[nodeUID]
 	h.mu.RUnlock()
-	if as == nil || !as.isAlive() {
+	if as != nil && as.isAlive() {
+		as.mu.Lock()
+		meta := as.meta
+		as.mu.Unlock()
+		return meta, true
+	}
+	return h.loadPeerAgentMeta(context.Background(), nodeUID)
+}
+
+// NodeActiveConns 返回指定算力节点当前的总活跃连接数（含长连接），多 Hub 下自动回落读取 Redis 共享缓存。
+func (h *Hub) NodeActiveConns(nodeUID string) int64 {
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as != nil && as.isAlive() {
+		as.mu.Lock()
+		total := as.totalActiveConns
+		as.mu.Unlock()
+		return total
+	}
+	if snap, ok := h.loadPeerNodeConns(context.Background(), nodeUID); ok {
+		return snap.Total
+	}
+	return 0
+}
+
+// AppActiveConnsOnNode 返回指定应用在指定算力节点上的当前活跃连接数，多 Hub 下自动回落读取 Redis 共享缓存。
+func (h *Hub) AppActiveConnsOnNode(nodeUID string, appID int64) int {
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as != nil && as.isAlive() {
+		as.mu.Lock()
+		n := as.appActiveConns[appID]
+		as.mu.Unlock()
+		return n
+	}
+	if snap, ok := h.loadPeerNodeConns(context.Background(), nodeUID); ok {
+		return snap.ByApp[appID]
+	}
+	return 0
+}
+
+type peerNodeConnsCache struct {
+	Total int64         `json:"total"`
+	ByApp map[int64]int `json:"by_app"`
+}
+
+func peerAgentMetaKey(nodeUID string) string {
+	return "fnd:tunnel:meta:" + strings.TrimSpace(nodeUID)
+}
+
+func peerNodeConnsKey(nodeUID string) string {
+	return "fnd:tunnel:conns:" + strings.TrimSpace(nodeUID)
+}
+
+func (h *Hub) syncPeerAgentRuntime(ctx context.Context, nodeUID string, meta AgentRuntimeMeta, totalConns int64, byApp map[int64]int) {
+	rc := redisclient.Default()
+	if rc == nil || !h.ClusterMode() {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	pipe := rc.Pipeline()
+	if meta.AgentVersion != "" || meta.BuildCommit != "" {
+		if raw, err := json.Marshal(meta); err == nil {
+			pipe.Set(rCtx, peerAgentMetaKey(nodeUID), raw, peerOwnerTTL)
+		}
+	}
+	if rawC, err := json.Marshal(peerNodeConnsCache{Total: totalConns, ByApp: byApp}); err == nil {
+		pipe.Set(rCtx, peerNodeConnsKey(nodeUID), rawC, peerOwnerTTL)
+	}
+	_, _ = pipe.Exec(rCtx)
+}
+
+func (h *Hub) loadPeerAgentMeta(ctx context.Context, nodeUID string) (AgentRuntimeMeta, bool) {
+	rc := redisclient.Default()
+	if rc == nil {
 		return AgentRuntimeMeta{}, false
 	}
-	as.mu.Lock()
-	meta := as.meta
-	as.mu.Unlock()
-	return meta, true
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	raw, err := rc.Get(rCtx, peerAgentMetaKey(nodeUID)).Bytes()
+	if err != nil || len(raw) == 0 {
+		return AgentRuntimeMeta{}, false
+	}
+	var out AgentRuntimeMeta
+	if json.Unmarshal(raw, &out) != nil {
+		return AgentRuntimeMeta{}, false
+	}
+	return out, true
+}
+
+func (h *Hub) loadPeerNodeConns(ctx context.Context, nodeUID string) (peerNodeConnsCache, bool) {
+	rc := redisclient.Default()
+	if rc == nil {
+		return peerNodeConnsCache{}, false
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	raw, err := rc.Get(rCtx, peerNodeConnsKey(nodeUID)).Bytes()
+	if err != nil || len(raw) == 0 {
+		return peerNodeConnsCache{}, false
+	}
+	var out peerNodeConnsCache
+	if json.Unmarshal(raw, &out) != nil {
+		return peerNodeConnsCache{}, false
+	}
+	return out, true
 }
 
 // HostIPs 返回在线 Agent 上报的宿主机候选可达 IP 列表（自动将隧道来源 clientIP 置顶去重）。
@@ -429,6 +544,22 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 					h.mu.Unlock()
 					h.syncPeerReplicas(context.Background(), hb.AppReplicas)
 				}
+				// 实时刷新本节点各应用活跃连接数与总连接数，供排空长连接等待与单副本保护查询
+				var totalConns int64
+				byApp := make(map[int64]int, len(hb.AppActiveConns))
+				for appID, c := range hb.AppActiveConns {
+					if c > 0 {
+						byApp[appID] = c
+						totalConns += int64(c)
+					}
+				}
+				as.mu.Lock()
+				as.appActiveConns = byApp
+				as.totalActiveConns = totalConns
+				curMeta := as.meta
+				as.mu.Unlock()
+				h.syncPeerAgentRuntime(context.Background(), as.nodeUID, curMeta, totalConns, byApp)
+
 				// 先回复心跳确认并释放 yamux 流，再执行主库状态落盘，
 				// 避免磁盘短暂抖动导致 Agent 心跳 5s 超时或流堆积。
 				_ = WriteControlResponseEnvelope(st, ControlEnvelope{
@@ -438,6 +569,12 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 				_ = st.Close()
 				if hbCb != nil {
 					hbCb(context.Background(), as.nodeUID, hb)
+				}
+				h.mu.RLock()
+				verCb := h.versionCb
+				h.mu.RUnlock()
+				if verCb != nil && (curMeta.AgentVersion != "" || curMeta.BuildCommit != "") {
+					go verCb(context.Background(), as.nodeUID, curMeta.AgentVersion, curMeta.BuildCommit, curMeta.SelfUpdateCapable)
 				}
 			}
 		}(stream)

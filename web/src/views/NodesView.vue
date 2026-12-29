@@ -96,9 +96,16 @@ const autoUpdateCfg = ref<AutoUpdateConfigView>({
   auto_update_gateway: true,
   check_interval_min: 10,
   canary_wait_sec: 90,
+  long_conn_drain_timeout_sec: 60,
+  gateway_pre_drain_sec: 10,
+  maintenance_window: '',
+  defer_single_replica_when_busy: true,
   agent_image_override: '',
   gateway_image_override: '',
 });
+const hubClusterMode = ref(false);
+const hubClusterReady = ref(true);
+const hubClusterMessage = ref('');
 const agentRolloutRunning = ref(false);
 const gatewayRolloutRunning = ref(false);
 const autoUpdateSaving = ref(false);
@@ -108,6 +115,10 @@ const autoUpdateForm = reactive<AutoUpdateConfigView>({
   auto_update_gateway: true,
   check_interval_min: 10,
   canary_wait_sec: 90,
+  long_conn_drain_timeout_sec: 60,
+  gateway_pre_drain_sec: 10,
+  maintenance_window: '',
+  defer_single_replica_when_busy: true,
   agent_image_override: '',
   gateway_image_override: '',
 });
@@ -289,7 +300,13 @@ async function loadData(silent = false) {
     hubBuildCommit.value =
       nodeRes.hub_build_commit || gwRes.hub_build_commit || cfgRes?.hub_build_commit || hubBuildCommit.value;
     if (cfgRes) {
-      autoUpdateCfg.value = { ...cfgRes.config };
+      autoUpdateCfg.value = {
+        ...autoUpdateCfg.value,
+        ...cfgRes.config,
+      };
+      hubClusterMode.value = !!cfgRes.hub_cluster_mode;
+      hubClusterReady.value = cfgRes.hub_cluster_ready ?? true;
+      hubClusterMessage.value = cfgRes.hub_cluster_message || '';
       agentRolloutRunning.value = !!cfgRes.agent_rollout_running;
       gatewayRolloutRunning.value = !!cfgRes.gateway_rollout_running;
     }
@@ -345,6 +362,10 @@ async function saveAutoUpdateModal() {
       auto_update_gateway: autoUpdateForm.auto_update_gateway,
       check_interval_min: Number(autoUpdateForm.check_interval_min) || 10,
       canary_wait_sec: Number(autoUpdateForm.canary_wait_sec) || 90,
+      long_conn_drain_timeout_sec: Math.max(0, Number(autoUpdateForm.long_conn_drain_timeout_sec ?? 60)),
+      gateway_pre_drain_sec: Number(autoUpdateForm.gateway_pre_drain_sec) || 10,
+      maintenance_window: (autoUpdateForm.maintenance_window || '').trim(),
+      defer_single_replica_when_busy: !!autoUpdateForm.defer_single_replica_when_busy,
       agent_image_override: autoUpdateForm.agent_image_override.trim(),
       gateway_image_override: autoUpdateForm.gateway_image_override.trim(),
     });
@@ -1171,6 +1192,17 @@ onBeforeUnmount(() => stopUpdatePolling());
       @close="autoUpdateModalOpen = false"
     >
       <div class="flex flex-col gap-3.5">
+        <div
+          v-if="hubClusterMode && hubClusterMessage"
+          class="px-3 py-2 rounded-md border text-xs"
+          :style="
+            hubClusterReady
+              ? 'border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.08); color: var(--text-main)'
+              : 'border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.08); color: var(--text-main)'
+          "
+        >
+          多 Hub 共识状态：{{ hubClusterMessage }}
+        </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label
             class="flex items-center gap-2 px-3 py-2.5 rounded-md border text-xs cursor-pointer"
@@ -1187,8 +1219,15 @@ onBeforeUnmount(() => stopUpdatePolling());
             <span>边缘网关自动更新</span>
           </label>
         </div>
+        <label
+          class="flex items-center gap-2 px-3 py-2.5 rounded-md border text-xs cursor-pointer"
+          style="border-color: var(--border-line); background: var(--bg-subtle)"
+        >
+          <input v-model="autoUpdateForm.defer_single_replica_when_busy" type="checkbox" />
+          <span>单副本组件有活跃长连接时延后自动更新</span>
+        </label>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <FormField label="巡检间隔（分钟）" hint="2~1440，默认 10">
+          <FormField label="巡检间隔（分钟）" help="后台自动巡检间隔（2~1440 分钟，默认 10）；节点重连上报旧版本时也会在 15 秒防抖后自动聚合触发。">
             <input
               v-model.number="autoUpdateForm.check_interval_min"
               type="number"
@@ -1197,7 +1236,7 @@ onBeforeUnmount(() => stopUpdatePolling());
               class="deck-input font-mono-num"
             />
           </FormField>
-          <FormField label="单台重连等待（秒）" hint="20~300，超时熔断暂停">
+          <FormField label="单台重连等待（秒）" help="单台重启后等待新版本重连的超时上限（20~300 秒，默认 90），超时自动熔断暂停后续批次。">
             <input
               v-model.number="autoUpdateForm.canary_wait_sec"
               type="number"
@@ -1207,14 +1246,41 @@ onBeforeUnmount(() => stopUpdatePolling());
             />
           </FormField>
         </div>
-        <FormField label="Agent 镜像覆盖（可选）" hint="留空则保留各节点原镜像仓库前缀（含加速源）">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <FormField label="长连接排空上限（秒）" help="切流/摘流后等待活跃 WebSocket 长连接自然归零的上限（0~300 秒，默认 60）；无活跃连接时立即继续。">
+            <input
+              v-model.number="autoUpdateForm.long_conn_drain_timeout_sec"
+              type="number"
+              min="0"
+              max="300"
+              class="deck-input font-mono-num"
+            />
+          </FormField>
+          <FormField label="网关摘流缓冲（秒）" help="多边缘网关滚动更新前标记 /health 返回 503 后，等待前置反代/LB 摘流的缓冲秒数（2~60 秒，默认 10）。">
+            <input
+              v-model.number="autoUpdateForm.gateway_pre_drain_sec"
+              type="number"
+              min="2"
+              max="60"
+              class="deck-input font-mono-num"
+            />
+          </FormField>
+        </div>
+        <FormField label="维护时间窗（可选）" help="仅限制后台自动更新生效时段，格式 HH:MM-HH:MM（如 03:00-06:00，支持跨午夜 23:00-04:00）；留空表示全天允许，手动点击更新不受限制。">
+          <input
+            v-model="autoUpdateForm.maintenance_window"
+            class="deck-input font-mono-num"
+            placeholder="例如 03:00-06:00（留空不限制）"
+          />
+        </FormField>
+        <FormField label="Agent 镜像覆盖（可选）" help="留空则保留各节点原镜像仓库前缀（含加速源）。">
           <input
             v-model="autoUpdateForm.agent_image_override"
             class="deck-input font-mono-num"
             placeholder="留空按各节点原镜像自动拉取"
           />
         </FormField>
-        <FormField label="边缘网关镜像覆盖（可选）" hint="留空则保留各网关原镜像仓库前缀">
+        <FormField label="边缘网关镜像覆盖（可选）" help="留空则保留各网关原镜像仓库前缀。">
           <input
             v-model="autoUpdateForm.gateway_image_override"
             class="deck-input font-mono-num"

@@ -57,6 +57,10 @@ services:
       FNDECK_ROLE: ${FNDECK_ROLE:-all}
       # 多副本 Hub 协作时填入本副本内网可达地址（如 http://hub-1:8000）；单副本留空即可
       FNDECK_HUB_PEER_URL: ${FNDECK_HUB_PEER_URL:-}
+      # 可选：多副本 Hub 预期副本数（如 2），自动更新前须等待全部副本版本齐平稳定后才滚动下游 Gateway 与 Agent
+      FNDECK_HUB_REPLICAS: ${FNDECK_HUB_REPLICAS:-0}
+      # 可选：Hub 收到停机信号后 /health 返回 503 的前置反代摘流等待秒数（默认 5，范围 0~60）
+      FNDECK_HUB_SHUTDOWN_DRAIN_SEC: ${FNDECK_HUB_SHUTDOWN_DRAIN_SEC:-5}
       # 可选 S3 兼容对象存储（配合 --profile s3 启动 MinIO 或填入外部标准 S3 兼容对象存储凭据），留空则用本地卷
       FNDECK_S3_ENDPOINT: ${FNDECK_S3_ENDPOINT:-}
       FNDECK_S3_BUCKET: ${FNDECK_S3_BUCKET:-}

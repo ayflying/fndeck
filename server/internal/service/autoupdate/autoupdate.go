@@ -33,23 +33,30 @@ import (
 )
 
 const (
-	defaultCheckIntervalMin = 10
-	defaultCanaryWaitSec    = 90
-	startupGraceDelay       = 90 * time.Second
-	statusDisplayTTL        = 20 * time.Minute
-	upToDateCooldown        = 10 * time.Minute
-	failureCooldown         = 30 * time.Minute
-	distributedLockKey      = "fnd:autoupdate:scan_lock"
+	defaultCheckIntervalMin        = 10
+	defaultCanaryWaitSec           = 90
+	defaultLongConnDrainTimeoutSec = 60
+	defaultGatewayPreDrainSec      = 10
+	startupGraceDelay              = 45 * time.Second
+	connectTriggerDebounce         = 15 * time.Second
+	statusDisplayTTL               = 20 * time.Minute
+	upToDateCooldown               = 10 * time.Minute
+	failureCooldown                = 30 * time.Minute
+	distributedLockKey             = "fnd:autoupdate:scan_lock"
 )
 
 // Config 描述算力节点与边缘网关的自动更新热配置。
 type Config struct {
-	AutoUpdateAgent      bool   `json:"auto_update_agent"`
-	AutoUpdateGateway    bool   `json:"auto_update_gateway"`
-	CheckIntervalMin     int    `json:"check_interval_min"`
-	CanaryWaitSec        int    `json:"canary_wait_sec"`
-	AgentImageOverride   string `json:"agent_image_override"`
-	GatewayImageOverride string `json:"gateway_image_override"`
+	AutoUpdateAgent            bool   `json:"auto_update_agent"`
+	AutoUpdateGateway          bool   `json:"auto_update_gateway"`
+	CheckIntervalMin           int    `json:"check_interval_min"`
+	CanaryWaitSec              int    `json:"canary_wait_sec"`
+	LongConnDrainTimeoutSec    int    `json:"long_conn_drain_timeout_sec"`
+	GatewayPreDrainSec         int    `json:"gateway_pre_drain_sec"`
+	MaintenanceWindow          string `json:"maintenance_window"`
+	DeferSingleReplicaWhenBusy bool   `json:"defer_single_replica_when_busy"`
+	AgentImageOverride         string `json:"agent_image_override"`
+	GatewayImageOverride       string `json:"gateway_image_override"`
 }
 
 // TargetStatus 记录单台算力节点或边缘网关最近一次自更新的状态快照。
@@ -82,7 +89,7 @@ type RolloutResponse struct {
 // NodeUpgradeHooks 描述算力节点在线/自动更新前的自动排空驱逐与更新后恢复调度钩子。
 // 通过启动装配阶段注入，避免 autoupdate 与 node/app 服务层产生循环依赖。
 type NodeUpgradeHooks struct {
-	PrepareNode func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) (autoDrained bool, summary string, err error)
+	PrepareNode func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string, cfg Config) (autoDrained bool, deferred bool, summary string, err error)
 	RestoreNode func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) error
 }
 
@@ -94,19 +101,31 @@ var (
 	nodeStates    = make(map[string]TargetStatus)
 	gatewayStates = make(map[string]TargetStatus)
 
-	upgradeHooksMu   sync.RWMutex
-	nodeUpgradeHooks NodeUpgradeHooks
+	upgradeHooksMu      sync.RWMutex
+	nodeUpgradeHooks    NodeUpgradeHooks
+	gatewayUpgradeHooks GatewayUpgradeHooks
 
 	// 供单元测试注入替换的底层通信与恢复等待函数（生产环境指向真实隧道与轮询实现）
 	callNodeSelfUpdateFn = func(ctx context.Context, nodeUID string, req tunnel.SelfUpdateRequest) (*tunnel.SelfUpdateResult, error) {
 		return tunnel.DefaultHub().CallSelfUpdate(ctx, nodeUID, req)
 	}
 	watchNodeRecoveryFn = watchNodeRecovery
-	postRestoreSettle   = 3 * time.Second
 
-	agentRolloutRunning   atomic.Bool
-	gatewayRolloutRunning atomic.Bool
-	startOnce             sync.Once
+	callGatewaySelfUpdateFn = func(ctx context.Context, gatewayUID string, req tunnel.SelfUpdateRequest) (*tunnel.SelfUpdateResult, error) {
+		return tunnel.DefaultGatewayHub().CallGatewaySelfUpdate(ctx, gatewayUID, req)
+	}
+	watchGatewayRecoveryFn = watchGatewayRecovery
+
+	postRestoreSettle = 3 * time.Second
+
+	connectDebounceMu    sync.Mutex
+	connectDebounceTimer *time.Timer
+	connectDebounceDur   = connectTriggerDebounce
+
+	pipelineRolloutRunning atomic.Bool
+	agentRolloutRunning    atomic.Bool
+	gatewayRolloutRunning  atomic.Bool
+	startOnce              sync.Once
 )
 
 // RegisterNodeUpgradeHooks 注册算力节点自更新前后的自动排空/驱逐与恢复调度回调。
@@ -116,11 +135,37 @@ func RegisterNodeUpgradeHooks(hooks NodeUpgradeHooks) {
 	upgradeHooksMu.Unlock()
 }
 
+// RegisterGatewayUpgradeHooks 注册边缘网关自更新前后的自动排空（LB 摘流 + 长连接等待）与恢复回调。
+func RegisterGatewayUpgradeHooks(hooks GatewayUpgradeHooks) {
+	upgradeHooksMu.Lock()
+	gatewayUpgradeHooks = hooks
+	upgradeHooksMu.Unlock()
+}
+
 func getNodeUpgradeHooks() NodeUpgradeHooks {
 	upgradeHooksMu.RLock()
 	h := nodeUpgradeHooks
 	upgradeHooksMu.RUnlock()
 	return h
+}
+
+func getGatewayUpgradeHooks() GatewayUpgradeHooks {
+	upgradeHooksMu.RLock()
+	h := gatewayUpgradeHooks
+	upgradeHooksMu.RUnlock()
+	return h
+}
+
+func restoreGatewayAfterUpgrade(ctx context.Context, gatewayID int64, gatewayUID, gatewayName, reason string) {
+	hooks := getGatewayUpgradeHooks()
+	if hooks.RestoreGateway == nil || gatewayID <= 0 {
+		return
+	}
+	if err := hooks.RestoreGateway(ctx, gatewayID, gatewayUID, gatewayName, reason); err != nil {
+		g.Log().Warningf(ctx, "边缘网关 %s (%s) 更新后自动恢复服务失败(reason=%s): %v", gatewayName, gatewayUID, reason, err)
+	} else {
+		g.Log().Infof(ctx, "边缘网关 %s (%s) 已自动解除排空并恢复接流(reason=%s)", gatewayName, gatewayUID, reason)
+	}
 }
 
 func restoreNodeAfterUpgrade(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) {
@@ -142,13 +187,17 @@ func restoreReason(base string, recovered bool) string {
 	return base + "_timeout_rollback"
 }
 
-// DefaultConfig 返回开箱即用的默认自动更新策略（算力节点与边缘网关均默认开启安全金丝雀自动更新）。
+// DefaultConfig 返回开箱即用的默认自动更新策略（算力节点与边缘网关均默认开启安全金丝雀自动更新、60 秒长连接排空与单副本保护）。
 func DefaultConfig() Config {
 	return Config{
-		AutoUpdateAgent:   true,
-		AutoUpdateGateway: true,
-		CheckIntervalMin:  defaultCheckIntervalMin,
-		CanaryWaitSec:     defaultCanaryWaitSec,
+		AutoUpdateAgent:            true,
+		AutoUpdateGateway:          true,
+		CheckIntervalMin:           defaultCheckIntervalMin,
+		CanaryWaitSec:              defaultCanaryWaitSec,
+		LongConnDrainTimeoutSec:    defaultLongConnDrainTimeoutSec,
+		GatewayPreDrainSec:         defaultGatewayPreDrainSec,
+		MaintenanceWindow:          "",
+		DeferSingleReplicaWhenBusy: true,
 	}
 }
 
@@ -172,6 +221,22 @@ func NormalizeConfig(cfg Config) Config {
 	if cfg.CanaryWaitSec > 300 {
 		cfg.CanaryWaitSec = 300
 	}
+	if cfg.LongConnDrainTimeoutSec < 0 {
+		cfg.LongConnDrainTimeoutSec = defaultLongConnDrainTimeoutSec
+	}
+	if cfg.LongConnDrainTimeoutSec > 300 {
+		cfg.LongConnDrainTimeoutSec = 300
+	}
+	if cfg.GatewayPreDrainSec <= 0 {
+		cfg.GatewayPreDrainSec = defaultGatewayPreDrainSec
+	}
+	if cfg.GatewayPreDrainSec < 2 {
+		cfg.GatewayPreDrainSec = 2
+	}
+	if cfg.GatewayPreDrainSec > 60 {
+		cfg.GatewayPreDrainSec = 60
+	}
+	cfg.MaintenanceWindow = NormalizeMaintenanceWindow(cfg.MaintenanceWindow)
 	cfg.AgentImageOverride = strings.TrimSpace(cfg.AgentImageOverride)
 	cfg.GatewayImageOverride = strings.TrimSpace(cfg.GatewayImageOverride)
 	return cfg
@@ -409,7 +474,7 @@ func UpgradeGateway(ctx context.Context, gatewayID int64, targetImage string, fo
 		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "目标边缘网关当前离线，无法远程更新")
 	}
 
-	res, err := triggerSingleGateway(ctx, target.GatewayUid, target.Name, targetImage, forceRestart, "manual")
+	res, _, err := triggerSingleGateway(ctx, target.Id, target.GatewayUid, target.Name, targetImage, forceRestart, "manual")
 	if err != nil {
 		return nil, err
 	}
@@ -471,10 +536,71 @@ func UpgradeAllGateways(ctx context.Context, forceRestart bool) (*RolloutRespons
 	}, nil
 }
 
-// Start 启动后台自动更新巡检协程（幂等仅启动一次）。
+// Start 启动 Hub 集群版本心跳注册与后台自动更新巡检协程（幂等仅启动一次）。
 func Start(ctx context.Context) {
 	startOnce.Do(func() {
+		go runHubRegistryLoop(ctx)
 		go runAutoUpdateLoop(ctx)
+	})
+}
+
+// NotifyAgentVersionObserved 在算力节点重连/心跳携带版本信息时被调用：
+// 若版本与当前 Hub 不一致且已开启自动更新，则通过短防抖窗聚合并触发一次集群共识检查与串行滚动升级。
+func NotifyAgentVersionObserved(ctx context.Context, nodeUID, version, commit string, selfUpdateCapable bool) {
+	if !selfUpdateCapable || IsHubDraining() {
+		return
+	}
+	cfg := CurrentConfig()
+	if !cfg.AutoUpdateAgent {
+		return
+	}
+	if !selfupdate.NeedsUpdate(version, commit, consts.CurrentVersion(), consts.CurrentBuildCommit()) {
+		return
+	}
+	if isNodeInCooldown(nodeUID, time.Now()) {
+		return
+	}
+	scheduleConnectTriggeredScan(ctx, "agent:"+nodeUID)
+}
+
+// NotifyGatewayVersionObserved 在边缘网关重连/心跳携带版本信息时被调用：
+// 若版本与当前 Hub 不一致且已开启自动更新，则通过短防抖窗聚合并触发一次集群共识检查与串行滚动升级。
+func NotifyGatewayVersionObserved(ctx context.Context, gatewayUID, version, commit string, selfUpdateCapable bool) {
+	if !selfUpdateCapable || IsHubDraining() {
+		return
+	}
+	cfg := CurrentConfig()
+	if !cfg.AutoUpdateGateway {
+		return
+	}
+	if !selfupdate.NeedsUpdate(version, commit, consts.CurrentVersion(), consts.CurrentBuildCommit()) {
+		return
+	}
+	if isGatewayInCooldown(gatewayUID, time.Now()) {
+		return
+	}
+	scheduleConnectTriggeredScan(ctx, "gateway:"+gatewayUID)
+}
+
+// scheduleConnectTriggeredScan 通过 15 秒防抖定时器将同一批重连上来的旧版节点/网关合并为一次串行滚动升级，
+// 既避免升级后干等 10 分钟定时巡检，又防止零碎拆批。
+func scheduleConnectTriggeredScan(_ context.Context, source string) {
+	if pipelineRolloutRunning.Load() || agentRolloutRunning.Load() || gatewayRolloutRunning.Load() {
+		return
+	}
+	connectDebounceMu.Lock()
+	defer connectDebounceMu.Unlock()
+	if connectDebounceTimer != nil {
+		connectDebounceTimer.Reset(connectDebounceDur)
+		return
+	}
+	connectDebounceTimer = time.AfterFunc(connectDebounceDur, func() {
+		connectDebounceMu.Lock()
+		connectDebounceTimer = nil
+		connectDebounceMu.Unlock()
+		bgCtx := context.Background()
+		g.Log().Infof(bgCtx, "重连版本对账防抖窗口就绪（触发源=%s），开始检查多 Hub 版本共识并编排滚动更新", source)
+		runAutoUpdateScanOnce(bgCtx, CurrentConfig())
 	})
 }
 
@@ -486,15 +612,16 @@ func runAutoUpdateLoop(ctx context.Context) {
 	}
 
 	lastRun := time.Time{}
-	ticker := time.NewTicker(60 * time.Second)
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		cfg := CurrentConfig()
 		interval := time.Duration(cfg.CheckIntervalMin) * time.Minute
 		if (cfg.AutoUpdateAgent || cfg.AutoUpdateGateway) && (lastRun.IsZero() || time.Since(lastRun) >= interval) {
-			lastRun = time.Now()
-			runAutoUpdateScanOnce(ctx, cfg)
+			if runAutoUpdateScanOnce(ctx, cfg) {
+				lastRun = time.Now()
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -504,28 +631,80 @@ func runAutoUpdateLoop(ctx context.Context) {
 	}
 }
 
-func runAutoUpdateScanOnce(ctx context.Context, cfg Config) {
+// runAutoUpdateScanOnce 执行一次带多 Hub 版本共识门禁、维护时间窗检查与“先 Gateway 后 Agent 严格串行”的后台自动更新巡检。
+// 返回 true 表示本次已完成检查/启动（推进定时周期），返回 false 表示因 Hub 尚未齐平需在下一个 30s 周期快速复查。
+func runAutoUpdateScanOnce(ctx context.Context, cfg Config) bool {
+	if !cfg.AutoUpdateAgent && !cfg.AutoUpdateGateway {
+		return true
+	}
+	if IsHubDraining() {
+		return false
+	}
+	ready, reason, _ := CheckHubClusterConsensus(ctx)
+	if !ready {
+		g.Log().Infof(ctx, "多 Hub 版本共识门禁暂缓自动更新：%s", reason)
+		return false
+	}
+	if !IsWithinMaintenanceWindow(cfg.MaintenanceWindow, time.Now()) {
+		g.Log().Debugf(ctx, "当前时间不在自动更新维护时间窗(%s)内，跳过本次自动巡检", cfg.MaintenanceWindow)
+		return true
+	}
+	if pipelineRolloutRunning.Load() || agentRolloutRunning.Load() || gatewayRolloutRunning.Load() {
+		return true
+	}
 	if !acquireDistributedScanLock(ctx) {
-		return
+		return true
 	}
 
-	if cfg.AutoUpdateAgent && agentRolloutRunning.CompareAndSwap(false, true) {
-		candidates, _, err := collectNodeCandidates(ctx, false, true)
-		if err != nil || len(candidates) == 0 {
-			agentRolloutRunning.Store(false)
-		} else {
-			g.Log().Infof(ctx, "自动更新巡检发现 %d 台待更新算力节点，开始金丝雀顺序滚动更新", len(candidates))
-			go runNodeCanaryRollout(candidates, false, "auto")
+	var gwCandidates []gatewayCandidate
+	var nodeCandidates []nodeCandidate
+	if cfg.AutoUpdateGateway {
+		if list, _, err := collectGatewayCandidates(ctx, false, true); err == nil {
+			gwCandidates = list
+		}
+	}
+	if cfg.AutoUpdateAgent {
+		if list, _, err := collectNodeCandidates(ctx, false, true); err == nil {
+			nodeCandidates = list
+		}
+	}
+	if len(gwCandidates) == 0 && len(nodeCandidates) == 0 {
+		return true
+	}
+	if !pipelineRolloutRunning.CompareAndSwap(false, true) {
+		return true
+	}
+
+	g.Log().Infof(ctx, "多 Hub 版本已齐平，启动严格串行滚动更新流水线：边缘网关 %d 台 → 算力节点 %d 台",
+		len(gwCandidates), len(nodeCandidates))
+	go runSerializedAutoRollout(gwCandidates, nodeCandidates, "auto")
+	return true
+}
+
+// runSerializedAutoRollout 严格按照「先逐台滚动边缘网关 → 全部确认健康后再逐台滚动算力节点」的串行顺序执行，
+// 杜绝网关与算力节点同时重启叠加抖动；任一阶段触发熔断时立即中止后续阶段。
+func runSerializedAutoRollout(gwCandidates []gatewayCandidate, nodeCandidates []nodeCandidate, reason string) {
+	defer pipelineRolloutRunning.Store(false)
+	ctx := context.Background()
+
+	if len(gwCandidates) > 0 {
+		if gatewayRolloutRunning.CompareAndSwap(false, true) {
+			ok := runGatewayCanaryRolloutSync(gwCandidates, false, reason)
+			gatewayRolloutRunning.Store(false)
+			if !ok {
+				g.Log().Warningf(ctx, "串行自动更新熔断：边缘网关滚动阶段未全部成功，暂停后续算力节点更新")
+				return
+			}
+			if len(nodeCandidates) > 0 && postRestoreSettle > 0 {
+				time.Sleep(postRestoreSettle)
+			}
 		}
 	}
 
-	if cfg.AutoUpdateGateway && gatewayRolloutRunning.CompareAndSwap(false, true) {
-		candidates, _, err := collectGatewayCandidates(ctx, false, true)
-		if err != nil || len(candidates) == 0 {
-			gatewayRolloutRunning.Store(false)
-		} else {
-			g.Log().Infof(ctx, "自动更新巡检发现 %d 台待更新边缘网关，开始顺序滚动更新", len(candidates))
-			go runGatewayCanaryRollout(candidates, false, "auto")
+	if len(nodeCandidates) > 0 {
+		if agentRolloutRunning.CompareAndSwap(false, true) {
+			_ = runNodeCanaryRolloutSync(nodeCandidates, false, reason)
+			agentRolloutRunning.Store(false)
 		}
 	}
 }
@@ -551,6 +730,7 @@ type nodeCandidate struct {
 }
 
 type gatewayCandidate struct {
+	GatewayID  int64
 	GatewayUid string
 	Name       string
 }
@@ -644,7 +824,7 @@ func collectGatewayCandidates(ctx context.Context, forceRestart, respectCooldown
 			skipped++
 			continue
 		}
-		out = append(out, gatewayCandidate{GatewayUid: gw.GatewayUid, Name: gw.Name})
+		out = append(out, gatewayCandidate{GatewayID: gw.Id, GatewayUid: gw.GatewayUid, Name: gw.Name})
 	}
 	return out, skipped, nil
 }
@@ -672,7 +852,7 @@ func triggerSingleNode(ctx context.Context, nodeID int64, nodeUID, nodeName, tar
 			TargetImage: effImage,
 			at:          time.Now(),
 		})
-		drained, summary, prepErr := hooks.PrepareNode(ctx, nodeID, nodeUID, nodeName, reason)
+		drained, deferred, summary, prepErr := hooks.PrepareNode(ctx, nodeID, nodeUID, nodeName, reason, cfg)
 		if prepErr != nil {
 			msg := fmt.Sprintf("更新前排空迁移应用失败（已保留原节点服务并熔断更新）：%v", prepErr)
 			setNodeState(nodeUID, TargetStatus{
@@ -683,6 +863,21 @@ func triggerSingleNode(ctx context.Context, nodeID int64, nodeUID, nodeName, tar
 				cooldownUntil: time.Now().Add(failureCooldown),
 			})
 			return nil, false, gerror.New(msg)
+		}
+		if deferred {
+			msg := firstNonEmpty(summary, "单节点池当前存在活跃连接，已延后本次自动更新")
+			setNodeState(nodeUID, TargetStatus{
+				Status:      "deferred",
+				Message:     msg,
+				TargetImage: effImage,
+				at:          time.Now(),
+			})
+			g.Log().Infof(ctx, "算力节点 %s (%s) 延后本次自动更新: %s", nodeName, nodeUID, msg)
+			return &TriggerResponse{
+				Status:      "deferred",
+				Message:     msg,
+				TargetImage: effImage,
+			}, false, nil
 		}
 		autoDrained = drained
 		if strings.TrimSpace(summary) != "" {
@@ -777,18 +972,60 @@ func triggerSingleNode(ctx context.Context, nodeID int64, nodeUID, nodeName, tar
 	}, autoDrained, nil
 }
 
-func triggerSingleGateway(ctx context.Context, gatewayUID, gatewayName, targetImage string, forceRestart bool, reason string) (*TriggerResponse, error) {
+func triggerSingleGateway(ctx context.Context, gatewayID int64, gatewayUID, gatewayName, targetImage string, forceRestart bool, reason string) (*TriggerResponse, bool, error) {
 	stateMu.RLock()
 	cur := gatewayStates[gatewayUID]
 	stateMu.RUnlock()
 	if cur.Status == selfupdate.StatusUpdating && time.Since(cur.at) < 4*time.Minute {
-		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该边缘网关正在更新中，请稍候片刻")
+		return nil, false, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该边缘网关正在更新中，请稍候片刻")
 	}
 
 	cfg := CurrentConfig()
 	effImage := strings.TrimSpace(targetImage)
 	if effImage == "" {
 		effImage = cfg.GatewayImageOverride
+	}
+
+	autoDrained := false
+	hooks := getGatewayUpgradeHooks()
+	if hooks.PrepareGateway != nil && gatewayID > 0 {
+		setGatewayState(gatewayUID, TargetStatus{
+			Status:      selfupdate.StatusUpdating,
+			Message:     "更新前正在标记排空（/health 返回 503）并等待前置反代摘流与长连接排空...",
+			TargetImage: effImage,
+			at:          time.Now(),
+		})
+		drained, deferred, summary, prepErr := hooks.PrepareGateway(ctx, gatewayID, gatewayUID, gatewayName, reason, cfg)
+		if prepErr != nil {
+			msg := fmt.Sprintf("更新前边缘网关排空失败（已恢复接流并熔断更新）：%v", prepErr)
+			setGatewayState(gatewayUID, TargetStatus{
+				Status:        "failed",
+				Message:       msg,
+				TargetImage:   effImage,
+				at:            time.Now(),
+				cooldownUntil: time.Now().Add(failureCooldown),
+			})
+			return nil, false, gerror.New(msg)
+		}
+		if deferred {
+			msg := firstNonEmpty(summary, "单台边缘网关当前存在活跃长连接，已延后本次自动更新")
+			setGatewayState(gatewayUID, TargetStatus{
+				Status:      "deferred",
+				Message:     msg,
+				TargetImage: effImage,
+				at:          time.Now(),
+			})
+			g.Log().Infof(ctx, "边缘网关 %s (%s) 延后本次自动更新: %s", gatewayName, gatewayUID, msg)
+			return &TriggerResponse{
+				Status:      "deferred",
+				Message:     msg,
+				TargetImage: effImage,
+			}, false, nil
+		}
+		autoDrained = drained
+		if strings.TrimSpace(summary) != "" {
+			g.Log().Infof(ctx, "边缘网关 %s (%s) 更新前排空准备完成: %s", gatewayName, gatewayUID, summary)
+		}
 	}
 
 	setGatewayState(gatewayUID, TargetStatus{
@@ -806,8 +1043,11 @@ func triggerSingleGateway(ctx context.Context, gatewayUID, gatewayName, targetIm
 		ForceRestart:  forceRestart,
 		Reason:        reason,
 	}
-	res, err := tunnel.DefaultGatewayHub().CallGatewaySelfUpdate(ctx, gatewayUID, req)
+	res, err := callGatewaySelfUpdateFn(ctx, gatewayUID, req)
 	if err != nil {
+		if autoDrained {
+			restoreGatewayAfterUpgrade(context.Background(), gatewayID, gatewayUID, gatewayName, reason+"_trigger_failed")
+		}
 		msg := friendlySelfUpdateErr(err, "边缘网关")
 		setGatewayState(gatewayUID, TargetStatus{
 			Status:        "failed",
@@ -816,12 +1056,16 @@ func triggerSingleGateway(ctx context.Context, gatewayUID, gatewayName, targetIm
 			at:            time.Now(),
 			cooldownUntil: time.Now().Add(failureCooldown),
 		})
-		return nil, gerror.New(msg)
+		return nil, false, gerror.New(msg)
 	}
 
 	now := time.Now()
 	switch res.Status {
 	case selfupdate.StatusUpToDate:
+		if autoDrained {
+			restoreGatewayAfterUpgrade(context.Background(), gatewayID, gatewayUID, gatewayName, reason+"_up_to_date")
+			autoDrained = false
+		}
 		setGatewayState(gatewayUID, TargetStatus{
 			Status:        selfupdate.StatusUpToDate,
 			Message:       firstNonEmpty(res.Message, "当前网关镜像已是最新摘要"),
@@ -830,6 +1074,10 @@ func triggerSingleGateway(ctx context.Context, gatewayUID, gatewayName, targetIm
 			cooldownUntil: now.Add(upToDateCooldown),
 		})
 	case selfupdate.StatusUnsupported:
+		if autoDrained {
+			restoreGatewayAfterUpgrade(context.Background(), gatewayID, gatewayUID, gatewayName, reason+"_unsupported")
+			autoDrained = false
+		}
 		setGatewayState(gatewayUID, TargetStatus{
 			Status:        selfupdate.StatusUnsupported,
 			Message:       firstNonEmpty(res.Message, "当前网关未挂载 /var/run/docker.sock"),
@@ -838,14 +1086,24 @@ func triggerSingleGateway(ctx context.Context, gatewayUID, gatewayName, targetIm
 			cooldownUntil: now.Add(failureCooldown),
 		})
 	default:
+		msg := firstNonEmpty(res.Message, "已启动排空替换，等待边缘网关重连上线...")
+		if autoDrained {
+			msg += "（已提前摘流并排空长连接，重连后将自动恢复接流）"
+		}
 		setGatewayState(gatewayUID, TargetStatus{
 			Status:      selfupdate.StatusUpdating,
-			Message:     firstNonEmpty(res.Message, "已启动排空替换，等待边缘网关重连上线..."),
+			Message:     msg,
 			TargetImage: res.TargetImage,
 			at:          now,
 		})
 		if reason == "manual" {
-			go watchGatewayRecovery(gatewayUID, gatewayName, time.Duration(cfg.CanaryWaitSec)*time.Second)
+			drainedForWatcher := autoDrained
+			go func() {
+				ok := watchGatewayRecoveryFn(gatewayUID, gatewayName, time.Duration(cfg.CanaryWaitSec)*time.Second)
+				if drainedForWatcher {
+					restoreGatewayAfterUpgrade(context.Background(), gatewayID, gatewayUID, gatewayName, restoreReason("manual", ok))
+				}
+			}()
 		}
 	}
 
@@ -854,11 +1112,15 @@ func triggerSingleGateway(ctx context.Context, gatewayUID, gatewayName, targetIm
 		Method:      res.Method,
 		Message:     res.Message,
 		TargetImage: res.TargetImage,
-	}, nil
+	}, autoDrained, nil
 }
 
 func runNodeCanaryRollout(candidates []nodeCandidate, forceRestart bool, reason string) {
 	defer agentRolloutRunning.Store(false)
+	_ = runNodeCanaryRolloutSync(candidates, forceRestart, reason)
+}
+
+func runNodeCanaryRolloutSync(candidates []nodeCandidate, forceRestart bool, reason string) bool {
 	ctx := context.Background()
 	waitDur := time.Duration(CurrentConfig().CanaryWaitSec) * time.Second
 
@@ -867,9 +1129,9 @@ func runNodeCanaryRollout(candidates []nodeCandidate, forceRestart bool, reason 
 		res, autoDrained, err := triggerSingleNode(ctx, c.NodeID, c.NodeUid, c.Name, "", forceRestart, reason)
 		if err != nil {
 			g.Log().Warningf(ctx, "算力节点滚动更新熔断：节点 %s (%s) 触发失败: %v", c.Name, c.NodeUid, err)
-			return
+			return false
 		}
-		if res.Status == selfupdate.StatusUpToDate || res.Status == selfupdate.StatusUnsupported {
+		if res.Status == selfupdate.StatusUpToDate || res.Status == selfupdate.StatusUnsupported || res.Status == "deferred" {
 			continue
 		}
 		ok := watchNodeRecoveryFn(c.NodeUid, c.Name, waitDur)
@@ -878,35 +1140,48 @@ func runNodeCanaryRollout(candidates []nodeCandidate, forceRestart bool, reason 
 		}
 		if !ok {
 			g.Log().Warningf(ctx, "算力节点金丝雀滚动更新熔断：节点 %s (%s) 未在 %s 内确认恢复，暂停后续批次", c.Name, c.NodeUid, waitDur)
-			return
+			return false
 		}
 		// 若刚恢复了自动排空的节点且后续还有同池节点待升级，短暂停顿以确保新上线 Agent 与边缘网关数据隧道完全就绪
 		if autoDrained && idx+1 < len(candidates) && postRestoreSettle > 0 {
 			time.Sleep(postRestoreSettle)
 		}
 	}
+	return true
 }
 
 func runGatewayCanaryRollout(candidates []gatewayCandidate, forceRestart bool, reason string) {
 	defer gatewayRolloutRunning.Store(false)
+	_ = runGatewayCanaryRolloutSync(candidates, forceRestart, reason)
+}
+
+func runGatewayCanaryRolloutSync(candidates []gatewayCandidate, forceRestart bool, reason string) bool {
 	ctx := context.Background()
 	waitDur := time.Duration(CurrentConfig().CanaryWaitSec) * time.Second
 
 	for idx, c := range candidates {
 		g.Log().Infof(ctx, "边缘网关滚动更新 [%d/%d]：开始更新 %s (%s)", idx+1, len(candidates), c.Name, c.GatewayUid)
-		res, err := triggerSingleGateway(ctx, c.GatewayUid, c.Name, "", forceRestart, reason)
+		res, autoDrained, err := triggerSingleGateway(ctx, c.GatewayID, c.GatewayUid, c.Name, "", forceRestart, reason)
 		if err != nil {
 			g.Log().Warningf(ctx, "边缘网关滚动更新熔断：网关 %s (%s) 触发失败: %v", c.Name, c.GatewayUid, err)
-			return
+			return false
 		}
-		if res.Status == selfupdate.StatusUpToDate || res.Status == selfupdate.StatusUnsupported {
+		if res.Status == selfupdate.StatusUpToDate || res.Status == selfupdate.StatusUnsupported || res.Status == "deferred" {
 			continue
 		}
-		if ok := watchGatewayRecovery(c.GatewayUid, c.Name, waitDur); !ok {
+		ok := watchGatewayRecoveryFn(c.GatewayUid, c.Name, waitDur)
+		if autoDrained {
+			restoreGatewayAfterUpgrade(ctx, c.GatewayID, c.GatewayUid, c.Name, restoreReason(reason, ok))
+		}
+		if !ok {
 			g.Log().Warningf(ctx, "边缘网关滚动更新熔断：网关 %s (%s) 未在 %s 内确认恢复，暂停后续批次", c.Name, c.GatewayUid, waitDur)
-			return
+			return false
+		}
+		if autoDrained && idx+1 < len(candidates) && postRestoreSettle > 0 {
+			time.Sleep(postRestoreSettle)
 		}
 	}
+	return true
 }
 
 func watchNodeRecovery(nodeUID, nodeName string, timeout time.Duration) bool {

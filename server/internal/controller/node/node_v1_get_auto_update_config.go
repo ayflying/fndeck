@@ -23,16 +23,26 @@ func (c *ControllerV1) GetAutoUpdateConfig(ctx context.Context, _ *v1.GetAutoUpd
 	}
 	cfg := sysconfig.New().GetAutoUpdateConfig(ctx)
 	agentRunning, gwRunning := autoupdate.SnapshotRolloutRunning()
+	consensus := autoupdate.SnapshotHubCluster(ctx)
 	return &v1.GetAutoUpdateConfigRes{
-		HubVersion:     consts.CurrentVersion(),
-		HubBuildCommit: consts.CurrentBuildCommit(),
+		HubVersion:        consts.CurrentVersion(),
+		HubBuildCommit:    consts.CurrentBuildCommit(),
+		HubClusterMode:    consensus.ClusterMode,
+		HubClusterReady:   consensus.Ready,
+		HubOnlineCount:    consensus.OnlineCount,
+		HubExpectedCount:  consensus.Expected,
+		HubClusterMessage: consensus.Message,
 		Config: v1.AutoUpdateConfigView{
-			AutoUpdateAgent:      cfg.AutoUpdateAgent,
-			AutoUpdateGateway:    cfg.AutoUpdateGateway,
-			CheckIntervalMin:     cfg.CheckIntervalMin,
-			CanaryWaitSec:        cfg.CanaryWaitSec,
-			AgentImageOverride:   cfg.AgentImageOverride,
-			GatewayImageOverride: cfg.GatewayImageOverride,
+			AutoUpdateAgent:            cfg.AutoUpdateAgent,
+			AutoUpdateGateway:          cfg.AutoUpdateGateway,
+			CheckIntervalMin:           cfg.CheckIntervalMin,
+			CanaryWaitSec:              cfg.CanaryWaitSec,
+			LongConnDrainTimeoutSec:    cfg.LongConnDrainTimeoutSec,
+			GatewayPreDrainSec:         cfg.GatewayPreDrainSec,
+			MaintenanceWindow:          cfg.MaintenanceWindow,
+			DeferSingleReplicaWhenBusy: cfg.DeferSingleReplicaWhenBusy,
+			AgentImageOverride:         cfg.AgentImageOverride,
+			GatewayImageOverride:       cfg.GatewayImageOverride,
 		},
 		AgentRolloutRunning:   agentRunning,
 		GatewayRolloutRunning: gwRunning,

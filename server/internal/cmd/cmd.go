@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/frame/g"
@@ -64,6 +67,25 @@ func CurrentHubRole() string {
 	}
 }
 
+// parseHubShutdownDrainSec 解析 Hub 收到停机信号后 /health 返回 503 的前置摘流排空等待秒数（默认 5 秒，范围 0~60）。
+func parseHubShutdownDrainSec() int {
+	raw := strings.TrimSpace(os.Getenv("FNDECK_HUB_SHUTDOWN_DRAIN_SEC"))
+	if raw == "" {
+		return 5
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 5
+	}
+	if n < 0 {
+		return 0
+	}
+	if n > 60 {
+		return 60
+	}
+	return n
+}
+
 // RegisterRoutes 统一装配 Hub 的泛域名网关、隧道入口、边缘网关调度中枢、控制面 REST API、内置数据 API 与 MCP 服务。
 func RegisterRoutes(s *ghttp.Server) {
 	configureOpenAPI(s)
@@ -106,6 +128,8 @@ func RegisterRoutes(s *ghttp.Server) {
 		appSvc.ReconcileNodeOnConnect(ctx, nodeUID)
 		gwHub.SyncAgentOnConnect(ctx, nodeUID)
 	})
+	tunnelHub.SetVersionCallback(autoupdate.NotifyAgentVersionObserved)
+	gwHub.SetVersionCallback(autoupdate.NotifyGatewayVersionObserved)
 	gw.SetReconciler(appSvc)
 
 	// 注册多副本 Hub 集群广播回调（热配置与缓存失效跨副本秒级同步，同时触发边缘网关快照更新）
@@ -119,10 +143,17 @@ func RegisterRoutes(s *ghttp.Server) {
 		s.BindHookHandler("/*", ghttp.HookBeforeServe, gw.HookBeforeServe)
 	}
 
-	// 健康检查接口（免鉴权），附带当前服务版本号、运行角色、集群模式、在线边缘网关数、存储后端与 OTLP 排队水位
+	// 健康检查接口（免鉴权），附带当前服务版本号、运行角色、集群模式、排空状态、在线边缘网关数、存储后端与 OTLP 排队水位
 	s.BindHandler("GET:/health", func(r *ghttp.Request) {
+		draining := autoupdate.IsHubDraining()
+		statusText := "ok"
+		if draining {
+			statusText = "draining"
+			r.Response.WriteHeader(http.StatusServiceUnavailable)
+		}
 		r.Response.WriteJson(g.Map{
-			"status":           "ok",
+			"status":           statusText,
+			"draining":         draining,
 			"version":          consts.CurrentVersion(),
 			"commit":           consts.CurrentBuildCommit(),
 			"role":             hubRole,
@@ -150,6 +181,7 @@ func RegisterRoutes(s *ghttp.Server) {
 
 	// 多副本 Hub 内部跨节点控制指令转发入口（HMAC 签名校验）
 	s.BindHandler("POST:/internal/peer/control", tunnelHub.HandlePeerControl)
+	s.BindHandler("POST:/internal/peer/gateway-control", gwHub.HandlePeerGatewayControl)
 
 	// Agent 短期签名代码包下载接口（防爆破前置拦截 + HMAC 签名与有效期校验）
 	s.BindHandler("GET:/internal/artifacts/download", func(r *ghttp.Request) {
@@ -325,49 +357,137 @@ func registerClusterHandlers(gw *gateway.Gateway, gwHub *tunnel.GatewayHub) {
 	clusterbus.RegisterHandler(clusterbus.TopicDataTokenInvalidate, appdata.HandleDataTokenInvalidateEvent)
 }
 
-// registerNodeAutoUpdateHooks 为算力节点自更新装配「先排空驱逐 → 再重启 Agent → 恢复后自动解除排空」零停机钩子。
+// registerNodeAutoUpdateHooks 为算力节点与边缘网关自更新装配「先排空（含 60s 长连接等待）→ 再重启 → 恢复后自动解除排空」零停机钩子。
 func registerNodeAutoUpdateHooks() {
 	nodeSvc := svcNode.New()
 	appSvc := svcApp.New()
+	gwMgr := gatewaymgr.Default()
+	tunnelHub := tunnel.DefaultHub()
+	gwHub := tunnel.DefaultGatewayHub()
 
 	autoupdate.RegisterNodeUpgradeHooks(autoupdate.NodeUpgradeHooks{
-		PrepareNode: func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) (bool, string, error) {
+		PrepareNode: func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string, cfg autoupdate.Config) (bool, bool, string, error) {
 			var nodeRec *entity.Nodes
 			if err := dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: nodeID}).Scan(&nodeRec); err != nil {
-				return false, "", gerror.Wrap(err, "查询待更新算力节点失败")
+				return false, false, "", gerror.Wrap(err, "查询待更新算力节点失败")
 			}
 			if nodeRec == nil {
-				return false, "", nil
+				return false, false, "", nil
 			}
 			// 若节点已被管理员手动置为排空维护态，尊重人工决策，更新后不自动解除排空
 			if nodeRec.Status == consts.NodeStatusDraining {
-				return false, "节点已处于手动排空态，跳过自动排空并在更新后维持排空状态", nil
+				return false, false, "节点已处于手动排空态，跳过自动排空并在更新后维持排空状态", nil
 			}
-			// 仅当同计算池存在其他在线且未排空的健康节点时执行自动排空驱逐；单节点池保持原地直接更新
+			// 仅当同计算池存在其他在线且未排空的健康节点时执行自动排空驱逐；单节点池检查活跃长连接单副本保护
 			peer, selErr := nodeSvc.SelectBestOnlineNode(ctx, nodeRec.PoolId, nodeRec.Id, true)
 			if selErr != nil {
-				return false, "", gerror.Wrap(selErr, "探测同池可用算力节点失败")
+				return false, false, "", gerror.Wrap(selErr, "探测同池可用算力节点失败")
 			}
 			if peer == nil {
-				return false, "单节点池暂无其他同池在线算力节点，跳过排空驱逐直接原地更新", nil
+				if reason == "auto" && cfg.DeferSingleReplicaWhenBusy {
+					if active := tunnelHub.NodeActiveConns(nodeRec.NodeUid); active > 0 {
+						return false, true, fmt.Sprintf("单节点池当前仍有 %d 条活跃连接，已延后本次自动更新以避免中断在途服务", active), nil
+					}
+				}
+				return false, false, "单节点池暂无其他同池在线算力节点，跳过排空驱逐直接原地更新", nil
 			}
 			drainedRec, _, drainErr := nodeSvc.SetNodeDrainingInternal(ctx, nodeRec.Id, true, "autoupdate:"+reason)
 			if drainErr != nil {
-				return false, "", drainErr
+				return false, false, "", drainErr
 			}
-			evicted, skipped, failed, _, evErr := appSvc.EvictAppsFromNode(ctx, drainedRec, 0)
+			evicted, skipped, failed, _, evErr := appSvc.EvictAppsFromNodeWithOpts(ctx, drainedRec, 0, svcApp.EvictNodeOptions{
+				LongConnDrainTimeout: time.Duration(cfg.LongConnDrainTimeoutSec) * time.Second,
+			})
 			if evErr != nil || failed > 0 {
 				// 任一应用未能安全迁出时立刻回滚排空标记并中止 Agent 重启，防止在途业务中断
 				_, _, _ = nodeSvc.SetNodeDrainingInternal(ctx, nodeRec.Id, false, "autoupdate_prepare_rollback")
 				if evErr != nil {
-					return false, "", evErr
+					return false, false, "", evErr
 				}
-				return false, "", gerror.Newf("有 %d 个应用未能平滑迁出当前节点（已迁出 %d，跳过 %d），已自动恢复调度并中止本次重启", failed, evicted, skipped)
+				return false, false, "", gerror.Newf("有 %d 个应用未能平滑迁出当前节点（已迁出 %d，跳过 %d），已自动恢复调度并中止本次重启", failed, evicted, skipped)
 			}
-			return true, fmt.Sprintf("已自动排空并零停机迁出 %d 个应用（跳过 %d 个）至同池健康节点", evicted, skipped), nil
+			return true, false, fmt.Sprintf("已自动排空并零停机迁出 %d 个应用（跳过 %d 个，长连接排空上限 %ds）至同池健康节点", evicted, skipped, cfg.LongConnDrainTimeoutSec), nil
 		},
 		RestoreNode: func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) error {
 			_, _, err := nodeSvc.SetNodeDrainingInternal(ctx, nodeID, false, "autoupdate:"+reason)
+			return err
+		},
+	})
+
+	autoupdate.RegisterGatewayUpgradeHooks(autoupdate.GatewayUpgradeHooks{
+		PrepareGateway: func(ctx context.Context, gatewayID int64, gatewayUID, gatewayName, reason string, cfg autoupdate.Config) (bool, bool, string, error) {
+			var gwRec *entity.EdgeGateways
+			if err := dao.EdgeGateways.Ctx(ctx).Where(do.EdgeGateways{Id: gatewayID}).Scan(&gwRec); err != nil {
+				return false, false, "", gerror.Wrap(err, "查询待更新边缘网关失败")
+			}
+			if gwRec == nil {
+				return false, false, "", nil
+			}
+			if gwRec.Draining {
+				return false, false, "边缘网关已处于手动排空态，跳过自动排空并在更新后维持排空状态", nil
+			}
+
+			// 统计其他在线且未排空的健康边缘网关数量
+			var allGws []*entity.EdgeGateways
+			_ = dao.EdgeGateways.Ctx(ctx).Scan(&allGws)
+			otherHealthy := 0
+			for _, gItem := range allGws {
+				if gItem.Id == gwRec.Id || gItem.Draining {
+					continue
+				}
+				if gwHub.IsOnline(gItem.GatewayUid) {
+					otherHealthy++
+				}
+			}
+
+			if otherHealthy == 0 {
+				if reason == "auto" && cfg.DeferSingleReplicaWhenBusy {
+					if activeLong := gwHub.GatewayActiveLongConns(gwRec.GatewayUid); activeLong > 0 {
+						return false, true, fmt.Sprintf("当前为唯一在线边缘网关且仍有 %d 条活跃长连接，已延后本次自动更新", activeLong), nil
+					}
+				}
+				return false, false, "当前仅 1 台在线边缘网关，跳过多活摘流直接原地更新", nil
+			}
+
+			// 多台边缘网关：先标记排空（/health 秒变 503），等前置 Nginx/LB 摘流后再等待活跃长连接自然归零（上限 cfg.LongConnDrainTimeoutSec）
+			if _, err := gwMgr.SetDrainingInternal(ctx, gwRec.Id, true, "autoupdate:"+reason); err != nil {
+				return false, false, "", err
+			}
+			preDrain := time.Duration(cfg.GatewayPreDrainSec) * time.Second
+			if preDrain > 0 {
+				g.Log().Infof(ctx, "边缘网关 %s (%s) 已进入排空（/health 返回 503），等待前置反代摘流 %s...", gatewayName, gatewayUID, preDrain)
+				select {
+				case <-ctx.Done():
+					_, _ = gwMgr.SetDrainingInternal(context.Background(), gwRec.Id, false, "autoupdate_prepare_cancelled")
+					return false, false, "", ctx.Err()
+				case <-time.After(preDrain):
+				}
+			}
+			longTimeout := time.Duration(cfg.LongConnDrainTimeoutSec) * time.Second
+			if longTimeout > 0 {
+				if cur := gwHub.GatewayActiveLongConns(gwRec.GatewayUid); cur > 0 {
+					g.Log().Infof(ctx, "边缘网关 %s (%s) 摘流完成，仍有 %d 条活跃长连接，等待自然排空（上限 %s）...", gatewayName, gatewayUID, cur, longTimeout)
+					deadline := time.Now().Add(longTimeout)
+					ticker := time.NewTicker(2 * time.Second)
+					defer ticker.Stop()
+					for time.Now().Before(deadline) {
+						select {
+						case <-ctx.Done():
+							_, _ = gwMgr.SetDrainingInternal(context.Background(), gwRec.Id, false, "autoupdate_prepare_cancelled")
+							return false, false, "", ctx.Err()
+						case <-ticker.C:
+						}
+						if gwHub.GatewayActiveLongConns(gwRec.GatewayUid) <= 0 {
+							break
+						}
+					}
+				}
+			}
+			return true, false, fmt.Sprintf("已完成边缘网关排空摘流（LB 缓冲 %ds，长连接排空上限 %ds，当前剩余长连接 %d）",
+				cfg.GatewayPreDrainSec, cfg.LongConnDrainTimeoutSec, gwHub.GatewayActiveLongConns(gwRec.GatewayUid)), nil
+		},
+		RestoreGateway: func(ctx context.Context, gatewayID int64, gatewayUID, gatewayName, reason string) error {
+			_, err := gwMgr.SetDrainingInternal(ctx, gatewayID, false, "autoupdate:"+reason)
 			return err
 		},
 	})
@@ -410,7 +530,22 @@ var (
 				})
 				g.Log().Infof(ctx, "已开启 Hub 原生 SNI HTTPS 监听: %s（支持自定义域名热加载证书）", httpsAddr)
 			}
-			s.Run()
+			if err = s.Start(); err != nil {
+				return err
+			}
+			sigCtx, stopSig := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+			defer stopSig()
+			<-sigCtx.Done()
+
+			drainSec := parseHubShutdownDrainSec()
+			autoupdate.SetHubDraining(true)
+			if drainSec > 0 {
+				g.Log().Infof(ctx, "收到停机信号，Hub 已进入排空状态（/health 返回 503），等待 %d 秒供前置反代摘流与在途请求完成...", drainSec)
+				time.Sleep(time.Duration(drainSec) * time.Second)
+			}
+			if shutErr := s.Shutdown(); shutErr != nil {
+				g.Log().Warningf(ctx, "Hub HTTP 服务优雅停机返回异常: %v", shutErr)
+			}
 			return nil
 		},
 	}

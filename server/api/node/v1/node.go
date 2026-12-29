@@ -222,12 +222,16 @@ type UpgradeAllNodesRes struct {
 
 // AutoUpdateConfigView 算力节点与边缘网关自动更新策略配置。
 type AutoUpdateConfigView struct {
-	AutoUpdateAgent      bool   `json:"auto_update_agent"      dc:"是否开启算力节点 Agent 自动更新"`
-	AutoUpdateGateway    bool   `json:"auto_update_gateway"    dc:"是否开启边缘网关自动更新"`
-	CheckIntervalMin     int    `json:"check_interval_min"     dc:"自动巡检间隔（分钟，范围 2~1440）"`
-	CanaryWaitSec        int    `json:"canary_wait_sec"        dc:"金丝雀单台确认重连等待上限（秒，范围 20~300）"`
-	AgentImageOverride   string `json:"agent_image_override"   dc:"可选：全局覆盖 Agent 目标镜像（留空保留各节点原镜像源）"`
-	GatewayImageOverride string `json:"gateway_image_override" dc:"可选：全局覆盖边缘网关目标镜像（留空保留各网关原镜像源）"`
+	AutoUpdateAgent            bool   `json:"auto_update_agent"              dc:"是否开启算力节点 Agent 自动更新"`
+	AutoUpdateGateway          bool   `json:"auto_update_gateway"            dc:"是否开启边缘网关自动更新"`
+	CheckIntervalMin           int    `json:"check_interval_min"             dc:"自动巡检间隔（分钟，范围 2~1440）"`
+	CanaryWaitSec              int    `json:"canary_wait_sec"                dc:"金丝雀单台确认重连等待上限（秒，范围 20~300）"`
+	LongConnDrainTimeoutSec    int    `json:"long_conn_drain_timeout_sec"    dc:"活跃长连接排空等待上限（秒，默认 60，范围 0~300）"`
+	GatewayPreDrainSec         int    `json:"gateway_pre_drain_sec"          dc:"边缘网关排空摘流缓冲等待（秒，默认 10，范围 2~60）"`
+	MaintenanceWindow          string `json:"maintenance_window"             dc:"可选自动更新维护时间窗（HH:MM-HH:MM，留空表示全天允许）"`
+	DeferSingleReplicaWhenBusy bool   `json:"defer_single_replica_when_busy" dc:"单副本组件（单节点池/单台网关）有活跃长连接时延后自动更新"`
+	AgentImageOverride         string `json:"agent_image_override"           dc:"可选：全局覆盖 Agent 目标镜像（留空保留各节点原镜像源）"`
+	GatewayImageOverride       string `json:"gateway_image_override"         dc:"可选：全局覆盖边缘网关目标镜像（留空保留各网关原镜像源）"`
 }
 
 // GetAutoUpdateConfigReq 查询算力节点与边缘网关自动更新策略及当前滚动进度（仅 super_admin）。
@@ -237,22 +241,31 @@ type GetAutoUpdateConfigReq struct {
 
 // GetAutoUpdateConfigRes 查询自动更新策略响应。
 type GetAutoUpdateConfigRes struct {
-	HubVersion           string               `json:"hub_version"            dc:"当前 Hub 版本号"`
-	HubBuildCommit       string               `json:"hub_build_commit"       dc:"当前 Hub 构建短提交号"`
-	Config               AutoUpdateConfigView `json:"config"                 dc:"当前生效的自动更新策略"`
-	AgentRolloutRunning  bool                 `json:"agent_rollout_running"  dc:"当前是否有 Agent 批量滚动更新任务运行中"`
-	GatewayRolloutRunning bool                `json:"gateway_rollout_running" dc:"当前是否有边缘网关批量滚动更新任务运行中"`
+	HubVersion            string               `json:"hub_version"             dc:"当前 Hub 版本号"`
+	HubBuildCommit        string               `json:"hub_build_commit"        dc:"当前 Hub 构建短提交号"`
+	HubClusterMode        bool                 `json:"hub_cluster_mode"        dc:"当前是否处于多 Hub 集群模式"`
+	HubClusterReady       bool                 `json:"hub_cluster_ready"       dc:"多 Hub 版本共识门禁是否已就绪"`
+	HubOnlineCount        int                  `json:"hub_online_count"        dc:"当前在线 Hub 副本数"`
+	HubExpectedCount      int                  `json:"hub_expected_count"      dc:"集群预期 Hub 副本数"`
+	HubClusterMessage     string               `json:"hub_cluster_message"     dc:"Hub 版本共识状态说明"`
+	Config                AutoUpdateConfigView `json:"config"                  dc:"当前生效的自动更新策略"`
+	AgentRolloutRunning   bool                 `json:"agent_rollout_running"   dc:"当前是否有 Agent 批量滚动更新任务运行中"`
+	GatewayRolloutRunning bool                 `json:"gateway_rollout_running" dc:"当前是否有边缘网关批量滚动更新任务运行中"`
 }
 
 // SaveAutoUpdateConfigReq 保存并热生效算力节点与边缘网关自动更新策略（仅 super_admin）。
 type SaveAutoUpdateConfigReq struct {
-	g.Meta               `path:"/admin/auto-update/config" method:"put" tags:"节点管理" summary:"保存节点与网关自动更新配置"`
-	AutoUpdateAgent      bool   `json:"auto_update_agent"                       dc:"是否开启算力节点 Agent 自动更新"`
-	AutoUpdateGateway    bool   `json:"auto_update_gateway"                     dc:"是否开启边缘网关自动更新"`
-	CheckIntervalMin     int    `json:"check_interval_min"   v:"min:0|max:1440" dc:"巡检间隔（分钟，默认 10）"`
-	CanaryWaitSec        int    `json:"canary_wait_sec"      v:"min:0|max:300"  dc:"金丝雀单台等待上限（秒，默认 90）"`
-	AgentImageOverride   string `json:"agent_image_override" v:"max-length:255" dc:"可选：全局覆盖 Agent 目标镜像"`
-	GatewayImageOverride string `json:"gateway_image_override" v:"max-length:255" dc:"可选：全局覆盖边缘网关目标镜像"`
+	g.Meta                     `path:"/admin/auto-update/config" method:"put" tags:"节点管理" summary:"保存节点与网关自动更新配置"`
+	AutoUpdateAgent            bool   `json:"auto_update_agent"                                 dc:"是否开启算力节点 Agent 自动更新"`
+	AutoUpdateGateway          bool   `json:"auto_update_gateway"                               dc:"是否开启边缘网关自动更新"`
+	CheckIntervalMin           int    `json:"check_interval_min"             v:"min:0|max:1440" dc:"巡检间隔（分钟，默认 10）"`
+	CanaryWaitSec              int    `json:"canary_wait_sec"                v:"min:0|max:300"  dc:"金丝雀单台等待上限（秒，默认 90）"`
+	LongConnDrainTimeoutSec    int    `json:"long_conn_drain_timeout_sec"    v:"min:0|max:300"  dc:"活跃长连接排空等待上限（秒，默认 60）"`
+	GatewayPreDrainSec         int    `json:"gateway_pre_drain_sec"          v:"min:0|max:60"   dc:"边缘网关排空摘流等待（秒，默认 10）"`
+	MaintenanceWindow          string `json:"maintenance_window"             v:"max-length:32"  dc:"可选自动更新维护时间窗（HH:MM-HH:MM，留空表示全天）"`
+	DeferSingleReplicaWhenBusy *bool  `json:"defer_single_replica_when_busy"                    dc:"单副本组件有活跃长连接时是否延后自动更新（默认 true）"`
+	AgentImageOverride         string `json:"agent_image_override"           v:"max-length:255" dc:"可选：全局覆盖 Agent 目标镜像"`
+	GatewayImageOverride       string `json:"gateway_image_override"         v:"max-length:255" dc:"可选：全局覆盖边缘网关目标镜像"`
 }
 
 // SaveAutoUpdateConfigRes 保存自动更新策略响应。

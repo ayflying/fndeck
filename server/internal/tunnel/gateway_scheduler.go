@@ -77,16 +77,25 @@ func (gh *GatewayHub) PushSnapshotToAll() {
 }
 
 // SetGatewayDraining 更新网关排空状态并即时通知目标网关（/health 秒变 503）及重新调度 Agent。
+// 多 Hub 集群模式下若目标网关连接在远端副本，自动跨副本转发 GwCmdSetDraining。
 func (gh *GatewayHub) SetGatewayDraining(gatewayUID string, draining bool) {
+	uid := strings.TrimSpace(gatewayUID)
 	gh.mu.RLock()
-	gs := gh.sessions[gatewayUID]
+	gs := gh.sessions[uid]
 	gh.mu.RUnlock()
 	if gs != nil {
 		gs.draining.Store(draining)
+		gh.registerGatewayPeer(context.Background(), gs)
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = gh.callGateway(ctx, gs, GwCmdSetDraining, SetDrainingPayload{Draining: draining})
+		}()
+	} else if peerURL := gh.FindGatewayOwnerPeer(context.Background(), uid); peerURL != "" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			_ = gh.forwardGatewayControlToPeer(ctx, peerURL, uid, 5*time.Second, GwCmdSetDraining, SetDrainingPayload{Draining: draining}, nil)
 		}()
 	}
 	go gh.ReconcileAllAgents(context.Background())

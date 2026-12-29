@@ -250,6 +250,16 @@ func (s *Service) SetDraining(ctx context.Context, id int64, draining bool) (*Ga
 	if err := requireSuperAdmin(ctx, true); err != nil {
 		return nil, err
 	}
+	rec, err := s.SetDrainingInternal(ctx, id, draining, "manual")
+	if err != nil {
+		return nil, err
+	}
+	view := s.toGatewayView(rec, s.onlineSet())
+	return &view, nil
+}
+
+// SetDrainingInternal 供超管接口与后台自动更新引擎复用的边缘网关排空状态切换实现。
+func (s *Service) SetDrainingInternal(ctx context.Context, id int64, draining bool, reason string) (*entity.EdgeGateways, error) {
 	var rec *entity.EdgeGateways
 	if err := dao.EdgeGateways.Ctx(ctx).Where(do.EdgeGateways{Id: id}).Scan(&rec); err != nil || rec == nil {
 		return nil, gerror.NewCode(gcode.CodeNotFound, "目标边缘网关不存在")
@@ -262,8 +272,8 @@ func (s *Service) SetDraining(ctx context.Context, id int64, draining bool) (*Ga
 	}
 	s.gwHub.SetGatewayDraining(rec.GatewayUid, draining)
 	_ = dao.EdgeGateways.Ctx(ctx).Where(do.EdgeGateways{Id: id}).Scan(&rec)
-	view := s.toGatewayView(rec, s.onlineSet())
-	return &view, nil
+	_ = reason
+	return rec, nil
 }
 
 // RegenerateToken 重置边缘网关接入令牌并断开旧会话。
@@ -354,7 +364,11 @@ func maxZero(v int) int {
 func (s *Service) toGatewayView(row *entity.EdgeGateways, onlineSet map[string]struct{}) GatewayView {
 	status := row.Status
 	if onlineSet != nil {
-		if _, online := onlineSet[row.GatewayUid]; online {
+		_, online := onlineSet[row.GatewayUid]
+		if !online && s != nil && s.gwHub != nil {
+			online = s.gwHub.IsOnline(row.GatewayUid)
+		}
+		if online {
 			if row.Draining {
 				status = consts.GatewayStatusDraining
 			} else {

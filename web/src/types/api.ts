@@ -364,6 +364,10 @@ export interface AutoUpdateConfigView {
   auto_update_gateway: boolean;
   check_interval_min: number;
   canary_wait_sec: number;
+  long_conn_drain_timeout_sec: number;
+  gateway_pre_drain_sec: number;
+  maintenance_window: string;
+  defer_single_replica_when_busy: boolean;
   agent_image_override: string;
   gateway_image_override: string;
 }
@@ -371,6 +375,11 @@ export interface AutoUpdateConfigView {
 export interface AutoUpdateConfigRes {
   hub_version: string;
   hub_build_commit: string;
+  hub_cluster_mode?: boolean;
+  hub_cluster_ready?: boolean;
+  hub_online_count?: number;
+  hub_expected_count?: number;
+  hub_cluster_message?: string;
   config: AutoUpdateConfigView;
   agent_rollout_running: boolean;
   gateway_rollout_running: boolean;
