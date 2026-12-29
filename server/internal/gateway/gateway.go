@@ -32,12 +32,19 @@ import (
 
 // Gateway 负责识别泛域名与自定义独立域名请求，并将流量安全转发至对应节点（直连 Ingress 或加密隧道）。
 type Gateway struct {
-	hub         *tunnel.Hub
-	reconciler  AppReconciler
-	mu          sync.Mutex
-	limiters    map[int64]*appLimiter
-	domainMu    sync.RWMutex
-	domainCache map[string]customDomainCacheEntry
+	hub             *tunnel.Hub
+	reconciler      AppReconciler
+	mu              sync.Mutex
+	limiters        map[int64]*appLimiter
+	domainMu        sync.RWMutex
+	domainCache     map[string]customDomainCacheEntry
+	portRouteMu     sync.RWMutex
+	portRouteCache  map[int64]portRouteCacheEntry
+}
+
+type portRouteCacheEntry struct {
+	routes    []tunnel.PortRoute
+	expiresAt time.Time
 }
 
 type appLimiter struct {
@@ -51,10 +58,45 @@ func New(hub *tunnel.Hub) *Gateway {
 		hub = tunnel.DefaultHub()
 	}
 	return &Gateway{
-		hub:         hub,
-		limiters:    make(map[int64]*appLimiter),
-		domainCache: make(map[string]customDomainCacheEntry),
+		hub:            hub,
+		limiters:       make(map[int64]*appLimiter),
+		domainCache:    make(map[string]customDomainCacheEntry),
+		portRouteCache: make(map[int64]portRouteCacheEntry),
 	}
+}
+
+// loadReleasePortRoutes 按活跃发布版本 ID 短 TTL 缓存加载多端口路径规则（版本不可变，仅缓存 30 秒防内存无限增长）。
+func (g *Gateway) loadReleasePortRoutes(ctx context.Context, releaseID int64) []tunnel.PortRoute {
+	if releaseID <= 0 {
+		return nil
+	}
+	now := time.Now()
+	g.portRouteMu.RLock()
+	if hit, ok := g.portRouteCache[releaseID]; ok && now.Before(hit.expiresAt) {
+		g.portRouteMu.RUnlock()
+		return hit.routes
+	}
+	g.portRouteMu.RUnlock()
+
+	var rel *entity.AppReleases
+	_ = dao.AppReleases.Ctx(ctx).
+		Fields(dao.AppReleases.Columns().PortRoutesJson).
+		Where(do.AppReleases{Id: releaseID}).
+		Scan(&rel)
+	var routes []tunnel.PortRoute
+	if rel != nil {
+		routes = tunnel.ParsePortRoutesJSON(rel.PortRoutesJson)
+	}
+	g.portRouteMu.Lock()
+	if len(g.portRouteCache) > 2048 {
+		g.portRouteCache = make(map[int64]portRouteCacheEntry)
+	}
+	g.portRouteCache[releaseID] = portRouteCacheEntry{
+		routes:    routes,
+		expiresAt: now.Add(30 * time.Second),
+	}
+	g.portRouteMu.Unlock()
+	return routes
 }
 
 // BaseDomain 读取当前生效的泛域名后缀（热配置优先，其次环境变量，最后兜底 fn.local.test）。
@@ -173,11 +215,15 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 		}
 	}
 
-	// 2.2 前端静态网页托管优先匹配（未发后端版本时 0 容器直出；已发后端版本时 /api/* 透传云函数，非 /api/* 优先静态且支持 SPA 回退）
+	// 2.2 前端静态网页托管优先匹配（命中静态文件直接返回；未命中则按发版程序路径端口映射或主端口转发）
 	hasBackend := appRec.ActiveReleaseId > 0
+	var portRoutes []tunnel.PortRoute
+	if hasBackend && appRec.Mode == consts.AppModeImage {
+		portRoutes = g.loadReleasePortRoutes(ctx, appRec.ActiveReleaseId)
+	}
 	if !peerVerified {
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !IsWebSocketUpgradeRequest(r.Request) {
-			if entry, data, hit := staticsite.New().ResolveForGateway(ctx, appRec.Id, hasBackend, r.URL.Path); hit {
+			if entry, data, hit := staticsite.New().ResolveForGateway(ctx, appRec.Id, hasBackend, r.URL.Path, portRoutes...); hit {
 				if reason := billing.DefaultMeter().CheckAllowed(ctx, ws.OwnerUserId, appRec.Id, billing.CheckKindStaticRead); reason != nil {
 					writeGatewayErr(r, reason.HTTPStatus, reason.Message)
 					return
@@ -362,6 +408,7 @@ func (g *Gateway) serveResolvedApp(r *ghttp.Request, ws *entity.Workspaces, appR
 	if !wasColdStart {
 		beginActive()
 	}
-	g.proxyLocalTunnel(r, cw, targetNode, ws, appRec, clientIP, startedAt, beginActive)
+	targetPort, _ := tunnel.MatchPortRoute(portRoutes, r.URL.Path)
+	g.proxyLocalTunnel(r, cw, targetNode, ws, appRec, targetPort, clientIP, startedAt, beginActive)
 	recordBilling()
 }

@@ -493,6 +493,11 @@ export interface AppItem {
   created_at: string;
 }
 
+export interface PortRouteItem {
+  path: string;
+  port: number;
+}
+
 export interface ReleaseItem {
   id: number;
   version_no: number;
@@ -502,6 +507,7 @@ export interface ReleaseItem {
   entry_point: string;
   image_ref: string;
   container_port: number;
+  port_routes?: PortRouteItem[];
   status: string;
   note: string;
   created_at: string;

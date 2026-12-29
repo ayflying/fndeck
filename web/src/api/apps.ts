@@ -194,6 +194,7 @@ export function deployImageApi(
   payload: {
     image: string;
     port?: number;
+    port_routes?: Array<{ path: string; port: number }>;
     command?: string[];
     note?: string;
   },

@@ -104,10 +104,11 @@ func toolDefinitions() []map[string]any {
 				"properties": map[string]any{
 					"workspace": map[string]any{"type": "string"},
 					"app":       map[string]any{"type": "string"},
-					"image":     map[string]any{"type": "string"},
-					"port":      map[string]any{"type": "integer"},
-					"command":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"note":      map[string]any{"type": "string"},
+					"image":       map[string]any{"type": "string"},
+					"port":        map[string]any{"type": "integer", "description": "容器主监听端口（默认 8080，未命中路径映射的流量走主端口）"},
+					"port_routes": map[string]any{"type": "array", "description": "可选：单容器多端口路径前缀映射（仅纯 Docker 节点生效；静态页面命中优先，未命中则按最长路径前缀转发至对应容器端口）", "items": map[string]any{"type": "object", "required": []string{"path", "port"}, "properties": map[string]any{"path": map[string]any{"type": "string"}, "port": map[string]any{"type": "integer"}}}},
+					"command":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"note":        map[string]any{"type": "string"},
 				},
 			},
 		},
@@ -300,12 +301,13 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 
 	case "deploy_image":
 		var args struct {
-			Workspace string   `json:"workspace"`
-			App       string   `json:"app"`
-			Image     string   `json:"image"`
-			Port      int      `json:"port"`
-			Command   []string `json:"command"`
-			Note      string   `json:"note"`
+			Workspace  string             `json:"workspace"`
+			App        string             `json:"app"`
+			Image      string             `json:"image"`
+			Port       int                `json:"port"`
+			PortRoutes []appv1.PortRoute  `json:"port_routes"`
+			Command    []string           `json:"command"`
+			Note       string             `json:"note"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return nil, gerror.Wrap(err, "解析 deploy_image 参数失败")
@@ -315,12 +317,13 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return nil, err
 		}
 		return s.appSvc.DeployImage(ctx, &appv1.DeployImageReq{
-			Ws:      ws,
-			App:     args.App,
-			Image:   args.Image,
-			Port:    args.Port,
-			Command: args.Command,
-			Note:    args.Note,
+			Ws:         ws,
+			App:        args.App,
+			Image:      args.Image,
+			Port:       args.Port,
+			PortRoutes: args.PortRoutes,
+			Command:    args.Command,
+			Note:       args.Note,
 		})
 
 	case "set_env":

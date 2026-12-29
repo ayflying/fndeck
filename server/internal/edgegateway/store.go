@@ -310,7 +310,8 @@ func (s *Store) AllowAppQPS(appID int64, qps int) bool {
 }
 
 // MatchStaticEntry 按与中心网关一致的静态托管规则在纯内存中匹配静态文件元信息。
-func MatchStaticEntry(site *tunnel.EdgeStaticSite, hasBackend bool, reqPath string) (*tunnel.EdgeStaticEntry, bool) {
+// 优先级：精确命中的真实静态文件/目录 index.html 最高优先；开启 spa_fallback 的兜底回退跳过 /api 及已配置的非根路径端口规则，避免误吞后端路径。
+func MatchStaticEntry(site *tunnel.EdgeStaticSite, hasBackend bool, reqPath string, portRoutes ...tunnel.PortRoute) (*tunnel.EdgeStaticEntry, bool) {
 	if site == nil || len(site.Entries) == 0 {
 		return nil, false
 	}
@@ -331,8 +332,11 @@ func MatchStaticEntry(site *tunnel.EdgeStaticSite, hasBackend bool, reqPath stri
 		cp := ent
 		return &cp, true
 	}
-	// SPA 回退：开启 spa_fallback 且路径不带文件扩展名时回落根目录 index.html
+	// SPA 回退：开启 spa_fallback 且路径不带文件扩展名时回落根目录 index.html；若已命中非根自定义端口路由则放行给后端程序
 	if site.SPAFallback && path.Ext(rel) == "" {
+		if hasBackend && tunnel.MatchesCustomPortRoutePrefix(portRoutes, clean) {
+			return nil, false
+		}
 		if ent, ok := site.Entries["index.html"]; ok {
 			cp := ent
 			return &cp, true

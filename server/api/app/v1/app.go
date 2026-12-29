@@ -74,19 +74,26 @@ type AppItem struct {
 	CreatedAt       string                   `json:"created_at"        dc:"创建时间"`
 }
 
+// PortRoute 自定义镜像单容器多端口路径映射规则（仅纯 Docker 节点生效）。
+type PortRoute struct {
+	Path string `json:"path" v:"required|max-length:256" dc:"路径前缀（必须以 / 开头，如 /api、/ws）"`
+	Port int    `json:"port" v:"required|min:1|max:65535" dc:"容器内目标监听端口（1~65535）"`
+}
+
 // ReleaseItem 发布版本摘要。
 type ReleaseItem struct {
-	Id            int64  `json:"id"             dc:"发布版本主键 ID"`
-	VersionNo     int    `json:"version_no"     dc:"递增版本号"`
-	Mode          string `json:"mode"           dc:"发布轨道"`
-	ArtifactSha   string `json:"artifact_sha"   dc:"代码包 SHA-256"`
-	DepsHash      string `json:"deps_hash"      dc:"依赖哈希"`
-	EntryPoint    string `json:"entry_point"    dc:"代码入口文件"`
-	ImageRef      string `json:"image_ref"      dc:"自定义镜像地址"`
-	ContainerPort int    `json:"container_port" dc:"容器端口"`
-	Status        string `json:"status"         dc:"发布状态"`
-	Note          string `json:"note"           dc:"发布说明"`
-	CreatedAt     string `json:"created_at"     dc:"创建时间"`
+	Id            int64       `json:"id"                    dc:"发布版本主键 ID"`
+	VersionNo     int         `json:"version_no"            dc:"递增版本号"`
+	Mode          string      `json:"mode"                  dc:"发布轨道"`
+	ArtifactSha   string      `json:"artifact_sha"          dc:"代码包 SHA-256"`
+	DepsHash      string      `json:"deps_hash"             dc:"依赖哈希"`
+	EntryPoint    string      `json:"entry_point"           dc:"代码入口文件"`
+	ImageRef      string      `json:"image_ref"             dc:"自定义镜像地址"`
+	ContainerPort int         `json:"container_port"        dc:"容器主监听端口"`
+	PortRoutes    []PortRoute `json:"port_routes,omitempty" dc:"可选多端口路径映射（仅自定义镜像 + Docker 节点生效）"`
+	Status        string      `json:"status"                dc:"发布状态"`
+	Note          string      `json:"note"                  dc:"发布说明"`
+	CreatedAt     string      `json:"created_at"            dc:"创建时间"`
 }
 
 // CreateReq 创建迷你应用请求（必须在网站端先选择应用套餐后提交）。
@@ -227,9 +234,10 @@ type DeployImageReq struct {
 	Ws      string   `in:"path" v:"required"                  dc:"工作空间 slug"`
 	App     string   `in:"path" v:"required"                  dc:"应用 slug"`
 	Image   string   `json:"image"   v:"required|max-length:255" dc:"OCI 容器镜像地址"`
-	Port    int      `json:"port"    v:"min:1|max:65535"         dc:"容器监听端口（默认 8080）"`
-	Command []string `json:"command"                             dc:"可选启动命令覆盖"`
-	Note    string   `json:"note"    v:"max-length:255"          dc:"发布备注"`
+	Port       int         `json:"port"        v:"min:1|max:65535" dc:"容器主监听端口（默认 8080，未命中路径规则的流量走主端口）"`
+	PortRoutes []PortRoute `json:"port_routes"                     dc:"可选：多端口路径映射列表（仅纯 Docker 节点生效，如 [{\"path\":\"/api\",\"port\":8081}]）"`
+	Command    []string    `json:"command"                         dc:"可选启动命令覆盖"`
+	Note       string      `json:"note"        v:"max-length:255"  dc:"发布备注"`
 }
 
 // ReleaseFilesReq 读取指定发布版本的代码归档。

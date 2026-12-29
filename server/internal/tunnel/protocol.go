@@ -98,6 +98,7 @@ type ReleaseSpec struct {
 	ImageRef       string            `json:"image_ref"`
 	PullAlways     bool              `json:"pull_always,omitempty"` // 自定义镜像版本更新时强制拉取最新镜像（跳过本地同名 tag 缓存）
 	ContainerPort  int               `json:"container_port"`
+	PortRoutes     []PortRoute       `json:"port_routes,omitempty"` // 可选：自定义镜像多端口路径路由（仅 Docker 节点生效）
 	Command        []string          `json:"command,omitempty"`
 	EnvVars        map[string]string `json:"env_vars"`
 	MinScale       int               `json:"min_scale"`
@@ -175,14 +176,15 @@ type DataContainerRemoveRequest struct {
 	RemoveVolume  bool   `json:"remove_volume,omitempty"`
 }
 
-// ProxyHeader 在 ProxyStream 首行以 JSON 换行写入，指明目标应用身份、实例路由与客户端真实源 IP（供 Agent 二次联防拦截）。
+// ProxyHeader 在 ProxyStream 首行以 JSON 换行写入，指明目标应用身份、实例路由、目标容器端口与客户端真实源 IP（供 Agent 二次联防拦截）。
 type ProxyHeader struct {
 	AppID         int64  `json:"app_id"`
 	WorkspaceSlug string `json:"workspace_slug"`
 	AppSlug       string `json:"app_slug"`
 	ClientIP      string `json:"client_ip,omitempty"`
-	InstanceID    string `json:"instance_id,omitempty"` // 可选：指定宿主机上的目标副本标识（如 r0）
-	StickyKey     string `json:"sticky_key,omitempty"`  // 可选：透传一致性哈希粘性键（如 room_id），供 Agent 在同机多副本间做确定性路由
+	InstanceID    string `json:"instance_id,omitempty"`  // 可选：指定宿主机上的目标副本标识（如 r0）
+	StickyKey     string `json:"sticky_key,omitempty"`   // 可选：透传一致性哈希粘性键（如 room_id），供 Agent 在同机多副本间做确定性路由
+	TargetPort    int    `json:"target_port,omitempty"`  // 可选：目标容器内监听端口（为 0 时回落主端口 ContainerPort，向后兼容旧版 Agent）
 }
 
 // AssignedGateway 表示 Hub 自动调度分配给某个算力节点 Agent 的边缘入口网关信息。

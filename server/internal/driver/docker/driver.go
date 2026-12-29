@@ -523,13 +523,14 @@ func (d *Driver) resolveLogTargets(appID int64, filterInstance string) []logTarg
 }
 
 // HandleProxyStream 承接隧道转发的七层 HTTP/WebSocket 流量：
-// 支持显式 InstanceID 定向、StickyKey 同机一致性哈希与默认最少连接副本选择，同时维护精确活跃连接计数保护在线长连接不被回收。
+// 支持显式 InstanceID 定向、StickyKey 同机一致性哈希、默认最少连接副本选择以及单容器多端口 TargetPort 分发，
+// 同时维护精确活跃连接计数保护在线长连接不被回收。
 func (d *Driver) HandleProxyStream(ctx context.Context, hdr tunnel.ProxyHeader, stream net.Conn, buffered io.Reader) error {
 	rep, err := d.selectOrScaleReplica(ctx, hdr.AppID, strings.TrimSpace(hdr.InstanceID), strings.TrimSpace(hdr.StickyKey))
 	if err != nil {
 		return err
 	}
-	targetPort := rep.hostPort
+	targetPort := rep.resolveHostPort(hdr.TargetPort)
 
 	rep.activeConns.Add(1)
 	defer func() {
@@ -666,6 +667,22 @@ func (d *Driver) createContainer(
 	codeDir, depsDir string,
 	hostPort int,
 ) error {
+	containerPort := spec.ContainerPort
+	if containerPort <= 0 {
+		containerPort = 8080
+	}
+	return d.createContainerWithPorts(ctx, name, instanceID, image, spec, codeDir, depsDir, map[int]int{
+		containerPort: hostPort,
+	})
+}
+
+func (d *Driver) createContainerWithPorts(
+	ctx context.Context,
+	name, instanceID, image string,
+	spec tunnel.ReleaseSpec,
+	codeDir, depsDir string,
+	portMap map[int]int,
+) error {
 	envs := make([]string, 0, len(spec.EnvVars)+5)
 	for k, v := range spec.EnvVars {
 		envs = append(envs, k+"="+v)
@@ -705,18 +722,23 @@ func (d *Driver) createContainer(
 		}
 	}
 
-	containerPort := spec.ContainerPort
-	if containerPort <= 0 {
-		containerPort = 8080
+	exposedPorts := make(map[string]any, len(portMap))
+	portBindings := make(map[string]any, len(portMap))
+	containerPorts := make([]int, 0, len(portMap))
+	for cPort := range portMap {
+		containerPorts = append(containerPorts, cPort)
 	}
-	portKey := fmt.Sprintf("%d/tcp", containerPort)
-	exposedPorts := map[string]any{
-		portKey: map[string]any{},
-	}
-	portBindings := map[string]any{
-		portKey: []map[string]string{
-			{"HostIp": "127.0.0.1", "HostPort": fmt.Sprintf("%d", hostPort)},
-		},
+	sort.Ints(containerPorts)
+	for _, cPort := range containerPorts {
+		hPort := portMap[cPort]
+		if cPort < 1 || cPort > 65535 || hPort < 1 || hPort > 65535 {
+			continue
+		}
+		portKey := fmt.Sprintf("%d/tcp", cPort)
+		exposedPorts[portKey] = map[string]any{}
+		portBindings[portKey] = []map[string]string{
+			{"HostIp": "127.0.0.1", "HostPort": fmt.Sprintf("%d", hPort)},
+		}
 	}
 
 	memBytes := int64(spec.MemoryMB) * 1024 * 1024
@@ -1031,6 +1053,33 @@ func pickFreeLocalPort() (int, error) {
 	}
 	defer ln.Close()
 	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+// allocateLocalPorts 为容器主端口及所有去重附加端口一次性分配互不冲突的 127.0.0.1 空闲端口。
+// 分配期间保持所有临时监听句柄打开，避免内核在同一次分配循环内将刚关闭的端口立刻复用给下一个容器端口。
+func allocateLocalPorts(primaryContainerPort int, routes []tunnel.PortRoute) (int, map[int]int, error) {
+	containerPorts := tunnel.CollectUniqueContainerPorts(primaryContainerPort, routes)
+	listeners := make([]net.Listener, 0, len(containerPorts))
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	portMap := make(map[int]int, len(containerPorts))
+	primaryHostPort := 0
+	for i, cPort := range containerPorts {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, nil, gerror.Wrapf(err, "为容器端口 %d 分配本地空闲端口失败", cPort)
+		}
+		listeners = append(listeners, ln)
+		hPort := ln.Addr().(*net.TCPAddr).Port
+		portMap[cPort] = hPort
+		if i == 0 {
+			primaryHostPort = hPort
+		}
+	}
+	return primaryHostPort, portMap, nil
 }
 
 // stripDockerLogFrames 解析 Docker 多路复用日志流的 8 字节头部（兼容 TTY 非帧模式）。

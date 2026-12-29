@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
-import { FolderArchive, Rocket, RotateCcw } from 'lucide-vue-next';
-import type { AppItem, ReleaseItem } from '@/types/api';
+import { FolderArchive, Plus, Rocket, RotateCcw, Trash2 } from 'lucide-vue-next';
+import type { AppItem, PortRouteItem, ReleaseItem } from '@/types/api';
 import { deployCodeApi, deployImageApi, rollbackAppApi } from '@/api/apps';
 import { useToast } from '@/composables/useToast';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
@@ -39,6 +39,7 @@ const codeFiles = ref<Array<{ path: string; content: string }>>([]);
 const imageForm = reactive({
   image: '',
   port: 8080,
+  portRoutes: [] as Array<{ path: string; port: number | '' }>,
   commandText: '',
   note: '',
 });
@@ -48,8 +49,29 @@ function openDeployModal() {
     router.push({ name: 'app-release-editor', params: { id: props.app.id }, query: { runtime: props.app.runtime || 'node' } });
     return;
   }
+  const latest =
+    props.releases.find((r) => r.id === props.app.active_release_id && r.mode === 'image') ||
+    props.releases.find((r) => r.mode === 'image');
+  if (latest) {
+    imageForm.image = latest.image_ref || '';
+    imageForm.port = latest.container_port || 8080;
+    imageForm.portRoutes = (latest.port_routes || []).map((item) => ({
+      path: item.path,
+      port: item.port,
+    }));
+  } else {
+    imageForm.portRoutes = [];
+  }
   imageForm.note = '';
   deployOpen.value = true;
+}
+
+function addPortRoute() {
+  imageForm.portRoutes.push({ path: '/', port: '' });
+}
+
+function removePortRoute(index: number) {
+  imageForm.portRoutes.splice(index, 1);
 }
 
 async function submitDeploy() {
@@ -74,9 +96,25 @@ async function submitDeploy() {
       const cmd = imageForm.commandText.trim()
         ? imageForm.commandText.trim().split(/\s+/)
         : undefined;
+      const portRoutes: PortRouteItem[] = [];
+      for (const row of imageForm.portRoutes) {
+        const p = row.path.trim();
+        const portNum = Number(row.port);
+        if (!p && !row.port) continue;
+        if (!p || !p.startsWith('/')) {
+          toast.error(`路径路由「${p || '(空)'}」必须以 / 开头`);
+          return;
+        }
+        if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+          toast.error(`路径「${p}」的目标端口必须在 1-65535 之间`);
+          return;
+        }
+        portRoutes.push({ path: p, port: portNum });
+      }
       const res = await deployImageApi(props.workspace, props.app.slug, {
         image: imageForm.image.trim(),
         port: Number(imageForm.port) || 8080,
+        port_routes: portRoutes.length > 0 ? portRoutes : undefined,
         command: cmd,
         note: imageForm.note.trim() || undefined,
       });
@@ -162,7 +200,17 @@ async function handleRollback(releaseId: number) {
             <td class="font-mono-num font-semibold">v{{ rel.version_no }}</td>
             <td class="font-mono-num text-xs">{{ rel.mode }}</td>
             <td class="font-mono-num text-xs">
-              {{ rel.mode === 'code' ? rel.entry_point : `${rel.image_ref}:${rel.container_port}` }}
+              <div>{{ rel.mode === 'code' ? rel.entry_point : `${rel.image_ref}:${rel.container_port}` }}</div>
+              <div v-if="rel.mode === 'image' && rel.port_routes && rel.port_routes.length > 0" class="mt-1 flex flex-wrap gap-1">
+                <span
+                  v-for="(pr, idx) in rel.port_routes"
+                  :key="idx"
+                  class="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] border"
+                  style="border-color: var(--border-line); color: var(--text-secondary)"
+                >
+                  {{ pr.path }} → {{ pr.port }}
+                </span>
+              </div>
             </td>
             <td class="font-mono-num text-xs" style="color: var(--text-muted)">
               {{ rel.artifact_sha ? rel.artifact_sha.slice(0, 12) : '-' }}
@@ -238,13 +286,59 @@ async function handleRollback(releaseId: number) {
           <input v-model="imageForm.image" class="deck-input font-mono-num" placeholder="nginx:alpine" />
         </FormField>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          <FormField label="容器监听端口">
+          <FormField
+            label="容器主端口"
+            help="默认兜底端口：前端静态页面未命中，且未匹配下方路径端口映射时，所有流量转发至此端口。"
+          >
             <input v-model.number="imageForm.port" type="number" class="deck-input font-mono-num" />
           </FormField>
           <FormField label="发布备注">
             <input v-model="imageForm.note" class="deck-input" placeholder="可选" />
           </FormField>
         </div>
+        <FormField
+          label="多端口路径映射（可选）"
+          help="仅纯 Docker 节点生效。对外仍共用单一入口，按优先级分发：前端静态页面命中优先，未命中时按最长路径前缀转发至对应容器端口（如 /api → 8081、/ws → 8082），其余流量走主端口。K3s-Knative 节点仅支持单端口。"
+        >
+          <div class="space-y-2 rounded border p-2.5" style="border-color: var(--border-line)">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs" style="color: var(--text-muted)">
+                {{ imageForm.portRoutes.length > 0 ? `已配置 ${imageForm.portRoutes.length} 条路径映射` : '留空则仅使用容器主端口' }}
+              </span>
+              <button type="button" class="deck-btn deck-btn-sm" @click="addPortRoute">
+                <Plus class="w-3 h-3" />
+                添加路径
+              </button>
+            </div>
+            <div
+              v-for="(row, index) in imageForm.portRoutes"
+              :key="index"
+              class="grid grid-cols-[1fr_110px_auto] gap-2 items-center"
+            >
+              <input
+                v-model="row.path"
+                class="deck-input font-mono-num text-xs"
+                placeholder="/api 或 /ws"
+              />
+              <input
+                v-model.number="row.port"
+                type="number"
+                min="1"
+                max="65535"
+                class="deck-input font-mono-num text-xs"
+                placeholder="端口"
+              />
+              <button
+                type="button"
+                class="deck-btn deck-btn-sm deck-btn-danger"
+                aria-label="删除路径映射"
+                @click="removePortRoute(index)"
+              >
+                <Trash2 class="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        </FormField>
         <FormField label="可选启动命令覆盖（空格分隔）">
           <input v-model="imageForm.commandText" class="deck-input font-mono-num" placeholder="留空使用镜像默认 CMD" />
         </FormField>

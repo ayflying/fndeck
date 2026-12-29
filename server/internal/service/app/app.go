@@ -907,6 +907,16 @@ func toReleaseItem(r *entity.AppReleases) v1.ReleaseItem {
 	if r.CreatedAt != nil && !r.CreatedAt.IsZero() {
 		crt = r.CreatedAt.Time.Format(time.RFC3339)
 	}
+	var portRoutes []v1.PortRoute
+	if parsed := tunnel.ParsePortRoutesJSON(r.PortRoutesJson); len(parsed) > 0 {
+		portRoutes = make([]v1.PortRoute, 0, len(parsed))
+		for _, item := range parsed {
+			portRoutes = append(portRoutes, v1.PortRoute{
+				Path: item.Path,
+				Port: item.Port,
+			})
+		}
+	}
 	return v1.ReleaseItem{
 		Id:            r.Id,
 		VersionNo:     r.VersionNo,
@@ -916,6 +926,7 @@ func toReleaseItem(r *entity.AppReleases) v1.ReleaseItem {
 		EntryPoint:    r.EntryPoint,
 		ImageRef:      r.ImageRef,
 		ContainerPort: r.ContainerPort,
+		PortRoutes:    portRoutes,
 		Status:        r.Status,
 		Note:          r.Note,
 		CreatedAt:     crt,

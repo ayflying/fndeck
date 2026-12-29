@@ -224,6 +224,7 @@ func buildEdgeAppRoutes(
 	if err := dao.Apps.Ctx(ctx).Scan(&apps); err != nil {
 		return nil, gerror.Wrap(err, "构建快照查询应用列表失败")
 	}
+	portRoutesByRelease := loadActiveReleasePortRoutesMap(ctx, apps)
 	meter := billing.DefaultMeter()
 	out := make([]tunnel.EdgeAppRoute, 0, len(apps))
 	for _, a := range apps {
@@ -256,6 +257,7 @@ func buildEdgeAppRoutes(
 			StickyKey:       strings.TrimSpace(a.StickyKey),
 			Backends:        deploymentsByApp[a.Id],
 			ActiveReleaseID: a.ActiveReleaseId,
+			PortRoutes:      portRoutesByRelease[a.ActiveReleaseId],
 			AuthMode:        a.AuthMode,
 			AccessTokenHash: strings.TrimSpace(a.AccessTokenHash),
 			RateLimitQPS:    a.RateLimitQps,
@@ -270,6 +272,30 @@ func buildEdgeAppRoutes(
 		})
 	}
 	return out, nil
+}
+
+// loadActiveReleasePortRoutesMap 批量加载所有活跃发布版本的多端口路径映射，供边缘网关纯内存热路径匹配。
+func loadActiveReleasePortRoutesMap(ctx context.Context, apps []*entity.Apps) map[int64][]tunnel.PortRoute {
+	ids := make([]int64, 0, len(apps))
+	for _, a := range apps {
+		if a != nil && a.ActiveReleaseId > 0 {
+			ids = append(ids, a.ActiveReleaseId)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var releases []*entity.AppReleases
+	if err := dao.AppReleases.Ctx(ctx).WhereIn(dao.AppReleases.Columns().Id, ids).Scan(&releases); err != nil || len(releases) == 0 {
+		return nil
+	}
+	out := make(map[int64][]tunnel.PortRoute, len(releases))
+	for _, rel := range releases {
+		if routes := tunnel.ParsePortRoutesJSON(rel.PortRoutesJson); len(routes) > 0 {
+			out[rel.Id] = routes
+		}
+	}
+	return out
 }
 
 func loadCustomDomainsAndCerts(ctx context.Context) (map[string]int64, []tunnel.EdgeDomainCert) {

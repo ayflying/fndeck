@@ -108,6 +108,18 @@ func (s *Service) DeployImage(ctx context.Context, req *v1.DeployImageReq) (*v1.
 	if port <= 0 {
 		port = 8080
 	}
+	rawRoutes := make([]tunnel.PortRoute, 0, len(req.PortRoutes))
+	for _, r := range req.PortRoutes {
+		rawRoutes = append(rawRoutes, tunnel.PortRoute{
+			Path: r.Path,
+			Port: r.Port,
+		})
+	}
+	normRoutes, err := tunnel.NormalizePortRoutes(rawRoutes)
+	if err != nil {
+		return nil, err
+	}
+	portRoutesJSON := tunnel.MarshalPortRoutesJSON(normRoutes)
 	commandJSON := ""
 	if len(req.Command) > 0 {
 		if b, mErr := json.Marshal(req.Command); mErr == nil {
@@ -116,15 +128,16 @@ func (s *Service) DeployImage(ctx context.Context, req *v1.DeployImageReq) (*v1.
 	}
 	nextVer := s.nextVersionNo(ctx, appRec.Id)
 	releaseID, err := dao.AppReleases.Ctx(ctx).Data(do.AppReleases{
-		AppId:         appRec.Id,
-		VersionNo:     nextVer,
-		Mode:          consts.AppModeImage,
-		ImageRef:      strings.TrimSpace(req.Image),
-		ContainerPort: port,
-		CommandJson:   commandJSON,
-		Status:        consts.ReleaseStatusPending,
-		Note:          strings.TrimSpace(req.Note),
-		CreatedBy:     authUser.UserId,
+		AppId:          appRec.Id,
+		VersionNo:      nextVer,
+		Mode:           consts.AppModeImage,
+		ImageRef:       strings.TrimSpace(req.Image),
+		ContainerPort:  port,
+		CommandJson:    commandJSON,
+		PortRoutesJson: portRoutesJSON,
+		Status:         consts.ReleaseStatusPending,
+		Note:           strings.TrimSpace(req.Note),
+		CreatedBy:      authUser.UserId,
 	}).InsertAndGetId()
 	if err != nil {
 		return nil, gerror.Wrap(err, "创建镜像发布版本记录失败")
@@ -386,6 +399,10 @@ func (s *Service) activateRelease(ctx context.Context, ws *entity.Workspaces, ap
 		nextActiveID = rel.Id
 	}
 	_, _ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appRec.Id}).Data(updateApp).Update()
+	if relStatus == consts.ReleaseStatusActive {
+		// 版本切换成功后立刻通知边缘网关刷新路由快照（同步最新 ActiveReleaseID 与多端口路径表）
+		tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
+	}
 
 	// 每次发布落库后自动按上限裁剪旧历史版本与对应代码包，最多保留最近 5 个版本
 	s.pruneOldReleases(ctx, appRec.Id, nextActiveID)
@@ -507,6 +524,7 @@ func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
 		ImageRef:       rel.ImageRef,
 		PullAlways:     pullAlways && rel.Mode == consts.AppModeImage,
 		ContainerPort:  rel.ContainerPort,
+		PortRoutes:     tunnel.ParsePortRoutesJSON(rel.PortRoutesJson),
 		Command:        command,
 		EnvVars:        envVars,
 		MinScale:       minScale,

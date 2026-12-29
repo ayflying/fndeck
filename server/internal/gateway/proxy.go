@@ -23,6 +23,7 @@ func (g *Gateway) proxyLocalTunnel(
 	targetNode *entity.Nodes,
 	ws *entity.Workspaces,
 	appRec *entity.Apps,
+	targetPort int,
 	clientIP string,
 	startedAt time.Time,
 	onFirstResponse func(),
@@ -39,6 +40,7 @@ func (g *Gateway) proxyLocalTunnel(
 		ClientIP:      clientIP,
 		InstanceID:    explicitInst,
 		StickyKey:     stickyVal,
+		TargetPort:    targetPort,
 	}
 	transport := &http.Transport{
 		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {

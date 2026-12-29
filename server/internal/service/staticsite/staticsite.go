@@ -27,6 +27,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
 const (
@@ -449,8 +450,8 @@ func (s *Service) ClearStaticSite(ctx context.Context, appID int64) error {
 // 路由约定：
 //   - 当应用已发布后端版本（hasBackend=true）时：/api 与 /api/* 永不拦截，直接透传后端云函数；
 //   - 其他路径（以及未发布后端版本的所有路径）优先匹配精确静态文件与目录 index.html；
-//   - 若开启 spa_fallback 且路径不含文件扩展名，则统一回退至根目录 index.html（兼容 Vue/React History 路由与 /api/* 混合部署）。
-func (s *Service) ResolveForGateway(ctx context.Context, appID int64, hasBackend bool, reqPath string) (*ManifestEntry, []byte, bool) {
+//   - 若开启 spa_fallback 且路径不含文件扩展名，且未命中已配置的非根自定义端口路由前缀，则回退至根目录 index.html。
+func (s *Service) ResolveForGateway(ctx context.Context, appID int64, hasBackend bool, reqPath string, portRoutes ...tunnel.PortRoute) (*ManifestEntry, []byte, bool) {
 	snap := s.loadActiveSnapshot(ctx, appID)
 	if snap == nil || len(snap.Files) == 0 {
 		return nil, nil, false
@@ -470,9 +471,12 @@ func (s *Service) ResolveForGateway(ctx context.Context, appID int64, hasBackend
 		candidates = append(candidates, rel)
 		candidates = append(candidates, strings.TrimRight(rel, "/")+"/index.html")
 	}
-	// SPA 路由回退：对无文件扩展名的页面路由（且开启 spa_fallback）统一回退至根目录 index.html
+	// SPA 路由回退：对无文件扩展名的页面路由（且开启 spa_fallback）统一回退至根目录 index.html；
+	// 若已命中非根自定义端口路由则跳过 SPA 兜底，让后端对应端口接管。
 	if snap.SpaFallback && !strings.Contains(path.Base(rel), ".") {
-		candidates = append(candidates, "index.html")
+		if !hasBackend || !tunnel.MatchesCustomPortRoutePrefix(portRoutes, cleanReq) {
+			candidates = append(candidates, "index.html")
+		}
 	}
 
 	for _, c := range candidates {

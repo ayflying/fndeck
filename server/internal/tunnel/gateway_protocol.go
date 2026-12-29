@@ -74,6 +74,7 @@ type EdgeAppRoute struct {
 	StickyKey       string           `json:"sticky_key,omitempty"`       // 如 query:room_id / header:X-Room-ID / client_ip
 	Backends        []EdgeAppBackend `json:"backends,omitempty"`         // 跨节点多实例后端列表（为空时回落 AssignedNodeUID）
 	ActiveReleaseID int64            `json:"active_release_id"`
+	PortRoutes      []PortRoute      `json:"port_routes,omitempty"` // 活跃镜像版本的多端口路径映射（纯 Docker 节点生效）
 	AuthMode        string           `json:"auth_mode"`
 	AccessTokenHash string           `json:"access_token_hash,omitempty"`
 	RateLimitQPS    int              `json:"rate_limit_qps"`

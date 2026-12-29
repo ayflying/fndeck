@@ -311,7 +311,7 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, route *tunnel.
 	isWS := gateway.IsWebSocketUpgradeRequest(r)
 	hasBackend := route.ActiveReleaseID > 0
 	if !peerVerified && (r.Method == http.MethodGet || r.Method == http.MethodHead) && !isWS {
-		if ent, hit := MatchStaticEntry(route.StaticSite, hasBackend, r.URL.Path); hit {
+		if ent, hit := MatchStaticEntry(route.StaticSite, hasBackend, r.URL.Path, route.PortRoutes...); hit {
 			if route.StaticBlock != nil {
 				writeEdgeJSON(w, route.StaticBlock.HTTPStatus, route.StaticBlock.Message)
 				return

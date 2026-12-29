@@ -29,4 +29,5 @@ type AppReleases struct {
 	CreatedAt      *gtime.Time // 创建时间
 	UpdatedAt      *gtime.Time // 更新时间
 	CommandJson    any         // 自定义容器镜像覆盖启动命令 JSON 数组（如 ["node","server.js"]），代码热加载模式为空
+	PortRoutesJson any         // 自定义镜像多端口路径路由 JSON 数组（如 [{"path":"/api","port":8080}]），代码热加载模式为空
 }

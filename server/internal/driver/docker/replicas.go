@@ -49,14 +49,25 @@ func instanceOrderKey(id string) int {
 
 // managedReplica 表示纯 Docker 节点上单个应用容器副本的运行态，支撑单机 0→N 自动弹缩与零停机滚动更新。
 type managedReplica struct {
-	instanceID    string // r0 / r1 / ...
-	containerName string // fndeck-app-<appID>-v<ver>-r<seq>（带版本与序号避免滚动发版命名冲突）
+	instanceID    string      // r0 / r1 / ...
+	containerName string      // fndeck-app-<appID>-v<ver>-r<seq>（带版本与序号避免滚动发版命名冲突）
 	releaseID     int64
-	hostPort      int // 宿主机本地回环端口（仅绑定 127.0.0.1，承载主 HTTP/WS 单入口流量）
+	hostPort      int         // 主端口对应的宿主机本地回环端口（仅绑定 127.0.0.1，用于兜底流量、健康探针与 /__drain）
+	portMap       map[int]int // 容器端口 -> 宿主机本地回环端口映射（支持单容器多端口路径转发）
 	running       bool
 	draining      bool
 	lastActiveAt  time.Time
 	activeConns   atomic.Int64
+}
+
+// resolveHostPort 根据代理头中的目标容器端口解析对应宿主机本地端口；未指定或未映射时回落主端口。
+func (r *managedReplica) resolveHostPort(targetContainerPort int) int {
+	if targetContainerPort > 0 && len(r.portMap) > 0 {
+		if hp, ok := r.portMap[targetContainerPort]; ok && hp > 0 {
+			return hp
+		}
+	}
+	return r.hostPort
 }
 
 func (r *managedReplica) runtimeInfo() tunnel.ReplicaRuntimeInfo {
@@ -100,7 +111,7 @@ func (d *Driver) spawnReplicaForSpec(
 	st.nextSeq++
 	d.mu.Unlock()
 
-	hostPort, err := pickFreeLocalPort()
+	hostPort, portMap, err := allocateLocalPorts(spec.ContainerPort, spec.PortRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +120,7 @@ func (d *Driver) spawnReplicaForSpec(
 	containerName := fmt.Sprintf("fndeck-app-%d-v%d-%s", spec.AppID, spec.VersionNo, instanceID)
 	_ = d.removeContainer(ctx, containerName)
 
-	if err = d.createContainer(ctx, containerName, instanceID, imageRef, spec, codeDir, depsDir, hostPort); err != nil {
+	if err = d.createContainerWithPorts(ctx, containerName, instanceID, imageRef, spec, codeDir, depsDir, portMap); err != nil {
 		return nil, err
 	}
 
@@ -118,6 +129,7 @@ func (d *Driver) spawnReplicaForSpec(
 		containerName: containerName,
 		releaseID:     spec.ReleaseID,
 		hostPort:      hostPort,
+		portMap:       portMap,
 		running:       false,
 		lastActiveAt:  time.Now(),
 	}
