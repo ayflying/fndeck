@@ -24,14 +24,18 @@ interface SystemEnvDoc {
   key: string;
   statusValue: string;
   statusLabel: string;
+  example: string;
   description: string;
 }
 
-// 系统自动注入的保留环境变量清单，按当前应用 PG 开通状态与套餐授权实时展示 DATABASE_URL 注入状态
+// 系统自动注入的保留环境变量清单，按当前应用 PG 开通状态与套餐授权实时展示 DATABASE_URL 注入状态与格式示例
 const systemEnvDocs = computed<SystemEnvDoc[]>(() => {
   const enablePG = Boolean(props.app?.enable_postgres);
   const allowPGDirect = Boolean(props.app?.active_plan?.allow_pg_direct);
   const schemaName = props.app?.pg_schema_name;
+  const exampleSchema = schemaName || 'app_1_12';
+  const exampleRole = `fnd_${exampleSchema}`;
+  const exampleAppId = props.app?.id ? String(props.app.id) : '12';
 
   let dbStatusValue = 'disabled';
   let dbStatusLabel = '未开通 PG';
@@ -51,37 +55,43 @@ const systemEnvDocs = computed<SystemEnvDoc[]>(() => {
       key: 'PORT',
       statusValue: 'enabled',
       statusLabel: '始终注入',
+      example: '8080',
       description: '容器内部统一监听端口（默认 8080），服务需监听此端口接收流量。',
     },
     {
       key: 'FNDECK_DATA_URL',
       statusValue: 'enabled',
       statusLabel: '始终注入',
+      example: 'https://hub.example.com/data/v1',
       description: '内置数据网关 HTTP API 基地址（/data/v1），用于访问 KV、SQL 代理、云存储与实例自发现。',
     },
     {
       key: 'FNDECK_DATA_TOKEN',
       statusValue: 'enabled',
       statusLabel: '始终注入',
+      example: 'fndat_xxxxxxxxxxxxxxxx',
       description: '当前应用专属数据访问令牌，调用内置数据 API 时通过 Authorization: Bearer 携带。',
     },
     {
       key: 'DATABASE_URL',
       statusValue: dbStatusValue,
       statusLabel: dbStatusLabel,
+      example: `postgres://${exampleRole}:pg_***@<pg-host>:5432/<db>?search_path=${exampleSchema}`,
       description: dbDescription,
     },
     {
       key: 'FNDECK_APP_ID / FNDECK_RELEASE_ID / FNDECK_WORKSPACE_ID',
       statusValue: 'enabled',
       statusLabel: '始终注入',
+      example: `${exampleAppId} / 45 / 1`,
       description: '当前应用 ID、发布版本 ID 与所属工作空间 ID，便于日志关联与业务标识。',
     },
     {
       key: 'FNDECK_NODE_UID / FNDECK_INSTANCE_ID',
       statusValue: 'enabled',
       statusLabel: '始终注入',
-      description: '所在算力节点标识与当前副本实例标识（如 r0 或 Pod 名），用于多实例分房与排障。',
+      example: 'node-cn-1 / r0',
+      description: '所在算力节点标识与当前副本实例标识（Docker 为 r0/r1，K3s 为 Pod 名），用于多实例分房与排障。',
     },
   ];
 });
@@ -198,6 +208,7 @@ async function removeEnv(k: string) {
             <tr>
               <th>变量键名</th>
               <th>注入状态</th>
+              <th>格式示例</th>
               <th>作用说明</th>
             </tr>
           </thead>
@@ -206,6 +217,9 @@ async function removeEnv(k: string) {
               <td class="font-mono-num font-medium whitespace-nowrap">{{ item.key }}</td>
               <td class="whitespace-nowrap">
                 <StatusBadge :value="item.statusValue" :label="item.statusLabel" />
+              </td>
+              <td class="font-mono-num text-xs break-all" style="color: var(--text-muted)">
+                <code>{{ item.example }}</code>
               </td>
               <td class="text-xs" style="color: var(--text-secondary)">{{ item.description }}</td>
             </tr>
