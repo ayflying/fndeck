@@ -43,17 +43,20 @@ const (
 	pgMaxConnsPerApp  = 10 // 与 PG 租户角色 CONNECTION LIMIT 10 保持一致
 )
 
-// startPGProxy 启动 Agent 本地 PG v3 原生线协议代理监听。
+// startPGProxy 启动 Agent 本地 PG v3 原生线协议代理监听（默认端口冲突时自动向后顺延）。
 func (s *Server) startPGProxy(ctx context.Context) error {
 	addr := strings.TrimSpace(s.cfg.PGListenAddr)
 	if isDisabledListenAddr(addr) {
 		return nil
 	}
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenTCPWithPortFallback(addr, 20)
 	if err != nil {
 		return err
 	}
 	port := tcpListenerPort(ln)
+	if reqPort := ParseListenPort(addr); reqPort > 0 && port != reqPort {
+		fmt.Fprintf(os.Stderr, "[agent-data-proxy] PG 代理端口 %d 已被占用，已自动顺延监听 :%d\n", reqPort, port)
+	}
 	s.mu.Lock()
 	s.pgListener = ln
 	s.pgPort = port

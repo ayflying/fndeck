@@ -119,13 +119,16 @@ func DeriveHubHTTPBaseURL(hubWSURL string) string {
 func (s *Server) Start(ctx context.Context) error {
 	var firstErr error
 
-	// 1. HTTP 数据代理（:18081）
+	// 1. HTTP 数据代理（默认 :18081，端口冲突时自动向后顺延最多 20 个端口）
 	if !isDisabledListenAddr(s.cfg.ListenAddr) {
-		ln, err := net.Listen("tcp", strings.TrimSpace(s.cfg.ListenAddr))
+		ln, err := listenTCPWithPortFallback(strings.TrimSpace(s.cfg.ListenAddr), 20)
 		if err != nil {
 			firstErr = err
 		} else {
 			port := tcpListenerPort(ln)
+			if reqPort := ParseListenPort(s.cfg.ListenAddr); reqPort > 0 && port != reqPort {
+				fmt.Fprintf(os.Stderr, "[agent-data-proxy] HTTP 代理端口 %d 已被占用，已自动顺延监听 :%d\n", reqPort, port)
+			}
 			srv := &http.Server{
 				Handler:           s,
 				ReadHeaderTimeout: 10 * time.Second,
@@ -471,6 +474,35 @@ func ParseListenPort(addr string) int {
 	}
 	n, _ := strconv.Atoi(portStr)
 	return n
+}
+
+// listenTCPWithPortFallback 优先绑定目标 TCP 地址；若目标端口已被宿主机其他进程占用（address already in use）
+// 且端口 > 0，则自动向后顺延探测最多 maxShift 个相邻端口，防止因单机端口冲突导致就近数据代理静默降级失效。
+func listenTCPWithPortFallback(addr string, maxShift int) (net.Listener, error) {
+	addr = strings.TrimSpace(addr)
+	ln, err := net.Listen("tcp", addr)
+	if err == nil || maxShift <= 0 {
+		return ln, err
+	}
+	host, portStr, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		return nil, err
+	}
+	basePort, convErr := strconv.Atoi(portStr)
+	if convErr != nil || basePort <= 0 {
+		return nil, err
+	}
+	for step := 1; step <= maxShift; step++ {
+		nextPort := basePort + step
+		if nextPort > 65535 {
+			break
+		}
+		candidate := net.JoinHostPort(host, strconv.Itoa(nextPort))
+		if ln2, err2 := net.Listen("tcp", candidate); err2 == nil {
+			return ln2, nil
+		}
+	}
+	return nil, err
 }
 
 type apiEnvelope struct {

@@ -44,17 +44,20 @@ func redisPubSubPrefix(appID int64) string {
 	return fmt.Sprintf("fnd:ch:{app:%d}:", appID)
 }
 
-// startRedisProxy 启动 Agent 本地 Redis 原生 RESP 协议代理监听。
+// startRedisProxy 启动 Agent 本地 Redis 原生 RESP 协议代理监听（默认端口冲突时自动向后顺延）。
 func (s *Server) startRedisProxy(ctx context.Context) error {
 	addr := strings.TrimSpace(s.cfg.RedisListenAddr)
 	if isDisabledListenAddr(addr) {
 		return nil
 	}
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenTCPWithPortFallback(addr, 20)
 	if err != nil {
 		return err
 	}
 	port := tcpListenerPort(ln)
+	if reqPort := ParseListenPort(addr); reqPort > 0 && port != reqPort {
+		logAgentProxyStderr("[agent-data-proxy] Redis 代理端口 %d 已被占用，已自动顺延监听 :%d", reqPort, port)
+	}
 	s.mu.Lock()
 	s.redisListener = ln
 	s.redisPort = port

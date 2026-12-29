@@ -318,6 +318,25 @@ func TestRedisWireProxyHandshakeWithoutBackend(t *testing.T) {
 	}
 }
 
+func TestListenTCPWithPortFallback(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("预占测试端口失败: %v", err)
+	}
+	defer occupied.Close()
+
+	basePort := tcpListenerPort(occupied)
+	ln, err := listenTCPWithPortFallback(fmt.Sprintf("127.0.0.1:%d", basePort), 10)
+	if err != nil {
+		t.Fatalf("端口冲突时应自动顺延绑定相邻端口，err=%v", err)
+	}
+	defer ln.Close()
+	gotPort := tcpListenerPort(ln)
+	if gotPort <= basePort || gotPort > basePort+10 {
+		t.Fatalf("顺延端口超出预期范围：base=%d got=%d", basePort, gotPort)
+	}
+}
+
 // TestPGAndRedisWireProxyRealIntegration 在 CI 或本地提供 FNDECK_DB_DSN / FNDECK_REDIS_URL 时，
 // 使用真实 lib/pq（含 PG 19 SCRAM-SHA-256 握手）与真实 go-redis/v9 客户端执行端到端回归测试。
 func TestPGAndRedisWireProxyRealIntegration(t *testing.T) {
