@@ -180,7 +180,8 @@ type SQLBatchStatement struct {
 // SQLBatchReq 在同一 PostgreSQL 事务内原子执行多条参数化 SQL（任一条失败整事务回滚）。
 type SQLBatchReq struct {
 	g.Meta     `path:"/sql/batch" method:"post" tags:"内置数据层" summary:"事务批量执行云关系数据库 SQL"`
-	Statements []SQLBatchStatement `json:"statements" v:"required|min-length:1|max-length:50" dc:"按顺序执行的语句列表（最多 50 条）"`
+	// GoFrame 的 min-length/max-length 会先将切片序列化为 JSON 字符串再算长度，因此条数上限（1~50）在服务层显式校验。
+	Statements []SQLBatchStatement `json:"statements" v:"required" dc:"按顺序执行的语句列表（最多 50 条）"`
 }
 
 // SQLBatchRes 事务批处理响应。
