@@ -547,13 +547,14 @@ func (d *Driver) HandleProxyStream(ctx context.Context, hdr tunnel.ProxyHeader, 
 	return driver.RelayBidirectional(stream, buffered, upstream)
 }
 
-// CollectHeartbeat 汇总当前 Docker 节点架构、各应用总活跃副本数、总活跃连接数与逐实例状态清单。
+// CollectHeartbeat 汇总当前 Docker 节点架构、各应用总活跃副本数、总活跃连接数、逐实例状态清单与数据代理端点摘要。
 func (d *Driver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPayload {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	replicas := make(map[int64]int, len(d.apps))
 	activeConns := make(map[int64]int, len(d.apps))
 	instances := make(map[int64][]tunnel.ReplicaRuntimeInfo, len(d.apps))
+	dataEndpoints := make(map[int64]string, len(d.apps))
 	active := 0
 	for id, st := range d.apps {
 		runCount := 0
@@ -569,16 +570,20 @@ func (d *Driver) CollectHeartbeat(_ context.Context) tunnel.HeartbeatPayload {
 		replicas[id] = runCount
 		activeConns[id] = int(connSum)
 		instances[id] = list
+		if sum := strings.TrimSpace(st.spec.DataEndpointsSummary); sum != "" {
+			dataEndpoints[id] = sum
+		}
 		if runCount > 0 {
 			active++
 		}
 	}
 	return tunnel.HeartbeatPayload{
-		Arch:           runtime.GOARCH,
-		ActiveApps:     active,
-		AppReplicas:    replicas,
-		AppActiveConns: activeConns,
-		AppInstances:   instances,
+		Arch:             runtime.GOARCH,
+		ActiveApps:       active,
+		AppReplicas:      replicas,
+		AppActiveConns:   activeConns,
+		AppInstances:     instances,
+		AppDataEndpoints: dataEndpoints,
 	}
 }
 

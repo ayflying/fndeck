@@ -71,9 +71,15 @@ type Coordinator struct {
 
 	hashMu       sync.Mutex
 	lastSentHash map[string]string // nodeUID -> 最近成功下发的快照 SHA-256
+	lastPorts    map[string][3]int // nodeUID -> 最近观测到的 [http, pg, redis] 数据代理监听端口
 
 	schedMu    sync.Mutex
 	schedTimer *time.Timer
+
+	refreshMu       sync.Mutex
+	refreshHook     AppDataRefreshFunc
+	refreshInFlight map[int64]bool
+	lastRefreshAt   map[int64]time.Time
 }
 
 var (
@@ -92,8 +98,11 @@ func Default() *Coordinator {
 // New 创建独立的数据代理协调器（便于单元测试）。
 func New(hub *tunnel.Hub) *Coordinator {
 	return &Coordinator{
-		hub:          hub,
-		lastSentHash: make(map[string]string),
+		hub:             hub,
+		lastSentHash:    make(map[string]string),
+		lastPorts:       make(map[string][3]int),
+		refreshInFlight: make(map[int64]bool),
+		lastRefreshAt:   make(map[int64]time.Time),
 	}
 }
 
@@ -134,6 +143,7 @@ func (c *Coordinator) ScheduleSync() {
 func (c *Coordinator) OnAgentConnect(_ context.Context, nodeUID string) {
 	c.hashMu.Lock()
 	delete(c.lastSentHash, nodeUID)
+	delete(c.lastPorts, nodeUID)
 	c.hashMu.Unlock()
 	c.ScheduleSync()
 }
@@ -160,10 +170,14 @@ func (c *Coordinator) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb t
 		}
 	}
 	if hb.DataProxyPort > 0 || hb.PGProxyPort > 0 || hb.RedisProxyPort > 0 {
+		ports := [3]int{hb.DataProxyPort, hb.PGProxyPort, hb.RedisProxyPort}
 		c.hashMu.Lock()
 		_, synced := c.lastSentHash[nodeUID]
+		prevPorts, hasPrev := c.lastPorts[nodeUID]
+		portsChanged := !hasPrev || prevPorts != ports
+		c.lastPorts[nodeUID] = ports
 		c.hashMu.Unlock()
-		if !synced {
+		if !synced || portsChanged {
 			c.ScheduleSync()
 		}
 	}
@@ -272,6 +286,9 @@ func (c *Coordinator) SyncAll(ctx context.Context) {
 		c.lastSentHash[uid] = h
 		c.hashMu.Unlock()
 	}
+
+	// 最新代理路由快照落稳后，自动巡检并自愈缺失或失效数据代理端点的托管应用（含休眠冷备壳）
+	c.reconcileStaleAppEnvs(ctx, state)
 }
 
 type topologyState struct {
@@ -281,6 +298,7 @@ type topologyState struct {
 	defaultRedis  int64
 	nodeUIDByID   map[int64]string
 	wsOwnerByID   map[int64]int64
+	appNodeIDs    map[int64][]int64
 }
 
 func (c *Coordinator) loadTopologyState(ctx context.Context) (*topologyState, error) {
@@ -289,6 +307,7 @@ func (c *Coordinator) loadTopologyState(ctx context.Context) (*topologyState, er
 		nodeExtras:    make(map[int64]dataNodeExtra),
 		nodeUIDByID:   make(map[int64]string),
 		wsOwnerByID:   make(map[int64]int64),
+		appNodeIDs:    make(map[int64][]int64),
 	}
 	if err := dao.Apps.Ctx(ctx).Scan(&st.apps); err != nil {
 		return nil, err
@@ -330,14 +349,23 @@ func (c *Coordinator) loadTopologyState(ctx context.Context) (*topologyState, er
 	for _, ws := range wsList {
 		st.wsOwnerByID[ws.Id] = ws.OwnerUserId
 	}
+
+	var deps []*entity.AppDeployments
+	_ = dao.AppDeployments.Ctx(ctx).Fields(dao.AppDeployments.Columns().AppId, dao.AppDeployments.Columns().NodeId).Scan(&deps)
+	for _, dep := range deps {
+		if dep.AppId > 0 && dep.NodeId > 0 {
+			st.appNodeIDs[dep.AppId] = append(st.appNodeIDs[dep.AppId], dep.NodeId)
+		}
+	}
 	return st, nil
 }
 
 type proxyCandidate struct {
-	nodeUID string
-	host    string
-	isPG    bool
-	writer  bool
+	nodeUID  string
+	host     string
+	isPG     bool
+	writer   bool
+	fallback bool // 最低优先级兜底（应用所在算力节点自身在线 Agent，当托管数据成员均暂不可用或外部非托管库时启用）
 }
 
 func (c *Coordinator) collectCandidatesForApp(appRec *entity.Apps, st *topologyState) []proxyCandidate {
@@ -364,7 +392,8 @@ func (c *Coordinator) collectCandidatesForApp(appRec *entity.Apps, st *topologyS
 		}
 	}
 
-	if appRec.EnablePostgres && appRec.PgNodeId > 0 {
+	hasPG := appRec.EnablePostgres && (appRec.PgNodeId > 0 || strings.TrimSpace(appRec.PgDsnCipher) != "")
+	if hasPG && appRec.PgNodeId > 0 {
 		collectFromDataNode(appRec.PgNodeId, true)
 	}
 	redisNodeID := appRec.RedisNodeId
@@ -373,6 +402,17 @@ func (c *Coordinator) collectCandidatesForApp(appRec *entity.Apps, st *topologyS
 	}
 	if redisNodeID > 0 {
 		collectFromDataNode(redisNodeID, false)
+	}
+
+	// 若应用具备 PG 或 Redis 数据能力，追加应用主算力节点作为最低优先级兜底候选：
+	// 当托管数据成员端口暂不可用或连接外部非托管数据库时，仍可由算力节点本地 Agent 代理协议转发，杜绝漏注 DATABASE_URL。
+	if assignedUID := strings.TrimSpace(st.nodeUIDByID[appRec.AssignedNodeId]); assignedUID != "" {
+		if hasPG {
+			cands = append(cands, proxyCandidate{nodeUID: assignedUID, isPG: true, fallback: true})
+		}
+		if redisNodeID > 0 {
+			cands = append(cands, proxyCandidate{nodeUID: assignedUID, isPG: false, fallback: true})
+		}
 	}
 	return cands
 }
@@ -406,8 +446,8 @@ func (c *Coordinator) resolveEndpointsForApp(appRec *entity.Apps, st *topologySt
 	// 1. HTTP 数据代理（:18081）
 	out.HTTPNodeUID, out.HTTPBaseURL = c.pickHTTPProxy(assignedUID, cands)
 
-	// 2. PG 原生线协议代理（:15432）：仅当应用开启 PG 时解析，优先选托管 PG 成员节点（同机 -> writer -> 其他 PG 成员 -> 回落 HTTP 代理节点）
-	if appRec.EnablePostgres && appRec.PgNodeId > 0 {
+	// 2. PG 原生线协议代理（:15432）：仅当应用开启 PG 时解析，优先选托管 PG 成员节点（同机 -> writer -> 其他 PG 成员 -> 其他托管成员 -> 兜底应用所在算力节点）
+	if appRec.EnablePostgres && (appRec.PgNodeId > 0 || strings.TrimSpace(appRec.PgDsnCipher) != "") {
 		out.PGNodeUID, out.PGHost, out.PGPort = c.pickWireProxy(assignedUID, cands, true)
 	}
 
@@ -443,7 +483,7 @@ func (c *Coordinator) pickHTTPProxy(assignedUID string, cands []proxyCandidate) 
 
 	if assignedUID != "" {
 		for _, cd := range cands {
-			if cd.nodeUID == assignedUID {
+			if !cd.fallback && cd.nodeUID == assignedUID {
 				if u := resolveOnlineURL(cd); u != "" {
 					return cd.nodeUID, u
 				}
@@ -451,28 +491,35 @@ func (c *Coordinator) pickHTTPProxy(assignedUID string, cands []proxyCandidate) 
 		}
 	}
 	for _, cd := range cands {
-		if cd.isPG && cd.writer {
+		if !cd.fallback && cd.isPG && cd.writer {
 			if u := resolveOnlineURL(cd); u != "" {
 				return cd.nodeUID, u
 			}
 		}
 	}
 	for _, cd := range cands {
-		if cd.isPG {
+		if !cd.fallback && cd.isPG {
 			if u := resolveOnlineURL(cd); u != "" {
 				return cd.nodeUID, u
 			}
 		}
 	}
 	for _, cd := range cands {
-		if !cd.isPG && cd.writer {
+		if !cd.fallback && !cd.isPG && cd.writer {
 			if u := resolveOnlineURL(cd); u != "" {
 				return cd.nodeUID, u
 			}
 		}
 	}
 	for _, cd := range cands {
-		if !cd.isPG {
+		if !cd.fallback && !cd.isPG {
+			if u := resolveOnlineURL(cd); u != "" {
+				return cd.nodeUID, u
+			}
+		}
+	}
+	for _, cd := range cands {
+		if cd.fallback {
 			if u := resolveOnlineURL(cd); u != "" {
 				return cd.nodeUID, u
 			}
@@ -504,27 +551,27 @@ func (c *Coordinator) pickWireProxy(assignedUID string, cands []proxyCandidate, 
 		return host, port
 	}
 
-	// 1. 同机房/同机且匹配目标引擎的成员优先
+	// 1. 同机房/同机且匹配目标引擎的托管成员优先
 	if assignedUID != "" {
 		for _, cd := range cands {
-			if cd.isPG == forPG && cd.nodeUID == assignedUID {
+			if !cd.fallback && cd.isPG == forPG && cd.nodeUID == assignedUID {
 				if h, p := resolveWire(cd); h != "" && p > 0 {
 					return cd.nodeUID, h, p
 				}
 			}
 		}
 	}
-	// 2. 目标引擎 writer/master 成员优先
+	// 2. 目标引擎 writer/master 托管成员优先
 	for _, cd := range cands {
-		if cd.isPG == forPG && cd.writer {
+		if !cd.fallback && cd.isPG == forPG && cd.writer {
 			if h, p := resolveWire(cd); h != "" && p > 0 {
 				return cd.nodeUID, h, p
 			}
 		}
 	}
-	// 3. 目标引擎其他在线成员
+	// 3. 目标引擎其他在线托管成员
 	for _, cd := range cands {
-		if cd.isPG == forPG {
+		if !cd.fallback && cd.isPG == forPG {
 			if h, p := resolveWire(cd); h != "" && p > 0 {
 				return cd.nodeUID, h, p
 			}
@@ -533,7 +580,7 @@ func (c *Coordinator) pickWireProxy(assignedUID string, cands []proxyCandidate, 
 	// 4. 若该引擎节点为外部非托管库，但应用另一数据引擎托管在在线 Agent 上，也可由该就近 Agent 代为协议转发
 	if assignedUID != "" {
 		for _, cd := range cands {
-			if cd.nodeUID == assignedUID {
+			if !cd.fallback && cd.nodeUID == assignedUID {
 				if h, p := resolveWire(cd); h != "" && p > 0 {
 					return cd.nodeUID, h, p
 				}
@@ -541,8 +588,18 @@ func (c *Coordinator) pickWireProxy(assignedUID string, cands []proxyCandidate, 
 		}
 	}
 	for _, cd := range cands {
-		if h, p := resolveWire(cd); h != "" && p > 0 {
-			return cd.nodeUID, h, p
+		if !cd.fallback {
+			if h, p := resolveWire(cd); h != "" && p > 0 {
+				return cd.nodeUID, h, p
+			}
+		}
+	}
+	// 5. 最低优先级兜底：使用应用主算力节点自身在线 Agent 代理转发（避免全部托管数据节点短暂不可用或外置库时漏注 DATABASE_URL）
+	for _, cd := range cands {
+		if cd.fallback && cd.isPG == forPG {
+			if h, p := resolveWire(cd); h != "" && p > 0 {
+				return cd.nodeUID, h, p
+			}
 		}
 	}
 	return "", "", 0

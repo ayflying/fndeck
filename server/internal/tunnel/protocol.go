@@ -75,6 +75,7 @@ type HeartbeatPayload struct {
 	AppReplicas       map[int64]int                  `json:"app_replicas,omitempty"`
 	AppActiveConns    map[int64]int                  `json:"app_active_conns,omitempty"`
 	AppInstances      map[int64][]ReplicaRuntimeInfo `json:"app_instances,omitempty"`
+	AppDataEndpoints  map[int64]string               `json:"app_data_endpoints,omitempty"` // 各托管应用当前容器实际注入的数据代理端点摘要（appID -> summary）
 	Metrics           map[string]any                 `json:"metrics,omitempty"`
 	HostIPs           []string                       `json:"host_ips,omitempty"`
 	DataProxyPort     int                            `json:"data_proxy_port,omitempty"`   // Agent 本地 HTTP 数据代理监听端口（0 表示未启用）
@@ -160,6 +161,7 @@ type ReleaseSpec struct {
 	TimeoutSec             int               `json:"timeout_sec"`
 	DrainGraceSec          int               `json:"drain_grace_sec,omitempty"`          // 缩容/发版优雅排空宽限秒数（默认 30，范围 5~300）
 	AllowedEgressEndpoints []string          `json:"allowed_egress_endpoints,omitempty"` // 平台超管受控数据节点直连放行白名单（IP:Port，非用户自定义）
+	DataEndpointsSummary   string            `json:"data_endpoints_summary,omitempty"`   // 轻量数据代理端点摘要（pg=host:port|rd=host:port|http=url），供代理恢复/端口顺延时自动自愈对账
 }
 
 // ApplyReleaseResult 为 Agent 执行部署后的回执。

@@ -263,3 +263,72 @@ func (s *Service) ReconcileNodeOnConnect(ctx context.Context, nodeUID string) {
 	}
 	wg.Wait()
 }
+
+// RefreshAppDataEndpoints 在数据代理拓扑恢复或端口变更时，为缺失/过期数据代理端点的已托管应用自动重新下发当前活跃版本。
+// 休眠应用（replicas=0）会无感重建冷备容器壳；运行中应用执行平滑零停机滚动替换。
+func (s *Service) RefreshAppDataEndpoints(ctx context.Context, appID int64, reason string) error {
+	if appID <= 0 {
+		return nil
+	}
+	key := fmt.Sprintf("refresh-data-ep-%d", appID)
+	_, err, _ := reconcileGroup.Do(key, func() (any, error) {
+		refCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+
+		var appRec *entity.Apps
+		if err := dao.Apps.Ctx(refCtx).Where(do.Apps{Id: appID}).Scan(&appRec); err != nil || appRec == nil {
+			return nil, nil
+		}
+		if appRec.ActiveReleaseId <= 0 || migrationguard.IsAppMigratingStatus(appRec.Status) {
+			return nil, nil
+		}
+		var ws *entity.Workspaces
+		if err := dao.Workspaces.Ctx(refCtx).Where(do.Workspaces{Id: appRec.WorkspaceId}).Scan(&ws); err != nil || ws == nil {
+			return nil, nil
+		}
+		var rel *entity.AppReleases
+		if err := dao.AppReleases.Ctx(refCtx).Where(do.AppReleases{Id: appRec.ActiveReleaseId}).Scan(&rel); err != nil || rel == nil {
+			return nil, nil
+		}
+
+		// 收集该应用所有已部署节点（兼容多节点与单节点）
+		var deps []*entity.AppDeployments
+		_ = dao.AppDeployments.Ctx(refCtx).Where(do.AppDeployments{AppId: appRec.Id}).Scan(&deps)
+		nodeIDSet := make(map[int64]struct{})
+		var nodeIDs []int64
+		for _, dep := range deps {
+			if dep.NodeId > 0 {
+				if _, dup := nodeIDSet[dep.NodeId]; !dup {
+					nodeIDSet[dep.NodeId] = struct{}{}
+					nodeIDs = append(nodeIDs, dep.NodeId)
+				}
+			}
+		}
+		if len(nodeIDs) == 0 && appRec.AssignedNodeId > 0 {
+			nodeIDs = []int64{appRec.AssignedNodeId}
+		}
+
+		var firstErr error
+		for _, nid := range nodeIDs {
+			nodeRec := s.getNodeByID(refCtx, nid)
+			if nodeRec == nil || !s.hub.IsOnline(nodeRec.NodeUid) {
+				continue
+			}
+			if !s.hub.IsAppHostedOnNode(nodeRec.NodeUid, appRec.Id) {
+				continue
+			}
+			copyApp := *appRec
+			copyApp.AssignedNodeId = nodeRec.Id
+			if _, dErr := s.dispatchReleaseToSpecificNode(refCtx, ws, &copyApp, rel, nodeRec, nil); dErr != nil {
+				if firstErr == nil {
+					firstErr = dErr
+				}
+				continue
+			}
+			g.Log().Infof(refCtx, "数据代理端点自动自愈完成：app=%s/%s node=%s(%s) reason=%s",
+				ws.Slug, appRec.Slug, nodeRec.Name, nodeRec.NodeUid, reason)
+		}
+		return nil, firstErr
+	})
+	return err
+}

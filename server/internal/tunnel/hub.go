@@ -59,10 +59,11 @@ type agentSession struct {
 	session      *yamux.Session   // 主控制会话（Hub 侧单条；边缘网关纯数据隧道可为空，全部落在 dataSessions 池中）
 	dataSessions []*yamux.Session // 并行数据隧道会话池（多条独立底层 TCP/WSS 连接，消除单连接 TCP 队头阻塞与锁竞争）
 	mu           sync.Mutex
-	closed       chan struct{}
-	hostedApps       map[int64]bool // 当前会话已确认托管（心跳上报或本次已下发）的应用集合
-	appActiveConns   map[int64]int  // 最近一次心跳上报的各应用活跃连接数
-	totalActiveConns int64          // 最近一次心跳上报的本节点总活跃连接数
+	closed           chan struct{}
+	hostedApps       map[int64]bool   // 当前会话已确认托管（心跳上报或本次已下发）的应用集合
+	appDataEndpoints map[int64]string // 当前会话各托管应用容器实际注入的数据代理端点摘要（appID -> summary）
+	appActiveConns   map[int64]int    // 最近一次心跳上报的各应用活跃连接数
+	totalActiveConns int64            // 最近一次心跳上报的本节点总活跃连接数
 	meta             AgentRuntimeMeta
 }
 
@@ -191,6 +192,46 @@ func (h *Hub) MarkAppHosted(nodeUID string, appID int64) {
 	as.mu.Unlock()
 }
 
+// MarkAppHostedWithDataEndpoints 记录指定节点已托管某应用及其本次容器实际注入的数据代理端点摘要。
+func (h *Hub) MarkAppHostedWithDataEndpoints(nodeUID string, appID int64, summary string) {
+	if appID <= 0 {
+		return
+	}
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as == nil {
+		return
+	}
+	as.mu.Lock()
+	as.hostedApps[appID] = true
+	if as.appDataEndpoints == nil {
+		as.appDataEndpoints = make(map[int64]string)
+	}
+	as.appDataEndpoints[appID] = strings.TrimSpace(summary)
+	as.mu.Unlock()
+}
+
+// AppDataEndpointsOnNode 查询指定在线节点上托管应用当前注入的数据代理端点摘要。
+// 第二个返回值表示该应用是否确实托管在目标节点上，避免误判未托管应用。
+func (h *Hub) AppDataEndpointsOnNode(nodeUID string, appID int64) (string, bool) {
+	if appID <= 0 {
+		return "", false
+	}
+	h.mu.RLock()
+	as := h.sessions[nodeUID]
+	h.mu.RUnlock()
+	if as == nil || !as.isAlive() {
+		return "", false
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if !as.hostedApps[appID] {
+		return "", false
+	}
+	return as.appDataEndpoints[appID], true
+}
+
 // UnmarkAppHosted 从节点托管集合中移除指定应用（应用删除或迁走后调用）。
 func (h *Hub) UnmarkAppHosted(nodeUID string, appID int64) {
 	if appID <= 0 {
@@ -204,6 +245,7 @@ func (h *Hub) UnmarkAppHosted(nodeUID string, appID int64) {
 	}
 	as.mu.Lock()
 	delete(as.hostedApps, appID)
+	delete(as.appDataEndpoints, appID)
 	as.mu.Unlock()
 }
 
@@ -450,12 +492,13 @@ func (h *Hub) HandleAgentConnect(r *ghttp.Request) {
 	}
 
 	as := &agentSession{
-		nodeUID:      nodeUID,
-		clientIP:     strings.TrimSpace(r.GetClientIp()),
-		supportsGzip: supportsGzip,
-		session:      session,
-		closed:       make(chan struct{}),
-		hostedApps:   make(map[int64]bool),
+		nodeUID:          nodeUID,
+		clientIP:         strings.TrimSpace(r.GetClientIp()),
+		supportsGzip:     supportsGzip,
+		session:          session,
+		closed:           make(chan struct{}),
+		hostedApps:       make(map[int64]bool),
+		appDataEndpoints: make(map[int64]string),
 	}
 
 	// 若同节点已有旧连接，关闭旧连接再替换，避免僵尸会话堆积
@@ -556,6 +599,14 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 					for appID := range hb.AppReplicas {
 						as.hostedApps[appID] = true
 					}
+					if len(hb.AppDataEndpoints) > 0 {
+						if as.appDataEndpoints == nil {
+							as.appDataEndpoints = make(map[int64]string, len(hb.AppDataEndpoints))
+						}
+						for appID, sum := range hb.AppDataEndpoints {
+							as.appDataEndpoints[appID] = strings.TrimSpace(sum)
+						}
+					}
 					as.mu.Unlock()
 					h.mu.Lock()
 					for appID, count := range hb.AppReplicas {
@@ -563,6 +614,16 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 					}
 					h.mu.Unlock()
 					h.syncPeerReplicas(context.Background(), hb.AppReplicas)
+				} else if len(hb.AppDataEndpoints) > 0 {
+					as.mu.Lock()
+					if as.appDataEndpoints == nil {
+						as.appDataEndpoints = make(map[int64]string, len(hb.AppDataEndpoints))
+					}
+					for appID, sum := range hb.AppDataEndpoints {
+						as.hostedApps[appID] = true
+						as.appDataEndpoints[appID] = strings.TrimSpace(sum)
+					}
+					as.mu.Unlock()
 				}
 				// 实时刷新本节点各应用活跃连接数与总连接数，供排空长连接等待与单副本保护查询
 				var totalConns int64
@@ -654,10 +715,11 @@ func (h *Hub) AttachExternalSession(nodeUID, clientIP string, session *yamux.Ses
 	as, exists := h.sessions[nodeUID]
 	if !exists || as == nil {
 		as = &agentSession{
-			nodeUID:    nodeUID,
-			clientIP:   strings.TrimSpace(clientIP),
-			closed:     make(chan struct{}),
-			hostedApps: make(map[int64]bool),
+			nodeUID:          nodeUID,
+			clientIP:         strings.TrimSpace(clientIP),
+			closed:           make(chan struct{}),
+			hostedApps:       make(map[int64]bool),
+			appDataEndpoints: make(map[int64]string),
 		}
 		h.sessions[nodeUID] = as
 	}

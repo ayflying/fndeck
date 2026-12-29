@@ -519,7 +519,8 @@ var (
 			alert.StartMonitor(ctx)
 			// 启动边缘网关路由快照低频兜底同步（每 30 秒，实时变更由事件防抖秒级触发）
 			gatewaymgr.Default().StartPeriodicSync(ctx)
-			// 启动数据节点 Agent 就近代理快照兜底同步（每 20 秒，内容无变化 0 字节跳过）
+			// 启动数据节点 Agent 就近代理快照兜底同步（每 20 秒，内容无变化 0 字节跳过），并注册端点漂移/缺失自动自愈回调
+			dataproxy.Default().SetAppRefreshHook(svcApp.New().RefreshAppDataEndpoints)
 			dataproxy.Default().StartLoop(ctx)
 			// 注册算力节点自动/手动更新前的自动排空驱逐与恢复调度钩子（多节点池升级 Agent 前先零停机迁走应用，恢复后自动解除排空）
 			registerNodeAutoUpdateHooks()

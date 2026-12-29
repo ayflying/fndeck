@@ -13,6 +13,7 @@ import (
 
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/frame/g"
 
 	v1 "github.com/ayflying/fndeck/server/api/app/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
@@ -494,8 +495,13 @@ func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
 ) (*tunnel.ApplyReleaseResult, error) {
 	scaleCfg := parseScaleConfig(appRec.ScaleConfigJson, targetNode.DriverType)
 	dataEP := dataproxy.Default().ResolveAppDataEndpoints(ctx, appRec)
+	if appRec.EnablePostgres && (dataEP.PGHost == "" || dataEP.PGPort <= 0) {
+		g.Log().Warningf(ctx, "下发应用 %s/%s (app_id=%d, node=%s) 时暂未解析到在线 PG 线协议代理（将暂缺 DATABASE_URL，待数据代理恢复后自动自愈刷新）",
+			ws.Slug, appRec.Slug, appRec.Id, targetNode.NodeUid)
+	}
 	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel, dataEP)
 	allowedEgress := collectControlledEgressEndpoints(dataEP)
+	dataEPSummary := dataEP.Summary()
 
 	artifactURL := ""
 	if rel.ArtifactPath != "" {
@@ -539,6 +545,7 @@ func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
 		TimeoutSec:             scaleCfg.TimeoutSec,
 		DrainGraceSec:          scaleCfg.DrainGraceSec,
 		AllowedEgressEndpoints: allowedEgress,
+		DataEndpointsSummary:   dataEPSummary,
 	}
 
 	// 首次发布可能触发运行时镜像自动拉取与依赖安装，放宽控制流超时至 4 分钟避免 30 秒默认超时中断
@@ -549,7 +556,7 @@ func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
 	if err := s.hub.CallControl(applyCtx, targetNode.NodeUid, tunnel.CmdApplyRelease, spec, &res); err != nil {
 		return nil, err
 	}
-	s.hub.MarkAppHosted(targetNode.NodeUid, appRec.Id)
+	s.hub.MarkAppHostedWithDataEndpoints(targetNode.NodeUid, appRec.Id, dataEPSummary)
 	return &res, nil
 }
 
