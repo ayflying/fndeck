@@ -483,13 +483,15 @@ func (s *Service) DetailById(ctx context.Context, req *v1.DetailByIdReq) (*v1.De
 		return nil, err
 	}
 	return &v1.DetailByIdRes{
-		App:      det.App,
-		Releases: det.Releases,
-		EnvKeys:  det.EnvKeys,
+		App:        det.App,
+		Releases:   det.Releases,
+		EnvKeys:    det.EnvKeys,
+		EnvVars:    det.EnvVars,
+		SystemEnvs: det.SystemEnvs,
 	}, nil
 }
 
-// buildDetailRes 统一组装应用详情、最近版本与环境变量键名列表，供按 slug 与按 ID 查询共用。
+// buildDetailRes 统一组装应用详情、最近版本、自定义环境变量及单行系统自动注入变量明细，供按 slug 与按 ID 查询共用。
 func (s *Service) buildDetailRes(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, pool *entity.NodePools) (*v1.DetailRes, error) {
 	var releases []*entity.AppReleases
 	_ = dao.AppReleases.Ctx(ctx).
@@ -503,17 +505,24 @@ func (s *Service) buildDetailRes(ctx context.Context, ws *entity.Workspaces, app
 		relItems = append(relItems, toReleaseItem(r))
 	}
 
-	envKeys, err := s.listEnvKeys(ctx, appRec.Id)
+	canViewCustomEnvVals := false
+	if _, _, _, devErr := s.wsSvc.RequireAppRoleByID(ctx, appRec.Id, consts.WorkspaceRoleDev, consts.ScopeAppsRead); devErr == nil {
+		canViewCustomEnvVals = true
+	}
+	envKeys, envVars, err := s.listEnvItems(ctx, appRec.Id, canViewCustomEnvVals)
 	if err != nil {
 		return nil, err
 	}
 	appItem := s.toAppItem(appRec, ws.Slug, pool.Slug, pool.DriverType)
 	appItem.Deployments = s.loadAppDeploymentItems(ctx, appRec.Id)
 	appItem.ActivePlan = billing.New().GetAppActivePlanBrief(ctx, appRec.Id)
+	sysEnvs := s.buildSystemEnvItems(ctx, ws, appRec, releases)
 	return &v1.DetailRes{
-		App:      appItem,
-		Releases: relItems,
-		EnvKeys:  envKeys,
+		App:        appItem,
+		Releases:   relItems,
+		EnvKeys:    envKeys,
+		EnvVars:    envVars,
+		SystemEnvs: sysEnvs,
 	}, nil
 }
 
@@ -816,22 +825,125 @@ func (s *Service) resolveApp(ctx context.Context, wsSlug, appSlug, minRole, scop
 }
 
 func (s *Service) listEnvKeys(ctx context.Context, appID int64) ([]string, error) {
+	keys, _, err := s.listEnvItems(ctx, appID, false)
+	return keys, err
+}
+
+func (s *Service) listEnvItems(ctx context.Context, appID int64, includeValues bool) ([]string, []v1.EnvVarItem, error) {
 	var envs []*entity.AppEnvs
 	err := dao.AppEnvs.Ctx(ctx).
 		Where(do.AppEnvs{AppId: appID}).
 		OrderAsc(dao.AppEnvs.Columns().EnvKey).
 		Scan(&envs)
 	if err != nil {
-		return nil, gerror.Wrap(err, "查询环境变量键名列表失败")
+		return nil, nil, gerror.Wrap(err, "查询环境变量列表失败")
 	}
 	keys := make([]string, 0, len(envs))
+	items := make([]v1.EnvVarItem, 0, len(envs))
 	for _, e := range envs {
-		if e.EnvKey == "FNDECK_DATA_TOKEN" {
+		if e.EnvKey == "FNDECK_DATA_TOKEN" || IsReservedRuntimeEnvKey(e.EnvKey) {
 			continue
 		}
 		keys = append(keys, e.EnvKey)
+		if includeValues {
+			val := ""
+			if plain, decErr := crypto.DecryptSecret(e.EnvValueCipher); decErr == nil {
+				val = plain
+			}
+			items = append(items, v1.EnvVarItem{
+				Key:   e.EnvKey,
+				Value: val,
+			})
+		}
 	}
-	return keys, nil
+	return keys, items, nil
+}
+
+// buildSystemEnvItems 构造应用当前生效的平台自动注入变量明细（一行一项，凭据/密码已脱敏），
+// 供前端环境变量页直观展示真实代理主机/端口/用户名，并方便复制 ${VAR} 用于自定义别名与拼接。
+func (s *Service) buildSystemEnvItems(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, releases []*entity.AppReleases) []v1.SystemEnvItem {
+	ep := dataproxy.Default().ResolveAppDataEndpoints(ctx, appRec)
+	dataBaseURL := artifactDownloadBaseURL()
+	if ep.HTTPBaseURL != "" {
+		dataBaseURL = ep.HTTPBaseURL
+	}
+	containerPort := 8080
+	for _, r := range releases {
+		if r.Id == appRec.ActiveReleaseId && r.ContainerPort > 0 {
+			containerPort = r.ContainerPort
+			break
+		}
+	}
+	if len(releases) > 0 && containerPort == 8080 && releases[0].ContainerPort > 0 {
+		containerPort = releases[0].ContainerPort
+	}
+
+	pgActive := appRec.EnablePostgres && ep.PGHost != "" && ep.PGPort > 0
+	pgUser := pgschema.RoleNameForApp(ws.Id, appRec.Id)
+	pgDB := strings.TrimSpace(appRec.PgSchemaName)
+	if pgDB == "" {
+		pgDB = pgUser
+	}
+	pgStatusLabel := "未开启独立 PG"
+	if appRec.EnablePostgres && !pgActive {
+		pgStatusLabel = "无在线托管 PG 代理"
+	} else if pgActive {
+		pgStatusLabel = "已生效注入"
+	}
+
+	pgURLPreview := "未启用"
+	pgHostPreview, pgPortPreview, pgUserPreview, pgPassPreview, pgDBPreview := "—", "—", "—", "—", "—"
+	if pgActive {
+		pgHostPreview = ep.PGHost
+		pgPortPreview = fmt.Sprintf("%d", ep.PGPort)
+		pgUserPreview = pgUser
+		pgPassPreview = "••••••••（可用 ${FNDECK_PG_PASS} 引用）"
+		pgDBPreview = pgDB
+		pgURLPreview = fmt.Sprintf("postgres://%s:••••••@%s:%d/%s?sslmode=disable", pgUser, ep.PGHost, ep.PGPort, pgDB)
+	}
+
+	redisActive := ep.RedisHost != "" && ep.RedisPort > 0
+	redisStatusLabel := "无在线托管 Redis 代理"
+	redisURLPreview, redisHostPreview, redisPortPreview, redisPassPreview, redisDBPreview := "—", "—", "—", "—", "—"
+	if redisActive {
+		redisStatusLabel = "已生效注入"
+		redisHostPreview = ep.RedisHost
+		redisPortPreview = fmt.Sprintf("%d", ep.RedisPort)
+		redisPassPreview = "••••••••（可用 ${FNDECK_REDIS_PASS} 引用）"
+		redisDBPreview = "0"
+		redisURLPreview = fmt.Sprintf("redis://:••••••@%s:%d/0", ep.RedisHost, ep.RedisPort)
+	}
+
+	relIDPreview := fmt.Sprintf("%d", appRec.ActiveReleaseId)
+	if appRec.ActiveReleaseId <= 0 {
+		relIDPreview = "发版时生成"
+	}
+
+	return []v1.SystemEnvItem{
+		{Key: "PORT", Active: true, StatusLabel: "始终注入", Value: fmt.Sprintf("%d", containerPort), Description: "容器内部监听端口，服务需监听该端口接收流量"},
+		{Key: "FNDECK_DATA_URL", Active: true, StatusLabel: "始终注入", Value: dataBaseURL + "/data/v1", Description: "【方式一：HTTP 代理】内置数据 API 基地址（就近 Agent :18081 或 Hub），免驱动访问 SQL/KV/云存储"},
+		{Key: "FNDECK_DATA_TOKEN", Active: true, StatusLabel: "始终注入", Value: "••••••••（可用 ${FNDECK_DATA_TOKEN} 引用）", Description: "当前应用专属数据访问令牌，用于 HTTP Bearer 鉴权及 PG/Redis 代理密码"},
+
+		{Key: "DATABASE_URL", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgURLPreview, Description: "【方式二：PG 原生代理】标准 PostgreSQL 连接串，指向数据节点 Agent 协议代理端口"},
+		{Key: "FNDECK_PG_HOST", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgHostPreview, Description: "【方式二：PG 拆散】PG 协议代理主机地址"},
+		{Key: "FNDECK_PG_PORT", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgPortPreview, Description: "【方式二：PG 拆散】PG 协议代理端口（默认 15432）"},
+		{Key: "FNDECK_PG_USER", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgUserPreview, Description: "【方式二：PG 拆散】应用专属低权限 PG 代理用户名"},
+		{Key: "FNDECK_PG_PASS", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgPassPreview, Description: "【方式二：PG 拆散】PG 代理认证密码（复用 FNDECK_DATA_TOKEN，非底层真密码）"},
+		{Key: "FNDECK_PG_DATABASE", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgDBPreview, Description: "【方式二：PG 拆散】应用专属逻辑库/Schema 名称"},
+		{Key: "FNDECK_PG_SCHEMA", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgDBPreview, Description: "【方式二：PG 拆散】应用专属 PostgreSQL Schema 名称"},
+
+		{Key: "REDIS_URL", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisURLPreview, Description: "【方式二：Redis 原生代理】标准 Redis 连接串，指向数据节点 Agent RESP 协议代理端口（按应用前缀硬隔离）"},
+		{Key: "FNDECK_REDIS_HOST", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisHostPreview, Description: "【方式二：Redis 拆散】Redis 协议代理主机地址"},
+		{Key: "FNDECK_REDIS_PORT", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisPortPreview, Description: "【方式二：Redis 拆散】Redis 协议代理端口（默认 16379）"},
+		{Key: "FNDECK_REDIS_PASS", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisPassPreview, Description: "【方式二：Redis 拆散】Redis 代理认证密码（复用 FNDECK_DATA_TOKEN）"},
+		{Key: "FNDECK_REDIS_DB", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisDBPreview, Description: "【方式二：Redis 拆散】默认逻辑库编号（支持 SELECT 0~15，均映射到本应用独立前缀）"},
+
+		{Key: "FNDECK_APP_ID", Active: true, StatusLabel: "始终注入", Value: fmt.Sprintf("%d", appRec.Id), Description: "当前应用唯一数字 ID"},
+		{Key: "FNDECK_WORKSPACE_ID", Active: true, StatusLabel: "始终注入", Value: fmt.Sprintf("%d", ws.Id), Description: "当前应用所属工作空间 ID"},
+		{Key: "FNDECK_RELEASE_ID", Active: true, StatusLabel: "始终注入", Value: relIDPreview, Description: "当前运行版本 ID"},
+		{Key: "FNDECK_NODE_UID", Active: true, StatusLabel: "运行期注入", Value: "容器启动时由节点 Agent 注入", Description: "当前副本所在算力节点唯一标识"},
+		{Key: "FNDECK_INSTANCE_ID", Active: true, StatusLabel: "运行期注入", Value: "容器启动时由节点 Agent 注入", Description: "当前副本实例标识（Docker 为 r0/r1，K3s 为 Pod 名）"},
+	}
 }
 
 func (s *Service) loadPoolMap(ctx context.Context) map[int64]*entity.NodePools {

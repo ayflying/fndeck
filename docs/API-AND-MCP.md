@@ -223,7 +223,7 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `chunked_upload`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，支持大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 整包直传或分片上传） |
 | `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（数据访问可按需二选一：免驱动 `FNDECK_DATA_URL` HTTP 代理，或标准驱动直连 Agent 线协议代理 `DATABASE_URL`/`FNDECK_PG_*` 与 `REDIS_URL`/`FNDECK_REDIS_*`；源码兼容标准 Fetch/WebSocket 与 FastAPI/Flask） |
 | `deploy_image` | `app`, `image` | `port`(主端口，默认 `8080`), `port_routes`(可选多端口路径映射数组 `[{"path":"/api","port":8081}]`，仅纯 Docker 节点生效), `command`, `note` | `release_id`, `status`, `url`（自动注入 HTTP 代理与原生 PG/Redis 线协议代理环境变量，第三方开源镜像无需改造即可接入平台内置 PG/Redis） |
-| `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除) | 无 | 已生效的键名列表（不回显密文值） |
+| `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除；值中支持 `${FNDECK_PG_HOST}`、`${FNDECK_PG_PASS}`、`${DATABASE_URL}`、`${REDIS_URL}` 等占位符起别名或自定义拼接格式，发版时服务端自动展开) | 无 | 已生效的键名列表 |
 | `query_kv` | `app`, `action`(`list`/`get`/`set`/`delete`) | `key`, `prefix`, `value` | 对应 KV 结果（自动适配 Redis/PG 后端，方便 AI 联调验证） |
 | `query_app_sql` | `app`, `sql` | `params`(参数数组), `statements`(多语句事务批处理), `enable_postgres`(未开启时可自动补开) | `columns`, `rows`, `rows_affected`, `truncated`（方便 AI 直接在应用独立 Schema 建表、跑迁移与查库验收） |
 | `get_logs` | `app` | `lines`(默认 `100`), `type`(`runtime`/`build`) | 按时间排序的日志文本（已自动脱敏环境变量值） |

@@ -357,6 +357,8 @@ onUnmounted(() => stopMigrationPolling());
         :app="detail.app"
         :app-slug="detail.app.slug"
         :env-keys="detail.env_keys"
+        :env-vars="detail.env_vars"
+        :system-envs="detail.system_envs"
         @updated="loadDetail()"
       />
       <AppDomainsTab

@@ -554,20 +554,27 @@ func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
 }
 
 func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases, dataEP dataproxy.AppDataEndpoints) map[string]string {
-	res := make(map[string]string)
-	// 1. 先加载用户自定义加密环境变量（历史残留的系统保留键仅允许 FNDECK_DATA_TOKEN，绝不覆盖平台注入变量）
+	userVars := make(map[string]string)
+	var dataToken string
+	// 1. 先加载用户自定义环境变量与平台内部落盘的 FNDECK_DATA_TOKEN（绝不允许用户覆盖系统保留键）
 	var envs []*entity.AppEnvs
 	_ = dao.AppEnvs.Ctx(ctx).Where(do.AppEnvs{AppId: appRec.Id}).Scan(&envs)
 	for _, e := range envs {
-		if e.EnvKey != "FNDECK_DATA_TOKEN" && IsReservedRuntimeEnvKey(e.EnvKey) {
+		plain, err := crypto.DecryptSecret(e.EnvValueCipher)
+		if err != nil {
 			continue
 		}
-		if plain, err := crypto.DecryptSecret(e.EnvValueCipher); err == nil {
-			res[e.EnvKey] = plain
+		if e.EnvKey == "FNDECK_DATA_TOKEN" {
+			dataToken = strings.TrimSpace(plain)
+			continue
 		}
+		if IsReservedRuntimeEnvKey(e.EnvKey) {
+			continue
+		}
+		userVars[e.EnvKey] = plain
 	}
 
-	// 2. 注入系统保留变量：同时提供两套纯代理接入方式，底层真实 PG/Redis 端口与密码永不暴露：
+	// 2. 构造系统保留变量：同时提供两套纯代理接入方式，底层真实 PG/Redis 端口与密码永不暴露：
 	//    方式 A（HTTP 代理）：FNDECK_DATA_URL（优先指向就近 Agent :18081，无则回退 Hub）+ FNDECK_DATA_TOKEN；
 	//    方式 B（原生线协议代理）：DATABASE_URL + FNDECK_PG_*（指向就近 Agent :15432）与 REDIS_URL + FNDECK_REDIS_*（指向就近 Agent :16379）。
 	dataBaseURL := artifactDownloadBaseURL()
@@ -577,13 +584,17 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 	if dataEP.HasAnyProxy() {
 		dataproxy.Default().ScheduleSync()
 	}
-	res["PORT"] = fmt.Sprintf("%d", rel.ContainerPort)
-	res["FNDECK_APP_ID"] = fmt.Sprintf("%d", appRec.Id)
-	res["FNDECK_RELEASE_ID"] = fmt.Sprintf("%d", rel.Id)
-	res["FNDECK_WORKSPACE_ID"] = fmt.Sprintf("%d", ws.Id)
-	res["FNDECK_DATA_URL"] = dataBaseURL + "/data/v1"
+	sysVars := map[string]string{
+		"PORT":                fmt.Sprintf("%d", rel.ContainerPort),
+		"FNDECK_APP_ID":       fmt.Sprintf("%d", appRec.Id),
+		"FNDECK_RELEASE_ID":   fmt.Sprintf("%d", rel.Id),
+		"FNDECK_WORKSPACE_ID": fmt.Sprintf("%d", ws.Id),
+		"FNDECK_DATA_URL":     dataBaseURL + "/data/v1",
+	}
+	if dataToken != "" {
+		sysVars["FNDECK_DATA_TOKEN"] = dataToken
+	}
 
-	dataToken := strings.TrimSpace(res["FNDECK_DATA_TOKEN"])
 	if appRec.EnablePostgres && dataEP.PGHost != "" && dataEP.PGPort > 0 && dataToken != "" {
 		pgUser := pgschema.RoleNameForApp(ws.Id, appRec.Id)
 		pgDB := strings.TrimSpace(appRec.PgSchemaName)
@@ -591,25 +602,28 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 			pgDB = pgUser
 		}
 		pgPortStr := strconv.Itoa(dataEP.PGPort)
-		res["DATABASE_URL"] = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable",
+		sysVars["DATABASE_URL"] = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable",
 			url.PathEscape(pgUser), url.QueryEscape(dataToken), net.JoinHostPort(dataEP.PGHost, pgPortStr), url.PathEscape(pgDB))
-		res["FNDECK_PG_HOST"] = dataEP.PGHost
-		res["FNDECK_PG_PORT"] = pgPortStr
-		res["FNDECK_PG_USER"] = pgUser
-		res["FNDECK_PG_PASS"] = dataToken
-		res["FNDECK_PG_DATABASE"] = pgDB
-		res["FNDECK_PG_SCHEMA"] = pgDB
+		sysVars["FNDECK_PG_HOST"] = dataEP.PGHost
+		sysVars["FNDECK_PG_PORT"] = pgPortStr
+		sysVars["FNDECK_PG_USER"] = pgUser
+		sysVars["FNDECK_PG_PASS"] = dataToken
+		sysVars["FNDECK_PG_DATABASE"] = pgDB
+		sysVars["FNDECK_PG_SCHEMA"] = pgDB
 	}
 	if dataEP.RedisHost != "" && dataEP.RedisPort > 0 && dataToken != "" {
 		rdPortStr := strconv.Itoa(dataEP.RedisPort)
-		res["REDIS_URL"] = fmt.Sprintf("redis://:%s@%s/0",
+		sysVars["REDIS_URL"] = fmt.Sprintf("redis://:%s@%s/0",
 			url.QueryEscape(dataToken), net.JoinHostPort(dataEP.RedisHost, rdPortStr))
-		res["FNDECK_REDIS_HOST"] = dataEP.RedisHost
-		res["FNDECK_REDIS_PORT"] = rdPortStr
-		res["FNDECK_REDIS_PASS"] = dataToken
-		res["FNDECK_REDIS_DB"] = "0"
+		sysVars["FNDECK_REDIS_HOST"] = dataEP.RedisHost
+		sysVars["FNDECK_REDIS_PORT"] = rdPortStr
+		sysVars["FNDECK_REDIS_PASS"] = dataToken
+		sysVars["FNDECK_REDIS_DB"] = "0"
 	}
-	return res
+
+	// 3. 展开用户自定义环境变量中的 ${VAR} 占位符（支持设置别名如 DB_HOST=${FNDECK_PG_HOST} 或自定义拼接格式），
+	//    并保证系统变量始终不可被用户变量覆盖。
+	return expandUserEnvTemplates(sysVars, userVars)
 }
 
 // collectControlledEgressEndpoints 收集该应用需要写入宿主机 DOCKER-USER 出网白名单的平台受控 Agent 代理端点。

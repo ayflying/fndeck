@@ -114,7 +114,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "set_env",
-			"description": "批量新增、更新或删除应用加密环境变量（值为 null 表示删除，不回显密文；系统自动注入的 PORT、FNDECK_*、DATABASE_URL、REDIS_URL 为保留键不可手工覆盖）",
+			"description": "批量新增、更新或删除应用环境变量（值为 null 表示删除；值中支持使用 ${FNDECK_PG_HOST}、${FNDECK_PG_PASS}、${FNDECK_REDIS_HOST}、${DATABASE_URL} 等占位符设置别名或自定义拼接格式，发版时服务端自动展开；系统保留键 PORT、FNDECK_*、DATABASE_URL、REDIS_URL 不可直接覆盖）",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app", "vars"},

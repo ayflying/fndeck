@@ -137,11 +137,28 @@ type DetailReq struct {
 	App    string `in:"path" v:"required" dc:"应用 slug"`
 }
 
-// DetailRes 应用详情响应（环境变量仅返回键名，不回显密文）。
+// EnvVarItem 应用自定义环境变量条目（支持在值中使用 ${VAR} 引用系统自动注入变量或拼接格式）。
+type EnvVarItem struct {
+	Key   string `json:"key"   dc:"环境变量键名"`
+	Value string `json:"value" dc:"环境变量值（支持 ${FNDECK_PG_HOST} 等模板引用）"`
+}
+
+// SystemEnvItem 系统自动注入变量实时摘要（单行一项，敏感凭据已脱敏）。
+type SystemEnvItem struct {
+	Key         string `json:"key"          dc:"系统变量键名"`
+	Active      bool   `json:"active"       dc:"当前是否已生效注入"`
+	StatusLabel string `json:"status_label" dc:"状态标签"`
+	Value       string `json:"value"        dc:"当前生效值预览（令牌/密码已脱敏）"`
+	Description string `json:"description"  dc:"作用说明"`
+}
+
+// DetailRes 应用详情响应。
 type DetailRes struct {
-	App      AppItem       `json:"app"      dc:"应用基础信息"`
-	Releases []ReleaseItem `json:"releases" dc:"最近发布版本历史"`
-	EnvKeys  []string      `json:"env_keys" dc:"已配置的环境变量键名列表"`
+	App        AppItem         `json:"app"                   dc:"应用基础信息"`
+	Releases   []ReleaseItem   `json:"releases"              dc:"最近发布版本历史"`
+	EnvKeys    []string        `json:"env_keys"              dc:"已配置的环境变量键名列表"`
+	EnvVars    []EnvVarItem    `json:"env_vars,omitempty"    dc:"已配置的自定义环境变量键值列表（仅开发者及以上可见）"`
+	SystemEnvs []SystemEnvItem `json:"system_envs,omitempty" dc:"平台系统自动注入变量明细（一行一项，凭据已脱敏）"`
 }
 
 // DetailByIdReq 按应用唯一 ID 查看单个应用详情与版本历史（供前端 /apps/:id 路由直连与刷新恢复）。
@@ -152,9 +169,11 @@ type DetailByIdReq struct {
 
 // DetailByIdRes 按应用唯一 ID 获取详情响应。
 type DetailByIdRes struct {
-	App      AppItem       `json:"app"      dc:"应用基础信息"`
-	Releases []ReleaseItem `json:"releases" dc:"最近发布版本历史"`
-	EnvKeys  []string      `json:"env_keys" dc:"已配置的环境变量键名列表"`
+	App        AppItem         `json:"app"                   dc:"应用基础信息"`
+	Releases   []ReleaseItem   `json:"releases"              dc:"最近发布版本历史"`
+	EnvKeys    []string        `json:"env_keys"              dc:"已配置的环境变量键名列表"`
+	EnvVars    []EnvVarItem    `json:"env_vars,omitempty"    dc:"已配置的自定义环境变量键值列表（仅开发者及以上可见）"`
+	SystemEnvs []SystemEnvItem `json:"system_envs,omitempty" dc:"平台系统自动注入变量明细（一行一项，凭据已脱敏）"`
 }
 
 // UsageOverviewReq 查询单个应用的资源概况（云函数、云数据库、内置云存储、前端静态托管四栏统计）。

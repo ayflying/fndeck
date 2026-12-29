@@ -513,10 +513,25 @@ export interface ReleaseItem {
   created_at: string;
 }
 
+export interface EnvVarItem {
+  key: string;
+  value: string;
+}
+
+export interface SystemEnvItem {
+  key: string;
+  active: boolean;
+  status_label: string;
+  value: string;
+  description: string;
+}
+
 export interface AppDetailRes {
   app: AppItem;
   releases: ReleaseItem[];
   env_keys: string[];
+  env_vars?: EnvVarItem[];
+  system_envs?: SystemEnvItem[];
 }
 
 export interface AppMigrationItem {
