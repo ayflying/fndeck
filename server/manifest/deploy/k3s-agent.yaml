@@ -84,6 +84,11 @@ spec:
             #   value: "4"
             # - name: FNDECK_HEARTBEAT_INTERVAL_SEC
             #   value: "20"
+            # 可选：就近 PG/Redis 数据代理监听地址（默认 :18081，设为 off 关闭）及显式宣告地址
+            # - name: FNDECK_DATA_PROXY_ADDR
+            #   value: ":18081"
+            # - name: FNDECK_DATA_PROXY_URL
+            #   value: "http://10.7.0.10:18081"
           resources:
             limits:
               cpu: "200m"

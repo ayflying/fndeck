@@ -69,9 +69,9 @@ export const homeDocCards: HomeDocCard[] = [
   {
     sectionId: 'postgres',
     badge: '关系数据库',
-    title: 'PostgreSQL 代理与套餐直连',
-    desc: '免驱动 HTTP SQL 事务代理与付费套餐 DATABASE_URL 直连双模式，完整说明增量计量与欠费保护机制。',
-    highlights: ['/data/v1/sql 事务', '付费套餐直连', '增量计量不双算'],
+    title: 'PostgreSQL / Redis 纯代理与 Agent 就近加速',
+    desc: '免驱动 HTTP SQL 事务代理与 O(1) Lua 原子 KV，由托管数据节点 Agent 就近承接，零 Hub 压力且精确计费。',
+    highlights: ['/data/v1/sql 事务', 'Agent 就近代理', '100% 精确计量'],
   },
   {
     sectionId: 'scaling-billing',
@@ -242,10 +242,8 @@ async def hello(name: str = "world"):
             ['PORT', '始终注入', '容器内部统一监听端口（默认 8080）'],
             ['FNDECK_APP_ID / FNDECK_RELEASE_ID / FNDECK_WORKSPACE_ID', '始终注入', '当前应用 ID、发布版本 ID 与所属工作空间 ID'],
             ['FNDECK_NODE_UID / FNDECK_INSTANCE_ID', '始终注入', '所在算力节点标识与当前副本标识（如 r0 或 Pod 名），便于分房注册与日志排障'],
-            ['FNDECK_DATA_URL', '始终注入', '内置数据层 HTTP API 基地址（如 https://.../data/v1）'],
+            ['FNDECK_DATA_URL', '始终注入', '内置数据代理 HTTP API 基地址（优先指向托管 PG/Redis 所在节点的就近 Agent 代理如 http://10.7.x.x:18081/data/v1，无 Agent 时回退 Hub）'],
             ['FNDECK_DATA_TOKEN', '始终注入', '仅限当前应用命名空间有效的受限数据访问令牌（以 Bearer 认证调用）'],
-            ['DATABASE_URL', '开启独立 PG 且套餐允许直连', '应用专属低权限 PostgreSQL 连接串；免费版默认关闭，付费套餐或授权套餐开启后自动注入'],
-            ['FNDECK_PG_HOST / PORT / USER / PASSWORD / DATABASE / SCHEMA / SSLMODE', '开启独立 PG 且套餐允许直连', '与 DATABASE_URL 同步注入的结构化拆散参数，便于 GoFrame、JDBC、PDO、SQLAlchemy 或自定义镜像按需拼接连接串'],
           ],
         },
       ],
@@ -320,10 +318,10 @@ await fetch(\`\${DATA_URL}/kv/lock:room-101?expected_version=\${lockItem.version
     },
     {
       id: 'postgres',
-      title: '6. 云关系数据库 PostgreSQL（HTTP 代理与套餐直连）',
+      title: '6. 云关系数据库 PostgreSQL（纯代理与 Agent 就近执行）',
       shortTitle: 'PostgreSQL',
       badge: '关系型数据',
-      summary: '应用可一键开通独立隔离 PostgreSQL Schema（app_<ws_id>_<app_id>）与专属低权限角色（无法访问平台主表或其他应用 Schema），提供免驱动 HTTP SQL 代理与付费套餐 DATABASE_URL 原生直连两种接入方式。',
+      summary: '应用可一键开通独立隔离 PostgreSQL Schema（app_<ws_id>_<app_id>）与专属低权限角色（无法访问平台主表或其他应用 Schema），全平台统一采用免驱动 HTTP SQL 代理接入，并优先由托管数据节点 Agent 就近直连执行。',
       codes: [
         {
           title: '免驱动 HTTP SQL 代理与原子事务批处理示例',
@@ -358,11 +356,11 @@ await fetch(\`\${DATA_URL}/sql/batch\`, {
         },
       ],
       callout: {
-        title: 'PG 直连（DATABASE_URL）门禁、计费与欠费保护规则',
+        title: '纯代理模式与数据节点 Agent 就近执行规则',
         items: [
-          '套餐门禁：免费版套餐默认仅开放 /data/v1/sql HTTP 代理（不注入 DATABASE_URL 及 FNDECK_PG_*）；升级至支持直连的付费套餐并重新发版后，系统自动注入 DATABASE_URL 与拆散后的 FNDECK_PG_HOST/PORT/USER/PASSWORD/DATABASE/SCHEMA/SSLMODE，并放行容器至 PG 数据节点的受控网络白名单，兼容 Prisma、Drizzle、GORM、GoFrame、JDBC、SQLAlchemy、pg、psycopg 等原生驱动。',
-          '原生增量计量（防双重计费）：Hub 后台每分钟读取 PG 原生统计视图 pg_stat_user_tables 增量折算 RU/WU（每 100 行表/索引读 = 1 RU，每 10 行增/改/删 = 1 WU），自动扣除同周期经 /data/v1/sql 已计费量后计入账单与费用去向明细，不重复扣费。',
-          '欠费与超限自动保护：账户强制欠费、被冻结或关闭超额按量且套餐 DB 容量/日 RU/日 WU 耗尽时，平台自动暂停该专属角色登录并断开存量直连；补充额度、升级套餐或次日额度重置后自动恢复解锁。',
+          '统一纯代理（不暴露数据库直连端口）：容器统一经 FNDECK_DATA_URL + FNDECK_DATA_TOKEN 访问 /data/v1/sql（单条免冗余事务 1-RTT 直跑，支持自动读写分离）与 /data/v1/sql/batch（多语句原子事务），严禁应用容器直连底层 PG/Redis 端口，彻底杜绝连接数打爆与绕过计费风险。',
+          '数据节点 Agent 就近加速（卸载 Hub 压力）：托管 PG / Redis 所在节点的 Agent 默认开启内网数据代理端口（:18081），由 Hub 下发最小权限路由快照；容器发版时 FNDECK_DATA_URL 自动指向就近 Agent，SQL 与 KV 读写完全不经 Hub，云存储与实例自发现自动透明透传回 Hub。',
+          '实时精确计量与欠费拦截：所有 SQL 与 KV 请求按响应/请求字节精确计算 RU/WU 并随心跳汇总至 Hub；欠费、冻结、超限或迁移冻结窗口通过快照秒级同步到数据节点 Agent 实时返回 402/429/503。',
         ],
       },
     },

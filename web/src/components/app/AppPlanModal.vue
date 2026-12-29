@@ -287,7 +287,7 @@ function formatPriceYuan(micro: number): string {
             </div>
             <div class="border-t pt-2 space-y-1 text-[11px] font-mono-num" style="border-color: var(--border-line); color: var(--text-muted)">
               <div>云函数：{{ formatQuotaCount(plan.quota_monthly_vcpu_sec) }} vCPUs · {{ formatQuotaCount(plan.quota_monthly_gbs) }} GBs · {{ formatQuotaCount(plan.quota_monthly_invocations) }}次 · {{ formatQuotaMB(plan.quota_monthly_fn_egress_mb) }}</div>
-              <div>数据库：{{ formatQuotaMB(plan.quota_db_storage_mb) }} · 日 {{ formatQuotaCount(plan.quota_daily_ru) }}RU / {{ formatQuotaCount(plan.quota_daily_wu) }}WU · {{ plan.allow_pg_direct ? '支持 PG 直连' : '仅 HTTP SQL' }}</div>
+              <div>数据库：{{ formatQuotaMB(plan.quota_db_storage_mb) }} · 日 {{ formatQuotaCount(plan.quota_daily_ru) }}RU / {{ formatQuotaCount(plan.quota_daily_wu) }}WU</div>
               <div>云存储：{{ formatQuotaMB(plan.quota_cloud_storage_mb) }} · 流量 {{ formatQuotaMB(plan.quota_monthly_storage_egress_mb) }}</div>
               <div>静态托管：{{ formatQuotaMB(plan.quota_static_storage_mb) }} · 流量 {{ formatQuotaMB(plan.quota_monthly_static_egress_mb) }}</div>
             </div>

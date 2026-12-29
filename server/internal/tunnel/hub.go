@@ -36,7 +36,7 @@ type ConnectCallback func(ctx context.Context, nodeUID string)
 // AgentVersionCallback 在 Agent 上报版本与自更新能力心跳时触发，供自动更新引擎实现“重连即检版本”。
 type AgentVersionCallback func(ctx context.Context, nodeUID, version, commit string, selfUpdateCapable bool)
 
-// AgentRuntimeMeta 保存内存中枢最近一次从在线 Agent 心跳观测到的版本与自更新能力元信息。
+// AgentRuntimeMeta 保存内存中枢最近一次从在线 Agent 心跳观测到的版本、自更新能力与就近数据代理元信息。
 type AgentRuntimeMeta struct {
 	AgentVersion      string
 	BuildCommit       string
@@ -44,6 +44,8 @@ type AgentRuntimeMeta struct {
 	SelfUpdateCapable bool
 	SelfUpdateMethod  string
 	SelfUpdateHint    string
+	DataProxyPort     int
+	DataProxyURL      string
 }
 
 type agentSession struct {
@@ -515,7 +517,7 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 					as.hostIPs = append([]string(nil), hb.HostIPs...)
 					as.mu.Unlock()
 				}
-				if hb.AgentVersion != "" || hb.BuildCommit != "" || hb.RunningImage != "" || hb.SelfUpdateMethod != "" || hb.SelfUpdateHint != "" {
+				if hb.AgentVersion != "" || hb.BuildCommit != "" || hb.RunningImage != "" || hb.SelfUpdateMethod != "" || hb.SelfUpdateHint != "" || hb.DataProxyPort > 0 || hb.DataProxyURL != "" {
 					as.mu.Lock()
 					if hb.AgentVersion != "" {
 						as.meta.AgentVersion = strings.TrimSpace(hb.AgentVersion)
@@ -529,6 +531,12 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 					as.meta.SelfUpdateCapable = hb.SelfUpdateCapable
 					as.meta.SelfUpdateMethod = strings.TrimSpace(hb.SelfUpdateMethod)
 					as.meta.SelfUpdateHint = strings.TrimSpace(hb.SelfUpdateHint)
+					if hb.DataProxyPort > 0 {
+						as.meta.DataProxyPort = hb.DataProxyPort
+					}
+					if strings.TrimSpace(hb.DataProxyURL) != "" {
+						as.meta.DataProxyURL = strings.TrimRight(strings.TrimSpace(hb.DataProxyURL), "/")
+					}
 					as.mu.Unlock()
 				}
 				if len(hb.AppReplicas) > 0 {

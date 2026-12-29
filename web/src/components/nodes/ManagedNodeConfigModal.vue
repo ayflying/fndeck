@@ -234,7 +234,7 @@ async function handleSave() {
           label="数据库接入 IP"
           :help="
             isSingleMemberScope
-              ? '供 Hub、算力容器（DATABASE_URL）及集群成员互连；修改 IP 会同步更新连接串与 Redis announce-ip，请填各方可互通的组网/内网 IP（不要填 127.0.0.1）。'
+              ? '供数据节点 Agent 就近代理、Hub 探活迁移及集群成员互连；修改 IP 会同步更新连接串与 Redis announce-ip，请填各方可互通的组网/内网 IP（不要填 127.0.0.1）。'
               : '仅在选择了单个成员范围时支持单独修改该成员接入 IP。'
           "
         >

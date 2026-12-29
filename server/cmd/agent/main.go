@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ayflying/fndeck/server/internal/agentdata"
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/driver"
 	dockerDriver "github.com/ayflying/fndeck/server/internal/driver/docker"
@@ -35,6 +36,8 @@ func main() {
 		kourierAddr      string
 		kubeInsec        bool
 		selfUpdateHelper bool
+		dataProxyAddr    string
+		dataProxyURL     string
 	)
 
 	flag.StringVar(&hubWSURL, "hub", os.Getenv("FNDECK_HUB_WS_URL"), "Hub WebSocket 隧道地址（如 wss://fn.example.com/agent/connect）")
@@ -49,6 +52,8 @@ func main() {
 	flag.StringVar(&kourierAddr, "kourier-addr", envOr("FNDECK_KOURIER_ADDR", "kourier-internal.kourier-system.svc.cluster.local:80"), "K3s 集群内 Knative 内部入口地址")
 	flag.BoolVar(&kubeInsec, "kube-insecure", false, "是否跳过 K8s API TLS 证书校验（仅测试用）")
 	flag.BoolVar(&selfUpdateHelper, "self-update-helper", false, "内部模式：以短命自更新辅助容器身份执行容器替换")
+	flag.StringVar(&dataProxyAddr, "data-proxy-addr", envOr("FNDECK_DATA_PROXY_ADDR", agentdata.DefaultListenAddr), "Agent 本地 PG/Redis 就近数据代理监听地址（默认 :18081，设为 off 关闭）")
+	flag.StringVar(&dataProxyURL, "data-proxy-url", os.Getenv("FNDECK_DATA_PROXY_URL"), "可选：Agent 本地数据代理对外宣告地址（不含 /data/v1，如 http://10.7.0.10:18081）")
 	flag.Parse()
 
 	if selfUpdateHelper {
@@ -116,6 +121,20 @@ func main() {
 		KubeInsecureTLS:  kubeInsec,
 	})
 
+	dataProxy := agentdata.New(agentdata.Config{
+		ListenAddr:   dataProxyAddr,
+		AdvertiseURL: dataProxyURL,
+		FallbackHub:  agentdata.DeriveHubHTTPBaseURL(hubWSURL),
+	})
+	if dpErr := dataProxy.Start(ctx); dpErr != nil {
+		fmt.Fprintf(os.Stderr, "警告：启动 Agent 本地数据代理（%s）失败，将回退由 Hub 代理数据面：%v\n", dataProxyAddr, dpErr)
+	} else if dataProxy.Port() > 0 {
+		fmt.Printf("fndeck Agent 就近数据代理已启动：listen=%s (port=%d)\n", dataProxyAddr, dataProxy.Port())
+		defer func() {
+			_ = dataProxy.Stop(context.Background())
+		}()
+	}
+
 	fmt.Printf("fndeck Agent 启动成功：version=%s, commit=%s, node=%s, driver=%s, hub=%s\n",
 		consts.CurrentVersion(), consts.CurrentBuildCommit(), nodeUID, driverType, hubWSURL)
 	client := &tunnel.AgentClient{
@@ -126,6 +145,7 @@ func main() {
 			ControlHandler: drv,
 			sampler:        hostmetrics.New(),
 			updater:        updater,
+			dataProxy:      dataProxy,
 		},
 	}
 	if err = client.RunForever(ctx); err != nil && ctx.Err() == nil {
@@ -138,12 +158,34 @@ func main() {
 // 在 Agent 入口统一补充主机指标与远程自更新能力，不改变驱动原有的副本、架构及扩展信息。
 type monitoredDriver struct {
 	tunnel.ControlHandler
-	sampler *hostmetrics.Sampler
-	updater *selfupdate.Manager
+	sampler   *hostmetrics.Sampler
+	updater   *selfupdate.Manager
+	dataProxy *agentdata.Server
 
 	capMu    sync.Mutex
 	capCache selfupdate.Capability
 	capAt    time.Time
+}
+
+func (d *monitoredDriver) HandleSyncDataProxy(ctx context.Context, snap tunnel.DataProxySnapshot) error {
+	if d.dataProxy == nil {
+		return nil
+	}
+	return d.dataProxy.HandleSyncDataProxy(ctx, snap)
+}
+
+func (d *monitoredDriver) CollectDataProxyHeartbeat() (int, string, []tunnel.DataUsageDelta) {
+	if d.dataProxy == nil {
+		return 0, "", nil
+	}
+	return d.dataProxy.CollectDataProxyHeartbeat()
+}
+
+func (d *monitoredDriver) RestoreDataUsageDeltas(deltas []tunnel.DataUsageDelta) {
+	if d.dataProxy == nil {
+		return
+	}
+	d.dataProxy.RestoreDataUsageDeltas(deltas)
 }
 
 func (d *monitoredDriver) CollectSelfUpdateCapability(ctx context.Context) selfupdate.Capability {

@@ -19,9 +19,9 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
-	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/dataproxy"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -564,70 +564,26 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 		}
 	}
 
-	// 2. 最后注入系统保留变量，确保系统级端口、应用标识、数据面地址与独立 PG 连接串始终优先且不可被用户覆盖
-	hubDataURL := artifactDownloadBaseURL()
+	// 2. 最后注入系统保留变量，确保系统级端口、应用标识与数据代理基地址始终优先且不可被用户覆盖。
+	// 平台统一收敛为纯数据代理模式：优先指向托管 PG/Redis 所在节点的就近 Agent 数据代理（不经 Hub），
+	// 无在线就近数据代理时平滑回退 Hub /data/v1。
+	dataBaseURL := artifactDownloadBaseURL()
+	if _, agentDataBase := dataproxy.Default().ResolveAppDataBaseURL(ctx, appRec); agentDataBase != "" {
+		dataBaseURL = agentDataBase
+		dataproxy.Default().ScheduleSync()
+	}
 	res["PORT"] = fmt.Sprintf("%d", rel.ContainerPort)
 	res["FNDECK_APP_ID"] = fmt.Sprintf("%d", appRec.Id)
 	res["FNDECK_RELEASE_ID"] = fmt.Sprintf("%d", rel.Id)
 	res["FNDECK_WORKSPACE_ID"] = fmt.Sprintf("%d", ws.Id)
-	res["FNDECK_DATA_URL"] = hubDataURL + "/data/v1"
-	// 按应用当前生效套餐的 allow_pg_direct 门禁决定是否向容器注入 DATABASE_URL 及拆散后的 FNDECK_PG_* 变量：
-	// 免费版默认关闭（统一走 Hub /data/v1/sql 代理），付费或显式开启直连的套餐注入专属低权限连接串与结构化参数。
-	if appRec.EnablePostgres && appRec.PgDsnCipher != "" && billing.New().IsAppPGDirectAllowed(ctx, appRec.Id) {
-		if plainDSN, err := crypto.DecryptSecret(appRec.PgDsnCipher); err == nil {
-			injectPGDirectEnv(res, plainDSN, appRec.PgSchemaName)
-		}
-	}
+	res["FNDECK_DATA_URL"] = dataBaseURL + "/data/v1"
 	return res
 }
 
-// collectControlledEgressEndpoints 从超管托管的 data_nodes 中提取该应用绑定 PG（含只读从库）与 Redis 的 host:port，
-// 供 Docker Agent 精确写入 DOCKER-USER 白名单；仅使用平台受控数据节点，严禁放行普通租户任意自填内网地址。
-// 仅当应用生效套餐允许 PG 直连（allow_pg_direct=true）时才放行 PG 数据节点端口，防止免费档绕过代理直连。
+// collectControlledEgressEndpoints 收集该应用需要写入宿主机 DOCKER-USER 出网白名单的平台受控端点。
+// 纯数据代理模式下严禁向应用容器直接放行底层 PG/Redis 数据库端口，仅放行数据代理地址（FNDECK_DATA_URL 已由 Agent 自动解析放行）。
 func (s *Service) collectControlledEgressEndpoints(ctx context.Context, appRec *entity.Apps) []string {
-	if appRec == nil || (appRec.PgNodeId <= 0 && appRec.RedisNodeId <= 0) {
-		return nil
-	}
-	ids := make([]int64, 0, 2)
-	if appRec.PgNodeId > 0 && appRec.EnablePostgres && billing.New().IsAppPGDirectAllowed(ctx, appRec.Id) {
-		ids = append(ids, appRec.PgNodeId)
-	}
-	if appRec.RedisNodeId > 0 && appRec.RedisNodeId != appRec.PgNodeId {
-		ids = append(ids, appRec.RedisNodeId)
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	var nodes []*entity.DataNodes
-	if err := dao.DataNodes.Ctx(ctx).WhereIn(dao.DataNodes.Columns().Id, ids).Scan(&nodes); err != nil || len(nodes) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(nodes)*2)
-	out := make([]string, 0, len(nodes)*2)
-	appendDSNHostPort := func(cipher string, defaultPort int) {
-		if strings.TrimSpace(cipher) == "" {
-			return
-		}
-		plain, err := crypto.DecryptSecret(cipher)
-		if err != nil || strings.TrimSpace(plain) == "" {
-			return
-		}
-		for _, ep := range extractHostPortsFromDSN(plain, defaultPort) {
-			if _, dup := seen[ep]; !dup {
-				seen[ep] = struct{}{}
-				out = append(out, ep)
-			}
-		}
-	}
-	for _, dn := range nodes {
-		defPort := 5432
-		if strings.EqualFold(dn.EngineType, "redis") {
-			defPort = 6379
-		}
-		appendDSNHostPort(dn.DsnCipher, defPort)
-		appendDSNHostPort(dn.ReadDsnCipher, defPort)
-	}
-	return out
+	return nil
 }
 
 // extractHostPortsFromDSN 从单节点或多节点逗号分隔 DSN（如 Redis Cluster：redis://:pass@10.7.107.102:16380,10.7.166.87:16380
@@ -836,13 +792,6 @@ func (s *Service) loadSecretValues(ctx context.Context, appID int64, pgDsnCipher
 	if pgDsnCipher != "" {
 		if dsn, err := crypto.DecryptSecret(pgDsnCipher); err == nil && dsn != "" {
 			secrets = append(secrets, dsn)
-			// 同步脱敏拆散注入的 FNDECK_PG_PASSWORD 明文（含 URL 编码形式），防止业务按字段拼接或打日志时泄露密码
-			if fields, ok := parsePGDirectEnvFields(dsn, ""); ok && len(fields.Password) >= 4 {
-				secrets = append(secrets, fields.Password)
-				if esc := url.QueryEscape(fields.Password); esc != fields.Password {
-					secrets = append(secrets, esc)
-				}
-			}
 		}
 	}
 	var envs []*entity.AppEnvs

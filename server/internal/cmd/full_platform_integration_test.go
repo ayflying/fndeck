@@ -3,7 +3,6 @@ package cmd_test
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -557,20 +556,19 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	}
 	_ = artResp.Body.Close()
 
-	// 5. 验证独立 PostgreSQL 直连套餐门禁 + 权限隔离 + 原生增量计量 + 欠费封号解锁闭环
-	// 5.1 免费版套餐默认关闭 PG 直连，不应向容器注入 DATABASE_URL 及拆散后的 FNDECK_PG_* 变量
+	// 5. 验证纯数据代理模式安全收口 + /data/v1/sql 租户隔离 + 精确计费 + 账户冻结拦截闭环
+	// 5.1 无论免费版还是付费套餐，均不再向容器注入 DATABASE_URL 或 FNDECK_PG_*（全部收敛为纯代理模式）
 	if freeDSN := dispatchedSpec.EnvVars["DATABASE_URL"]; freeDSN != "" {
-		t.Fatalf("免费版套餐默认不应注入 DATABASE_URL，实际=%q", freeDSN)
+		t.Fatalf("纯代理模式不应注入 DATABASE_URL，实际=%q", freeDSN)
 	}
 	if freePGHost := dispatchedSpec.EnvVars["FNDECK_PG_HOST"]; freePGHost != "" {
-		t.Fatalf("免费版套餐默认不应注入 FNDECK_PG_HOST，实际=%q", freePGHost)
+		t.Fatalf("纯代理模式不应注入 FNDECK_PG_HOST，实际=%q", freePGHost)
 	}
 	if paidPlanID <= 0 {
-		t.Fatalf("未找到可用付费套餐验证 PG 直连能力")
+		t.Fatalf("未找到可用付费套餐验证纯代理闭环")
 	}
-	// 5.2 切换至开启 allow_pg_direct 的付费套餐后重新发版，应注入隔离 DATABASE_URL
 	_, assignPaidRes := doJSON[map[string]any](t, baseURL, http.MethodPost, fmt.Sprintf("/api/v1/admin/billing/apps/%d/subscription", appID), aliceJWT, map[string]any{
-		"plan_id": paidPlanID, "duration_days": 30, "overage_payg": true, "remark": "集成测试开启 PG 直连",
+		"plan_id": paidPlanID, "duration_days": 30, "overage_payg": true, "remark": "集成测试验证纯代理模式",
 	})
 	if assignPaidRes.Code != 0 {
 		t.Fatalf("超管为测试应用分配付费套餐失败: %+v", assignPaidRes)
@@ -581,7 +579,7 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 			"app":          "score-board",
 			"files":        map[string]string{"index.js": "export default (req,res)=>res.end('v3')"},
 			"dependencies": `{"dependencies":{"nanoid":"^5.0.0"}}`,
-			"note":         "v3-paid-pg-direct",
+			"note":         "v3-proxy-only",
 		},
 	})["result"].(map[string]any)["structuredContent"].(map[string]any)
 	if d3["release"] == nil {
@@ -590,50 +588,41 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	dockerFake.mu.Lock()
 	dispatchedSpec = dockerFake.lastSpecs[appID]
 	dockerFake.mu.Unlock()
-	tenantDSN := dispatchedSpec.EnvVars["DATABASE_URL"]
-	if tenantDSN == "" {
-		t.Fatalf("付费套餐开启 enable_postgres 后未注入 DATABASE_URL")
+	if paidDSN := dispatchedSpec.EnvVars["DATABASE_URL"]; paidDSN != "" {
+		t.Fatalf("纯代理模式升级付费套餐后也不应注入 DATABASE_URL，实际=%q", paidDSN)
 	}
-	for _, k := range []string{"FNDECK_PG_HOST", "FNDECK_PG_PORT", "FNDECK_PG_USER", "FNDECK_PG_PASSWORD", "FNDECK_PG_DATABASE", "FNDECK_PG_SCHEMA", "FNDECK_PG_SSLMODE"} {
-		if dispatchedSpec.EnvVars[k] == "" {
-			t.Fatalf("付费套餐开启 enable_postgres 后未注入拆散 PG 变量 %s", k)
-		}
-	}
-	tenantDB, err := sql.Open("postgres", tenantDSN)
-	if err != nil {
-		t.Fatalf("打开租户独立 PG 连接失败: %v", err)
-	}
-	defer tenantDB.Close()
-	if _, err = tenantDB.Exec(`CREATE TABLE highscores (id SERIAL PRIMARY KEY, player TEXT)`); err != nil {
-		t.Fatalf("租户在专属 Schema 建表失败: %v", err)
-	}
-	if _, err = tenantDB.Exec(`SELECT id FROM public.users LIMIT 1`); err == nil {
-		t.Fatalf("安全红线失效：租户低权限账号竟然能读取 public.users！")
-	}
-	// 5.3 验证 PG 原生增量计量：先建基线，再经 DATABASE_URL 直连写入并强制统计落盘，二次采样应计入今日 WU
+
+	// 5.2 通过 /data/v1/sql 验证建表、写入、跨 Schema 越权拦截及实时 WU 计费
+	appADataToken := dispatchedSpec.EnvVars["FNDECK_DATA_TOKEN"]
 	billSvc := billing.New()
-	billSvc.SampleAllAppPGDirectUsage(ctx)
 	beforeUsage := billing.DefaultMeter().GetTodayUsage(ctx, regAlice.Data.User.Id, appID)
-	for i := 0; i < 15; i++ {
-		if _, err = tenantDB.Exec(`INSERT INTO highscores (player) VALUES ($1)`, fmt.Sprintf("p-%d", i)); err != nil {
-			t.Fatalf("租户直连写入 highscores 失败: %v", err)
-		}
+	_, createTblRes := doJSON[datav1.SQLQueryRes](t, baseURL, http.MethodPost, "/data/v1/sql", appADataToken, map[string]any{
+		"sql": `CREATE TABLE highscores (id SERIAL PRIMARY KEY, player TEXT)`,
+	})
+	if createTblRes.Code != 0 {
+		t.Fatalf("通过 /data/v1/sql 建表失败: %+v", createTblRes)
 	}
-	_, _ = tenantDB.Exec(`SELECT pg_stat_force_next_flush()`)
-	// 等待 PG 统计收集器刷新（通常毫秒级，最多轮询 1.5s）
-	var afterUsage billing.TodayUsageSnapshot
-	for retry := 0; retry < 15; retry++ {
-		billSvc.SampleAllAppPGDirectUsage(ctx)
-		afterUsage = billing.DefaultMeter().GetTodayUsage(ctx, regAlice.Data.User.Id, appID)
-		if afterUsage.DBWU > beforeUsage.DBWU {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	_, batchInsertRes := doJSON[datav1.SQLBatchRes](t, baseURL, http.MethodPost, "/data/v1/sql/batch", appADataToken, map[string]any{
+		"statements": []map[string]any{
+			{"sql": `INSERT INTO highscores (player) VALUES ($1)`, "params": []any{"p-1"}},
+			{"sql": `INSERT INTO highscores (player) VALUES ($1)`, "params": []any{"p-2"}},
+		},
+	})
+	if batchInsertRes.Code != 0 || len(batchInsertRes.Data.Results) != 2 {
+		t.Fatalf("通过 /data/v1/sql/batch 批量写入失败: %+v", batchInsertRes)
 	}
+	_, crossSchemaRes := doJSON[datav1.SQLQueryRes](t, baseURL, http.MethodPost, "/data/v1/sql", appADataToken, map[string]any{
+		"sql": `SELECT id FROM public.users LIMIT 1`,
+	})
+	if crossSchemaRes.Code == 0 {
+		t.Fatalf("安全红线失效：租户低权限账号经 /data/v1/sql 竟然能读取 public.users！")
+	}
+	afterUsage := billing.DefaultMeter().GetTodayUsage(ctx, regAlice.Data.User.Id, appID)
 	if afterUsage.DBWU <= beforeUsage.DBWU {
-		t.Fatalf("PG 直连写入未计入原生增量 WU: before=%d after=%d", beforeUsage.DBWU, afterUsage.DBWU)
+		t.Fatalf("/data/v1/sql 写入未实时计入今日 WU: before=%d after=%d", beforeUsage.DBWU, afterUsage.DBWU)
 	}
-	// 5.4 验证账户冻结/强制欠费自动封禁 PG 角色登录（NOLOGIN），解冻后自动解锁恢复直连
+
+	// 5.3 验证账户冻结/强制欠费实时拦截 /data/v1/sql，解冻后自动放行
 	prevCfg := billing.CurrentConfig()
 	enforceCfg := prevCfg
 	enforceCfg.Enabled = true
@@ -641,45 +630,41 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	billing.ApplyConfig(enforceCfg)
 	t.Cleanup(func() { billing.ApplyConfig(prevCfg) })
 
-	if _, err = billSvc.AdminAdjustAccount(ctx, regAlice.Data.User.Id, billing.AdjustInput{
+	if _, err := billSvc.AdminAdjustAccount(ctx, regAlice.Data.User.Id, billing.AdjustInput{
 		EntryType:      billing.LedgerTypeAdminAdjust,
 		AmountMicro:    0,
 		Status:         billing.AccountStatusFrozen,
 		OperatorUserID: regAlice.Data.User.Id,
-		Remark:         "集成测试冻结验证 PG 封号",
+		Remark:         "集成测试冻结验证代理拦截",
 	}); err != nil {
 		t.Fatalf("冻结测试账户失败: %v", err)
 	}
-	blockedDB, _ := sql.Open("postgres", tenantDSN)
-	if pingErr := blockedDB.Ping(); pingErr == nil {
-		_ = blockedDB.Close()
-		t.Fatalf("账户冻结后 PG 专属角色应已切换 NOLOGIN 并拒绝直连登录")
+	frozenStatus, _ := doJSON[datav1.SQLQueryRes](t, baseURL, http.MethodPost, "/data/v1/sql", appADataToken, map[string]any{
+		"sql": `SELECT count(*) FROM highscores`,
+	})
+	if frozenStatus == http.StatusOK {
+		t.Fatalf("账户冻结后 /data/v1/sql 应被实时拦截")
 	}
-	_ = blockedDB.Close()
 
-	// 解冻并补充余额后应自动恢复 LOGIN 允许直连
-	if _, err = billSvc.AdminAdjustAccount(ctx, regAlice.Data.User.Id, billing.AdjustInput{
+	// 解冻并补充余额后应自动恢复放行
+	if _, err := billSvc.AdminAdjustAccount(ctx, regAlice.Data.User.Id, billing.AdjustInput{
 		EntryType:      billing.LedgerTypeAdminAdjust,
 		AmountMicro:    10 * billing.MicroPerYuan,
 		Status:         billing.AccountStatusActive,
 		OperatorUserID: regAlice.Data.User.Id,
-		Remark:         "集成测试恢复账户验证 PG 解锁",
+		Remark:         "集成测试恢复账户验证代理解锁",
 	}); err != nil {
 		t.Fatalf("恢复测试账户失败: %v", err)
 	}
-	unblockedDB, err := sql.Open("postgres", tenantDSN)
-	if err != nil {
-		t.Fatalf("打开恢复后的租户 PG 连接失败: %v", err)
+	unblockedStatus, unblockedRes := doJSON[datav1.SQLQueryRes](t, baseURL, http.MethodPost, "/data/v1/sql", appADataToken, map[string]any{
+		"sql": `SELECT count(*) AS cnt FROM highscores`,
+	})
+	if unblockedStatus != http.StatusOK || unblockedRes.Code != 0 {
+		t.Fatalf("账户恢复后 /data/v1/sql 应自动恢复放行，status=%d res=%+v", unblockedStatus, unblockedRes)
 	}
-	if pingErr := unblockedDB.Ping(); pingErr != nil {
-		_ = unblockedDB.Close()
-		t.Fatalf("账户恢复后 PG 专属角色应已自动解锁 LOGIN，实际错误: %v", pingErr)
-	}
-	_ = unblockedDB.Close()
 	billing.ApplyConfig(prevCfg)
 
 	// 6. 验证内置轻量 Data API（KV + Collection）与跨应用隔离
-	appADataToken := dispatchedSpec.EnvVars["FNDECK_DATA_TOKEN"]
 	_, kvPut := doJSON[datav1.KVPutRes](t, baseURL, http.MethodPut, "/data/v1/kv/top-score", appADataToken, map[string]any{
 		"value": map[string]any{"player": "alice", "score": 999}, "ttl_seconds": 300,
 	})
@@ -793,8 +778,7 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 		t.Fatalf("回滚应用失败: %+v", rbRes)
 	}
 
-	// 关闭租户连接后直接调用 DELETE（不传 keep_data），验证全部关联表与独立 Schema/角色均无残留
-	_ = tenantDB.Close()
+	// 直接调用 DELETE（不传 keep_data），验证全部关联表与独立 Schema/角色均无残留
 	_, delRes := doJSON[appv1.DeleteRes](t, baseURL, http.MethodDelete, "/api/v1/workspaces/alice/apps/score-board", aliceJWT, nil)
 	if delRes.Code != 0 {
 		t.Fatalf("删除应用失败: %+v", delRes)

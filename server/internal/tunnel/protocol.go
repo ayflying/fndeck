@@ -40,6 +40,7 @@ const (
 	CmdDataContainerRemove = "data_container_remove"
 	CmdSyncGateways        = "sync_gateways"
 	CmdSyncBanList         = "sync_ban_list"
+	CmdSyncDataProxy       = "sync_data_proxy"
 	CmdSelfUpdate          = "self_update"
 )
 
@@ -76,6 +77,41 @@ type HeartbeatPayload struct {
 	AppInstances      map[int64][]ReplicaRuntimeInfo `json:"app_instances,omitempty"`
 	Metrics           map[string]any                 `json:"metrics,omitempty"`
 	HostIPs           []string                       `json:"host_ips,omitempty"`
+	DataProxyPort     int                            `json:"data_proxy_port,omitempty"`   // Agent 本地数据代理监听端口（0 表示未启用）
+	DataProxyURL      string                         `json:"data_proxy_url,omitempty"`    // 可选：显式宣告的就近数据代理基地址（不含 /data/v1）
+	DataUsageDeltas   []DataUsageDelta               `json:"data_usage_deltas,omitempty"` // 本周期 Agent 本地代理精确累积的各应用 RU/WU 增量
+}
+
+// DataUsageDelta 表示单个应用在 Agent 本地数据代理周期内累积的读写计量单位。
+type DataUsageDelta struct {
+	AppID int64 `json:"app_id"`
+	RU    int64 `json:"ru,omitempty"`
+	WU    int64 `json:"wu,omitempty"`
+}
+
+// DataProxyAppEntry 为 Hub 下发给数据节点 Agent 的单应用就近数据代理路由与凭据快照。
+// 遵循最小权限原则：仅下发路由到该 Agent 的应用列表，仅携带数据令牌 SHA-256 哈希与低权限专属 PG/Redis 连接。
+type DataProxyAppEntry struct {
+	AppID          int64  `json:"app_id"`
+	WorkspaceID    int64  `json:"workspace_id"`
+	DataTokenHash  string `json:"data_token_hash"`
+	EnablePostgres bool   `json:"enable_postgres"`
+	PgSchemaName   string `json:"pg_schema_name,omitempty"`
+	PgWriteDSN     string `json:"pg_write_dsn,omitempty"`
+	PgReadDSN      string `json:"pg_read_dsn,omitempty"`
+	RedisMode      string `json:"redis_mode,omitempty"`
+	RedisDSN       string `json:"redis_dsn,omitempty"`
+	RedisMaster    string `json:"redis_master,omitempty"`
+	DataFrozen     bool   `json:"data_frozen,omitempty"`
+	BlockedStatus  int    `json:"blocked_status,omitempty"`
+	BlockedMessage string `json:"blocked_message,omitempty"`
+}
+
+// DataProxySnapshot 为 Hub 通过 CmdSyncDataProxy 下发给指定数据节点 Agent 的完整数据面快照。
+type DataProxySnapshot struct {
+	Version   int64               `json:"version"`
+	HubAPIURL string              `json:"hub_api_url,omitempty"` // 供 /data/v1/files、/collections、/endpoints 等透传回退 Hub
+	Apps      []DataProxyAppEntry `json:"apps"`
 }
 
 // SelfUpdateRequest 与 SelfUpdateResult 复用 selfupdate 共享协议定义。

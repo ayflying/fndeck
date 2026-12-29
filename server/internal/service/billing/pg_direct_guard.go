@@ -15,26 +15,26 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 )
 
-// IsAppPGDirectAllowed 判断指定应用当前生效套餐是否允许容器通过 DATABASE_URL 直连独立 PostgreSQL Schema。
-// 规则：
-//  1. 优先读取应用当前生效订阅关联的 billing_plans.allow_pg_direct（超管在套餐管理页热修改后立即生效）；
-//  2. 若原套餐模板已被删除，回退读取订阅购买时保存的 quota_snapshot_json.allow_pg_direct；
-//  3. 免费版套餐默认关闭（false），付费套餐默认开启（true），有效防止免费档绕过代理滥用直连。
+var (
+	dataProxySyncHook func()
+)
+
+// SetDataProxySyncHook 注册计费/欠费/套餐状态变更后触发数据节点 Agent 快照同步的回调（避免 billing 与 dataproxy 循环依赖）。
+func SetDataProxySyncHook(fn func()) {
+	dataProxySyncHook = fn
+}
+
+func notifyDataProxySync() {
+	if fn := dataProxySyncHook; fn != nil {
+		fn()
+	}
+}
+
+// IsAppPGDirectAllowed 判断指定应用是否允许容器直连独立 PostgreSQL Schema。
+// 平台已全面收敛为纯数据代理模式（Hub / 数据节点 Agent 就近代理），容器统一经 FNDECK_DATA_URL 访问 PG/Redis，
+// 不再向应用容器开放数据库直连端口与凭据，本方法恒返回 false 以确保全链路统一收口。
 func (s *Service) IsAppPGDirectAllowed(ctx context.Context, appID int64) bool {
-	if appID <= 0 {
-		return false
-	}
-	sub, err := s.loadAndEnsureAppActiveSub(ctx, appID)
-	if err != nil || sub == nil {
-		return false
-	}
-	if sub.PlanId > 0 {
-		var plan *entity.BillingPlans
-		if qErr := dao.BillingPlans.Ctx(ctx).Where(do.BillingPlans{Id: sub.PlanId}).Scan(&plan); qErr == nil && plan != nil {
-			return plan.AllowPgDirect
-		}
-	}
-	return parseQuotaSnapshot(sub.QuotaSnapshotJson).AllowPGDirect
+	return false
 }
 
 // ShouldBlockAppPGLogin 判断应用专属 PG 角色是否应因欠费、冻结、套餐超限或防刷日总量超限而被封禁登录（NOLOGIN）。

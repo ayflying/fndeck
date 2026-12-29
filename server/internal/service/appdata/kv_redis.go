@@ -51,6 +51,16 @@ func newRedisKVStore(client redis.UniversalClient) KVStore {
 	}
 }
 
+// NewDirectRedisKVStore 基于已指定的 Redis 客户端构造无 Hub DAO 依赖的 KVStore，
+// 供 Agent 本地就近数据代理直接复用与 Hub 完全一致的 O(1) Lua 原子 KV 逻辑。
+func NewDirectRedisKVStore(client redis.UniversalClient) KVStore {
+	return &redisKVStore{
+		client:          client,
+		skipDataPool:    true,
+		lastReconcileAt: make(map[int64]time.Time),
+	}
+}
+
 // clientFor 优先路由至应用绑定的独立 Redis 数据节点（或平台默认 Redis 数据池），
 // 实现用户 KV 与 Hub 系统 Redis 的彻底物理隔离；未配置数据池时兼容回落系统 Redis。
 func (r *redisKVStore) clientFor(ctx context.Context, appID int64) redis.UniversalClient {

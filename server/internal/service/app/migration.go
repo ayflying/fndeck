@@ -20,10 +20,11 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 	"github.com/ayflying/fndeck/server/internal/service/audit"
-	"github.com/ayflying/fndeck/server/internal/service/billing"
+	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	svcDataPool "github.com/ayflying/fndeck/server/internal/service/datapool"
+	"github.com/ayflying/fndeck/server/internal/service/dataproxy"
 	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
@@ -463,33 +464,34 @@ func (s *Service) executeMigrationAsync(migID int64) {
 	if isDataOnlyMigration {
 		// 同计算池纯数据集群迁移（如 PG 16 -> PG 19 / Redis 7 -> Redis 8）：
 		// - 容器不搬家，不破坏多节点 app_deployments；
-		// - 只要迁移了 PG、存在活跃版本且套餐允许 PG 直连，无论当前是运行态还是休眠冷备态，都必须就地刷新全部承载节点的
-		//   DATABASE_URL 与容器出网放行规则（Agent 侧 rollingUpdateApp 对运行态做零停机滚动替换，对休眠态仅重建冷备容器壳不冷启动，
-		//   避免旧冷备容器或进程缓存残留已下线旧 PG 的连接串导致下次唤醒连库报错）；
-		// - 仅纯 Redis 或未开启 PG 直连（纯 HTTP SQL 代理）时无需刷新容器。
-		needRefreshDirectEnv := shouldRefreshDirectEnvOnDataMigration(
-			mig.MigratePg,
-			state.appRec.ActiveReleaseId,
-			billing.New().IsAppPGDirectAllowed(ctx, state.appRec.Id),
-		)
-		if !needRefreshDirectEnv {
-			reason := "同计算池数据迁移无需重启容器（切流后代理与下次唤醒自动指向新数据集群）"
+		// - 若数据搬迁导致应用就近数据代理地址（FNDECK_DATA_URL，由托管数据节点 Agent 提供）发生变化，
+		//   就地原地刷新全部承载节点的 FNDECK_DATA_URL 与出网放行规则；若就近代理地址未变则无需重启容器。
+		candidate := *state.appRec
+		if mig.TargetPgNodeId != mig.SourcePgNodeId || mig.MigratePg {
+			candidate.PgNodeId = mig.TargetPgNodeId
+		}
+		if state.newPgDsnCipher != "" {
+			candidate.PgDsnCipher = state.newPgDsnCipher
+		}
+		if mig.TargetRedisNodeId != mig.SourceRedisNodeId || mig.MigrateRedis {
+			candidate.RedisNodeId = mig.TargetRedisNodeId
+		}
+		_, oldProxyBase := dataproxy.Default().ResolveAppDataBaseURL(ctx, state.appRec)
+		_, newProxyBase := dataproxy.Default().ResolveAppDataBaseURL(ctx, &candidate)
+		needRefreshDataURL := state.appRec.ActiveReleaseId > 0 && oldProxyBase != newProxyBase
+		if !needRefreshDataURL {
+			reason := "同计算池数据迁移无需重启容器（切流后代理快照自动指向新数据集群）"
 			s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, reason)
 		} else {
-			s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 70, "应用已开启 PG 直连，正在同步刷新全部承载节点的 DATABASE_URL 与出网放行规则...")
+			s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 70, "就近数据代理节点已变更，正在同步刷新全部承载节点的 FNDECK_DATA_URL 与出网放行规则...")
 			var activeRel *entity.AppReleases
 			if err := dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: state.appRec.ActiveReleaseId}).Scan(&activeRel); err != nil || activeRel == nil {
 				s.rollbackMigration(ctx, mig, state, "加载应用当前活跃版本记录失败")
 				return
 			}
-			candidate := *state.appRec
-			if state.newPgDsnCipher != "" {
-				candidate.PgDsnCipher = state.newPgDsnCipher
-				candidate.PgNodeId = mig.TargetPgNodeId
-			}
 			deployNodes := s.collectOnlineDeploymentNodesForDataRefresh(ctx, state.appRec, state.targetNode)
 			if len(deployNodes) == 0 {
-				s.appendMigLog(ctx, mig, "提示：当前无在线算力节点可立即刷新，节点恢复重连或下次自愈唤醒时将自动注入新 DATABASE_URL")
+				s.appendMigLog(ctx, mig, "提示：当前无在线算力节点可立即刷新，节点恢复重连或下次自愈唤醒时将自动注入新 FNDECK_DATA_URL")
 				s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, "已跳过离线算力节点容器刷新，准备执行切流")
 			} else {
 				err := s.runStageWithRetry(ctx, mig, consts.MigrationStageDeployTarget, func(attempt int) error {
@@ -498,7 +500,7 @@ func (s *Service) executeMigrationAsync(migID int64) {
 						cCopy.AssignedNodeId = dn.Id
 						applyRes, dErr := s.dispatchReleaseToSpecificNode(ctx, state.ws, &cCopy, activeRel, dn, nil)
 						if dErr != nil {
-							return gerror.Wrapf(dErr, "在算力节点 %s 刷新容器 DATABASE_URL 失败", dn.Name)
+							return gerror.Wrapf(dErr, "在算力节点 %s 刷新容器 FNDECK_DATA_URL 失败", dn.Name)
 						}
 						state.dataRefreshedNodes = append(state.dataRefreshedNodes, dn)
 						if applyRes != nil && applyRes.Status == consts.AppStatusRunning {
@@ -508,10 +510,10 @@ func (s *Service) executeMigrationAsync(migID int64) {
 					return nil
 				})
 				if err != nil {
-					s.rollbackMigration(ctx, mig, state, "刷新容器 DATABASE_URL 多次重试后仍失败："+err.Error())
+					s.rollbackMigration(ctx, mig, state, "刷新容器 FNDECK_DATA_URL 多次重试后仍失败："+err.Error())
 					return
 				}
-				s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, fmt.Sprintf("已完成 %d 台在线算力节点的容器 DATABASE_URL 与出网放行规则刷新", len(deployNodes)))
+				s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, fmt.Sprintf("已完成 %d 台在线算力节点的容器 FNDECK_DATA_URL 与出网放行规则刷新", len(deployNodes)))
 			}
 		}
 	} else if state.appRec.ActiveReleaseId > 0 {
@@ -621,6 +623,8 @@ func (s *Service) executeMigrationAsync(migID int64) {
 	}
 
 	svcDataPool.InvalidateAppCache(state.appRec.Id)
+	appdata.InvalidateAppSQLCache(state.appRec.Id)
+	dataproxy.Default().ScheduleSync()
 	if mig.TargetPgNodeId > 0 {
 		svcDataPool.InvalidateCache(mig.TargetPgNodeId)
 	}
@@ -924,8 +928,9 @@ func (s *Service) setMigDataFrozen(ctx context.Context, mig *entity.AppMigration
 		Data(do.AppMigrations{DataFrozen: frozen}).
 		Update()
 	migrationguard.SetAppDataFrozen(ctx, mig.AppId, frozen)
-	// 同步触发边缘入口网关快照推送，确保冻结/解冻窗口在纯边缘节点秒级一致
+	// 同步触发边缘入口网关与数据节点 Agent 快照推送，确保冻结/解冻窗口秒级一致
 	tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
+	dataproxy.Default().ScheduleSync()
 }
 
 func formatMigLog(msg string) string {

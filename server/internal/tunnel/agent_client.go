@@ -46,6 +46,13 @@ type SelfUpdateHandler interface {
 	HandleSelfUpdate(ctx context.Context, req SelfUpdateRequest) (*SelfUpdateResult, error)
 }
 
+// DataProxyHandler 为支持就近 PG/Redis 数据代理的可选扩展接口（运行在托管数据节点上的 Agent 实现）。
+type DataProxyHandler interface {
+	HandleSyncDataProxy(ctx context.Context, snap DataProxySnapshot) error
+	CollectDataProxyHeartbeat() (port int, advertiseURL string, deltas []DataUsageDelta)
+	RestoreDataUsageDeltas(deltas []DataUsageDelta)
+}
+
 // AgentClient 负责在节点侧主动维护与 Hub 的加密长连接、断线指数退避重连、心跳上报，
 // 并根据 Hub 下发的 SyncGateways 指令自动管理多条并行边缘网关数据隧道。
 type AgentClient struct {
@@ -229,6 +236,15 @@ func (c *AgentClient) sendHeartbeat(ctx context.Context, session *yamux.Session,
 		hb.SelfUpdateMethod = capInfo.Method
 		hb.SelfUpdateHint = capInfo.Hint
 	}
+	var takenDeltas []DataUsageDelta
+	dpHandler, hasDataProxy := c.Handler.(DataProxyHandler)
+	if hasDataProxy {
+		dpPort, dpURL, deltas := dpHandler.CollectDataProxyHeartbeat()
+		hb.DataProxyPort = dpPort
+		hb.DataProxyURL = dpURL
+		hb.DataUsageDeltas = deltas
+		takenDeltas = deltas
+	}
 	if state != nil {
 		state.slim(&hb, time.Now())
 	}
@@ -240,11 +256,18 @@ func (c *AgentClient) sendHeartbeat(ctx context.Context, session *yamux.Session,
 	hb.Metrics["control_rx_bytes"] = stats.RxBytes
 
 	raw, _ := json.Marshal(hb)
-	_ = WriteControlRequestEnvelope(st, ControlEnvelope{
+	if err = WriteControlRequestEnvelope(st, ControlEnvelope{
 		Command: CmdHeartbeat,
 		Payload: raw,
-	}, supportsGzip)
-	_, _ = ReadControlResponseEnvelope(st)
+	}, supportsGzip); err != nil {
+		if hasDataProxy && len(takenDeltas) > 0 {
+			dpHandler.RestoreDataUsageDeltas(takenDeltas)
+		}
+		return
+	}
+	if _, err = ReadControlResponseEnvelope(st); err != nil && hasDataProxy && len(takenDeltas) > 0 {
+		dpHandler.RestoreDataUsageDeltas(takenDeltas)
+	}
 }
 
 func (c *AgentClient) dispatchStream(ctx context.Context, stream *yamux.Stream, supportsGzip bool) {
@@ -331,6 +354,15 @@ func (c *AgentClient) handleControl(ctx context.Context, streamType byte, br *bu
 		var req secguard.BanSyncPayload
 		if err = json.Unmarshal(env.Payload, &req); err == nil {
 			secguard.ApplySyncedBanList(req)
+		}
+	case CmdSyncDataProxy:
+		if dp, ok := c.Handler.(DataProxyHandler); !ok {
+			err = gerror.New("当前 Agent 未启用就近数据代理")
+		} else {
+			var snap DataProxySnapshot
+			if err = json.Unmarshal(env.Payload, &snap); err == nil {
+				err = dp.HandleSyncDataProxy(ctx, snap)
+			}
 		}
 	case CmdSelfUpdate:
 		if sh, ok := c.Handler.(SelfUpdateHandler); !ok {

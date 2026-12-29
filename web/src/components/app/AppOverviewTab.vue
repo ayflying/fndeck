@@ -262,13 +262,7 @@ async function enablePostgresNow() {
             已分配独立隔离 Schema：<code class="font-mono-num font-semibold">{{ app.pg_schema_name }}</code>
           </p>
           <p class="text-[11px] leading-relaxed" style="color: var(--text-muted)">
-            函数代码可通过 <code>FNDECK_DATA_URL/sql</code> 免驱动执行参数化 SQL（共享连接池 + 专属低权限角色隔离）。
-            <template v-if="app.active_plan?.allow_pg_direct">
-              当前套餐<strong>已开启 PG 直连</strong>，发版将自动注入 <code>DATABASE_URL</code> 与拆散参数 <code>FNDECK_PG_*</code>（按 PG 原生统计增量计入 RU/WU，欠费或超限时自动暂停角色登录并在恢复后解锁）。
-            </template>
-            <template v-else>
-              当前套餐为<strong>仅 HTTP SQL 代理模式</strong>（未注入 <code>DATABASE_URL</code>），如需使用 ORM / 原生 PG 驱动直连请升级至支持直连的套餐并重新发版。
-            </template>
+            统一采用免驱动 HTTP SQL 代理接入：函数代码通过 <code>FNDECK_DATA_URL/sql</code> 与 <code>/sql/batch</code> 执行参数化查询与原子事务（优先由托管数据节点 Agent 就近代理，支持自动读写分离、专属低权限角色隔离与实时精确计量）。
           </p>
         </template>
         <template v-else>

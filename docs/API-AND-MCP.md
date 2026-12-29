@@ -1,6 +1,6 @@
 # fndeck REST API、内置数据接口与 MCP 契约
 
-> 文档状态：已同步当前生产实现（迁移 `000022`；含纯边缘单入口网关自上报、纯 Docker 跨机多实例与粘性路由、运行期 `/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与 Token 内存缓存、PG 直连套餐门禁与原生增量计费/欠费自动封号、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 13 个 MCP 工具集）  
+> 文档状态：已同步当前生产实现（迁移 `000022`；含纯边缘单入口网关自上报、纯 Docker 跨机多实例与粘性路由、运行期 `/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与 Token 内存缓存、PG/Redis 纯代理收敛与托管数据节点 Agent 就近数据代理、单条 SQL 1-RTT 直跑与内存缓存优化、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 13 个 MCP 工具集）  
 > 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向项目代码的内置数据与服务发现 API 契约。  
 > 实现约定：全部 REST 接口按 GoFrame v2 规范在 `server/api/*/v1/*.go` 定义请求/响应结构体（含 `g.Meta` 路由、HTTP 方法与 `v:` 校验规则），通过 `gf gen ctrl` 生成接口与控制器骨架，并使用 GoFrame 标准响应中间件统一包装返回。
 
@@ -155,20 +155,21 @@
   - `PATCH /data/v1/collections/{col}/items/{id}` — 更新文档
   - `DELETE /data/v1/collections/{col}/items/{id}` — 删除文档
 
-### 4.2 进阶档：云关系数据库（独立 PostgreSQL Schema + HTTP SQL API）
-当应用开启 `enable_postgres: true`（支持创建时开启或通过 `PATCH /apps/{app}` 后期补开）时，Hub 自动分配独立 Schema（`app_<workspace_id>_<app_id>`）与低权限角色，同时提供**两种访问方式**：
+### 4.2 进阶档：云关系数据库（独立 PostgreSQL Schema + 纯代理与 Agent 就近执行）
+当应用开启 `enable_postgres: true`（支持创建时开启或通过 `PATCH /apps/{app}` 后期补开）时，Hub 自动分配独立 Schema（`app_<workspace_id>_<app_id>`）与低权限专属角色。平台全面收敛为**纯 HTTP 代理模式**（不再向容器注入数据库直连凭据或放行底层 PG/Redis 端口），消除连接数打爆、跨机房绕路与估算计费误差：
 
-1. **推荐（跨公网节点零障碍、防扩容打爆连接池）：免驱动 HTTP SQL 接口**
-   - `POST /data/v1/sql` — 执行单条参数化 PostgreSQL SQL（支持 `CREATE TABLE`、`SELECT`、`INSERT/UPDATE/DELETE ... RETURNING` 等）：
+1. **免驱动 HTTP SQL 代理接口（统一经 `FNDECK_DATA_URL` 访问）**
+   - `POST /data/v1/sql` — 执行单条参数化 PostgreSQL SQL（支持 `CREATE TABLE`、`SELECT`、`INSERT/UPDATE/DELETE ... RETURNING` 等；单条查询免外层冗余事务 1-RTT 直跑，纯只读 `SELECT` 自动路由只读从库并支持失败回落主库）：
      - 请求体：`{"sql": "SELECT id, name FROM todos WHERE done = $1 ORDER BY id DESC LIMIT $2", "params": [false, 20]}`
      - 响应体：`{"columns": ["id", "name"], "rows": [{"id": 1, "name": "买菜"}], "rows_affected": 1, "truncated": false}`
    - `POST /data/v1/sql/batch` — 在**同一个 PostgreSQL 事务**内按顺序原子执行多条参数化 SQL（任一条失败整体回滚，适合建表迁移、扣库存/记账等强一致场景）：
      - 请求体：`{"statements": [{"sql": "UPDATE accounts SET balance = balance - $1 WHERE id = $2", "params": [10, 1]}, {"sql": "INSERT INTO logs(msg) VALUES ($1)", "params": ["ok"]}]}`
      - 响应体：`{"results": [{"rows_affected": 1}, {"rows_affected": 1}]}`
-   - **安全与限流护栏**：服务端共享连接池 + 事务内 `SET LOCAL ROLE` & `SET LOCAL search_path` 强制租户隔离；静态拦截 `set_config`、`DO`、`pg_sleep`、`dblink`、`pg_read_file`、`COPY ... PROGRAM` 等越权与 DoS 语句；单条超时默认 `5s`；单次返回行数上限默认 `1000` 行；按 `app_id` 限制在途 SQL 并发度。
-2. **兼容传统 ORM 与各类自定义 DSN 驱动（套餐授权开启 `allow_pg_direct` 时注入）：标准 `DATABASE_URL` + 拆散参数 `FNDECK_PG_*`**
-   - 免费版套餐默认关闭 PG 直连（发版不注入 `DATABASE_URL` 与 `FNDECK_PG_*`，且 Docker 防火墙不放行 PG 节点端口，统一走 `/data/v1/sql` 代理）；付费套餐或超管显式开启 `allow_pg_direct` 的套餐自动注入隔离后的专属低权限 PostgreSQL `DATABASE_URL`，并同步拆散注入 `FNDECK_PG_HOST`、`FNDECK_PG_PORT`、`FNDECK_PG_USER`、`FNDECK_PG_PASSWORD`（纳入日志脱敏）、`FNDECK_PG_DATABASE`、`FNDECK_PG_SCHEMA`、`FNDECK_PG_SSLMODE`，兼顾 `pg` / `Prisma` / `Drizzle` / `GORM` 以及 GoFrame / JDBC / PDO / `SQLAlchemy` 等不同连接串格式驱动。
-   - 开启直连后由 Hub 每分钟按 PG 原生统计视图 `pg_stat_user_tables` 做增量 RU/WU 计量（自动扣除 `/data/v1/sql` 已计费量防双算），并在账户欠费、冻结或数据配额耗尽时自动执行 `ALTER ROLE NOLOGIN` 断开直连、额度恢复后自动解锁。
+   - **安全与限流护栏**：低权限租户角色隔离连接池 + 角色级 `search_path` 绑定；静态拦截 `set_config`、`DO`、`pg_sleep`、`dblink`、`pg_read_file`、`COPY ... PROGRAM` 等越权与 DoS 语句；单条超时默认 `5s`；单次返回行数上限默认 `1000` 行；按 `app_id` 限制在途 SQL 并发度。
+2. **托管数据节点 Agent 就近代理（PG & Redis 全卸载，零 Hub 压力）**
+   - 运行在托管 PG / Redis 宿主机上的 `fndeck-agent` 默认监听内网数据代理端口（`:18081`，可通过 `FNDECK_DATA_PROXY_ADDR` / `FNDECK_DATA_PROXY_URL` 定制），接收 Hub 通过 `sync_data_proxy` 下发的最小权限路由快照（SHA-256 判重、零明文令牌传输）。
+   - 发版时 Hub 自动将容器 `FNDECK_DATA_URL` 指向对应托管数据节点的 Agent（优先同机/同池），使 `/data/v1/sql*` 与 `/data/v1/kv*` 全部就近直连数据引擎不经 Hub，其余接口（`/data/v1/files*`、`/data/v1/collections*`、`/data/v1/endpoints`）透明透传回 Hub；外部无 Agent 数据节点自动平滑回退 Hub。
+   - Agent 本地精确统计每次请求的 RU/WU 并随心跳增量上报 Hub 记账（发送失败无损回滚防漏计）；欠费、冻结、限额与迁移冻结态由 Hub 秒级同步至 Agent 实现实时拦截。
 
 ### 4.3 运行期多实例自发现接口
 面向游戏大厅、匹配服或有状态服务集群，应用容器在运行期可凭自动注入的 `FNDECK_DATA_URL` 与 `Authorization: Bearer $FNDECK_DATA_TOKEN` 直接查询本应用的跨节点实例分布、实时连接负载与在线边缘网关主机列表：

@@ -1,0 +1,483 @@
+// Package dataproxy 负责 Hub 侧的数据节点 Agent 就近代理编排：
+//  1. 按应用绑定的托管 PG/Redis 节点解析优先承接该应用 /data/v1/* 的在线数据节点 Agent 与内网地址；
+//  2. 按最小权限原则为每个数据节点 Agent 裁剪下发数据代理快照（SHA-256 判重，无变化 0 字节跳过）；
+//  3. 接收 Agent 心跳上报的精确 RU/WU 用量增量并写入计费计量器，欠费/超限/迁移冻结秒级下发拦截。
+package dataproxy
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gogf/gf/v2/frame/g"
+
+	dpv1 "github.com/ayflying/fndeck/server/api/datapool/v1"
+	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
+	"github.com/ayflying/fndeck/server/internal/service/crypto"
+	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
+	"github.com/ayflying/fndeck/server/internal/service/pgschema"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
+)
+
+type dataNodeExtra struct {
+	MasterName     string                   `json:"master_name,omitempty"`
+	ManagedMembers []dpv1.ManagedMemberMeta `json:"managed_members,omitempty"`
+}
+
+// Coordinator 管理全集群数据节点 Agent 的就近数据代理快照下发与用量回收。
+type Coordinator struct {
+	hub *tunnel.Hub
+
+	verSeq atomic.Int64
+
+	hashMu       sync.Mutex
+	lastSentHash map[string]string // nodeUID -> 最近成功下发的快照 SHA-256
+
+	schedMu    sync.Mutex
+	schedTimer *time.Timer
+}
+
+var (
+	defaultOnce sync.Once
+	defaultInst *Coordinator
+)
+
+// Default 返回全局单例数据代理协调器。
+func Default() *Coordinator {
+	defaultOnce.Do(func() {
+		defaultInst = New(tunnel.DefaultHub())
+	})
+	return defaultInst
+}
+
+// New 创建独立的数据代理协调器（便于单元测试）。
+func New(hub *tunnel.Hub) *Coordinator {
+	return &Coordinator{
+		hub:          hub,
+		lastSentHash: make(map[string]string),
+	}
+}
+
+// StartLoop 启动低频兜底同步协程（每 20 秒检查一次，快照哈希无变化时 0 字节跳过）。
+func (c *Coordinator) StartLoop(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c.SyncAll(ctx)
+			}
+		}
+	}()
+}
+
+// ScheduleSync 合并短时间内的高频变更（200ms 防抖），异步推送增量变化的数据代理快照。
+func (c *Coordinator) ScheduleSync() {
+	c.schedMu.Lock()
+	defer c.schedMu.Unlock()
+	if c.schedTimer != nil {
+		return
+	}
+	c.schedTimer = time.AfterFunc(200*time.Millisecond, func() {
+		c.schedMu.Lock()
+		c.schedTimer = nil
+		c.schedMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		c.SyncAll(ctx)
+	})
+}
+
+// OnAgentConnect 在 Agent 重连上线时清理旧哈希缓存并触发异步快照同步。
+func (c *Coordinator) OnAgentConnect(_ context.Context, nodeUID string) {
+	c.hashMu.Lock()
+	delete(c.lastSentHash, nodeUID)
+	c.hashMu.Unlock()
+	c.ScheduleSync()
+}
+
+// OnAgentHeartbeat 处理 Agent 心跳携带的就近数据代理精确 RU/WU 增量，并在首次发现开启数据代理时触发快照下发。
+func (c *Coordinator) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb tunnel.HeartbeatPayload) {
+	if len(hb.DataUsageDeltas) > 0 {
+		meter := billing.DefaultMeter()
+		needReSync := false
+		for _, d := range hb.DataUsageDeltas {
+			if d.AppID <= 0 || (d.RU <= 0 && d.WU <= 0) {
+				continue
+			}
+			meter.RecordDataUsage(ctx, d.AppID, d.RU, d.WU)
+			// 记账后立即核查该应用是否刚刚触顶限额，若是则秒级推送最新拦截态给 Agent
+			if meta, err := meter.ResolveAppOwnerMeta(ctx, d.AppID); err == nil && meta != nil {
+				if reason := meter.CheckAllowed(ctx, meta.OwnerUserID, d.AppID, billing.CheckKindDataWrite); reason != nil {
+					needReSync = true
+				}
+			}
+		}
+		if needReSync {
+			c.ScheduleSync()
+		}
+	}
+	if hb.DataProxyPort > 0 {
+		c.hashMu.Lock()
+		_, synced := c.lastSentHash[nodeUID]
+		c.hashMu.Unlock()
+		if !synced {
+			c.ScheduleSync()
+		}
+	}
+}
+
+// ResolveAppDataBaseURL 解析指定应用优先使用的就近数据节点 Agent 基地址（不含 /data/v1）。
+// 若该应用未绑定托管在在线数据代理 Agent 上的 PG/Redis，则返回空字符串（调用方平滑回退 Hub）。
+func (c *Coordinator) ResolveAppDataBaseURL(ctx context.Context, appRec *entity.Apps) (nodeUID string, baseURL string) {
+	if appRec == nil || c.hub == nil {
+		return "", ""
+	}
+	state, err := c.loadTopologyState(ctx)
+	if err != nil {
+		return "", ""
+	}
+	return c.selectProxyForApp(appRec, state)
+}
+
+// SyncAll 构建所有在线且开启数据代理的 Agent 快照，仅向哈希发生变化的本地会话下发 CmdSyncDataProxy。
+func (c *Coordinator) SyncAll(ctx context.Context) {
+	if c.hub == nil {
+		return
+	}
+	state, err := c.loadTopologyState(ctx)
+	if err != nil {
+		return
+	}
+
+	hubAPIURL := resolveHubPublicBaseURL()
+	byAgent := make(map[string][]tunnel.DataProxyAppEntry)
+
+	for _, a := range state.apps {
+		if a == nil || strings.TrimSpace(a.DataTokenHash) == "" {
+			continue
+		}
+		agentUID, _ := c.selectProxyForApp(a, state)
+		if agentUID == "" {
+			continue
+		}
+		entry := c.buildAppEntry(ctx, a, state)
+		if entry == nil {
+			continue
+		}
+		byAgent[agentUID] = append(byAgent[agentUID], *entry)
+	}
+
+	// 仅对直连在本 Hub 实例且已启用数据代理的在线 Agent 下发快照（含空列表清理旧应用）
+	localUIDs := c.hub.OnlineLocalNodeUIDs()
+	for _, uid := range localUIDs {
+		meta, ok := c.hub.AgentMeta(uid)
+		if !ok || meta.DataProxyPort <= 0 {
+			continue
+		}
+		apps := byAgent[uid]
+		sort.Slice(apps, func(i, j int) bool { return apps[i].AppID < apps[j].AppID })
+		if apps == nil {
+			apps = []tunnel.DataProxyAppEntry{}
+		}
+		snap := tunnel.DataProxySnapshot{
+			Version:   0, // 计算哈希时不把递增版本号纳入，确保内容无变化 0 字节跳过
+			HubAPIURL: hubAPIURL,
+			Apps:      apps,
+		}
+		h := hashSnapshot(snap)
+		c.hashMu.Lock()
+		prev := c.lastSentHash[uid]
+		c.hashMu.Unlock()
+		if prev == h {
+			continue
+		}
+
+		snap.Version = c.verSeq.Add(1)
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := c.hub.CallControl(callCtx, uid, tunnel.CmdSyncDataProxy, snap, nil)
+		cancel()
+		if err != nil {
+			g.Log().Debugf(ctx, "下发数据代理快照至节点 %s 失败: %v", uid, err)
+			continue
+		}
+		c.hashMu.Lock()
+		c.lastSentHash[uid] = h
+		c.hashMu.Unlock()
+	}
+}
+
+type topologyState struct {
+	apps          []*entity.Apps
+	dataNodesByID map[int64]*entity.DataNodes
+	nodeExtras    map[int64]dataNodeExtra
+	defaultRedis  int64
+	nodeUIDByID   map[int64]string
+	wsOwnerByID   map[int64]int64
+}
+
+func (c *Coordinator) loadTopologyState(ctx context.Context) (*topologyState, error) {
+	st := &topologyState{
+		dataNodesByID: make(map[int64]*entity.DataNodes),
+		nodeExtras:    make(map[int64]dataNodeExtra),
+		nodeUIDByID:   make(map[int64]string),
+		wsOwnerByID:   make(map[int64]int64),
+	}
+	if err := dao.Apps.Ctx(ctx).Scan(&st.apps); err != nil {
+		return nil, err
+	}
+	var dNodes []*entity.DataNodes
+	if err := dao.DataNodes.Ctx(ctx).Scan(&dNodes); err != nil {
+		return nil, err
+	}
+	for _, dn := range dNodes {
+		st.dataNodesByID[dn.Id] = dn
+		var ex dataNodeExtra
+		if strings.TrimSpace(dn.ExtraJson) != "" {
+			_ = json.Unmarshal([]byte(dn.ExtraJson), &ex)
+		}
+		st.nodeExtras[dn.Id] = ex
+	}
+
+	// 查询默认 Redis 数据池下首个在线节点（用于未显式绑定 redis_node_id 的存量应用）
+	var defRedisPool *entity.DataPools
+	if err := dao.DataPools.Ctx(ctx).
+		Where(do.DataPools{EngineType: consts.DataEngineRedis, IsDefault: true}).
+		Scan(&defRedisPool); err == nil && defRedisPool != nil {
+		for _, dn := range dNodes {
+			if dn.PoolId == defRedisPool.Id && dn.Status == consts.NodeStatusOnline {
+				st.defaultRedis = dn.Id
+				break
+			}
+		}
+	}
+
+	var nodes []*entity.Nodes
+	_ = dao.Nodes.Ctx(ctx).Fields(dao.Nodes.Columns().Id, dao.Nodes.Columns().NodeUid).Scan(&nodes)
+	for _, n := range nodes {
+		st.nodeUIDByID[n.Id] = n.NodeUid
+	}
+
+	var wsList []*entity.Workspaces
+	_ = dao.Workspaces.Ctx(ctx).Fields(dao.Workspaces.Columns().Id, dao.Workspaces.Columns().OwnerUserId).Scan(&wsList)
+	for _, ws := range wsList {
+		st.wsOwnerByID[ws.Id] = ws.OwnerUserId
+	}
+	return st, nil
+}
+
+// selectProxyForApp 为应用挑选最合适的在线托管数据节点 Agent 及可达基地址（不含 /data/v1）：
+// 优先级：1. 若应用算力所在节点本身即托管该应用的 PG 或 Redis 成员（本机最优）；
+//         2. 应用绑定 PG 数据节点的托管 writer/在线成员 Agent；
+//         3. 应用绑定（或平台默认）Redis 数据节点的托管在线成员 Agent。
+func (c *Coordinator) selectProxyForApp(appRec *entity.Apps, st *topologyState) (string, string) {
+	if appRec == nil || st == nil || c.hub == nil {
+		return "", ""
+	}
+	assignedUID := st.nodeUIDByID[appRec.AssignedNodeId]
+
+	type candidate struct {
+		nodeUID string
+		host    string
+		isPG    bool
+		writer  bool
+	}
+	var cands []candidate
+	collectFromDataNode := func(dnID int64, isPG bool) {
+		if dnID <= 0 {
+			return
+		}
+		ex, ok := st.nodeExtras[dnID]
+		if !ok || len(ex.ManagedMembers) == 0 {
+			return
+		}
+		for _, m := range ex.ManagedMembers {
+			uid := strings.TrimSpace(m.AgentNodeUid)
+			if uid == "" {
+				continue
+			}
+			cands = append(cands, candidate{
+				nodeUID: uid,
+				host:    strings.TrimSpace(m.Host),
+				isPG:    isPG,
+				writer:  strings.EqualFold(m.Role, "writer") || strings.EqualFold(m.Role, "master") || strings.EqualFold(m.Role, "primary"),
+			})
+		}
+	}
+
+	if appRec.EnablePostgres && appRec.PgNodeId > 0 {
+		collectFromDataNode(appRec.PgNodeId, true)
+	}
+	redisNodeID := appRec.RedisNodeId
+	if redisNodeID <= 0 {
+		redisNodeID = st.defaultRedis
+	}
+	if redisNodeID > 0 {
+		collectFromDataNode(redisNodeID, false)
+	}
+	if len(cands) == 0 {
+		return "", ""
+	}
+
+	resolveOnlineURL := func(cd candidate) string {
+		if !c.hub.IsOnline(cd.nodeUID) {
+			return ""
+		}
+		meta, ok := c.hub.AgentMeta(cd.nodeUID)
+		if !ok || meta.DataProxyPort <= 0 {
+			return ""
+		}
+		if explicit := strings.TrimRight(strings.TrimSpace(meta.DataProxyURL), "/"); explicit != "" {
+			return explicit
+		}
+		host := cd.host
+		if host == "" {
+			host = pickReachableHostIP(c.hub.HostIPs(cd.nodeUID))
+		}
+		if host == "" {
+			return ""
+		}
+		return "http://" + net.JoinHostPort(host, strconv.Itoa(meta.DataProxyPort))
+	}
+
+	// 1. 同机房/同机优先：若算力节点本身就是数据节点成员
+	if assignedUID != "" {
+		for _, cd := range cands {
+			if cd.nodeUID == assignedUID {
+				if u := resolveOnlineURL(cd); u != "" {
+					return cd.nodeUID, u
+				}
+			}
+		}
+	}
+	// 2. PG writer 成员优先
+	for _, cd := range cands {
+		if cd.isPG && cd.writer {
+			if u := resolveOnlineURL(cd); u != "" {
+				return cd.nodeUID, u
+			}
+		}
+	}
+	// 3. PG 其他成员
+	for _, cd := range cands {
+		if cd.isPG {
+			if u := resolveOnlineURL(cd); u != "" {
+				return cd.nodeUID, u
+			}
+		}
+	}
+	// 4. Redis 成员（writer/master 优先）
+	for _, cd := range cands {
+		if !cd.isPG && cd.writer {
+			if u := resolveOnlineURL(cd); u != "" {
+				return cd.nodeUID, u
+			}
+		}
+	}
+	for _, cd := range cands {
+		if !cd.isPG {
+			if u := resolveOnlineURL(cd); u != "" {
+				return cd.nodeUID, u
+			}
+		}
+	}
+	return "", ""
+}
+
+func (c *Coordinator) buildAppEntry(ctx context.Context, a *entity.Apps, st *topologyState) *tunnel.DataProxyAppEntry {
+	entry := &tunnel.DataProxyAppEntry{
+		AppID:          a.Id,
+		WorkspaceID:    a.WorkspaceId,
+		DataTokenHash:  strings.ToLower(strings.TrimSpace(a.DataTokenHash)),
+		EnablePostgres: a.EnablePostgres,
+		PgSchemaName:   strings.TrimSpace(a.PgSchemaName),
+		DataFrozen:     migrationguard.IsAppDataFrozen(ctx, a.Id),
+	}
+
+	// 解析 PG 低权限应用专属写/读连接串
+	if a.EnablePostgres && strings.TrimSpace(a.PgDsnCipher) != "" {
+		if plainWrite, err := crypto.DecryptSecret(a.PgDsnCipher); err == nil && strings.TrimSpace(plainWrite) != "" {
+			entry.PgWriteDSN = strings.TrimSpace(plainWrite)
+			if dn := st.dataNodesByID[a.PgNodeId]; dn != nil && strings.TrimSpace(dn.ReadDsnCipher) != "" {
+				if plainReadAdmin, rErr := crypto.DecryptSecret(dn.ReadDsnCipher); rErr == nil && strings.TrimSpace(plainReadAdmin) != "" {
+					if tenantRead, rwErr := pgschema.RewriteTenantReadDSN(entry.PgWriteDSN, plainReadAdmin); rwErr == nil {
+						entry.PgReadDSN = tenantRead
+					}
+				}
+			}
+		}
+	}
+
+	// 解析 Redis 连接串（绑定节点优先，未显式绑定则走默认 Redis 节点）
+	redisNodeID := a.RedisNodeId
+	if redisNodeID <= 0 {
+		redisNodeID = st.defaultRedis
+	}
+	if dn := st.dataNodesByID[redisNodeID]; dn != nil && strings.TrimSpace(dn.DsnCipher) != "" {
+		if plainRedis, err := crypto.DecryptSecret(dn.DsnCipher); err == nil && strings.TrimSpace(plainRedis) != "" {
+			entry.RedisMode = dn.Mode
+			entry.RedisDSN = strings.TrimSpace(plainRedis)
+			entry.RedisMaster = strings.TrimSpace(st.nodeExtras[dn.Id].MasterName)
+		}
+	}
+
+	// 没有任何本地 PG/Redis 可代理时不下发冗余项
+	if entry.PgWriteDSN == "" && entry.RedisDSN == "" {
+		return nil
+	}
+
+	// 核查账户欠费/冻结/数据配额耗尽态，下发给 Agent 实现内存级实时拦截
+	if ownerID := st.wsOwnerByID[a.WorkspaceId]; ownerID > 0 {
+		if reason := billing.DefaultMeter().CheckAllowed(ctx, ownerID, a.Id, billing.CheckKindDataWrite); reason != nil {
+			entry.BlockedStatus = reason.HTTPStatus
+			entry.BlockedMessage = reason.Message
+		}
+	}
+	return entry
+}
+
+func pickReachableHostIP(ips []string) string {
+	for _, raw := range ips {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.To4() == nil {
+			continue
+		}
+		return ip.String()
+	}
+	return ""
+}
+
+func resolveHubPublicBaseURL() string {
+	for _, k := range []string{"FNDECK_HUB_PUBLIC_URL", "FNDECK_PUBLIC_BASE_URL"} {
+		if v := strings.TrimRight(strings.TrimSpace(os.Getenv(k)), "/"); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func hashSnapshot(snap tunnel.DataProxySnapshot) string {
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}

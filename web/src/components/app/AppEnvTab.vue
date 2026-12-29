@@ -28,27 +28,9 @@ interface SystemEnvDoc {
   description: string;
 }
 
-// 系统自动注入的保留环境变量清单，按当前应用 PG 开通状态与套餐授权实时展示 DATABASE_URL 注入状态与格式示例
+// 系统自动注入的保留环境变量清单（纯数据代理模式，统一通过 FNDECK_DATA_URL + FNDECK_DATA_TOKEN 访问 PG/Redis）
 const systemEnvDocs = computed<SystemEnvDoc[]>(() => {
-  const enablePG = Boolean(props.app?.enable_postgres);
-  const allowPGDirect = Boolean(props.app?.active_plan?.allow_pg_direct);
-  const schemaName = props.app?.pg_schema_name;
-  const exampleSchema = schemaName || 'app_1_12';
-  const exampleRole = `fnd_${exampleSchema}`;
   const exampleAppId = props.app?.id ? String(props.app.id) : '12';
-
-  let dbStatusValue = 'disabled';
-  let dbStatusLabel = '未开通 PG';
-  let dbDescription = '独立 PostgreSQL 直连串；需先开通独立 PG 且套餐支持直连，发版时自动注入。';
-  if (enablePG && allowPGDirect) {
-    dbStatusValue = 'enabled';
-    dbStatusLabel = '发版自动注入';
-    dbDescription = `专属低权限 PostgreSQL 连接串${schemaName ? `（Schema: ${schemaName}）` : ''}，供 ORM / 原生驱动直连；切换套餐后需重新发版生效。`;
-  } else if (enablePG) {
-    dbStatusValue = 'disabled';
-    dbStatusLabel = '当前套餐未开启';
-    dbDescription = '独立 PostgreSQL 直连串；当前套餐仅开放 /data/v1/sql 代理，升级支持直连的套餐并重新发版后注入。';
-  }
 
   return [
     {
@@ -62,8 +44,8 @@ const systemEnvDocs = computed<SystemEnvDoc[]>(() => {
       key: 'FNDECK_DATA_URL',
       statusValue: 'enabled',
       statusLabel: '始终注入',
-      example: 'https://hub.example.com/data/v1',
-      description: '内置数据网关 HTTP API 基地址（/data/v1），用于访问 KV、SQL 代理、云存储与实例自发现。',
+      example: 'http://10.7.0.10:18081/data/v1',
+      description: '内置数据代理 HTTP 基地址（优先指向托管 PG/Redis 所在节点的就近 Agent 代理，无 Agent 时回退 Hub），用于访问 KV、SQL、云存储与实例自发现。',
     },
     {
       key: 'FNDECK_DATA_TOKEN',
@@ -71,62 +53,6 @@ const systemEnvDocs = computed<SystemEnvDoc[]>(() => {
       statusLabel: '始终注入',
       example: 'fndat_xxxxxxxxxxxxxxxx',
       description: '当前应用专属数据访问令牌，调用内置数据 API 时通过 Authorization: Bearer 携带。',
-    },
-    {
-      key: 'DATABASE_URL',
-      statusValue: dbStatusValue,
-      statusLabel: dbStatusLabel,
-      example: `postgres://${exampleRole}:pg_***@<pg-host>:5432/<db>?search_path=${exampleSchema}`,
-      description: dbDescription,
-    },
-    {
-      key: 'FNDECK_PG_HOST',
-      statusValue: dbStatusValue,
-      statusLabel: dbStatusLabel,
-      example: '10.7.0.10',
-      description: 'PG 节点主机地址，便于 GoFrame / JDBC / PDO 等非标准 URL 驱动自由拼接。',
-    },
-    {
-      key: 'FNDECK_PG_PORT',
-      statusValue: dbStatusValue,
-      statusLabel: dbStatusLabel,
-      example: '5432',
-      description: 'PG 节点端口号（未指定时默认 5432）。',
-    },
-    {
-      key: 'FNDECK_PG_USER',
-      statusValue: dbStatusValue,
-      statusLabel: dbStatusLabel,
-      example: exampleRole,
-      description: '当前应用专属低权限 PostgreSQL 登录账号。',
-    },
-    {
-      key: 'FNDECK_PG_PASSWORD',
-      statusValue: dbStatusValue,
-      statusLabel: dbStatusLabel,
-      example: 'pg_***',
-      description: '当前应用专属低权限账号密码（日志自动脱敏）。',
-    },
-    {
-      key: 'FNDECK_PG_DATABASE',
-      statusValue: dbStatusValue,
-      statusLabel: dbStatusLabel,
-      example: 'fndeck',
-      description: 'PG 实例数据库名称。',
-    },
-    {
-      key: 'FNDECK_PG_SCHEMA',
-      statusValue: dbStatusValue,
-      statusLabel: dbStatusLabel,
-      example: exampleSchema,
-      description: '当前应用独立隔离 Schema 名称（角色默认已绑定 search_path，供显式配置使用）。',
-    },
-    {
-      key: 'FNDECK_PG_SSLMODE',
-      statusValue: dbStatusValue,
-      statusLabel: dbStatusLabel,
-      example: 'disable',
-      description: 'PG 连接 SSL 模式（按底层数据节点配置自动提取，缺省 disable）。',
     },
     {
       key: 'FNDECK_APP_ID / FNDECK_RELEASE_ID / FNDECK_WORKSPACE_ID',

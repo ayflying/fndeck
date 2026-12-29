@@ -45,6 +45,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
 	"github.com/ayflying/fndeck/server/internal/service/cronsched"
 	"github.com/ayflying/fndeck/server/internal/service/datapool"
+	"github.com/ayflying/fndeck/server/internal/service/dataproxy"
 	"github.com/ayflying/fndeck/server/internal/service/domaintls"
 	"github.com/ayflying/fndeck/server/internal/service/gatewaymgr"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
@@ -115,18 +116,21 @@ func RegisterRoutes(s *ghttp.Server) {
 	gwHub.SetProvider(gwMgr)
 	secguard.SetSyncHooks("hub", gwHub.EnqueueBanBroadcast, gwHub.EnqueueUnbanBroadcast)
 
-	// 绑定 Agent 握手鉴权、心跳更新（含跨节点多实例状态同步）、断线与重连自愈对账回调
+	// 绑定 Agent 握手鉴权、心跳更新（含跨节点多实例状态同步与数据节点就近代理用量回收）、断线与重连自愈对账回调
+	billing.SetDataProxySyncHook(dataproxy.Default().ScheduleSync)
 	tunnelHub.SetCallbacks(
 		nodeSvc.VerifyAgentCredentials,
 		func(ctx context.Context, nodeUID string, hb tunnel.HeartbeatPayload) {
 			nodeSvc.OnAgentHeartbeat(ctx, nodeUID, hb)
 			appSvc.OnNodeHeartbeatUpdateDeployments(ctx, nodeUID, hb)
+			dataproxy.Default().OnAgentHeartbeat(ctx, nodeUID, hb)
 		},
 		nodeSvc.OnAgentDisconnect,
 	)
 	tunnelHub.SetConnectCallback(func(ctx context.Context, nodeUID string) {
 		appSvc.ReconcileNodeOnConnect(ctx, nodeUID)
 		gwHub.SyncAgentOnConnect(ctx, nodeUID)
+		dataproxy.Default().OnAgentConnect(ctx, nodeUID)
 	})
 	tunnelHub.SetVersionCallback(autoupdate.NotifyAgentVersionObserved)
 	gwHub.SetVersionCallback(autoupdate.NotifyGatewayVersionObserved)
@@ -515,6 +519,8 @@ var (
 			alert.StartMonitor(ctx)
 			// 启动边缘网关路由快照低频兜底同步（每 30 秒，实时变更由事件防抖秒级触发）
 			gatewaymgr.Default().StartPeriodicSync(ctx)
+			// 启动数据节点 Agent 就近代理快照兜底同步（每 20 秒，内容无变化 0 字节跳过）
+			dataproxy.Default().StartLoop(ctx)
 			// 注册算力节点自动/手动更新前的自动排空驱逐与恢复调度钩子（多节点池升级 Agent 前先零停机迁走应用，恢复后自动解除排空）
 			registerNodeAutoUpdateHooks()
 			// 启动算力节点 Agent 与边缘网关自动更新后台巡检（金丝雀顺序滚动 + 冷却熔断）

@@ -77,12 +77,7 @@ func runBackgroundLoop(ctx context.Context) {
 			DefaultMeter().FlushActiveApps(ctx)
 			minSlot := now.Format("200601021504")
 
-			// 0. 每分钟巡检一次独立 PG 原生统计增量计量（防直连绕过 RU/WU）及欠费/超限角色封禁对账
-			if (CurrentConfig().Enabled || CurrentAntiAbuseConfig().Enabled) &&
-				claimDistLock(ctx, "fnd:bill:pgdirect:lock:"+minSlot, 90*time.Second) {
-				svc.SampleAllAppPGDirectUsage(ctx)
-				svc.ReconcileAllPGRoleLogins(ctx)
-			}
+			// 平台已收敛为纯数据代理模式（所有 PG/Redis 读写经受控代理实时计量与拦截），不再每分钟估算 PG 直连或轮询角色封号
 
 			if !CurrentConfig().Enabled {
 				continue
@@ -482,7 +477,7 @@ func (s *Service) SettleHour(ctx context.Context, targetHour time.Time) (*Settle
 			})
 			if cfg.EnforceMode == EnforceModeEnforce {
 				s.sleepUserAlwaysOnApps(ctx, userID)
-				s.SyncUserPGRoleLogins(ctx, userID)
+				notifyDataProxySync()
 			}
 		}
 		if st := s.meter.getCachedAccountState(ctx, userID); st != nil {

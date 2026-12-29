@@ -55,7 +55,34 @@ var (
 	// 按应用 ID 隔离的 SQL 并发信号量，防止单一异常应用耗尽 Hub 共享数据库连接池。
 	appSQLSemMu   sync.Mutex
 	appSQLSemPool = make(map[int64]chan struct{})
+
+	// loadAppForSQL 短 TTL 内存缓存，避免高频 /data/v1/sql 每次穿透查 Hub 主库 apps 表。
+	appSQLCacheMu sync.RWMutex
+	appSQLCache   = make(map[int64]appSQLCacheEntry)
 )
+
+const appSQLCacheTTL = 30 * time.Second
+
+type appSQLCacheEntry struct {
+	app      *entity.Apps
+	cachedAt time.Time
+}
+
+// InvalidateAppSQLCache 主动失效指定应用的 SQL 元信息内存缓存（补开 PG、迁移切流或删应用时调用）。
+func InvalidateAppSQLCache(appID int64) {
+	if appID <= 0 {
+		return
+	}
+	appSQLCacheMu.Lock()
+	delete(appSQLCache, appID)
+	appSQLCacheMu.Unlock()
+}
+
+// sqlExecutor 抽象单条直跑（*sql.DB）与多语句事务（*sql.Tx）共用接口，避免重复代码。
+type sqlExecutor interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
 
 // SQLQuery 在当前 FNDECK_DATA_TOKEN 对应应用的独立 PostgreSQL Schema 内执行单条参数化 SQL。
 func (s *Service) SQLQuery(ctx context.Context, req *v1.SQLQueryReq) (*v1.SQLQueryRes, error) {
@@ -159,50 +186,104 @@ func (s *Service) sqlBatchByAppWithMaxRows(ctx context.Context, appRec *entity.A
 	// 仅当为单条纯只读 SELECT 时允许路由至可选只读副本，写操作及批处理事务强制走主库；
 	// 无论主库还是只读副本，均直接使用该应用的低权限角色（fnd_app_<ws>_<app>）独立连接，绝不在管理员连接上执行租户 SQL。
 	canUseReplica := len(stmts) == 1 && isPureReadOnlySelect(cleanedStmts[0])
-	sqlDB, isReadReplica, err := pgschema.ResolveTenantExecPool(ctx, appRec.PgNodeId, appRec.PgDsnCipher, canUseReplica)
+	primaryDB, _, err := pgschema.ResolveTenantExecPool(ctx, appRec.PgNodeId, appRec.PgDsnCipher, false)
 	if err != nil {
 		return nil, gerror.Wrap(err, "获取应用独立 PostgreSQL 隔离连接池失败")
 	}
+	var replicaDB *sql.DB
+	if canUseReplica {
+		if rep, isRep, rErr := pgschema.ResolveTenantExecPool(ctx, appRec.PgNodeId, appRec.PgDsnCipher, true); rErr == nil && isRep && rep != nil {
+			replicaDB = rep
+		}
+	}
+	return execValidatedSQL(ctx, primaryDB, replicaDB, stmts, cleanedStmts, maxRows)
+}
 
+// ExecDirectSQL 在已建立的低权限租户 PG 连接池上执行完整安全护栏校验与单条直跑/多语句原子事务，
+// 供 Hub SQL 代理与 Agent 本地就近数据代理共享同一套校验与执行引擎，杜绝逻辑分叉。
+func ExecDirectSQL(
+	ctx context.Context,
+	primaryDB *sql.DB,
+	replicaDB *sql.DB,
+	appID int64,
+	stmts []v1.SQLBatchStatement,
+	maxRows int,
+) ([]v1.SQLQueryRes, error) {
+	if maxRows <= 0 {
+		maxRows = sqlMaxRows()
+	}
+	if primaryDB == nil {
+		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "当前应用尚未配置独立 PostgreSQL 连接")
+	}
+	if len(stmts) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "statements 不能为空")
+	}
+	if len(stmts) > 50 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "单次事务批处理最多允许 50 条 SQL 语句")
+	}
+	cleanedStmts := make([]string, len(stmts))
+	for i, st := range stmts {
+		stripped, err := validateSingleSQLStatement(st.Sql)
+		if err != nil {
+			return nil, gerror.Wrapf(err, "第 %d 条 SQL 校验未通过", i+1)
+		}
+		cleanedStmts[i] = stripped
+	}
+	release, err := acquireAppSQLSlot(ctx, appID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if !(len(stmts) == 1 && isPureReadOnlySelect(cleanedStmts[0])) {
+		replicaDB = nil
+	}
+	return execValidatedSQL(ctx, primaryDB, replicaDB, stmts, cleanedStmts, maxRows)
+}
+
+func execValidatedSQL(
+	ctx context.Context,
+	primaryDB *sql.DB,
+	replicaDB *sql.DB,
+	stmts []v1.SQLBatchStatement,
+	cleanedStmts []string,
+	maxRows int,
+) ([]v1.SQLQueryRes, error) {
 	timeoutMs := sqlTimeoutMs()
+	// 单条 SQL 免开显式事务与 SET LOCAL，直接利用已绑定低权限角色与 search_path 的隔离连接池一次往返完成，
+	// 将 5 次 PG 往返压降至 1 次；通过 context.WithTimeout 严格控制单条查询超时。
+	if len(stmts) == 1 {
+		singleCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+		defer cancel()
+		targetDB := primaryDB
+		usedReplica := false
+		if replicaDB != nil {
+			targetDB = replicaDB
+			usedReplica = true
+		}
+		res, execErr := execOneStatement(singleCtx, targetDB, strings.TrimSpace(stmts[0].Sql), cleanedStmts[0], stmts[0].Params, maxRows)
+		if execErr != nil && usedReplica && primaryDB != nil && primaryDB != targetDB {
+			// 若只读副本存在复制延迟（如刚建应用角色尚未同步）或短暂断联，自动回落至主库重试一次
+			if retryRes, retryErr := execOneStatement(singleCtx, primaryDB, strings.TrimSpace(stmts[0].Sql), cleanedStmts[0], stmts[0].Params, maxRows); retryErr == nil {
+				return []v1.SQLQueryRes{retryRes}, nil
+			}
+		}
+		if execErr != nil {
+			return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "第 1 条 SQL 执行失败: %v", execErr)
+		}
+		return []v1.SQLQueryRes{res}, nil
+	}
+
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs+2000)*time.Millisecond)
 	defer cancel()
 
-	beginIsolatedTx := func(db *sql.DB, readOnly bool) (*sql.Tx, error) {
-		var txOpts *sql.TxOptions
-		if readOnly {
-			txOpts = &sql.TxOptions{ReadOnly: true}
-		}
-		t, bErr := db.BeginTx(execCtx, txOpts)
-		if bErr != nil {
-			return nil, gerror.Wrap(bErr, "开启数据库事务失败")
-		}
-		// 连接本身已绑定低权限租户角色，事务内再锁定 search_path 与语句超时
-		guardStmts := []string{
-			fmt.Sprintf("SET LOCAL search_path TO %s", schemaName),
-			fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeoutMs),
-		}
-		for _, gs := range guardStmts {
-			if _, gErr := t.ExecContext(execCtx, gs); gErr != nil {
-				_ = t.Rollback()
-				return nil, gerror.Wrap(gErr, "初始化租户数据库隔离会话失败")
-			}
-		}
-		return t, nil
-	}
-
-	tx, err := beginIsolatedTx(sqlDB, isReadReplica)
-	if err != nil && isReadReplica {
-		// 若只读副本存在复制延迟（如刚建应用角色尚未同步）或短暂断联，自动回落至主库重试
-		if primaryDB, _, pErr := pgschema.ResolveTenantExecPool(ctx, appRec.PgNodeId, appRec.PgDsnCipher, false); pErr == nil && primaryDB != nil {
-			if primaryTx, retryErr := beginIsolatedTx(primaryDB, false); retryErr == nil {
-				tx = primaryTx
-				err = nil
-			}
-		}
-	}
+	tx, err := primaryDB.BeginTx(execCtx, nil)
 	if err != nil {
-		return nil, err
+		return nil, gerror.Wrap(err, "开启数据库事务失败")
+	}
+	// 租户连接已在角色级与 DSN 参数绑定 search_path，批处理事务内仅补充事务级 statement_timeout 兜底
+	if _, gErr := tx.ExecContext(execCtx, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeoutMs)); gErr != nil {
+		_ = tx.Rollback()
+		return nil, gerror.Wrap(gErr, "初始化租户数据库事务超时失败")
 	}
 	committed := false
 	defer func() {
@@ -213,7 +294,7 @@ func (s *Service) sqlBatchByAppWithMaxRows(ctx context.Context, appRec *entity.A
 
 	results := make([]v1.SQLQueryRes, 0, len(stmts))
 	for i, st := range stmts {
-		res, execErr := execOneStatementInTx(execCtx, tx, strings.TrimSpace(st.Sql), cleanedStmts[i], st.Params, maxRows)
+		res, execErr := execOneStatement(execCtx, tx, strings.TrimSpace(st.Sql), cleanedStmts[i], st.Params, maxRows)
 		if execErr != nil {
 			return nil, gerror.NewCodef(gcode.CodeBusinessValidationFailed, "第 %d 条 SQL 执行失败（事务已回滚）: %v", i+1, execErr)
 		}
@@ -227,16 +308,16 @@ func (s *Service) sqlBatchByAppWithMaxRows(ctx context.Context, appRec *entity.A
 	return results, nil
 }
 
-func execOneStatementInTx(
+func execOneStatement(
 	ctx context.Context,
-	tx *sql.Tx,
+	exec sqlExecutor,
 	rawSQL string,
 	strippedSQL string,
 	params []any,
 	maxRows int,
 ) (v1.SQLQueryRes, error) {
 	if expectsResultRows(strippedSQL) {
-		rows, err := tx.QueryContext(ctx, rawSQL, params...)
+		rows, err := exec.QueryContext(ctx, rawSQL, params...)
 		if err != nil {
 			return v1.SQLQueryRes{}, err
 		}
@@ -284,7 +365,7 @@ func execOneStatementInTx(
 		}, nil
 	}
 
-	execRes, err := tx.ExecContext(ctx, rawSQL, params...)
+	execRes, err := exec.ExecContext(ctx, rawSQL, params...)
 	if err != nil {
 		return v1.SQLQueryRes{}, err
 	}
@@ -470,6 +551,15 @@ func matchDollarTag(s string) (string, bool) {
 }
 
 func loadAppForSQL(ctx context.Context, appID int64) (*entity.Apps, error) {
+	now := time.Now()
+	appSQLCacheMu.RLock()
+	if ent, ok := appSQLCache[appID]; ok && ent.app != nil && now.Sub(ent.cachedAt) < appSQLCacheTTL {
+		cp := *ent.app
+		appSQLCacheMu.RUnlock()
+		return &cp, nil
+	}
+	appSQLCacheMu.RUnlock()
+
 	var appRec *entity.Apps
 	err := dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&appRec)
 	if err != nil {
@@ -478,6 +568,10 @@ func loadAppForSQL(ctx context.Context, appID int64) (*entity.Apps, error) {
 	if appRec == nil {
 		return nil, gerror.NewCode(gcode.CodeNotFound, "应用不存在")
 	}
+	cp := *appRec
+	appSQLCacheMu.Lock()
+	appSQLCache[appID] = appSQLCacheEntry{app: &cp, cachedAt: now}
+	appSQLCacheMu.Unlock()
 	return appRec, nil
 }
 

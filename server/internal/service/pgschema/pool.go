@@ -307,6 +307,12 @@ func extractHostAndDB(pgDsnCipher string) string {
 	return hostAndDBOfDSN(plain)
 }
 
+// RewriteTenantReadDSN 保持应用专属低权限角色凭据不变，仅替换目标 Host 与 sslmode 为只读副本地址，
+// 供 Hub 与 Agent 就近数据代理构造隔离的只读连接池。
+func RewriteTenantReadDSN(tenantDSN, replicaAdminDSN string) (string, error) {
+	return rewriteTenantDSNHost(tenantDSN, replicaAdminDSN)
+}
+
 // HostAndDBOfDSN 提取 PostgreSQL 连接串的规范化 host/dbname 标识，用于跨节点池迁移判断是否跨物理实例。
 func HostAndDBOfDSN(dsn string) string {
 	return hostAndDBOfDSN(dsn)

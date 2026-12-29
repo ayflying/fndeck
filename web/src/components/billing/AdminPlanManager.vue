@@ -200,9 +200,6 @@ defineExpose({ reload: loadPlans, plans });
             </td>
             <td class="font-mono-num">
               <div>{{ fmtMB(p.quota_db_storage_mb) }} · 日{{ fmtCount(p.quota_daily_ru) }}RU/{{ fmtCount(p.quota_daily_wu) }}WU · {{ p.quota_db_collections }}表/{{ p.quota_db_indexes }}索引</div>
-              <div class="text-[11px] mt-0.5" :style="{ color: p.allow_pg_direct ? 'var(--accent)' : 'var(--text-muted)' }">
-                {{ p.allow_pg_direct ? '支持 PG 直连（DATABASE_URL）' : '仅 HTTP SQL 代理' }}
-              </div>
             </td>
             <td class="font-mono-num">
               {{ fmtMB(p.quota_cloud_storage_mb) }} · 下{{ fmtCount(p.quota_monthly_storage_download_ops) }}/上{{ fmtCount(p.quota_monthly_storage_upload_ops) }} · {{ fmtMB(p.quota_monthly_storage_egress_mb) }}
@@ -250,10 +247,6 @@ defineExpose({ reload: loadPlans, plans });
           <label class="flex items-center gap-1.5 cursor-pointer">
             <input v-model="form.is_enabled" type="checkbox" />
             <span>启用该套餐档位</span>
-          </label>
-          <label class="flex items-center gap-1.5 cursor-pointer">
-            <input v-model="form.allow_pg_direct" type="checkbox" />
-            <span>允许 PG 数据库直连（注入 DATABASE_URL，按原生统计增量计费并联动欠费封号）</span>
           </label>
         </div>
 

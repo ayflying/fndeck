@@ -70,10 +70,6 @@ func (s *Service) AppDataAuth(r *ghttp.Request) {
 		wu = billing.CalcWriteUnits(int64(len(rawBody)))
 		meter.RecordDataUsage(r.Context(), appID, 0, wu)
 	}
-	// 对走 Hub /data/v1/sql* HTTP 代理的 SQL 请求登记抵扣量，供 PG 原生统计视图增量采样去重防双算
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.URL.Path)), "/data/v1/sql") {
-		meter.RecordHTTPSQLUsage(r.Context(), appID, ru, wu)
-	}
 
 	// 将数据层 SQL / KV / 集合读写消耗事件推往 OTLP（仅记操作类型、脱敏摘要与 RU/WU，绝不记录参数值与结果体）
 	// /data/v1/files 的上传与下载由云存储路由单独打点，避免同一请求在明细中重复统计。

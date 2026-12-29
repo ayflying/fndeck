@@ -24,6 +24,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	svcDataPool "github.com/ayflying/fndeck/server/internal/service/datapool"
+	"github.com/ayflying/fndeck/server/internal/service/dataproxy"
 	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/pgschema"
@@ -347,8 +348,9 @@ func (s *Service) Create(ctx context.Context, req *v1.CreateReq) (*v1.CreateRes,
 		return nil, err
 	}
 
-	// 新建应用后立即清理泛域名 404 负缓存（兼容单级 <app>-<ws> 与旧版 <app>.<ws>）
+	// 新建应用后立即清理泛域名 404 负缓存（兼容单级 <app>-<ws> 与旧版 <app>.<ws>），并同步数据节点 Agent 快照
 	secguard.InvalidateSubdomainCache(ctx, "")
+	dataproxy.Default().ScheduleSync()
 
 	var created *entity.Apps
 	_ = dao.Apps.Ctx(ctx).Where(do.Apps{Id: appID}).Scan(&created)
@@ -786,6 +788,8 @@ func (s *Service) EnsurePostgres(ctx context.Context, workspaceID int64, appRec 
 	appRec.PgNodeId = pgNodeID
 	appRec.PgSchemaName = prov.SchemaName
 	appRec.PgDsnCipher = prov.DSNCipher
+	appdata.InvalidateAppSQLCache(appRec.Id)
+	dataproxy.Default().ScheduleSync()
 	return appRec, nil
 }
 

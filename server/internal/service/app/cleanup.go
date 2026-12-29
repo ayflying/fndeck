@@ -13,6 +13,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/appstorage"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	"github.com/ayflying/fndeck/server/internal/service/clusterbus"
+	"github.com/ayflying/fndeck/server/internal/service/dataproxy"
 	svcDataPool "github.com/ayflying/fndeck/server/internal/service/datapool"
 	"github.com/ayflying/fndeck/server/internal/service/domaintls"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
@@ -44,6 +45,8 @@ func (s *Service) purgeAppAllResources(ctx context.Context, ws *entity.Workspace
 	}
 
 	// 3. 清理独立 PostgreSQL Schema 与专属角色（先终止该角色残留连接并 DROP OWNED，确保不卡锁）
+	appdata.InvalidateAppSQLCache(appID)
+	dataproxy.Default().ScheduleSync()
 	if appRec.EnablePostgres && appRec.PgSchemaName != "" && ws != nil {
 		if err := s.pgSchemaSvc.DropWithNodeID(ctx, ws.Id, appID, appRec.PgSchemaName, appRec.PgNodeId, appRec.PgDsnCipher); err != nil {
 			g.Log().Warningf(ctx, "删除应用 app_id=%d 回收独立 PG Schema(%s) 失败: %v", appID, appRec.PgSchemaName, err)

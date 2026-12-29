@@ -47,9 +47,9 @@
 3. **万级长连接与实例级粘性分房路由**
    - WebSocket 经边缘网关原生 `Hijack()` 零拷贝直通，与普通 HTTP 短连接拆分独立并发配额（单网关默认支持 `50,000+` 长连接），租户容器默认放开 `nofile=65535`。
    - 支持 `least_conn`、`round_robin` 与 `consistent_hash`（Jump Consistent Hash，按 `query:room_id` / `header:X-Room-ID` / `cookie:sid` / `client_ip` 实现跨机 + 同机实例级精准分房），并支持 `X-Fndeck-Instance` 定向与运行期 `/data/v1/endpoints` 实例自发现。
-4. **分级数据层、O(1) 原子 KV 与可计费 PG 直连**
+4. **分级数据层、O(1) 原子 KV 与数据节点 Agent 就近代理**
    - **内置 KV（Redis / Valkey 优先，无 Redis 降级 PG）**：采用同槽位容量元键 + 4 段极短 O(1) Lua（`EVALSHA` 1 次 RTT），取消新建键 `SCAN` 与键数硬封顶，改按字节容量与 RU/WU 计量，原生支持 `nx` 分布式租约锁、`expected_version` 乐观锁 CAS、`PATCH` 顶层字段合并与 `INCR` 原子增减；`FNDECK_DATA_TOKEN` 鉴权走 60 秒内存缓存 + 集群失效广播。
-   - **独立 PostgreSQL Schema + 双接入模式**：默认通过免驱动 `/data/v1/sql` 与 `/data/v1/sql/batch` 事务代理执行（专属低权限角色连接池，杜绝 `RESET ROLE` 提权）；付费套餐（或超管开启 `allow_pg_direct` 的套餐）支持容器通过 `DATABASE_URL` 原生直连，Hub 每分钟通过 PG 原生统计视图 `pg_stat_user_tables` 做增量 RU/WU 计量（自动扣除 HTTP SQL 抵扣量防双算），并在账户欠费、冻结或配额耗尽时自动执行 `ALTER ROLE NOLOGIN` 踢断直连、恢复后自动解锁。
+   - **独立 PostgreSQL Schema 纯代理 + 数据节点 Agent 就近加速**：全平台统一收敛为免驱动 `/data/v1/sql`（单条免冗余事务 1-RTT 直跑 + 自动读写分离）与 `/data/v1/sql/batch` 原子事务代理（专属低权限角色隔离，杜绝容器直连打爆连接池或绕过计费）；托管 PG / Redis 所在节点的 `fndeck-agent` 默认开启内网数据代理（`:18081`），由 Hub 下发最小权限路由快照并随心跳精确回收 RU/WU 增量，让算力容器就近直连同机房 Agent 读写 PG/Redis，彻底卸载 Hub 数据面压力（外部无 Agent 数据节点平滑回退 Hub）。
 
 ---
 

@@ -979,7 +979,7 @@ func (s *Service) SubscribeAppPlan(ctx context.Context, operatorUserID int64, is
 
 	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
 	s.meter.InvalidateUserCache(ownerUserID)
-	s.SyncAppPGRoleLoginByID(ctx, appRec.Id)
+	notifyDataProxySync()
 	audit.Record(ctx, "billing.app_subscription."+changeAction, "app_subscription", fmt.Sprintf("app%d(%s)/%s", appRec.Id, appLabel, plan.Code), map[string]any{
 		"app_id":        appRec.Id,
 		"plan_id":       plan.Id,
@@ -1023,7 +1023,7 @@ func (s *Service) UpdateAppSubscriptionSettings(ctx context.Context, operatorUse
 	}
 	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
 	s.meter.InvalidateUserCache(ws.OwnerUserId)
-	s.SyncAppPGRoleLoginByID(ctx, appRec.Id)
+	notifyDataProxySync()
 	audit.Record(ctx, "billing.app_subscription.settings", "app_subscription", fmt.Sprintf("app%d(%s/%s)", appRec.Id, ws.Slug, appRec.Slug), map[string]any{
 		"app_id":       appRec.Id,
 		"overage_payg": overagePayg,
@@ -1114,7 +1114,7 @@ func (s *Service) DowngradeAppSubscriptionToFree(ctx context.Context, operatorUs
 
 	s.meter.InvalidateAppSubscriptionCache(appRec.Id)
 	s.meter.InvalidateUserCache(ownerUserID)
-	s.SyncAppPGRoleLoginByID(ctx, appRec.Id)
+	notifyDataProxySync()
 	audit.Record(ctx, "billing.app_subscription.downgrade_free", "app_subscription", fmt.Sprintf("app%d(%s)/%s", appRec.Id, appLabel, sub.PlanCode), map[string]any{
 		"app_id":          appRec.Id,
 		"subscription_id": sub.Id,
@@ -1320,7 +1320,7 @@ func (s *Service) AdminAssignAppSubscription(ctx context.Context, operatorUserID
 
 	s.meter.InvalidateAppSubscriptionCache(targetAppID)
 	s.meter.InvalidateUserCache(ws.OwnerUserId)
-	s.SyncAppPGRoleLoginByID(ctx, targetAppID)
+	notifyDataProxySync()
 	audit.Record(ctx, "billing.app_subscription.admin_assign", "app_subscription", fmt.Sprintf("app%d(%s/%s)/%s", targetAppID, ws.Slug, appRec.Slug, plan.Code), map[string]any{
 		"operator_id":   operatorUserID,
 		"app_id":        targetAppID,

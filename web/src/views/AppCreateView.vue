@@ -260,7 +260,7 @@ onMounted(() => {
 
         <label class="flex items-center gap-2 text-xs cursor-pointer pt-1">
           <input v-model="form.enable_postgres" type="checkbox" />
-          <span>同时开通独立 PostgreSQL Schema（支持免驱动 /data/v1/sql 与 DATABASE_URL）</span>
+          <span>同时开通独立 PostgreSQL Schema（免驱动 /data/v1/sql 与原子事务代理）</span>
         </label>
       </section>
 
