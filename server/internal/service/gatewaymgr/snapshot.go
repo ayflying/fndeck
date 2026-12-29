@@ -7,6 +7,7 @@ import (
 
 	"github.com/gogf/gf/v2/errors/gerror"
 
+	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
@@ -206,7 +207,7 @@ func loadAppDeploymentsMap(ctx context.Context, nodeByID map[int64]*entity.Nodes
 			MaxReplicas:   r.MaxReplicas,
 			ReadyReplicas: r.ReadyReplicas,
 			ActiveConns:   r.ActiveConns,
-			Draining:      r.Draining,
+			Draining:      r.Draining || n.Status == consts.NodeStatusDraining,
 		})
 	}
 	return out

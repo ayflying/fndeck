@@ -55,10 +55,7 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 	}
 
 	tunnelAlive := s.hub.IsOnline(target.NodeUid)
-	status := target.Status
-	if tunnelAlive {
-		status = consts.NodeStatusOnline
-	}
+	status := resolveNodeEffectiveStatus(target.Status, tunnelAlive)
 
 	metrics := parseNodeMetricsMap(target.MetricsJson)
 	minutes := req.Minutes
@@ -98,9 +95,18 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 		}
 	}
 
+	// 查询绑定/部署在当前节点的 app_deployments 集合，准确反映托管关系（含重启后未唤醒与未发版应用）
+	depAppSet := make(map[int64]bool)
+	var nodeDeps []*entity.AppDeployments
+	if dao.AppDeployments.Ctx(ctx).Where(do.AppDeployments{NodeId: target.Id}).Scan(&nodeDeps) == nil {
+		for _, d := range nodeDeps {
+			depAppSet[d.AppId] = true
+		}
+	}
+
 	hostedApps := make([]v1.NodeHostedAppItem, 0, len(apps))
 	for _, a := range apps {
-		hosted := s.hub.IsAppHostedOnNode(target.NodeUid, a.Id)
+		hosted := a.AssignedNodeId == target.Id || depAppSet[a.Id] || s.hub.IsAppHostedOnNode(target.NodeUid, a.Id)
 		hostedApps = append(hostedApps, v1.NodeHostedAppItem{
 			AppId:         a.Id,
 			WorkspaceSlug: wsSlugMap[a.WorkspaceId],
@@ -117,12 +123,12 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 	if allowed == nil {
 		allowed = []int64{}
 	}
-	// 统计同池节点数
+	// 统计同池节点数（排空中节点不计入可调度在线节点数）
 	var poolNodes []*entity.Nodes
 	_ = dao.Nodes.Ctx(ctx).Where(do.Nodes{PoolId: pool.Id}).Scan(&poolNodes)
 	onlineCount := 0
 	for _, pn := range poolNodes {
-		if pn.Status == consts.NodeStatusOnline || s.hub.IsOnline(pn.NodeUid) {
+		if resolveNodeEffectiveStatus(pn.Status, s.hub.IsOnline(pn.NodeUid)) == consts.NodeStatusOnline {
 			onlineCount++
 		}
 	}
@@ -182,12 +188,13 @@ func (s *Service) buildNodeItem(n *entity.Nodes, poolSlug, status string) v1.Nod
 			selfHint = rtMeta.SelfUpdateHint
 		}
 	}
-	if status == consts.NodeStatusOnline && agentVer == "" && selfHint == "" {
+	tunnelAlive := s.hub.IsOnline(n.NodeUid)
+	if (status == consts.NodeStatusOnline || tunnelAlive) && agentVer == "" && selfHint == "" {
 		selfHint = "旧版 Agent 尚未上报版本号，请先在宿主机手动拉取一次最新镜像以开启在线与自动更新"
 	}
 
 	updateAvailable := false
-	if status == consts.NodeStatusOnline {
+	if status == consts.NodeStatusOnline || tunnelAlive {
 		updateAvailable = selfupdate.NeedsUpdate(agentVer, buildCommit, consts.CurrentVersion(), consts.CurrentBuildCommit())
 	}
 	st := autoupdate.SnapshotNodeStatus(n.NodeUid, agentVer, buildCommit)
@@ -202,6 +209,8 @@ func (s *Service) buildNodeItem(n *entity.Nodes, poolSlug, status string) v1.Nod
 		DriverType:        n.DriverType,
 		DirectIngressUrl:  n.DirectIngressUrl,
 		Status:            status,
+		Draining:          n.Status == consts.NodeStatusDraining,
+		TunnelAlive:       tunnelAlive,
 		Arch:              n.Arch,
 		ClientIp:          s.hub.ClientIP(n.NodeUid),
 		HostIps:           s.hub.HostIPs(n.NodeUid),

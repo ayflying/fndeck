@@ -52,6 +52,7 @@
 | `POST` | `/api/v1/admin/nodes/bootstrap-token` | 签发 Agent 接入令牌并登记新节点（指定归属节点池、名称、所属地域 `region`、架构与直连地址） | `super_admin` |
 | `POST` | `/api/v1/admin/nodes/{id}/bootstrap-token` | 再次获取尚未连接成功节点的接入令牌与编排（支持主动重置；首次连接成功后自动焚毁密文并禁止回显） | `super_admin` |
 | `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、所属地域 `region`、归属节点池、CPU 架构、直连入口地址；修改 `region` 即时触发边缘网关亲和重调度；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
+| `POST` | `/api/v1/admin/nodes/{id}/drain` | 开启/取消算力节点排空维护（`draining=true/false`），开启后阻断新应用调度与边缘入口流量，并可选 `evict_apps=true` 将本节点应用零停机平滑驱逐至同池其他在线节点（支持指定 `target_node_id` 或自动均衡挑选，不中断业务与数据） | `super_admin` |
 | `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关（实时返回生效地址与来源、`active_conns`、`active_long_conns`、`connected_agents`），或注册新边缘网关并一次性签发 `fng_` 接入令牌（仅 `name` 必填，`agent_ws_url`/`public_url`/`peer_url` 均可留空以自动采用网关容器编排上报或网卡自动发现地址） | `super_admin` |
 | `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关名称/区域/权重/可选覆盖地址/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/drain` | 一键切换边缘网关排空维护状态（网关 `/health` 即时返回 `503` 且通知 Agent 摘除隧道） | `super_admin` |

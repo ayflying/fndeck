@@ -317,10 +317,7 @@ func (s *Service) List(ctx context.Context, req *v1.ListReq) (*v1.ListRes, error
 		if !visible {
 			continue
 		}
-		status := n.Status
-		if s.hub.IsOnline(n.NodeUid) {
-			status = consts.NodeStatusOnline
-		}
+		status := resolveNodeEffectiveStatus(n.Status, s.hub.IsOnline(n.NodeUid))
 		visiblePools[poolIdx].TotalNodes++
 		if status == consts.NodeStatusOnline {
 			visiblePools[poolIdx].OnlineNodes++
@@ -399,11 +396,15 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID int64) error {
 		return gerror.Wrap(err, "校验节点绑定应用失败")
 	}
 	if boundApps > 0 {
-		return gerror.NewCodef(gcode.CodeBusinessValidationFailed, "该节点上仍绑定 %d 个应用，请先将应用迁移至其他节点池或删除后再移除节点", boundApps)
+		return gerror.NewCodef(gcode.CodeBusinessValidationFailed, "该节点上仍绑定 %d 个应用，请先执行「排空并驱逐应用」或迁移应用后再移除节点", boundApps)
+	}
+	if _, err = dao.AppDeployments.Ctx(ctx).Where(do.AppDeployments{NodeId: target.Id}).Delete(); err != nil {
+		return gerror.Wrap(err, "清理节点残留部署记录失败")
 	}
 	if _, err = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: target.Id}).Delete(); err != nil {
 		return gerror.Wrap(err, "删除节点失败")
 	}
+	tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
 	_ = clearPendingBootstrapToken(ctx, target.NodeUid)
 	defaultHeartbeatCoord.Delete(target.NodeUid)
 	audit.Record(ctx, "node.delete", "node", target.NodeUid, map[string]any{

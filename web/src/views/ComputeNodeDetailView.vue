@@ -2,10 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { appDetailPath } from '@/router';
-import { Activity, ArrowUpCircle, Cpu, HardDrive, Network, RefreshCw, Server } from 'lucide-vue-next';
+import { Activity, ArrowUpCircle, Cpu, HardDrive, Network, PauseCircle, PlayCircle, RefreshCw, Server } from 'lucide-vue-next';
 import type { EChartsCoreOption } from 'echarts/core';
-import type { ComputeNodeDetailRes } from '@/types/api';
-import { getComputeNodeDetailApi, upgradeNodeApi } from '@/api/nodes';
+import type { ComputeNodeDetailRes, NodeItem } from '@/types/api';
+import { drainNodeApi, getComputeNodeDetailApi, listNodesApi, upgradeNodeApi } from '@/api/nodes';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
@@ -13,6 +13,7 @@ import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import HelpTip from '@/components/ui/HelpTip.vue';
 import MonitorChart from '@/components/monitor/MonitorChart.vue';
+import ComputeNodeDrainModal from '@/components/nodes/ComputeNodeDrainModal.vue';
 
 const route = useRoute();
 const { isSuperAdmin } = useSession();
@@ -21,9 +22,37 @@ const toast = useToast();
 const nodeId = computed(() => Number(route.params.id || 0));
 const minutes = ref<number>(60);
 const detail = ref<ComputeNodeDetailRes | null>(null);
+const allNodes = ref<NodeItem[]>([]);
 const loading = ref(false);
 const upgrading = ref(false);
+const drainModalOpen = ref(false);
+const undraining = ref(false);
 let updatePollTimer: ReturnType<typeof setInterval> | null = null;
+
+async function openDrainModal() {
+  if (!detail.value) return;
+  try {
+    const listRes = await listNodesApi();
+    allNodes.value = listRes.nodes || [];
+  } catch {
+    allNodes.value = [detail.value.node];
+  }
+  drainModalOpen.value = true;
+}
+
+async function handleUndrainNode() {
+  if (!detail.value) return;
+  undraining.value = true;
+  try {
+    const res = await drainNodeApi(detail.value.node.id, { draining: false });
+    toast.success(res.message || '已取消排空维护状态');
+    await loadDetail(true);
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '恢复节点调度失败');
+  } finally {
+    undraining.value = false;
+  }
+}
 
 function formatVersion(ver?: string) {
   const raw = (ver || '').trim();
@@ -253,7 +282,26 @@ onBeforeUnmount(() => stopUpdatePolling());
       </template>
       <template #actions>
         <button
-          v-if="isSuperAdmin && detail?.node.status === 'online'"
+          v-if="isSuperAdmin && detail && (detail.node.status === 'draining' || detail.node.draining)"
+          type="button"
+          class="deck-btn deck-btn-primary"
+          :disabled="undraining"
+          @click="handleUndrainNode"
+        >
+          <PlayCircle class="w-3.5 h-3.5" />
+          <span>{{ undraining ? '恢复中...' : '恢复调度' }}</span>
+        </button>
+        <button
+          v-if="isSuperAdmin && detail"
+          type="button"
+          class="deck-btn"
+          @click="openDrainModal"
+        >
+          <PauseCircle class="w-3.5 h-3.5" />
+          <span>{{ detail.node.status === 'draining' || detail.node.draining ? '驱逐本节点应用' : '排空维护' }}</span>
+        </button>
+        <button
+          v-if="isSuperAdmin && detail && (detail.tunnel_alive || detail.node.status === 'online')"
           type="button"
           class="deck-btn"
           :disabled="upgrading || detail.node.update_status === 'updating' || detail.node.self_update_capable === false"
@@ -294,6 +342,17 @@ onBeforeUnmount(() => stopUpdatePolling());
     </PageHeader>
 
     <template v-if="detail">
+      <!-- 排空维护状态提示条 -->
+      <div
+        v-if="detail.node.status === 'draining' || detail.node.draining"
+        class="deck-panel px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+        style="border-color: var(--warn); background: var(--warn-soft)"
+      >
+        <div style="color: var(--text-primary)">
+          <strong>当前节点处于排空维护态（draining）</strong>：新应用与新发版将自动跳过此节点，边缘入口网关优先绕行；Agent 断线重启维护期间将保持排空状态直至手动点击「恢复调度」。
+        </div>
+      </div>
+
       <!-- 宿主机核心资源 KPI 卡 -->
       <section class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
         <div class="deck-panel p-4 flex flex-col gap-1.5">
@@ -426,5 +485,12 @@ onBeforeUnmount(() => stopUpdatePolling());
         </div>
       </section>
     </template>
+
+    <ComputeNodeDrainModal
+      :node="drainModalOpen ? (detail?.node || null) : null"
+      :all-nodes="allNodes"
+      @close="drainModalOpen = false"
+      @done="() => loadDetail(true)"
+    />
   </div>
 </template>

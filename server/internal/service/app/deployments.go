@@ -279,12 +279,12 @@ func (s *Service) dispatchReleaseToDeploymentsWithOpts(
 		OrderAsc(dao.AppDeployments.Columns().Id).
 		Scan(&deps)
 
-	// 收集全部在线目标节点
+	// 收集全部在线且未处于排空维护态的目标节点
 	var onlineTargets []*entity.Nodes
 	depByNodeID := make(map[int64]*entity.AppDeployments)
 	for _, dep := range deps {
 		n := s.getNodeByID(ctx, dep.NodeId)
-		if n != nil && s.hub.IsOnline(n.NodeUid) {
+		if n != nil && n.Status != consts.NodeStatusDraining && s.hub.IsOnline(n.NodeUid) {
 			onlineTargets = append(onlineTargets, n)
 			depByNodeID[n.Id] = dep
 		}

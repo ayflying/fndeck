@@ -135,6 +135,22 @@ func (c *heartbeatCoordinator) MarkBootstrapPending(nodeUID string) {
 	c.mu.Unlock()
 }
 
+// SyncDrainingState 在超管开启或取消排空维护态时同步内存心跳槽位，防止心跳节流误判状态。
+func (c *heartbeatCoordinator) SyncDrainingState(nodeUID string, draining bool) {
+	uid := strings.TrimSpace(nodeUID)
+	if uid == "" {
+		return
+	}
+	c.mu.Lock()
+	slot := c.slotLocked(uid)
+	if draining {
+		slot.lastPersisted = consts.NodeStatusDraining
+	} else if slot.lastPersisted == consts.NodeStatusDraining {
+		slot.lastPersisted = ""
+	}
+	c.mu.Unlock()
+}
+
 // Delete 移除已删除节点的内存槽位，避免长期运行后状态表泄漏。
 func (c *heartbeatCoordinator) Delete(nodeUID string) {
 	uid := strings.TrimSpace(nodeUID)
@@ -324,16 +340,18 @@ func (c *heartbeatCoordinator) drain(nodeUID string, ev nodeWriteEvent, needClea
 }
 
 func persistNodeWriteToDB(ctx context.Context, nodeUID string, ev nodeWriteEvent, needClearBootstrap bool) (bool, bool, error) {
+	cols := dao.Nodes.Columns()
 	if ev.kind == nodeWriteOffline {
+		// 排空维护态（draining）在 Agent 断线重启维护期间保持锁定，不自动覆盖为 offline，直至超管显式恢复
 		_, err := dao.Nodes.Ctx(ctx).
 			Where(do.Nodes{NodeUid: nodeUID}).
+			WhereNot(cols.Status, consts.NodeStatusDraining).
 			Data(do.Nodes{Status: consts.NodeStatusOffline}).
 			Update()
 		return err == nil, false, err
 	}
 
 	data := do.Nodes{
-		Status:          consts.NodeStatusOnline,
 		LastHeartbeatAt: ev.at,
 	}
 	if ev.hb.Arch != "" {
@@ -366,6 +384,12 @@ func persistNodeWriteToDB(ctx context.Context, nodeUID string, ev nodeWriteEvent
 	if err != nil {
 		return false, false, err
 	}
+	// 仅非排空维护态节点才由心跳自动回写为 online，避免排空中节点被 10s 心跳悄悄覆盖回可调度状态
+	_, _ = dao.Nodes.Ctx(ctx).
+		Where(do.Nodes{NodeUid: nodeUID}).
+		WhereNot(cols.Status, consts.NodeStatusDraining).
+		Data(do.Nodes{Status: consts.NodeStatusOnline}).
+		Update()
 	bootstrapDone := false
 	if needClearBootstrap {
 		if clearErr := clearPendingBootstrapToken(ctx, nodeUID); clearErr == nil {

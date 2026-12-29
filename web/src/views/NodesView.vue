@@ -8,7 +8,9 @@ import {
   ExternalLink,
   KeyRound,
   Layers,
+  PauseCircle,
   Pencil,
+  PlayCircle,
   Plus,
   Radio,
   RefreshCw,
@@ -28,6 +30,7 @@ import type {
 import {
   deleteNodeApi,
   deletePoolApi,
+  drainNodeApi,
   getAutoUpdateConfigApi,
   getNodeBootstrapTokenApi,
   issueBootstrapTokenApi,
@@ -54,6 +57,7 @@ import CopyBlock from '@/components/ui/CopyBlock.vue';
 import HelpTip from '@/components/ui/HelpTip.vue';
 import DataPoolSection from '@/components/nodes/DataPoolSection.vue';
 import EdgeGatewaySection from '@/components/nodes/EdgeGatewaySection.vue';
+import ComputeNodeDrainModal from '@/components/nodes/ComputeNodeDrainModal.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -222,6 +226,21 @@ const editNodeForm = reactive({
 // 删除计算节点确认弹框
 const deleteNodeTarget = ref<NodeItem | null>(null);
 const deletingNode = ref(false);
+const drainNodeTarget = ref<NodeItem | null>(null);
+const undrainingNodeId = ref<number | null>(null);
+
+async function handleUndrainNode(n: NodeItem) {
+  undrainingNodeId.value = n.id;
+  try {
+    const res = await drainNodeApi(n.id, { draining: false });
+    toast.success(res.message || `已恢复算力节点 ${n.name} 调度`);
+    await loadData();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '恢复节点调度失败');
+  } finally {
+    undrainingNodeId.value = null;
+  }
+}
 
 /** 节点尚未首次成功接入（无历史心跳且不在线），允许再次查看连接令牌与编排 */
 function isPendingNode(n: NodeItem) {
@@ -845,7 +864,28 @@ onBeforeUnmount(() => stopUpdatePolling());
                     </RouterLink>
                     <template v-if="isSuperAdmin">
                       <button
-                        v-if="n.status === 'online'"
+                        v-if="n.status === 'draining' || n.draining"
+                        type="button"
+                        class="deck-btn deck-btn-sm !px-2"
+                        :disabled="undrainingNodeId === n.id"
+                        title="取消排空维护并恢复调度与接流"
+                        @click="handleUndrainNode(n)"
+                      >
+                        <PlayCircle class="w-3.5 h-3.5" />
+                        <span>{{ undrainingNodeId === n.id ? '恢复中' : '恢复调度' }}</span>
+                      </button>
+                      <button
+                        v-else
+                        type="button"
+                        class="deck-btn deck-btn-sm !px-2"
+                        title="设为排空维护并可选一键零停机驱逐应用到同池其他节点"
+                        @click="drainNodeTarget = n"
+                      >
+                        <PauseCircle class="w-3.5 h-3.5" />
+                        <span>排空</span>
+                      </button>
+                      <button
+                        v-if="n.tunnel_alive ?? n.status === 'online'"
                         type="button"
                         class="deck-btn deck-btn-sm !px-2"
                         :disabled="upgradingNodeId === n.id || n.update_status === 'updating' || n.self_update_capable === false"
@@ -1198,6 +1238,13 @@ onBeforeUnmount(() => stopUpdatePolling());
       :loading="deletingPool"
       @close="deletePoolTarget = null"
       @confirm="confirmDeletePool"
+    />
+
+    <ComputeNodeDrainModal
+      :node="drainNodeTarget"
+      :all-nodes="nodes"
+      @close="drainNodeTarget = null"
+      @done="() => loadData()"
     />
 
     <ConfirmModal

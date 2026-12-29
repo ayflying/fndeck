@@ -321,6 +321,8 @@ export interface NodeItem {
   driver_type: string;
   direct_ingress_url?: string;
   status: string;
+  draining?: boolean;
+  tunnel_alive?: boolean;
   arch: string;
   client_ip?: string;
   host_ips?: string[];
@@ -337,6 +339,24 @@ export interface NodeItem {
   update_available?: boolean;
   update_status?: string;
   update_message?: string;
+}
+
+export interface NodeEvictAppResult {
+  app_id: number;
+  workspace_slug: string;
+  app_slug: string;
+  action: 'moved' | 'removed_replica' | 'reassigned' | 'skipped' | 'failed' | string;
+  target_node_name?: string;
+  message: string;
+}
+
+export interface DrainNodeRes {
+  node: NodeItem;
+  evicted_count: number;
+  skipped_count: number;
+  failed_count: number;
+  items: NodeEvictAppResult[];
+  message: string;
 }
 
 export interface AutoUpdateConfigView {

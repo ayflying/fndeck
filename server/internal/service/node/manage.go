@@ -186,10 +186,8 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 		tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
 	}
 
-	status := target.Status
-	if s.hub.IsOnline(target.NodeUid) {
-		status = consts.NodeStatusOnline
-	}
+	tunnelAlive := s.hub.IsOnline(target.NodeUid)
+	status := resolveNodeEffectiveStatus(target.Status, tunnelAlive)
 	lastHB := ""
 	if target.LastHeartbeatAt != nil && !target.LastHeartbeatAt.IsZero() {
 		lastHB = target.LastHeartbeatAt.Time.Format(time.RFC3339)
@@ -206,6 +204,8 @@ func (s *Service) UpdateNode(ctx context.Context, req *v1.UpdateNodeReq) (*v1.Up
 			DriverType:       targetPool.DriverType,
 			DirectIngressUrl: newDirectURL,
 			Status:           status,
+			Draining:         target.Status == consts.NodeStatusDraining,
+			TunnelAlive:      tunnelAlive,
 			Arch:             newArch,
 			LastHeartbeatAt:  lastHB,
 		},

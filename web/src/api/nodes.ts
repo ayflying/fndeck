@@ -2,6 +2,7 @@ import type {
   AutoUpdateConfigRes,
   AutoUpdateConfigView,
   ComputeNodeDetailRes,
+  DrainNodeRes,
   NodeItem,
   NodePoolItem,
   UpgradeAllRes,
@@ -93,6 +94,20 @@ export function updateNodeApi(
 export function deleteNodeApi(id: number) {
   return requestApi<{ deleted: boolean }>(`/api/v1/admin/nodes/${id}`, {
     method: 'DELETE',
+  });
+}
+
+export function drainNodeApi(
+  id: number,
+  payload: {
+    draining: boolean;
+    evict_apps?: boolean;
+    target_node_id?: number;
+  },
+) {
+  return requestApi<DrainNodeRes>(`/api/v1/admin/nodes/${id}/drain`, {
+    method: 'POST',
+    body: payload,
   });
 }
 

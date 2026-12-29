@@ -27,6 +27,8 @@ type NodeItem struct {
 	DriverType       string  `json:"driver_type"        dc:"驱动类型"`
 	DirectIngressUrl string  `json:"direct_ingress_url" dc:"可选直连入口地址"`
 	Status           string  `json:"status"             dc:"在线状态（online / offline / draining）"`
+	Draining         bool    `json:"draining"           dc:"是否处于排空维护态（停止调度新应用并摘除边缘入口流量）"`
+	TunnelAlive      bool    `json:"tunnel_alive"       dc:"当前 Hub 加密隧道是否在线"`
 	Arch             string  `json:"arch"               dc:"CPU 架构"`
 	ClientIp         string   `json:"client_ip"          dc:"在线隧道来源 IP"`
 	HostIps          []string `json:"host_ips,omitempty" dc:"节点上报的候选可达 IP 列表"`
@@ -256,4 +258,33 @@ type SaveAutoUpdateConfigReq struct {
 // SaveAutoUpdateConfigRes 保存自动更新策略响应。
 type SaveAutoUpdateConfigRes struct {
 	Config AutoUpdateConfigView `json:"config" dc:"已热生效的自动更新策略"`
+}
+
+// NodeEvictAppResult 算力节点排空驱逐时的单个应用处理结果。
+type NodeEvictAppResult struct {
+	AppId          int64  `json:"app_id"           dc:"应用 ID"`
+	WorkspaceSlug  string `json:"workspace_slug"   dc:"所属工作空间标识"`
+	AppSlug        string `json:"app_slug"         dc:"应用标识"`
+	Action         string `json:"action"           dc:"处理动作（moved / removed_replica / reassigned / skipped / failed）"`
+	TargetNodeName string `json:"target_node_name" dc:"承接目标算力节点名称（若有）"`
+	Message        string `json:"message"          dc:"处理说明"`
+}
+
+// DrainNodeReq 开启/取消算力节点排空维护并可选一键平滑驱逐应用请求（仅 super_admin）。
+type DrainNodeReq struct {
+	g.Meta       `path:"/admin/nodes/{id}/drain" method:"post" tags:"节点管理" summary:"开启/取消算力节点排空维护并可选平滑驱逐应用"`
+	Id           int64 `in:"path"           v:"required|min:1" dc:"算力节点主键 ID"`
+	Draining     bool  `json:"draining"                        dc:"true=开启排空维护，false=取消排空恢复在线调度"`
+	EvictApps    bool  `json:"evict_apps"                      dc:"仅 draining=true 生效：是否将本节点上的应用零停机平滑驱逐至同池其他在线节点"`
+	TargetNodeId int64 `json:"target_node_id"                  dc:"可选：显式指定同池目标在线算力节点 ID（0 表示自动按负载均衡选择）"`
+}
+
+// DrainNodeRes 算力节点排空与驱逐响应。
+type DrainNodeRes struct {
+	Node         NodeItem             `json:"node"          dc:"更新后的算力节点信息"`
+	EvictedCount int                  `json:"evicted_count" dc:"成功驱逐/摘除的应用数量"`
+	SkippedCount int                  `json:"skipped_count" dc:"跳过的应用数量"`
+	FailedCount  int                  `json:"failed_count"  dc:"驱逐失败的应用数量（失败应用保持原位不中断）"`
+	Items        []NodeEvictAppResult `json:"items"         dc:"逐应用驱逐明细"`
+	Message      string               `json:"message"       dc:"中文操作结果摘要"`
 }
