@@ -558,9 +558,12 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	_ = artResp.Body.Close()
 
 	// 5. 验证独立 PostgreSQL 直连套餐门禁 + 权限隔离 + 原生增量计量 + 欠费封号解锁闭环
-	// 5.1 免费版套餐默认关闭 PG 直连，不应向容器注入 DATABASE_URL
+	// 5.1 免费版套餐默认关闭 PG 直连，不应向容器注入 DATABASE_URL 及拆散后的 FNDECK_PG_* 变量
 	if freeDSN := dispatchedSpec.EnvVars["DATABASE_URL"]; freeDSN != "" {
 		t.Fatalf("免费版套餐默认不应注入 DATABASE_URL，实际=%q", freeDSN)
+	}
+	if freePGHost := dispatchedSpec.EnvVars["FNDECK_PG_HOST"]; freePGHost != "" {
+		t.Fatalf("免费版套餐默认不应注入 FNDECK_PG_HOST，实际=%q", freePGHost)
 	}
 	if paidPlanID <= 0 {
 		t.Fatalf("未找到可用付费套餐验证 PG 直连能力")
@@ -590,6 +593,11 @@ func TestFullPlatformTunnelGatewayMCPAndPGSchemaIntegration(t *testing.T) {
 	tenantDSN := dispatchedSpec.EnvVars["DATABASE_URL"]
 	if tenantDSN == "" {
 		t.Fatalf("付费套餐开启 enable_postgres 后未注入 DATABASE_URL")
+	}
+	for _, k := range []string{"FNDECK_PG_HOST", "FNDECK_PG_PORT", "FNDECK_PG_USER", "FNDECK_PG_PASSWORD", "FNDECK_PG_DATABASE", "FNDECK_PG_SCHEMA", "FNDECK_PG_SSLMODE"} {
+		if dispatchedSpec.EnvVars[k] == "" {
+			t.Fatalf("付费套餐开启 enable_postgres 后未注入拆散 PG 变量 %s", k)
+		}
 	}
 	tenantDB, err := sql.Open("postgres", tenantDSN)
 	if err != nil {

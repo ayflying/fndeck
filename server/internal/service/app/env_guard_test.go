@@ -10,6 +10,8 @@ func TestValidateUserEnvKey(t *testing.T) {
 		"FNDECK_DATA_TOKEN",
 		"FNDECK_ARTIFACT_URL",
 		"FNDECK_CODE_DIR",
+		"FNDECK_PG_HOST",
+		"FNDECK_PG_PASSWORD",
 		"DATABASE_URL",
 		"LD_PRELOAD",
 		"LD_LIBRARY_PATH",

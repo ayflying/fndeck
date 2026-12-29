@@ -571,11 +571,11 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 	res["FNDECK_RELEASE_ID"] = fmt.Sprintf("%d", rel.Id)
 	res["FNDECK_WORKSPACE_ID"] = fmt.Sprintf("%d", ws.Id)
 	res["FNDECK_DATA_URL"] = hubDataURL + "/data/v1"
-	// 按应用当前生效套餐的 allow_pg_direct 门禁决定是否向容器注入 DATABASE_URL：
-	// 免费版默认关闭（统一走 Hub /data/v1/sql 代理），付费或显式开启直连的套餐注入专属低权限连接串。
+	// 按应用当前生效套餐的 allow_pg_direct 门禁决定是否向容器注入 DATABASE_URL 及拆散后的 FNDECK_PG_* 变量：
+	// 免费版默认关闭（统一走 Hub /data/v1/sql 代理），付费或显式开启直连的套餐注入专属低权限连接串与结构化参数。
 	if appRec.EnablePostgres && appRec.PgDsnCipher != "" && billing.New().IsAppPGDirectAllowed(ctx, appRec.Id) {
 		if plainDSN, err := crypto.DecryptSecret(appRec.PgDsnCipher); err == nil {
-			res["DATABASE_URL"] = plainDSN
+			injectPGDirectEnv(res, plainDSN, appRec.PgSchemaName)
 		}
 	}
 	return res
@@ -836,6 +836,13 @@ func (s *Service) loadSecretValues(ctx context.Context, appID int64, pgDsnCipher
 	if pgDsnCipher != "" {
 		if dsn, err := crypto.DecryptSecret(pgDsnCipher); err == nil && dsn != "" {
 			secrets = append(secrets, dsn)
+			// 同步脱敏拆散注入的 FNDECK_PG_PASSWORD 明文（含 URL 编码形式），防止业务按字段拼接或打日志时泄露密码
+			if fields, ok := parsePGDirectEnvFields(dsn, ""); ok && len(fields.Password) >= 4 {
+				secrets = append(secrets, fields.Password)
+				if esc := url.QueryEscape(fields.Password); esc != fields.Password {
+					secrets = append(secrets, esc)
+				}
+			}
 		}
 	}
 	var envs []*entity.AppEnvs

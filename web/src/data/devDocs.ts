@@ -245,6 +245,7 @@ async def hello(name: str = "world"):
             ['FNDECK_DATA_URL', '始终注入', '内置数据层 HTTP API 基地址（如 https://.../data/v1）'],
             ['FNDECK_DATA_TOKEN', '始终注入', '仅限当前应用命名空间有效的受限数据访问令牌（以 Bearer 认证调用）'],
             ['DATABASE_URL', '开启独立 PG 且套餐允许直连', '应用专属低权限 PostgreSQL 连接串；免费版默认关闭，付费套餐或授权套餐开启后自动注入'],
+            ['FNDECK_PG_HOST / PORT / USER / PASSWORD / DATABASE / SCHEMA / SSLMODE', '开启独立 PG 且套餐允许直连', '与 DATABASE_URL 同步注入的结构化拆散参数，便于 GoFrame、JDBC、PDO、SQLAlchemy 或自定义镜像按需拼接连接串'],
           ],
         },
       ],
@@ -359,7 +360,7 @@ await fetch(\`\${DATA_URL}/sql/batch\`, {
       callout: {
         title: 'PG 直连（DATABASE_URL）门禁、计费与欠费保护规则',
         items: [
-          '套餐门禁：免费版套餐默认仅开放 /data/v1/sql HTTP 代理（不注入 DATABASE_URL）；升级至支持直连的付费套餐并重新发版后，系统自动注入 DATABASE_URL 并放行容器至 PG 数据节点的受控网络白名单，可直接搭配 Prisma、Drizzle、GORM、SQLAlchemy、pg、psycopg 等原生驱动使用。',
+          '套餐门禁：免费版套餐默认仅开放 /data/v1/sql HTTP 代理（不注入 DATABASE_URL 及 FNDECK_PG_*）；升级至支持直连的付费套餐并重新发版后，系统自动注入 DATABASE_URL 与拆散后的 FNDECK_PG_HOST/PORT/USER/PASSWORD/DATABASE/SCHEMA/SSLMODE，并放行容器至 PG 数据节点的受控网络白名单，兼容 Prisma、Drizzle、GORM、GoFrame、JDBC、SQLAlchemy、pg、psycopg 等原生驱动。',
           '原生增量计量（防双重计费）：Hub 后台每分钟读取 PG 原生统计视图 pg_stat_user_tables 增量折算 RU/WU（每 100 行表/索引读 = 1 RU，每 10 行增/改/删 = 1 WU），自动扣除同周期经 /data/v1/sql 已计费量后计入账单与费用去向明细，不重复扣费。',
           '欠费与超限自动保护：账户强制欠费、被冻结或关闭超额按量且套餐 DB 容量/日 RU/日 WU 耗尽时，平台自动暂停该专属角色登录并断开存量直连；补充额度、升级套餐或次日额度重置后自动恢复解锁。',
         ],

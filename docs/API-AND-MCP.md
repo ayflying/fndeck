@@ -166,8 +166,8 @@
      - 请求体：`{"statements": [{"sql": "UPDATE accounts SET balance = balance - $1 WHERE id = $2", "params": [10, 1]}, {"sql": "INSERT INTO logs(msg) VALUES ($1)", "params": ["ok"]}]}`
      - 响应体：`{"results": [{"rows_affected": 1}, {"rows_affected": 1}]}`
    - **安全与限流护栏**：服务端共享连接池 + 事务内 `SET LOCAL ROLE` & `SET LOCAL search_path` 强制租户隔离；静态拦截 `set_config`、`DO`、`pg_sleep`、`dblink`、`pg_read_file`、`COPY ... PROGRAM` 等越权与 DoS 语句；单条超时默认 `5s`；单次返回行数上限默认 `1000` 行；按 `app_id` 限制在途 SQL 并发度。
-2. **兼容传统 ORM（套餐授权开启 `allow_pg_direct` 时注入）：标准 `DATABASE_URL` 环境变量**
-   - 免费版套餐默认关闭 PG 直连（发版不注入 `DATABASE_URL` 且 Docker 防火墙不放行 PG 节点端口，统一走 `/data/v1/sql` 代理）；付费套餐或超管显式开启 `allow_pg_direct` 的套餐自动注入隔离后的专属低权限 PostgreSQL `DATABASE_URL`，兼容 `pg` / `Prisma` / `Drizzle` / `GORM` / `psycopg` / `SQLAlchemy` 等原生驱动。
+2. **兼容传统 ORM 与各类自定义 DSN 驱动（套餐授权开启 `allow_pg_direct` 时注入）：标准 `DATABASE_URL` + 拆散参数 `FNDECK_PG_*`**
+   - 免费版套餐默认关闭 PG 直连（发版不注入 `DATABASE_URL` 与 `FNDECK_PG_*`，且 Docker 防火墙不放行 PG 节点端口，统一走 `/data/v1/sql` 代理）；付费套餐或超管显式开启 `allow_pg_direct` 的套餐自动注入隔离后的专属低权限 PostgreSQL `DATABASE_URL`，并同步拆散注入 `FNDECK_PG_HOST`、`FNDECK_PG_PORT`、`FNDECK_PG_USER`、`FNDECK_PG_PASSWORD`（纳入日志脱敏）、`FNDECK_PG_DATABASE`、`FNDECK_PG_SCHEMA`、`FNDECK_PG_SSLMODE`，兼顾 `pg` / `Prisma` / `Drizzle` / `GORM` 以及 GoFrame / JDBC / PDO / `SQLAlchemy` 等不同连接串格式驱动。
    - 开启直连后由 Hub 每分钟按 PG 原生统计视图 `pg_stat_user_tables` 做增量 RU/WU 计量（自动扣除 `/data/v1/sql` 已计费量防双算），并在账户欠费、冻结或数据配额耗尽时自动执行 `ALTER ROLE NOLOGIN` 断开直连、额度恢复后自动解锁。
 
 ### 4.3 运行期多实例自发现接口

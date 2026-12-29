@@ -264,7 +264,7 @@ async function enablePostgresNow() {
           <p class="text-[11px] leading-relaxed" style="color: var(--text-muted)">
             函数代码可通过 <code>FNDECK_DATA_URL/sql</code> 免驱动执行参数化 SQL（共享连接池 + 专属低权限角色隔离）。
             <template v-if="app.active_plan?.allow_pg_direct">
-              当前套餐<strong>已开启 PG 直连</strong>，发版将自动注入 <code>DATABASE_URL</code>（按 PG 原生统计增量计入 RU/WU，欠费或超限时自动暂停角色登录并在恢复后解锁）。
+              当前套餐<strong>已开启 PG 直连</strong>，发版将自动注入 <code>DATABASE_URL</code> 与拆散参数 <code>FNDECK_PG_*</code>（按 PG 原生统计增量计入 RU/WU，欠费或超限时自动暂停角色登录并在恢复后解锁）。
             </template>
             <template v-else>
               当前套餐为<strong>仅 HTTP SQL 代理模式</strong>（未注入 <code>DATABASE_URL</code>），如需使用 ORM / 原生 PG 驱动直连请升级至支持直连的套餐并重新发版。
