@@ -354,6 +354,7 @@ onUnmounted(() => stopMigrationPolling());
       <AppEnvTab
         v-else-if="activeTab === 'env'"
         :workspace="appWorkspace"
+        :app="detail.app"
         :app-slug="detail.app.slug"
         :env-keys="detail.env_keys"
         @updated="loadDetail()"

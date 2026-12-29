@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { Plus, Trash2 } from 'lucide-vue-next';
+import type { AppItem } from '@/types/api';
 import { setAppEnvApi } from '@/api/apps';
 import { useToast } from '@/composables/useToast';
 import BaseModal from '@/components/ui/BaseModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
+import StatusBadge from '@/components/ui/StatusBadge.vue';
 
 const props = defineProps<{
   workspace: string;
+  app?: AppItem;
   appSlug: string;
   envKeys: string[];
 }>();
@@ -16,6 +19,72 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'updated'): void;
 }>();
+
+interface SystemEnvDoc {
+  key: string;
+  statusValue: string;
+  statusLabel: string;
+  description: string;
+}
+
+// 系统自动注入的保留环境变量清单，按当前应用 PG 开通状态与套餐授权实时展示 DATABASE_URL 注入状态
+const systemEnvDocs = computed<SystemEnvDoc[]>(() => {
+  const enablePG = Boolean(props.app?.enable_postgres);
+  const allowPGDirect = Boolean(props.app?.active_plan?.allow_pg_direct);
+  const schemaName = props.app?.pg_schema_name;
+
+  let dbStatusValue = 'disabled';
+  let dbStatusLabel = '未开通 PG';
+  let dbDescription = '独立 PostgreSQL 直连串；需先开通独立 PG 且套餐支持直连，发版时自动注入。';
+  if (enablePG && allowPGDirect) {
+    dbStatusValue = 'enabled';
+    dbStatusLabel = '发版自动注入';
+    dbDescription = `专属低权限 PostgreSQL 连接串${schemaName ? `（Schema: ${schemaName}）` : ''}，供 ORM / 原生驱动直连；切换套餐后需重新发版生效。`;
+  } else if (enablePG) {
+    dbStatusValue = 'disabled';
+    dbStatusLabel = '当前套餐未开启';
+    dbDescription = '独立 PostgreSQL 直连串；当前套餐仅开放 /data/v1/sql 代理，升级支持直连的套餐并重新发版后注入。';
+  }
+
+  return [
+    {
+      key: 'PORT',
+      statusValue: 'enabled',
+      statusLabel: '始终注入',
+      description: '容器内部统一监听端口（默认 8080），服务需监听此端口接收流量。',
+    },
+    {
+      key: 'FNDECK_DATA_URL',
+      statusValue: 'enabled',
+      statusLabel: '始终注入',
+      description: '内置数据网关 HTTP API 基地址（/data/v1），用于访问 KV、SQL 代理、云存储与实例自发现。',
+    },
+    {
+      key: 'FNDECK_DATA_TOKEN',
+      statusValue: 'enabled',
+      statusLabel: '始终注入',
+      description: '当前应用专属数据访问令牌，调用内置数据 API 时通过 Authorization: Bearer 携带。',
+    },
+    {
+      key: 'DATABASE_URL',
+      statusValue: dbStatusValue,
+      statusLabel: dbStatusLabel,
+      description: dbDescription,
+    },
+    {
+      key: 'FNDECK_APP_ID / FNDECK_RELEASE_ID / FNDECK_WORKSPACE_ID',
+      statusValue: 'enabled',
+      statusLabel: '始终注入',
+      description: '当前应用 ID、发布版本 ID 与所属工作空间 ID，便于日志关联与业务标识。',
+    },
+    {
+      key: 'FNDECK_NODE_UID / FNDECK_INSTANCE_ID',
+      statusValue: 'enabled',
+      statusLabel: '始终注入',
+      description: '所在算力节点标识与当前副本实例标识（如 r0 或 Pod 名），用于多实例分房与排障。',
+    },
+  ];
+});
 
 const toast = useToast();
 const modalOpen = ref(false);
@@ -111,12 +180,38 @@ async function removeEnv(k: string) {
       </div>
     </div>
 
-    <div class="deck-panel p-4 text-xs" style="color: var(--text-muted)">
-      <strong style="color: var(--text-secondary)">系统自动注入变量（只读参考）：</strong>
-      <code class="font-mono-num ml-2">FNDECK_DATA_URL</code>、
-      <code class="font-mono-num">FNDECK_DATA_TOKEN</code>、
-      <code class="font-mono-num">DATABASE_URL</code>（开启独立 PG 且套餐允许直连时自动注入）、
-      <code class="font-mono-num">PORT</code>
+    <div class="deck-panel overflow-hidden">
+      <div
+        class="px-4 py-3 border-b flex items-center justify-between gap-2"
+        style="border-color: var(--border-line)"
+      >
+        <div>
+          <h2 class="text-sm font-semibold">系统自动注入变量（只读）</h2>
+          <p class="text-xs" style="color: var(--text-muted)">
+            容器发版时由平台自动注入，无需手动添加且不可覆盖；值与密文不在页面明文回显
+          </p>
+        </div>
+      </div>
+      <div class="deck-table-wrap">
+        <table class="deck-table">
+          <thead>
+            <tr>
+              <th>变量键名</th>
+              <th>注入状态</th>
+              <th>作用说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in systemEnvDocs" :key="item.key">
+              <td class="font-mono-num font-medium whitespace-nowrap">{{ item.key }}</td>
+              <td class="whitespace-nowrap">
+                <StatusBadge :value="item.statusValue" :label="item.statusLabel" />
+              </td>
+              <td class="text-xs" style="color: var(--text-secondary)">{{ item.description }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <BaseModal
