@@ -1,10 +1,11 @@
 // Package autoupdate 负责算力节点（fndeck-agent）与边缘网关（fndeck-gateway）的版本对账、
 // 单台一键在线更新、批量金丝雀顺序滚动更新与后台定时自动更新巡检。
 // 安全机制：
-//  1. 严格顺序金丝雀：每次仅升级 1 台，等待其以新版本重新上线确认健康后再升下一台；
-//  2. 失败即熔断：单台拉取失败、容器启动回滚或超时未恢复时立即暂停后续批次，防止全网雪崩；
-//  3. 冷却退避：已是最新镜像或失败/不支持的目标自动进入冷却期，避免死循环拉取；
-//  4. 多 Hub 副本防重：后台自动巡检通过 Redis 分布式锁防重复触发。
+//  1. 先排空再重启：多节点计算池内升级 Agent 前自动标记排空并将本节点应用零停机驱逐至同池其他在线节点，新版本重连确认健康后自动解除排空；
+//  2. 严格顺序金丝雀：每次仅升级 1 台，等待其以新版本重新上线确认健康后再升下一台；
+//  3. 失败即熔断：排空驱逐失败、拉取失败、容器启动回滚或超时未恢复时立即回滚排空标记并暂停后续批次，防止业务中断或全网雪崩；
+//  4. 冷却退避：已是最新镜像或失败/不支持的目标自动进入冷却期，避免死循环拉取；
+//  5. 多 Hub 副本防重：后台自动巡检通过 Redis 分布式锁防重复触发。
 package autoupdate
 
 import (
@@ -78,6 +79,13 @@ type RolloutResponse struct {
 	Message string
 }
 
+// NodeUpgradeHooks 描述算力节点在线/自动更新前的自动排空驱逐与更新后恢复调度钩子。
+// 通过启动装配阶段注入，避免 autoupdate 与 node/app 服务层产生循环依赖。
+type NodeUpgradeHooks struct {
+	PrepareNode func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) (autoDrained bool, summary string, err error)
+	RestoreNode func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) error
+}
+
 var (
 	cfgMu      sync.RWMutex
 	currentCfg = DefaultConfig()
@@ -86,10 +94,53 @@ var (
 	nodeStates    = make(map[string]TargetStatus)
 	gatewayStates = make(map[string]TargetStatus)
 
+	upgradeHooksMu   sync.RWMutex
+	nodeUpgradeHooks NodeUpgradeHooks
+
+	// 供单元测试注入替换的底层通信与恢复等待函数（生产环境指向真实隧道与轮询实现）
+	callNodeSelfUpdateFn = func(ctx context.Context, nodeUID string, req tunnel.SelfUpdateRequest) (*tunnel.SelfUpdateResult, error) {
+		return tunnel.DefaultHub().CallSelfUpdate(ctx, nodeUID, req)
+	}
+	watchNodeRecoveryFn = watchNodeRecovery
+	postRestoreSettle   = 3 * time.Second
+
 	agentRolloutRunning   atomic.Bool
 	gatewayRolloutRunning atomic.Bool
 	startOnce             sync.Once
 )
+
+// RegisterNodeUpgradeHooks 注册算力节点自更新前后的自动排空/驱逐与恢复调度回调。
+func RegisterNodeUpgradeHooks(hooks NodeUpgradeHooks) {
+	upgradeHooksMu.Lock()
+	nodeUpgradeHooks = hooks
+	upgradeHooksMu.Unlock()
+}
+
+func getNodeUpgradeHooks() NodeUpgradeHooks {
+	upgradeHooksMu.RLock()
+	h := nodeUpgradeHooks
+	upgradeHooksMu.RUnlock()
+	return h
+}
+
+func restoreNodeAfterUpgrade(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) {
+	hooks := getNodeUpgradeHooks()
+	if hooks.RestoreNode == nil || nodeID <= 0 {
+		return
+	}
+	if err := hooks.RestoreNode(ctx, nodeID, nodeUID, nodeName, reason); err != nil {
+		g.Log().Warningf(ctx, "算力节点 %s (%s) 更新后自动恢复调度失败(reason=%s): %v", nodeName, nodeUID, reason, err)
+	} else {
+		g.Log().Infof(ctx, "算力节点 %s (%s) 已自动解除排空并恢复调度(reason=%s)", nodeName, nodeUID, reason)
+	}
+}
+
+func restoreReason(base string, recovered bool) string {
+	if recovered {
+		return base + "_recovered"
+	}
+	return base + "_timeout_rollback"
+}
 
 // DefaultConfig 返回开箱即用的默认自动更新策略（算力节点与边缘网关均默认开启安全金丝雀自动更新）。
 func DefaultConfig() Config {
@@ -282,7 +333,7 @@ func UpgradeNode(ctx context.Context, nodeID int64, targetImage string, forceRes
 		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "目标算力节点当前离线，无法远程更新")
 	}
 
-	res, err := triggerSingleNode(ctx, target.NodeUid, target.Name, targetImage, forceRestart, "manual")
+	res, _, err := triggerSingleNode(ctx, target.Id, target.NodeUid, target.Name, targetImage, forceRestart, "manual")
 	if err != nil {
 		return nil, err
 	}
@@ -494,6 +545,7 @@ func acquireDistributedScanLock(ctx context.Context) bool {
 }
 
 type nodeCandidate struct {
+	NodeID  int64
 	NodeUid string
 	Name    string
 }
@@ -545,7 +597,7 @@ func collectNodeCandidates(ctx context.Context, forceRestart, respectCooldown bo
 			skipped++
 			continue
 		}
-		out = append(out, nodeCandidate{NodeUid: n.NodeUid, Name: n.Name})
+		out = append(out, nodeCandidate{NodeID: n.Id, NodeUid: n.NodeUid, Name: n.Name})
 	}
 	return out, skipped, nil
 }
@@ -597,18 +649,45 @@ func collectGatewayCandidates(ctx context.Context, forceRestart, respectCooldown
 	return out, skipped, nil
 }
 
-func triggerSingleNode(ctx context.Context, nodeUID, nodeName, targetImage string, forceRestart bool, reason string) (*TriggerResponse, error) {
+func triggerSingleNode(ctx context.Context, nodeID int64, nodeUID, nodeName, targetImage string, forceRestart bool, reason string) (*TriggerResponse, bool, error) {
 	stateMu.RLock()
 	cur := nodeStates[nodeUID]
 	stateMu.RUnlock()
 	if cur.Status == selfupdate.StatusUpdating && time.Since(cur.at) < 4*time.Minute {
-		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该算力节点正在更新中，请稍候片刻")
+		return nil, false, gerror.NewCode(gcode.CodeBusinessValidationFailed, "该算力节点正在更新中，请稍候片刻")
 	}
 
 	cfg := CurrentConfig()
 	effImage := strings.TrimSpace(targetImage)
 	if effImage == "" {
 		effImage = cfg.AgentImageOverride
+	}
+
+	autoDrained := false
+	hooks := getNodeUpgradeHooks()
+	if hooks.PrepareNode != nil && nodeID > 0 {
+		setNodeState(nodeUID, TargetStatus{
+			Status:      selfupdate.StatusUpdating,
+			Message:     "更新前正在自动排空并零停机迁移本节点应用至同池健康节点...",
+			TargetImage: effImage,
+			at:          time.Now(),
+		})
+		drained, summary, prepErr := hooks.PrepareNode(ctx, nodeID, nodeUID, nodeName, reason)
+		if prepErr != nil {
+			msg := fmt.Sprintf("更新前排空迁移应用失败（已保留原节点服务并熔断更新）：%v", prepErr)
+			setNodeState(nodeUID, TargetStatus{
+				Status:        "failed",
+				Message:       msg,
+				TargetImage:   effImage,
+				at:            time.Now(),
+				cooldownUntil: time.Now().Add(failureCooldown),
+			})
+			return nil, false, gerror.New(msg)
+		}
+		autoDrained = drained
+		if strings.TrimSpace(summary) != "" {
+			g.Log().Infof(ctx, "算力节点 %s (%s) 更新前排空准备完成: %s", nodeName, nodeUID, summary)
+		}
 	}
 
 	setNodeState(nodeUID, TargetStatus{
@@ -626,8 +705,11 @@ func triggerSingleNode(ctx context.Context, nodeUID, nodeName, targetImage strin
 		ForceRestart:  forceRestart,
 		Reason:        reason,
 	}
-	res, err := tunnel.DefaultHub().CallSelfUpdate(ctx, nodeUID, req)
+	res, err := callNodeSelfUpdateFn(ctx, nodeUID, req)
 	if err != nil {
+		if autoDrained {
+			restoreNodeAfterUpgrade(context.Background(), nodeID, nodeUID, nodeName, reason+"_trigger_failed")
+		}
 		msg := friendlySelfUpdateErr(err, "Agent")
 		setNodeState(nodeUID, TargetStatus{
 			Status:        "failed",
@@ -636,12 +718,16 @@ func triggerSingleNode(ctx context.Context, nodeUID, nodeName, targetImage strin
 			at:            time.Now(),
 			cooldownUntil: time.Now().Add(failureCooldown),
 		})
-		return nil, gerror.New(msg)
+		return nil, false, gerror.New(msg)
 	}
 
 	now := time.Now()
 	switch res.Status {
 	case selfupdate.StatusUpToDate:
+		if autoDrained {
+			restoreNodeAfterUpgrade(context.Background(), nodeID, nodeUID, nodeName, reason+"_up_to_date")
+			autoDrained = false
+		}
 		setNodeState(nodeUID, TargetStatus{
 			Status:        selfupdate.StatusUpToDate,
 			Message:       firstNonEmpty(res.Message, "当前运行镜像已是最新摘要"),
@@ -650,6 +736,10 @@ func triggerSingleNode(ctx context.Context, nodeUID, nodeName, targetImage strin
 			cooldownUntil: now.Add(upToDateCooldown),
 		})
 	case selfupdate.StatusUnsupported:
+		if autoDrained {
+			restoreNodeAfterUpgrade(context.Background(), nodeID, nodeUID, nodeName, reason+"_unsupported")
+			autoDrained = false
+		}
 		setNodeState(nodeUID, TargetStatus{
 			Status:        selfupdate.StatusUnsupported,
 			Message:       firstNonEmpty(res.Message, "当前环境不支持自动更新"),
@@ -658,14 +748,24 @@ func triggerSingleNode(ctx context.Context, nodeUID, nodeName, targetImage strin
 			cooldownUntil: now.Add(failureCooldown),
 		})
 	default:
+		msg := firstNonEmpty(res.Message, "已启动容器替换，等待 Agent 以新版本重连...")
+		if autoDrained {
+			msg += "（应用已平滑迁出至同池健康节点，恢复后自动解除排空）"
+		}
 		setNodeState(nodeUID, TargetStatus{
 			Status:      selfupdate.StatusUpdating,
-			Message:     firstNonEmpty(res.Message, "已启动容器替换，等待 Agent 以新版本重连..."),
+			Message:     msg,
 			TargetImage: res.TargetImage,
 			at:          now,
 		})
 		if reason == "manual" {
-			go watchNodeRecovery(nodeUID, nodeName, time.Duration(cfg.CanaryWaitSec)*time.Second)
+			drainedForWatcher := autoDrained
+			go func() {
+				ok := watchNodeRecoveryFn(nodeUID, nodeName, time.Duration(cfg.CanaryWaitSec)*time.Second)
+				if drainedForWatcher {
+					restoreNodeAfterUpgrade(context.Background(), nodeID, nodeUID, nodeName, restoreReason("manual", ok))
+				}
+			}()
 		}
 	}
 
@@ -674,7 +774,7 @@ func triggerSingleNode(ctx context.Context, nodeUID, nodeName, targetImage strin
 		Method:      res.Method,
 		Message:     res.Message,
 		TargetImage: res.TargetImage,
-	}, nil
+	}, autoDrained, nil
 }
 
 func triggerSingleGateway(ctx context.Context, gatewayUID, gatewayName, targetImage string, forceRestart bool, reason string) (*TriggerResponse, error) {
@@ -764,7 +864,7 @@ func runNodeCanaryRollout(candidates []nodeCandidate, forceRestart bool, reason 
 
 	for idx, c := range candidates {
 		g.Log().Infof(ctx, "算力节点滚动更新 [%d/%d]：开始更新 %s (%s)", idx+1, len(candidates), c.Name, c.NodeUid)
-		res, err := triggerSingleNode(ctx, c.NodeUid, c.Name, "", forceRestart, reason)
+		res, autoDrained, err := triggerSingleNode(ctx, c.NodeID, c.NodeUid, c.Name, "", forceRestart, reason)
 		if err != nil {
 			g.Log().Warningf(ctx, "算力节点滚动更新熔断：节点 %s (%s) 触发失败: %v", c.Name, c.NodeUid, err)
 			return
@@ -772,9 +872,17 @@ func runNodeCanaryRollout(candidates []nodeCandidate, forceRestart bool, reason 
 		if res.Status == selfupdate.StatusUpToDate || res.Status == selfupdate.StatusUnsupported {
 			continue
 		}
-		if ok := watchNodeRecovery(c.NodeUid, c.Name, waitDur); !ok {
+		ok := watchNodeRecoveryFn(c.NodeUid, c.Name, waitDur)
+		if autoDrained {
+			restoreNodeAfterUpgrade(ctx, c.NodeID, c.NodeUid, c.Name, restoreReason(reason, ok))
+		}
+		if !ok {
 			g.Log().Warningf(ctx, "算力节点金丝雀滚动更新熔断：节点 %s (%s) 未在 %s 内确认恢复，暂停后续批次", c.Name, c.NodeUid, waitDur)
 			return
+		}
+		// 若刚恢复了自动排空的节点且后续还有同池节点待升级，短暂停顿以确保新上线 Agent 与边缘网关数据隧道完全就绪
+		if autoDrained && idx+1 < len(candidates) && postRestoreSettle > 0 {
+			time.Sleep(postRestoreSettle)
 		}
 	}
 }

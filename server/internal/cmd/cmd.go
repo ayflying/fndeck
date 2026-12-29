@@ -3,16 +3,21 @@ package cmd
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/net/ghttp"
 	"github.com/gogf/gf/v2/os/gcmd"
 
 	"github.com/ayflying/fndeck/server/internal/consts"
+	"github.com/ayflying/fndeck/server/internal/dao"
+	"github.com/ayflying/fndeck/server/internal/model/do"
+	"github.com/ayflying/fndeck/server/internal/model/entity"
 	ctrlAdmin "github.com/ayflying/fndeck/server/internal/controller/admin"
 	ctrlAlert "github.com/ayflying/fndeck/server/internal/controller/alert"
 	ctrlApp "github.com/ayflying/fndeck/server/internal/controller/app"
@@ -320,6 +325,54 @@ func registerClusterHandlers(gw *gateway.Gateway, gwHub *tunnel.GatewayHub) {
 	clusterbus.RegisterHandler(clusterbus.TopicDataTokenInvalidate, appdata.HandleDataTokenInvalidateEvent)
 }
 
+// registerNodeAutoUpdateHooks 为算力节点自更新装配「先排空驱逐 → 再重启 Agent → 恢复后自动解除排空」零停机钩子。
+func registerNodeAutoUpdateHooks() {
+	nodeSvc := svcNode.New()
+	appSvc := svcApp.New()
+
+	autoupdate.RegisterNodeUpgradeHooks(autoupdate.NodeUpgradeHooks{
+		PrepareNode: func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) (bool, string, error) {
+			var nodeRec *entity.Nodes
+			if err := dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: nodeID}).Scan(&nodeRec); err != nil {
+				return false, "", gerror.Wrap(err, "查询待更新算力节点失败")
+			}
+			if nodeRec == nil {
+				return false, "", nil
+			}
+			// 若节点已被管理员手动置为排空维护态，尊重人工决策，更新后不自动解除排空
+			if nodeRec.Status == consts.NodeStatusDraining {
+				return false, "节点已处于手动排空态，跳过自动排空并在更新后维持排空状态", nil
+			}
+			// 仅当同计算池存在其他在线且未排空的健康节点时执行自动排空驱逐；单节点池保持原地直接更新
+			peer, selErr := nodeSvc.SelectBestOnlineNode(ctx, nodeRec.PoolId, nodeRec.Id, true)
+			if selErr != nil {
+				return false, "", gerror.Wrap(selErr, "探测同池可用算力节点失败")
+			}
+			if peer == nil {
+				return false, "单节点池暂无其他同池在线算力节点，跳过排空驱逐直接原地更新", nil
+			}
+			drainedRec, _, drainErr := nodeSvc.SetNodeDrainingInternal(ctx, nodeRec.Id, true, "autoupdate:"+reason)
+			if drainErr != nil {
+				return false, "", drainErr
+			}
+			evicted, skipped, failed, _, evErr := appSvc.EvictAppsFromNode(ctx, drainedRec, 0)
+			if evErr != nil || failed > 0 {
+				// 任一应用未能安全迁出时立刻回滚排空标记并中止 Agent 重启，防止在途业务中断
+				_, _, _ = nodeSvc.SetNodeDrainingInternal(ctx, nodeRec.Id, false, "autoupdate_prepare_rollback")
+				if evErr != nil {
+					return false, "", evErr
+				}
+				return false, "", gerror.Newf("有 %d 个应用未能平滑迁出当前节点（已迁出 %d，跳过 %d），已自动恢复调度并中止本次重启", failed, evicted, skipped)
+			}
+			return true, fmt.Sprintf("已自动排空并零停机迁出 %d 个应用（跳过 %d 个）至同池健康节点", evicted, skipped), nil
+		},
+		RestoreNode: func(ctx context.Context, nodeID int64, nodeUID, nodeName, reason string) error {
+			_, _, err := nodeSvc.SetNodeDrainingInternal(ctx, nodeID, false, "autoupdate:"+reason)
+			return err
+		},
+	})
+}
+
 var (
 	Main = gcmd.Command{
 		Name:  "main",
@@ -342,6 +395,8 @@ var (
 			alert.StartMonitor(ctx)
 			// 启动边缘网关路由快照低频兜底同步（每 30 秒，实时变更由事件防抖秒级触发）
 			gatewaymgr.Default().StartPeriodicSync(ctx)
+			// 注册算力节点自动/手动更新前的自动排空驱逐与恢复调度钩子（多节点池升级 Agent 前先零停机迁走应用，恢复后自动解除排空）
+			registerNodeAutoUpdateHooks()
 			// 启动算力节点 Agent 与边缘网关自动更新后台巡检（金丝雀顺序滚动 + 冷却熔断）
 			autoupdate.Start(ctx)
 			s := g.Server()

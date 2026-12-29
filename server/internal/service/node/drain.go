@@ -31,7 +31,7 @@ func resolveNodeEffectiveStatus(dbStatus string, tunnelAlive bool) string {
 	return dbStatus
 }
 
-// SetNodeDraining 开启或取消算力节点排空维护状态：
+// SetNodeDraining 开启或取消算力节点排空维护状态（超管接口入口）：
 //   - draining=true：写入 nodes.status=draining，阻断新应用调度与新发版落点，并立即广播边缘网关快照令边缘优先摘除该节点流量；
 //   - draining=false：根据当前隧道连通状态恢复为 online 或 offline，重新恢复正常调度与流量承接。
 func (s *Service) SetNodeDraining(ctx context.Context, nodeID int64, draining bool) (*entity.Nodes, v1.NodeItem, error) {
@@ -42,9 +42,13 @@ func (s *Service) SetNodeDraining(ctx context.Context, nodeID int64, draining bo
 	if !authUser.IsSuperAdmin() || !authUser.HasScope(consts.ScopeAdminWrite) {
 		return nil, v1.NodeItem{}, gerror.NewCode(gcode.CodeNotAuthorized, "仅平台超级管理员可操作算力节点排空状态")
 	}
+	return s.SetNodeDrainingInternal(ctx, nodeID, draining, "manual")
+}
 
+// SetNodeDrainingInternal 供超管接口与后台自动更新引擎复用的算力节点排空状态切换实现。
+func (s *Service) SetNodeDrainingInternal(ctx context.Context, nodeID int64, draining bool, reason string) (*entity.Nodes, v1.NodeItem, error) {
 	var target *entity.Nodes
-	if err = dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: nodeID}).Scan(&target); err != nil {
+	if err := dao.Nodes.Ctx(ctx).Where(do.Nodes{Id: nodeID}).Scan(&target); err != nil {
 		return nil, v1.NodeItem{}, gerror.Wrap(err, "查询算力节点失败")
 	}
 	if target == nil {
@@ -66,7 +70,7 @@ func (s *Service) SetNodeDraining(ctx context.Context, nodeID int64, draining bo
 		nextStatus = consts.NodeStatusOnline
 	}
 
-	if _, err = dao.Nodes.Ctx(ctx).
+	if _, err := dao.Nodes.Ctx(ctx).
 		Where(do.Nodes{Id: target.Id}).
 		Data(do.Nodes{Status: nextStatus}).
 		Update(); err != nil {
@@ -74,20 +78,24 @@ func (s *Service) SetNodeDraining(ctx context.Context, nodeID int64, draining bo
 	}
 	target.Status = nextStatus
 	defaultHeartbeatCoord.SyncDrainingState(target.NodeUid, draining)
-	// 立即广播边缘网关快照：draining=true 时边缘节点自动绕行，draining=false 时秒级恢复接流
-	tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
+	// 立即同步向全部在线边缘网关推送最新路由快照：draining=true 时边缘节点瞬时绕行，draining=false 时即时恢复接流
+	tunnel.DefaultGatewayHub().PushSnapshotToAll()
 
 	action := "node.undrain"
 	if draining {
 		action = "node.drain"
 	}
-	audit.Record(ctx, action, "node", target.NodeUid, map[string]any{
+	detail := map[string]any{
 		"node_id":      target.Id,
 		"node_name":    target.Name,
 		"pool_slug":    poolSlug,
 		"draining":     draining,
 		"tunnel_alive": tunnelAlive,
-	})
+	}
+	if reason != "" {
+		detail["reason"] = reason
+	}
+	audit.Record(ctx, action, "node", target.NodeUid, detail)
 
 	return target, s.buildNodeItem(target, poolSlug, resolveNodeEffectiveStatus(nextStatus, tunnelAlive)), nil
 }

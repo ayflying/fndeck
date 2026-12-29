@@ -57,8 +57,8 @@
 | `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关名称/区域/权重/可选覆盖地址/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/drain` | 一键切换边缘网关排空维护状态（网关 `/health` 即时返回 `503` 且通知 Agent 摘除隧道） | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/reset-token` | 重置边缘网关接入令牌并主动断开旧会话 | `super_admin` |
-| `POST` | `/api/v1/admin/nodes/{id}/upgrade` | 触发单台在线算力节点 Agent 在线自更新（Docker 短命 Helper 安全回滚重建 / K3s Deployment 滚动升级，默认保留原镜像仓库前缀） | `super_admin` |
-| `POST` | `/api/v1/admin/nodes/upgrade-all` | 触发全部待更新在线算力节点金丝雀顺序滚动更新（单台上线核验后再推进下一台，失败自动熔断） | `super_admin` |
+| `POST` | `/api/v1/admin/nodes/{id}/upgrade` | 触发单台在线算力节点 Agent 在线自更新（多节点计算池内自动先排空并将本节点应用零停机驱逐至同池健康节点，升级重连后自动恢复调度；单节点池原地重建，Docker 短命 Helper 安全回滚重建 / K3s Deployment 滚动升级） | `super_admin` |
+| `POST` | `/api/v1/admin/nodes/upgrade-all` | 触发全部待更新在线算力节点金丝雀顺序滚动更新（每台先自动排空驱逐应用、升级重连并自动恢复调度后再推进下一台，排空或恢复失败自动熔断） | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/upgrade` | 触发单台在线边缘网关先排空再自更新（需挂载 `/var/run/docker.sock`） | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/upgrade-all` | 触发全部待更新在线边缘网关顺序滚动更新（每台确认重连后再推进下一台） | `super_admin` |
 | `GET/PUT` | `/api/v1/admin/auto-update/config` | 查询或保存并热生效算力节点与边缘网关自动更新策略（Agent/Gateway 自动更新开关、巡检周期、金丝雀等待上限与可选镜像覆盖） | `super_admin` |

@@ -200,7 +200,8 @@ func (s *Service) evictSingleAppFromNode(
 			}
 		}
 		_, _ = dao.AppDeployments.Ctx(ctx).Where(do.AppDeployments{AppId: appRec.Id, NodeId: srcNode.Id}).Delete()
-		tunnel.DefaultGatewayHub().ScheduleSnapshotBroadcast()
+		// 同步推送路由快照确保所有边缘网关已彻底切流至健康备节点，再清理旧节点容器
+		tunnel.DefaultGatewayHub().PushSnapshotToAll()
 		s.cleanupAppOnEvictedNode(ctx, srcNode, appRec.Id, wsSlug, appRec.Slug)
 
 		base.Action = "removed_replica"
@@ -286,8 +287,9 @@ func (s *Service) evictSingleAppFromNode(
 		return base
 	}
 
-	// 原子替换 app_deployments 并立即向纯边缘网关推送最新路由快照
+	// 原子替换 app_deployments 并同步向全部在线边缘网关推送最新路由快照，确认切流后再清理旧节点容器
 	s.replacePrimaryDeployment(ctx, appRec.Id, targetNode.Id, scaleCfg, newStatus)
+	tunnel.DefaultGatewayHub().PushSnapshotToAll()
 	// 切流完成后再清理源排空节点上的旧容器
 	s.cleanupAppOnEvictedNode(ctx, srcNode, appRec.Id, wsSlug, appRec.Slug)
 

@@ -1,8 +1,15 @@
 package autoupdate
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/ayflying/fndeck/server/internal/selfupdate"
+	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
 func TestNormalizeConfigAndApply(t *testing.T) {
@@ -51,5 +58,179 @@ func TestParseMetaFromJSONAndCooldown(t *testing.T) {
 	}
 	if isNodeInCooldown(uid, time.Now().Add(6*time.Minute)) {
 		t.Fatalf("期望冷却时间过后自动解除")
+	}
+}
+
+func resetAutoUpdateTestHooks(t *testing.T) {
+	t.Helper()
+	origCall := callNodeSelfUpdateFn
+	origWatch := watchNodeRecoveryFn
+	origSettle := postRestoreSettle
+	origHooks := getNodeUpgradeHooks()
+	postRestoreSettle = 0
+	t.Cleanup(func() {
+		callNodeSelfUpdateFn = origCall
+		watchNodeRecoveryFn = origWatch
+		postRestoreSettle = origSettle
+		RegisterNodeUpgradeHooks(origHooks)
+		stateMu.Lock()
+		delete(nodeStates, "node-rollout-1")
+		delete(nodeStates, "node-rollout-2")
+		delete(nodeStates, "node-uptodate")
+		delete(nodeStates, "node-manual-drained")
+		stateMu.Unlock()
+	})
+}
+
+func TestRunNodeCanaryRollout_AutoDrainAndRestoreOrder(t *testing.T) {
+	resetAutoUpdateTestHooks(t)
+
+	var events []string
+	RegisterNodeUpgradeHooks(NodeUpgradeHooks{
+		PrepareNode: func(_ context.Context, nodeID int64, nodeUID, _ string, _ string) (bool, string, error) {
+			events = append(events, fmt.Sprintf("prepare:%d:%s", nodeID, nodeUID))
+			return true, "evicted", nil
+		},
+		RestoreNode: func(_ context.Context, nodeID int64, nodeUID, _ string, reason string) error {
+			events = append(events, fmt.Sprintf("restore:%d:%s:%s", nodeID, nodeUID, reason))
+			return nil
+		},
+	})
+	callNodeSelfUpdateFn = func(_ context.Context, nodeUID string, _ tunnel.SelfUpdateRequest) (*tunnel.SelfUpdateResult, error) {
+		events = append(events, "selfupdate:"+nodeUID)
+		return &tunnel.SelfUpdateResult{Status: selfupdate.StatusUpdating, Message: "updating"}, nil
+	}
+	watchNodeRecoveryFn = func(nodeUID, _ string, _ time.Duration) bool {
+		events = append(events, "watch:"+nodeUID)
+		return true
+	}
+
+	agentRolloutRunning.Store(true)
+	runNodeCanaryRollout([]nodeCandidate{
+		{NodeID: 101, NodeUid: "node-rollout-1", Name: "n1"},
+		{NodeID: 102, NodeUid: "node-rollout-2", Name: "n2"},
+	}, false, "auto")
+
+	want := []string{
+		"prepare:101:node-rollout-1",
+		"selfupdate:node-rollout-1",
+		"watch:node-rollout-1",
+		"restore:101:node-rollout-1:auto_recovered",
+		"prepare:102:node-rollout-2",
+		"selfupdate:node-rollout-2",
+		"watch:node-rollout-2",
+		"restore:102:node-rollout-2:auto_recovered",
+	}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("顺序滚动排空/恢复事件顺序不符:\ngot:  %v\nwant: %v", events, want)
+	}
+}
+
+func TestRunNodeCanaryRollout_PrepareFailureAbortsSelfUpdate(t *testing.T) {
+	resetAutoUpdateTestHooks(t)
+
+	var events []string
+	RegisterNodeUpgradeHooks(NodeUpgradeHooks{
+		PrepareNode: func(_ context.Context, _ int64, nodeUID, _ string, _ string) (bool, string, error) {
+			events = append(events, "prepare:"+nodeUID)
+			return false, "", errors.New("evict failed")
+		},
+		RestoreNode: func(_ context.Context, _ int64, nodeUID, _ string, reason string) error {
+			events = append(events, "restore:"+nodeUID+":"+reason)
+			return nil
+		},
+	})
+	callNodeSelfUpdateFn = func(_ context.Context, nodeUID string, _ tunnel.SelfUpdateRequest) (*tunnel.SelfUpdateResult, error) {
+		events = append(events, "selfupdate:"+nodeUID)
+		return &tunnel.SelfUpdateResult{Status: selfupdate.StatusUpdating}, nil
+	}
+
+	agentRolloutRunning.Store(true)
+	runNodeCanaryRollout([]nodeCandidate{
+		{NodeID: 101, NodeUid: "node-rollout-1", Name: "n1"},
+		{NodeID: 102, NodeUid: "node-rollout-2", Name: "n2"},
+	}, false, "auto")
+
+	want := []string{"prepare:node-rollout-1"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("排空驱逐失败后应立即熔断且绝不触发 Agent 重启:\ngot:  %v\nwant: %v", events, want)
+	}
+}
+
+func TestRunNodeCanaryRollout_TimeoutRestoresAndCircuitBreaks(t *testing.T) {
+	resetAutoUpdateTestHooks(t)
+
+	var events []string
+	RegisterNodeUpgradeHooks(NodeUpgradeHooks{
+		PrepareNode: func(_ context.Context, _ int64, nodeUID, _ string, _ string) (bool, string, error) {
+			events = append(events, "prepare:"+nodeUID)
+			return true, "", nil
+		},
+		RestoreNode: func(_ context.Context, _ int64, nodeUID, _ string, reason string) error {
+			events = append(events, "restore:"+nodeUID+":"+reason)
+			return nil
+		},
+	})
+	callNodeSelfUpdateFn = func(_ context.Context, nodeUID string, _ tunnel.SelfUpdateRequest) (*tunnel.SelfUpdateResult, error) {
+		events = append(events, "selfupdate:"+nodeUID)
+		return &tunnel.SelfUpdateResult{Status: selfupdate.StatusUpdating}, nil
+	}
+	watchNodeRecoveryFn = func(nodeUID, _ string, _ time.Duration) bool {
+		events = append(events, "watch:"+nodeUID)
+		return false
+	}
+
+	agentRolloutRunning.Store(true)
+	runNodeCanaryRollout([]nodeCandidate{
+		{NodeID: 101, NodeUid: "node-rollout-1", Name: "n1"},
+		{NodeID: 102, NodeUid: "node-rollout-2", Name: "n2"},
+	}, false, "auto")
+
+	want := []string{
+		"prepare:node-rollout-1",
+		"selfupdate:node-rollout-1",
+		"watch:node-rollout-1",
+		"restore:node-rollout-1:auto_timeout_rollback",
+	}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("恢复超时后应恢复原节点排空状态并熔断后续节点:\ngot:  %v\nwant: %v", events, want)
+	}
+}
+
+func TestTriggerSingleNode_UpToDateRestoresAndManualDrainedPreserved(t *testing.T) {
+	resetAutoUpdateTestHooks(t)
+
+	var restores []string
+	RegisterNodeUpgradeHooks(NodeUpgradeHooks{
+		PrepareNode: func(_ context.Context, _ int64, nodeUID, _ string, _ string) (bool, string, error) {
+			// 手动已排空的节点返回 autoDrained=false；其余返回 true
+			return nodeUID != "node-manual-drained", "", nil
+		},
+		RestoreNode: func(_ context.Context, _ int64, nodeUID, _ string, reason string) error {
+			restores = append(restores, nodeUID+":"+reason)
+			return nil
+		},
+	})
+	callNodeSelfUpdateFn = func(_ context.Context, nodeUID string, _ tunnel.SelfUpdateRequest) (*tunnel.SelfUpdateResult, error) {
+		if nodeUID == "node-uptodate" {
+			return &tunnel.SelfUpdateResult{Status: selfupdate.StatusUpToDate}, nil
+		}
+		return &tunnel.SelfUpdateResult{Status: selfupdate.StatusUpdating}, nil
+	}
+	watchNodeRecoveryFn = func(_, _ string, _ time.Duration) bool { return true }
+
+	res, autoDrained, err := triggerSingleNode(context.Background(), 201, "node-uptodate", "n-up", "", false, "auto")
+	if err != nil || res.Status != selfupdate.StatusUpToDate || autoDrained {
+		t.Fatalf("已是最新镜像时应即时解除排空: res=%+v autoDrained=%v err=%v", res, autoDrained, err)
+	}
+
+	res2, autoDrained2, err2 := triggerSingleNode(context.Background(), 202, "node-manual-drained", "n-md", "", false, "auto")
+	if err2 != nil || res2.Status != selfupdate.StatusUpdating || autoDrained2 {
+		t.Fatalf("手动排空节点更新后不应被标记自动解除排空: res=%+v autoDrained=%v err=%v", res2, autoDrained2, err2)
+	}
+
+	wantRestores := []string{"node-uptodate:auto_up_to_date"}
+	if !reflect.DeepEqual(restores, wantRestores) {
+		t.Fatalf("恢复回调记录不符: got=%v want=%v", restores, wantRestores)
 	}
 }
