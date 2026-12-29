@@ -28,9 +28,12 @@ interface SystemEnvDoc {
   description: string;
 }
 
-// 系统自动注入的保留环境变量清单（纯数据代理模式，统一通过 FNDECK_DATA_URL + FNDECK_DATA_TOKEN 访问 PG/Redis）
+// 系统自动注入的保留环境变量清单（同时支持免驱动 HTTP 代理与原生 PG/Redis 线协议代理，两种方式均走数据节点 Agent 就近转发且不暴露底层端口与密码）
 const systemEnvDocs = computed<SystemEnvDoc[]>(() => {
+  const pgEnabled = !!props.app?.enable_postgres;
   const exampleAppId = props.app?.id ? String(props.app.id) : '12';
+  const exampleSchema = props.app?.pg_schema_name || `app_1_${exampleAppId}`;
+  const examplePgUser = `fnd_${exampleSchema}`;
 
   return [
     {
@@ -45,14 +48,42 @@ const systemEnvDocs = computed<SystemEnvDoc[]>(() => {
       statusValue: 'enabled',
       statusLabel: '始终注入',
       example: 'http://10.7.0.10:18081/data/v1',
-      description: '内置数据代理 HTTP 基地址（优先指向托管 PG/Redis 所在节点的就近 Agent 代理，无 Agent 时回退 Hub），用于访问 KV、SQL、云存储与实例自发现。',
+      description: '【方式一：HTTP 代理】内置数据代理 HTTP 基地址（优先指向托管数据节点 Agent :18081，无 Agent 时回退 Hub），免驱动访问 KV、SQL、集合与云存储。',
     },
     {
       key: 'FNDECK_DATA_TOKEN',
       statusValue: 'enabled',
       statusLabel: '始终注入',
       example: 'fndat_xxxxxxxxxxxxxxxx',
-      description: '当前应用专属数据访问令牌，调用内置数据 API 时通过 Authorization: Bearer 携带。',
+      description: '当前应用专属数据访问令牌，同时用于 HTTP 数据代理 Bearer 鉴权以及原生 PG/Redis 线协议代理密码认证。',
+    },
+    {
+      key: 'DATABASE_URL',
+      statusValue: pgEnabled ? 'enabled' : 'disabled',
+      statusLabel: pgEnabled ? '按需注入（托管 PG 在线）' : '未开启独立 PG',
+      example: `postgres://${examplePgUser}:<TOKEN>@10.7.0.10:15432/${exampleSchema}?sslmode=disable`,
+      description: '【方式二：原生 PG 协议代理】指向托管数据节点 Agent 的 PG v3 协议代理端口（:15432），兼容任意 PG 驱动/ORM/第三方镜像，底层 5432 端口与真实密码永不暴露。',
+    },
+    {
+      key: 'FNDECK_PG_HOST / PORT / USER / PASS / DATABASE / SCHEMA',
+      statusValue: pgEnabled ? 'enabled' : 'disabled',
+      statusLabel: pgEnabled ? '按需注入（托管 PG 在线）' : '未开启独立 PG',
+      example: `10.7.0.10 / 15432 / ${examplePgUser} / <TOKEN> / ${exampleSchema} / ${exampleSchema}`,
+      description: '【方式二：PG 拆散变量】与 DATABASE_URL 同步注入的 6 个拆散字段（FNDECK_PG_HOST/PORT/USER/PASS/DATABASE/SCHEMA），方便不支持标准 DSN 的程序直接读取。',
+    },
+    {
+      key: 'REDIS_URL',
+      statusValue: 'enabled',
+      statusLabel: '托管 Redis 在线时注入',
+      example: 'redis://:<TOKEN>@10.7.0.10:16379/0',
+      description: '【方式二：原生 Redis 协议代理】指向托管数据节点 Agent 的 RESP 协议代理端口（:16379），兼容标准 Redis 客户端并按应用前缀硬隔离（支持单机/哨兵/Cluster）。',
+    },
+    {
+      key: 'FNDECK_REDIS_HOST / PORT / PASS / DB',
+      statusValue: 'enabled',
+      statusLabel: '托管 Redis 在线时注入',
+      example: '10.7.0.10 / 16379 / <TOKEN> / 0',
+      description: '【方式二：Redis 拆散变量】与 REDIS_URL 同步注入的 4 个拆散字段（FNDECK_REDIS_HOST/PORT/PASS/DB），兼容各类框架配置格式。',
     },
     {
       key: 'FNDECK_APP_ID / FNDECK_RELEASE_ID / FNDECK_WORKSPACE_ID',

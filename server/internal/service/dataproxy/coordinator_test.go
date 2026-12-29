@@ -31,15 +31,27 @@ func TestSelectProxyForAppPriority(t *testing.T) {
 
 	// 无在线 Agent 时应返回空，触发调用方回退 Hub
 	coord := New(tunnel.NewHub())
-	uid, base := coord.selectProxyForApp(&entity.Apps{
+	ep := coord.resolveEndpointsForApp(&entity.Apps{
 		Id:             1,
 		AssignedNodeId: 10,
 		EnablePostgres: true,
 		PgNodeId:       100,
 		RedisNodeId:    200,
 	}, st)
-	if uid != "" || base != "" {
-		t.Fatalf("无在线 Agent 时不应返回数据代理地址，got=(%q, %q)", uid, base)
+	if ep.HasAnyProxy() {
+		t.Fatalf("无在线 Agent 时不应返回任何数据代理地址，got=%+v", ep)
+	}
+}
+
+func TestAppDataEndpointsEqual(t *testing.T) {
+	a := AppDataEndpoints{HTTPBaseURL: "http://10.7.0.20:18081", PGHost: "10.7.0.20", PGPort: 15432, RedisHost: "10.7.0.30", RedisPort: 16379}
+	b := a
+	if !a.Equal(b) {
+		t.Fatalf("相同端点应判等")
+	}
+	b.RedisPort = 16380
+	if a.Equal(b) {
+		t.Fatalf("Redis 端口变更后应判不等")
 	}
 }
 

@@ -49,7 +49,7 @@
    - 支持 `least_conn`、`round_robin` 与 `consistent_hash`（Jump Consistent Hash，按 `query:room_id` / `header:X-Room-ID` / `cookie:sid` / `client_ip` 实现跨机 + 同机实例级精准分房），并支持 `X-Fndeck-Instance` 定向与运行期 `/data/v1/endpoints` 实例自发现。
 4. **分级数据层、O(1) 原子 KV 与数据节点 Agent 就近代理**
    - **内置 KV（Redis / Valkey 优先，无 Redis 降级 PG）**：采用同槽位容量元键 + 4 段极短 O(1) Lua（`EVALSHA` 1 次 RTT），取消新建键 `SCAN` 与键数硬封顶，改按字节容量与 RU/WU 计量，原生支持 `nx` 分布式租约锁、`expected_version` 乐观锁 CAS、`PATCH` 顶层字段合并与 `INCR` 原子增减；`FNDECK_DATA_TOKEN` 鉴权走 60 秒内存缓存 + 集群失效广播。
-   - **独立 PostgreSQL Schema 纯代理 + 数据节点 Agent 就近加速**：全平台统一收敛为免驱动 `/data/v1/sql`（单条免冗余事务 1-RTT 直跑 + 自动读写分离）与 `/data/v1/sql/batch` 原子事务代理（专属低权限角色隔离，杜绝容器直连打爆连接池或绕过计费）；托管 PG / Redis 所在节点的 `fndeck-agent` 默认开启内网数据代理（`:18081`），由 Hub 下发最小权限路由快照并随心跳精确回收 RU/WU 增量，让算力容器就近直连同机房 Agent 读写 PG/Redis，彻底卸载 Hub 数据面压力（外部无 Agent 数据节点平滑回退 Hub）。
+   - **独立 PostgreSQL Schema 与 Redis 双协议就近代理（HTTP API + 原生线协议任选）**：托管 PG / Redis 所在节点的 `fndeck-agent` 默认开启 HTTP（`:18081`）、PG v3（`:15432`）与 Redis RESP（`:16379`）三协议就近代理，底层真实数据库端口与密码永不暴露给业务容器；开发者与 AI 可按需选择免驱动 HTTP 接口（`FNDECK_DATA_URL` 调 `/data/v1/sql`、`/sql/batch`、`/kv/*`）或原生标准协议直连体验（自动注入 `DATABASE_URL` + `FNDECK_PG_*` 与 `REDIS_URL` + `FNDECK_REDIS_*`，零改造兼容 ORM、原生驱动与第三方开源容器镜像）；由 Hub 下发最小权限快照，Agent 本地精准计量 RU/WU 随心跳上报，欠费/冻结/迁移秒级拦截并主动踢断长连接，彻底卸载 Hub 数据面压力。
 
 ---
 

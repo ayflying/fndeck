@@ -77,8 +77,11 @@ type HeartbeatPayload struct {
 	AppInstances      map[int64][]ReplicaRuntimeInfo `json:"app_instances,omitempty"`
 	Metrics           map[string]any                 `json:"metrics,omitempty"`
 	HostIPs           []string                       `json:"host_ips,omitempty"`
-	DataProxyPort     int                            `json:"data_proxy_port,omitempty"`   // Agent 本地数据代理监听端口（0 表示未启用）
-	DataProxyURL      string                         `json:"data_proxy_url,omitempty"`    // 可选：显式宣告的就近数据代理基地址（不含 /data/v1）
+	DataProxyPort     int                            `json:"data_proxy_port,omitempty"`   // Agent 本地 HTTP 数据代理监听端口（0 表示未启用）
+	DataProxyURL      string                         `json:"data_proxy_url,omitempty"`    // 可选：显式宣告的就近 HTTP 数据代理基地址（不含 /data/v1）
+	PGProxyPort       int                            `json:"pg_proxy_port,omitempty"`     // Agent 本地 PG 原生线协议代理监听端口（默认 15432，0 表示未启用）
+	RedisProxyPort    int                            `json:"redis_proxy_port,omitempty"`  // Agent 本地 Redis 原生 RESP 协议代理监听端口（默认 16379，0 表示未启用）
+	DataProxyHost     string                         `json:"data_proxy_host,omitempty"`   // 可选：显式宣告的 PG/Redis 线协议代理对外主机 IP/域名
 	DataUsageDeltas   []DataUsageDelta               `json:"data_usage_deltas,omitempty"` // 本周期 Agent 本地代理精确累积的各应用 RU/WU 增量
 }
 
@@ -89,6 +92,16 @@ type DataUsageDelta struct {
 	WU    int64 `json:"wu,omitempty"`
 }
 
+// DataProxyHeartbeatInfo 汇总 Agent 本地 HTTP/PG/Redis 三协议数据代理监听信息与本周期用量增量。
+type DataProxyHeartbeatInfo struct {
+	HTTPPort      int
+	HTTPURL       string
+	PGPort        int
+	RedisPort     int
+	AdvertiseHost string
+	Deltas        []DataUsageDelta
+}
+
 // DataProxyAppEntry 为 Hub 下发给数据节点 Agent 的单应用就近数据代理路由与凭据快照。
 // 遵循最小权限原则：仅下发路由到该 Agent 的应用列表，仅携带数据令牌 SHA-256 哈希与低权限专属 PG/Redis 连接。
 type DataProxyAppEntry struct {
@@ -96,6 +109,7 @@ type DataProxyAppEntry struct {
 	WorkspaceID    int64  `json:"workspace_id"`
 	DataTokenHash  string `json:"data_token_hash"`
 	EnablePostgres bool   `json:"enable_postgres"`
+	PgProxyUser    string `json:"pg_proxy_user,omitempty"`
 	PgSchemaName   string `json:"pg_schema_name,omitempty"`
 	PgWriteDSN     string `json:"pg_write_dsn,omitempty"`
 	PgReadDSN      string `json:"pg_read_dsn,omitempty"`

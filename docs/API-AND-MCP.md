@@ -155,10 +155,11 @@
   - `PATCH /data/v1/collections/{col}/items/{id}` — 更新文档
   - `DELETE /data/v1/collections/{col}/items/{id}` — 删除文档
 
-### 4.2 进阶档：云关系数据库（独立 PostgreSQL Schema + 纯代理与 Agent 就近执行）
-当应用开启 `enable_postgres: true`（支持创建时开启或通过 `PATCH /apps/{app}` 后期补开）时，Hub 自动分配独立 Schema（`app_<workspace_id>_<app_id>`）与低权限专属角色。平台全面收敛为**纯 HTTP 代理模式**（不再向容器注入数据库直连凭据或放行底层 PG/Redis 端口），消除连接数打爆、跨机房绕路与估算计费误差：
+### 4.2 进阶档：PostgreSQL 与 Redis 双协议就近代理（HTTP API + 原生线协议任选）
+当应用开启 `enable_postgres: true`（支持创建时开启或通过 `PATCH /apps/{app}` 后期补开）或绑定托管 Redis 数据池时，Hub 自动分配独立 PostgreSQL Schema（`app_<workspace_id>_<app_id>`）与低权限专属角色，并由**托管数据节点 `fndeck-agent` 就近提供两套纯代理接入方式**（底层真实 PG `5432` / Redis `6379` 端口与真实密码永不暴露给应用容器，开发与 AI 可按场景自由选择）：
 
-1. **免驱动 HTTP SQL 代理接口（统一经 `FNDECK_DATA_URL` 访问）**
+1. **方式一：免驱动 HTTP 数据代理（Agent `:18081`，无托管 Agent 时平滑回退 Hub）**
+   - 容器内直接凭 `FNDECK_DATA_URL` + `Authorization: Bearer $FNDECK_DATA_TOKEN` 调用，无需安装数据库驱动，最适合轻量云函数与 AI 迷你工具：
    - `POST /data/v1/sql` — 执行单条参数化 PostgreSQL SQL（支持 `CREATE TABLE`、`SELECT`、`INSERT/UPDATE/DELETE ... RETURNING` 等；单条查询免外层冗余事务 1-RTT 直跑，纯只读 `SELECT` 自动路由只读从库并支持失败回落主库）：
      - 请求体：`{"sql": "SELECT id, name FROM todos WHERE done = $1 ORDER BY id DESC LIMIT $2", "params": [false, 20]}`
      - 响应体：`{"columns": ["id", "name"], "rows": [{"id": 1, "name": "买菜"}], "rows_affected": 1, "truncated": false}`
@@ -166,10 +167,19 @@
      - 请求体：`{"statements": [{"sql": "UPDATE accounts SET balance = balance - $1 WHERE id = $2", "params": [10, 1]}, {"sql": "INSERT INTO logs(msg) VALUES ($1)", "params": ["ok"]}]}`
      - 响应体：`{"results": [{"rows_affected": 1}, {"rows_affected": 1}]}`
    - **安全与限流护栏**：低权限租户角色隔离连接池 + 角色级 `search_path` 绑定；静态拦截 `set_config`、`DO`、`pg_sleep`、`dblink`、`pg_read_file`、`COPY ... PROGRAM` 等越权与 DoS 语句；单条超时默认 `5s`；单次返回行数上限默认 `1000` 行；按 `app_id` 限制在途 SQL 并发度。
-2. **托管数据节点 Agent 就近代理（PG & Redis 全卸载，零 Hub 压力）**
-   - 运行在托管 PG / Redis 宿主机上的 `fndeck-agent` 默认监听内网数据代理端口（`:18081`，可通过 `FNDECK_DATA_PROXY_ADDR` / `FNDECK_DATA_PROXY_URL` 定制），接收 Hub 通过 `sync_data_proxy` 下发的最小权限路由快照（SHA-256 判重、零明文令牌传输）。
-   - 发版时 Hub 自动将容器 `FNDECK_DATA_URL` 指向对应托管数据节点的 Agent（优先同机/同池），使 `/data/v1/sql*` 与 `/data/v1/kv*` 全部就近直连数据引擎不经 Hub，其余接口（`/data/v1/files*`、`/data/v1/collections*`、`/data/v1/endpoints`）透明透传回 Hub；外部无 Agent 数据节点自动平滑回退 Hub。
-   - Agent 本地精确统计每次请求的 RU/WU 并随心跳增量上报 Hub 记账（发送失败无损回滚防漏计）；欠费、冻结、限额与迁移冻结态由 Hub 秒级同步至 Agent 实现实时拦截。
+2. **方式二：原生 PG / Redis 线协议代理（Agent `:15432` / `:16379`，标准驱动与第三方容器镜像零改造）**
+   - 托管数据节点 Agent 同时默认开启 PG v3 协议代理（`:15432`，可通过 `FNDECK_PG_PROXY_ADDR` 定制或设为 `off` 关闭）与 Redis RESP 协议代理（`:16379`，可通过 `FNDECK_REDIS_PROXY_ADDR` 定制或设为 `off` 关闭），发版时自动向容器注入标准连接串与拆散字段（凭据复用 `FNDECK_DATA_TOKEN`，底层真实密码永不进容器）：
+     - **PostgreSQL 原生代理（开启独立 PG 且托管节点代理在线时注入）**：
+       - `DATABASE_URL`：`postgres://fnd_app_<ws>_<app>:<TOKEN>@<agent_host>:15432/app_<ws>_<app>?sslmode=disable`
+       - 拆散变量：`FNDECK_PG_HOST`、`FNDECK_PG_PORT`、`FNDECK_PG_USER`、`FNDECK_PG_PASS`、`FNDECK_PG_DATABASE`、`FNDECK_PG_SCHEMA`
+       - 后端连接自动兼容 Trust / Cleartext / MD5 / SCRAM-SHA-256（支持 PG 14~19），完整支持预处理语句、事务、ORM 与第三方开源镜像，与 `/data/v1/sql` 共享同一应用独立 Schema。
+     - **Redis 原生代理（托管 Redis 节点代理在线时注入）**：
+       - `REDIS_URL`：`redis://:<TOKEN>@<agent_host>:16379/0`
+       - 拆散变量：`FNDECK_REDIS_HOST`、`FNDECK_REDIS_PORT`、`FNDECK_REDIS_PASS`、`FNDECK_REDIS_DB`
+       - 自动为全部键附加带 Cluster Hash Tag 的租户前缀 `fnd:r:{app:<id>}:`（支持 `SELECT 0..15`、String/Hash/List/Set/ZSet/Bitmap/Stream/Lua/MULTI/PubSub，透明兼容底层单机/哨兵/Cluster），屏蔽 `FLUSHALL`/`CONFIG`/`ACL` 等高危管理命令；键空间与 HTTP `/data/v1/kv`（`fnd:kv:{app:<id>}:`）隔离互不覆盖，且迁移与销毁时自动全量搬迁/清理。
+3. **统一快照同步、精准计量与秒级强断连（零 Hub 数据面压力）**
+   - Hub 通过 `sync_data_proxy` 按最小权限原则向各托管数据节点 Agent 下发路由快照（SHA-256 判重、零明文令牌传输），并在宿主机防火墙中仅放行受控 Agent 代理端口（严禁放行底层 5432/6379）。
+   - Agent 本地对 HTTP、PG 线协议（按 `CommandComplete` 与 `DataRow` 字节）与 Redis 线协议（按读写命令字节）统一精准累计 RU/WU 随心跳增量上报 Hub 记账（发送失败无损回滚防漏计）；欠费、冻结、限额或迁移冻结态下发至 Agent 后，新请求实时拦截且活跃 PG/Redis 代理长连接立即主动断开。
 
 ### 4.3 运行期多实例自发现接口
 面向游戏大厅、匹配服或有状态服务集群，应用容器在运行期可凭自动注入的 `FNDECK_DATA_URL` 与 `Authorization: Bearer $FNDECK_DATA_TOKEN` 直接查询本应用的跨节点实例分布、实时连接负载与在线边缘网关主机列表：
@@ -211,8 +221,8 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`, `active_plan`）；全局 PAT 省略 `workspace` 或传 `"*"` 时跨全部有权访问的工作空间（含单应用协作）聚合列出 |
 | `create_app` | `slug` | `workspace`, `pool_slug`(留空自动选首个在线节点池), `mode`(`code`/`image`, 默认 `code`), `runtime`(`node`/`bun`/`python`, `code` 轨道默认 `node`), `auth_mode`(`public`/`token`, 默认 `public`), `enable_postgres`(默认 `false`) | 新建应用摘要（含公网 `url`、绑定免费套餐 `active_plan`）与可选 `access_token`。**强制绑定平台免费套餐且关闭超额按量（零扣费）**，受用户组免费应用数与节点池权限约束；单应用协作者不能在他人空间新建应用 |
 | `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `chunked_upload`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，支持大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 整包直传或分片上传） |
-| `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（源码兼容主流无服务器函数、FastAPI / Flask 与原生 WebSocket `export default { fetch(req, envOrServer, ctx), websocket }` 标准写法，支持通过 `ctx.upgrade(req, { data })` 或 `server.upgrade(req, { data })` 在升级阶段鉴权与注入初始上下文） |
-| `deploy_image` | `app`, `image` | `port`(主端口，默认 `8080`), `port_routes`(可选多端口路径映射数组 `[{"path":"/api","port":8081}]`，仅纯 Docker 节点生效), `command`, `note` | `release_id`, `status`, `url` |
+| `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（数据访问可按需二选一：免驱动 `FNDECK_DATA_URL` HTTP 代理，或标准驱动直连 Agent 线协议代理 `DATABASE_URL`/`FNDECK_PG_*` 与 `REDIS_URL`/`FNDECK_REDIS_*`；源码兼容标准 Fetch/WebSocket 与 FastAPI/Flask） |
+| `deploy_image` | `app`, `image` | `port`(主端口，默认 `8080`), `port_routes`(可选多端口路径映射数组 `[{"path":"/api","port":8081}]`，仅纯 Docker 节点生效), `command`, `note` | `release_id`, `status`, `url`（自动注入 HTTP 代理与原生 PG/Redis 线协议代理环境变量，第三方开源镜像无需改造即可接入平台内置 PG/Redis） |
 | `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除) | 无 | 已生效的键名列表（不回显密文值） |
 | `query_kv` | `app`, `action`(`list`/`get`/`set`/`delete`) | `key`, `prefix`, `value` | 对应 KV 结果（自动适配 Redis/PG 后端，方便 AI 联调验证） |
 | `query_app_sql` | `app`, `sql` | `params`(参数数组), `statements`(多语句事务批处理), `enable_postgres`(未开启时可自动补开) | `columns`, `rows`, `rows_affected`, `truncated`（方便 AI 直接在应用独立 Schema 建表、跑迁移与查库验收） |

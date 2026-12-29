@@ -1,7 +1,7 @@
-// Package dataproxy 负责 Hub 侧的数据节点 Agent 就近代理编排：
-//  1. 按应用绑定的托管 PG/Redis 节点解析优先承接该应用 /data/v1/* 的在线数据节点 Agent 与内网地址；
+// Package dataproxy 负责 Hub 侧的数据节点 Agent 就近三协议代理编排：
+//  1. 按应用绑定的托管 PG/Redis 节点解析优先承接该应用的 HTTP（:18081）、PG 线协议（:15432）与 Redis 线协议（:16379）在线代理地址；
 //  2. 按最小权限原则为每个数据节点 Agent 裁剪下发数据代理快照（SHA-256 判重，无变化 0 字节跳过）；
-//  3. 接收 Agent 心跳上报的精确 RU/WU 用量增量并写入计费计量器，欠费/超限/迁移冻结秒级下发拦截。
+//  3. 接收 Agent 心跳上报的精确 RU/WU 用量增量并写入计费计量器，欠费/超限/迁移冻结秒级下发拦截并踢断活跃长连接。
 package dataproxy
 
 import (
@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -36,6 +37,30 @@ import (
 type dataNodeExtra struct {
 	MasterName     string                   `json:"master_name,omitempty"`
 	ManagedMembers []dpv1.ManagedMemberMeta `json:"managed_members,omitempty"`
+}
+
+// AppDataEndpoints 汇总应用当前解析到的就近数据节点 Agent 三协议接入端点。
+type AppDataEndpoints struct {
+	HTTPNodeUID  string
+	HTTPBaseURL  string // 不含 /data/v1
+	PGNodeUID    string
+	PGHost       string
+	PGPort       int
+	RedisNodeUID string
+	RedisHost    string
+	RedisPort    int
+}
+
+// HasAnyProxy 返回是否至少命中了任意一种就近 Agent 数据代理。
+func (e AppDataEndpoints) HasAnyProxy() bool {
+	return e.HTTPBaseURL != "" || (e.PGHost != "" && e.PGPort > 0) || (e.RedisHost != "" && e.RedisPort > 0)
+}
+
+// Equal 比较两份数据代理端点是否完全一致（用于迁移切流时判断是否需要刷新容器环境变量）。
+func (e AppDataEndpoints) Equal(other AppDataEndpoints) bool {
+	return e.HTTPBaseURL == other.HTTPBaseURL &&
+		e.PGHost == other.PGHost && e.PGPort == other.PGPort &&
+		e.RedisHost == other.RedisHost && e.RedisPort == other.RedisPort
 }
 
 // Coordinator 管理全集群数据节点 Agent 的就近数据代理快照下发与用量回收。
@@ -113,7 +138,7 @@ func (c *Coordinator) OnAgentConnect(_ context.Context, nodeUID string) {
 	c.ScheduleSync()
 }
 
-// OnAgentHeartbeat 处理 Agent 心跳携带的就近数据代理精确 RU/WU 增量，并在首次发现开启数据代理时触发快照下发。
+// OnAgentHeartbeat 处理 Agent 心跳携带的就近数据代理精确 RU/WU 增量，并在首次发现开启任意协议代理时触发快照下发。
 func (c *Coordinator) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb tunnel.HeartbeatPayload) {
 	if len(hb.DataUsageDeltas) > 0 {
 		meter := billing.DefaultMeter()
@@ -123,7 +148,7 @@ func (c *Coordinator) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb t
 				continue
 			}
 			meter.RecordDataUsage(ctx, d.AppID, d.RU, d.WU)
-			// 记账后立即核查该应用是否刚刚触顶限额，若是则秒级推送最新拦截态给 Agent
+			// 记账后立即核查该应用是否刚刚触顶限额，若是则秒级推送最新拦截态给 Agent 并强断活跃连接
 			if meta, err := meter.ResolveAppOwnerMeta(ctx, d.AppID); err == nil && meta != nil {
 				if reason := meter.CheckAllowed(ctx, meta.OwnerUserID, d.AppID, billing.CheckKindDataWrite); reason != nil {
 					needReSync = true
@@ -134,7 +159,7 @@ func (c *Coordinator) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb t
 			c.ScheduleSync()
 		}
 	}
-	if hb.DataProxyPort > 0 {
+	if hb.DataProxyPort > 0 || hb.PGProxyPort > 0 || hb.RedisProxyPort > 0 {
 		c.hashMu.Lock()
 		_, synced := c.lastSentHash[nodeUID]
 		c.hashMu.Unlock()
@@ -144,17 +169,23 @@ func (c *Coordinator) OnAgentHeartbeat(ctx context.Context, nodeUID string, hb t
 	}
 }
 
-// ResolveAppDataBaseURL 解析指定应用优先使用的就近数据节点 Agent 基地址（不含 /data/v1）。
-// 若该应用未绑定托管在在线数据代理 Agent 上的 PG/Redis，则返回空字符串（调用方平滑回退 Hub）。
-func (c *Coordinator) ResolveAppDataBaseURL(ctx context.Context, appRec *entity.Apps) (nodeUID string, baseURL string) {
+// ResolveAppDataEndpoints 解析指定应用优先使用的就近数据节点 Agent 三协议接入端点（HTTP / PG / Redis）。
+func (c *Coordinator) ResolveAppDataEndpoints(ctx context.Context, appRec *entity.Apps) AppDataEndpoints {
 	if appRec == nil || c.hub == nil {
-		return "", ""
+		return AppDataEndpoints{}
 	}
 	state, err := c.loadTopologyState(ctx)
 	if err != nil {
-		return "", ""
+		return AppDataEndpoints{}
 	}
-	return c.selectProxyForApp(appRec, state)
+	return c.resolveEndpointsForApp(appRec, state)
+}
+
+// ResolveAppDataBaseURL 解析指定应用优先使用的就近 HTTP 数据代理基地址（不含 /data/v1）。
+// 若该应用未绑定托管在在线数据代理 Agent 上的 PG/Redis，则返回空字符串（调用方平滑回退 Hub）。
+func (c *Coordinator) ResolveAppDataBaseURL(ctx context.Context, appRec *entity.Apps) (nodeUID string, baseURL string) {
+	ep := c.ResolveAppDataEndpoints(ctx, appRec)
+	return ep.HTTPNodeUID, ep.HTTPBaseURL
 }
 
 // SyncAll 构建所有在线且开启数据代理的 Agent 快照，仅向哈希发生变化的本地会话下发 CmdSyncDataProxy。
@@ -168,33 +199,52 @@ func (c *Coordinator) SyncAll(ctx context.Context) {
 	}
 
 	hubAPIURL := resolveHubPublicBaseURL()
-	byAgent := make(map[string][]tunnel.DataProxyAppEntry)
+	byAgent := make(map[string]map[int64]tunnel.DataProxyAppEntry)
+
+	addEntryToAgent := func(uid string, entry tunnel.DataProxyAppEntry) {
+		if uid == "" {
+			return
+		}
+		m, ok := byAgent[uid]
+		if !ok {
+			m = make(map[int64]tunnel.DataProxyAppEntry)
+			byAgent[uid] = m
+		}
+		m[entry.AppID] = entry
+	}
 
 	for _, a := range state.apps {
 		if a == nil || strings.TrimSpace(a.DataTokenHash) == "" {
 			continue
 		}
-		agentUID, _ := c.selectProxyForApp(a, state)
-		if agentUID == "" {
+		ep := c.resolveEndpointsForApp(a, state)
+		if !ep.HasAnyProxy() {
 			continue
 		}
 		entry := c.buildAppEntry(ctx, a, state)
 		if entry == nil {
 			continue
 		}
-		byAgent[agentUID] = append(byAgent[agentUID], *entry)
+		addEntryToAgent(ep.HTTPNodeUID, *entry)
+		addEntryToAgent(ep.PGNodeUID, *entry)
+		addEntryToAgent(ep.RedisNodeUID, *entry)
 	}
 
-	// 仅对直连在本 Hub 实例且已启用数据代理的在线 Agent 下发快照（含空列表清理旧应用）
+	// 仅对直连在本 Hub 实例且已启用任意数据代理监听的在线 Agent 下发快照（含空列表清理旧应用）
 	localUIDs := c.hub.OnlineLocalNodeUIDs()
 	for _, uid := range localUIDs {
 		meta, ok := c.hub.AgentMeta(uid)
-		if !ok || meta.DataProxyPort <= 0 {
+		if !ok || (meta.DataProxyPort <= 0 && meta.PGProxyPort <= 0 && meta.RedisProxyPort <= 0) {
 			continue
 		}
-		apps := byAgent[uid]
-		sort.Slice(apps, func(i, j int) bool { return apps[i].AppID < apps[j].AppID })
-		if apps == nil {
+		var apps []tunnel.DataProxyAppEntry
+		if m := byAgent[uid]; len(m) > 0 {
+			apps = make([]tunnel.DataProxyAppEntry, 0, len(m))
+			for _, e := range m {
+				apps = append(apps, e)
+			}
+			sort.Slice(apps, func(i, j int) bool { return apps[i].AppID < apps[j].AppID })
+		} else {
 			apps = []tunnel.DataProxyAppEntry{}
 		}
 		snap := tunnel.DataProxySnapshot{
@@ -283,23 +333,15 @@ func (c *Coordinator) loadTopologyState(ctx context.Context) (*topologyState, er
 	return st, nil
 }
 
-// selectProxyForApp 为应用挑选最合适的在线托管数据节点 Agent 及可达基地址（不含 /data/v1）：
-// 优先级：1. 若应用算力所在节点本身即托管该应用的 PG 或 Redis 成员（本机最优）；
-//         2. 应用绑定 PG 数据节点的托管 writer/在线成员 Agent；
-//         3. 应用绑定（或平台默认）Redis 数据节点的托管在线成员 Agent。
-func (c *Coordinator) selectProxyForApp(appRec *entity.Apps, st *topologyState) (string, string) {
-	if appRec == nil || st == nil || c.hub == nil {
-		return "", ""
-	}
-	assignedUID := st.nodeUIDByID[appRec.AssignedNodeId]
+type proxyCandidate struct {
+	nodeUID string
+	host    string
+	isPG    bool
+	writer  bool
+}
 
-	type candidate struct {
-		nodeUID string
-		host    string
-		isPG    bool
-		writer  bool
-	}
-	var cands []candidate
+func (c *Coordinator) collectCandidatesForApp(appRec *entity.Apps, st *topologyState) []proxyCandidate {
+	var cands []proxyCandidate
 	collectFromDataNode := func(dnID int64, isPG bool) {
 		if dnID <= 0 {
 			return
@@ -313,7 +355,7 @@ func (c *Coordinator) selectProxyForApp(appRec *entity.Apps, st *topologyState) 
 			if uid == "" {
 				continue
 			}
-			cands = append(cands, candidate{
+			cands = append(cands, proxyCandidate{
 				nodeUID: uid,
 				host:    strings.TrimSpace(m.Host),
 				isPG:    isPG,
@@ -332,11 +374,56 @@ func (c *Coordinator) selectProxyForApp(appRec *entity.Apps, st *topologyState) 
 	if redisNodeID > 0 {
 		collectFromDataNode(redisNodeID, false)
 	}
+	return cands
+}
+
+func (c *Coordinator) resolveCandidateHost(cd proxyCandidate, meta tunnel.AgentRuntimeMeta) string {
+	if h := strings.TrimSpace(meta.DataProxyHost); h != "" {
+		return h
+	}
+	if cd.host != "" {
+		return cd.host
+	}
+	if explicitURL := strings.TrimSpace(meta.DataProxyURL); explicitURL != "" {
+		if u, err := url.Parse(explicitURL); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+	}
+	return pickReachableHostIP(c.hub.HostIPs(cd.nodeUID))
+}
+
+func (c *Coordinator) resolveEndpointsForApp(appRec *entity.Apps, st *topologyState) AppDataEndpoints {
+	var out AppDataEndpoints
+	if appRec == nil || st == nil || c.hub == nil {
+		return out
+	}
+	cands := c.collectCandidatesForApp(appRec, st)
 	if len(cands) == 0 {
-		return "", ""
+		return out
+	}
+	assignedUID := st.nodeUIDByID[appRec.AssignedNodeId]
+
+	// 1. HTTP 数据代理（:18081）
+	out.HTTPNodeUID, out.HTTPBaseURL = c.pickHTTPProxy(assignedUID, cands)
+
+	// 2. PG 原生线协议代理（:15432）：仅当应用开启 PG 时解析，优先选托管 PG 成员节点（同机 -> writer -> 其他 PG 成员 -> 回落 HTTP 代理节点）
+	if appRec.EnablePostgres && appRec.PgNodeId > 0 {
+		out.PGNodeUID, out.PGHost, out.PGPort = c.pickWireProxy(assignedUID, cands, true)
 	}
 
-	resolveOnlineURL := func(cd candidate) string {
+	// 3. Redis 原生 RESP 协议代理（:16379）：优先选托管 Redis 成员节点（同机 -> master -> 其他 Redis 成员 -> 回落 HTTP 代理节点）
+	redisNodeID := appRec.RedisNodeId
+	if redisNodeID <= 0 {
+		redisNodeID = st.defaultRedis
+	}
+	if redisNodeID > 0 {
+		out.RedisNodeUID, out.RedisHost, out.RedisPort = c.pickWireProxy(assignedUID, cands, false)
+	}
+	return out
+}
+
+func (c *Coordinator) pickHTTPProxy(assignedUID string, cands []proxyCandidate) (string, string) {
+	resolveOnlineURL := func(cd proxyCandidate) string {
 		if !c.hub.IsOnline(cd.nodeUID) {
 			return ""
 		}
@@ -347,17 +434,13 @@ func (c *Coordinator) selectProxyForApp(appRec *entity.Apps, st *topologyState) 
 		if explicit := strings.TrimRight(strings.TrimSpace(meta.DataProxyURL), "/"); explicit != "" {
 			return explicit
 		}
-		host := cd.host
-		if host == "" {
-			host = pickReachableHostIP(c.hub.HostIPs(cd.nodeUID))
-		}
+		host := c.resolveCandidateHost(cd, meta)
 		if host == "" {
 			return ""
 		}
 		return "http://" + net.JoinHostPort(host, strconv.Itoa(meta.DataProxyPort))
 	}
 
-	// 1. 同机房/同机优先：若算力节点本身就是数据节点成员
 	if assignedUID != "" {
 		for _, cd := range cands {
 			if cd.nodeUID == assignedUID {
@@ -367,7 +450,6 @@ func (c *Coordinator) selectProxyForApp(appRec *entity.Apps, st *topologyState) 
 			}
 		}
 	}
-	// 2. PG writer 成员优先
 	for _, cd := range cands {
 		if cd.isPG && cd.writer {
 			if u := resolveOnlineURL(cd); u != "" {
@@ -375,7 +457,6 @@ func (c *Coordinator) selectProxyForApp(appRec *entity.Apps, st *topologyState) 
 			}
 		}
 	}
-	// 3. PG 其他成员
 	for _, cd := range cands {
 		if cd.isPG {
 			if u := resolveOnlineURL(cd); u != "" {
@@ -383,7 +464,6 @@ func (c *Coordinator) selectProxyForApp(appRec *entity.Apps, st *topologyState) 
 			}
 		}
 	}
-	// 4. Redis 成员（writer/master 优先）
 	for _, cd := range cands {
 		if !cd.isPG && cd.writer {
 			if u := resolveOnlineURL(cd); u != "" {
@@ -401,6 +481,73 @@ func (c *Coordinator) selectProxyForApp(appRec *entity.Apps, st *topologyState) 
 	return "", ""
 }
 
+func (c *Coordinator) pickWireProxy(assignedUID string, cands []proxyCandidate, forPG bool) (string, string, int) {
+	resolveWire := func(cd proxyCandidate) (string, int) {
+		if !c.hub.IsOnline(cd.nodeUID) {
+			return "", 0
+		}
+		meta, ok := c.hub.AgentMeta(cd.nodeUID)
+		if !ok {
+			return "", 0
+		}
+		port := meta.RedisProxyPort
+		if forPG {
+			port = meta.PGProxyPort
+		}
+		if port <= 0 {
+			return "", 0
+		}
+		host := c.resolveCandidateHost(cd, meta)
+		if host == "" {
+			return "", 0
+		}
+		return host, port
+	}
+
+	// 1. 同机房/同机且匹配目标引擎的成员优先
+	if assignedUID != "" {
+		for _, cd := range cands {
+			if cd.isPG == forPG && cd.nodeUID == assignedUID {
+				if h, p := resolveWire(cd); h != "" && p > 0 {
+					return cd.nodeUID, h, p
+				}
+			}
+		}
+	}
+	// 2. 目标引擎 writer/master 成员优先
+	for _, cd := range cands {
+		if cd.isPG == forPG && cd.writer {
+			if h, p := resolveWire(cd); h != "" && p > 0 {
+				return cd.nodeUID, h, p
+			}
+		}
+	}
+	// 3. 目标引擎其他在线成员
+	for _, cd := range cands {
+		if cd.isPG == forPG {
+			if h, p := resolveWire(cd); h != "" && p > 0 {
+				return cd.nodeUID, h, p
+			}
+		}
+	}
+	// 4. 若该引擎节点为外部非托管库，但应用另一数据引擎托管在在线 Agent 上，也可由该就近 Agent 代为协议转发
+	if assignedUID != "" {
+		for _, cd := range cands {
+			if cd.nodeUID == assignedUID {
+				if h, p := resolveWire(cd); h != "" && p > 0 {
+					return cd.nodeUID, h, p
+				}
+			}
+		}
+	}
+	for _, cd := range cands {
+		if h, p := resolveWire(cd); h != "" && p > 0 {
+			return cd.nodeUID, h, p
+		}
+	}
+	return "", "", 0
+}
+
 func (c *Coordinator) buildAppEntry(ctx context.Context, a *entity.Apps, st *topologyState) *tunnel.DataProxyAppEntry {
 	entry := &tunnel.DataProxyAppEntry{
 		AppID:          a.Id,
@@ -411,8 +558,9 @@ func (c *Coordinator) buildAppEntry(ctx context.Context, a *entity.Apps, st *top
 		DataFrozen:     migrationguard.IsAppDataFrozen(ctx, a.Id),
 	}
 
-	// 解析 PG 低权限应用专属写/读连接串
+	// 解析 PG 低权限应用专属写/读连接串与代理用户名
 	if a.EnablePostgres && strings.TrimSpace(a.PgDsnCipher) != "" {
+		entry.PgProxyUser = pgschema.RoleNameForApp(a.WorkspaceId, a.Id)
 		if plainWrite, err := crypto.DecryptSecret(a.PgDsnCipher); err == nil && strings.TrimSpace(plainWrite) != "" {
 			entry.PgWriteDSN = strings.TrimSpace(plainWrite)
 			if dn := st.dataNodesByID[a.PgNodeId]; dn != nil && strings.TrimSpace(dn.ReadDsnCipher) != "" {
@@ -443,7 +591,7 @@ func (c *Coordinator) buildAppEntry(ctx context.Context, a *entity.Apps, st *top
 		return nil
 	}
 
-	// 核查账户欠费/冻结/数据配额耗尽态，下发给 Agent 实现内存级实时拦截
+	// 核查账户欠费/冻结/数据配额耗尽态，下发给 Agent 实现内存级实时拦截与踢断
 	if ownerID := st.wsOwnerByID[a.WorkspaceId]; ownerID > 0 {
 		if reason := billing.DefaultMeter().CheckAllowed(ctx, ownerID, a.Id, billing.CheckKindDataWrite); reason != nil {
 			entry.BlockedStatus = reason.HTTPStatus

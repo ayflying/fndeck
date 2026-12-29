@@ -46,6 +46,9 @@ type AgentRuntimeMeta struct {
 	SelfUpdateHint    string
 	DataProxyPort     int
 	DataProxyURL      string
+	PGProxyPort       int
+	RedisProxyPort    int
+	DataProxyHost     string
 }
 
 type agentSession struct {
@@ -517,7 +520,7 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 					as.hostIPs = append([]string(nil), hb.HostIPs...)
 					as.mu.Unlock()
 				}
-				if hb.AgentVersion != "" || hb.BuildCommit != "" || hb.RunningImage != "" || hb.SelfUpdateMethod != "" || hb.SelfUpdateHint != "" || hb.DataProxyPort > 0 || hb.DataProxyURL != "" {
+				if hb.AgentVersion != "" || hb.BuildCommit != "" || hb.RunningImage != "" || hb.SelfUpdateMethod != "" || hb.SelfUpdateHint != "" || hb.DataProxyPort > 0 || hb.DataProxyURL != "" || hb.PGProxyPort > 0 || hb.RedisProxyPort > 0 || hb.DataProxyHost != "" {
 					as.mu.Lock()
 					if hb.AgentVersion != "" {
 						as.meta.AgentVersion = strings.TrimSpace(hb.AgentVersion)
@@ -536,6 +539,15 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 					}
 					if strings.TrimSpace(hb.DataProxyURL) != "" {
 						as.meta.DataProxyURL = strings.TrimRight(strings.TrimSpace(hb.DataProxyURL), "/")
+					}
+					if hb.PGProxyPort > 0 {
+						as.meta.PGProxyPort = hb.PGProxyPort
+					}
+					if hb.RedisProxyPort > 0 {
+						as.meta.RedisProxyPort = hb.RedisProxyPort
+					}
+					if strings.TrimSpace(hb.DataProxyHost) != "" {
+						as.meta.DataProxyHost = strings.TrimSpace(hb.DataProxyHost)
 					}
 					as.mu.Unlock()
 				}

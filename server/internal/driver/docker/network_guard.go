@@ -114,13 +114,12 @@ func (d *Driver) inspectAppNetwork(ctx context.Context) (subnet string, needRecr
 	return subnet, false, nil
 }
 
-// syncEgressForSpec 在下发或重建应用容器前，将其声明的受控数据面地址（FNDECK_DATA_URL / DATABASE_URL）
-// 以及超管托管数据节点（含 PG 只读从库、外部托管 Redis）精确放行至宿主机 DOCKER-USER 白名单，
-// 确保封禁整个内网段的同时不影响应用调用内置数据 API 与托管数据服务。
+// syncEgressForSpec 在下发或重建应用容器前，将其声明的受控数据面地址（FNDECK_DATA_URL）
+// 以及平台下发的受控 Agent 线协议代理端点（PG :15432 / Redis :16379）精确放行至宿主机 DOCKER-USER 白名单，
+// 确保封禁整个内网段与底层真实数据库端口的同时不影响应用通过就近代理访问内置数据服务。
 func (d *Driver) syncEgressForSpec(ctx context.Context, spec tunnel.ReleaseSpec) {
 	d.registerAllowedEndpointsFromEnvAndURLs(
 		spec.EnvVars["FNDECK_DATA_URL"],
-		spec.EnvVars["DATABASE_URL"],
 	)
 	if len(spec.AllowedEgressEndpoints) > 0 {
 		d.registerAllowedHostPorts(spec.AllowedEgressEndpoints...)

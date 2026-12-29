@@ -421,19 +421,24 @@ func (r *redisKVStore) List(ctx context.Context, appID int64, prefix string, lim
 
 func (r *redisKVStore) PurgeApp(ctx context.Context, appID int64) error {
 	rc := r.clientFor(ctx, appID)
-	pattern := redisKVPrefix(appID) + "*"
-	keys, err := redisclient.ScanAllKeys(ctx, rc, pattern)
-	if err != nil {
-		return gerror.Wrap(err, "清理应用 Redis KV 失败")
+	patterns := []string{
+		redisKVPrefix(appID) + "*",
+		fmt.Sprintf("fnd:r:{app:%d}:*", appID),
 	}
-	const batchSize = 200
-	for i := 0; i < len(keys); i += batchSize {
-		end := i + batchSize
-		if end > len(keys) {
-			end = len(keys)
+	for _, pattern := range patterns {
+		keys, err := redisclient.ScanAllKeys(ctx, rc, pattern)
+		if err != nil {
+			return gerror.Wrap(err, "清理应用 Redis 数据失败")
 		}
-		if err = rc.Unlink(ctx, keys[i:end]...).Err(); err != nil {
-			return gerror.Wrap(err, "批量移除应用 Redis KV 失败")
+		const batchSize = 200
+		for i := 0; i < len(keys); i += batchSize {
+			end := i + batchSize
+			if end > len(keys) {
+				end = len(keys)
+			}
+			if err = rc.Unlink(ctx, keys[i:end]...).Err(); err != nil {
+				return gerror.Wrap(err, "批量移除应用 Redis 数据失败")
+			}
 		}
 	}
 	_ = rc.Del(ctx, redisKVBytesMetaKey(appID)).Err()

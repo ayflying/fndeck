@@ -128,18 +128,18 @@ func TestAgentDataProxyRoutingAuthGuardAndUsage(t *testing.T) {
 	// 6. 验证用量累计、心跳取出与失败无损回滚
 	srv.recordUsage(101, 3, 2)
 	srv.recordUsage(101, 4, 1)
-	port, _, deltas := srv.CollectDataProxyHeartbeat()
-	if port <= 0 || len(deltas) != 1 || deltas[0].AppID != 101 || deltas[0].RU != 7 || deltas[0].WU != 3 {
-		t.Fatalf("心跳增量收集异常: port=%d deltas=%+v", port, deltas)
+	hbInfo := srv.CollectDataProxyHeartbeat()
+	if hbInfo.HTTPPort <= 0 || len(hbInfo.Deltas) != 1 || hbInfo.Deltas[0].AppID != 101 || hbInfo.Deltas[0].RU != 7 || hbInfo.Deltas[0].WU != 3 {
+		t.Fatalf("心跳增量收集异常: info=%+v", hbInfo)
 	}
-	_, _, emptyDeltas := srv.CollectDataProxyHeartbeat()
-	if len(emptyDeltas) != 0 {
-		t.Fatalf("取出后内存桶应已清零，实际=%+v", emptyDeltas)
+	emptyInfo := srv.CollectDataProxyHeartbeat()
+	if len(emptyInfo.Deltas) != 0 {
+		t.Fatalf("取出后内存桶应已清零，实际=%+v", emptyInfo.Deltas)
 	}
-	srv.RestoreDataUsageDeltas(deltas)
-	_, _, restored := srv.CollectDataProxyHeartbeat()
-	if len(restored) != 1 || restored[0].RU != 7 || restored[0].WU != 3 {
-		t.Fatalf("失败回滚恢复增量异常: got=%+v", restored)
+	srv.RestoreDataUsageDeltas(hbInfo.Deltas)
+	restoredInfo := srv.CollectDataProxyHeartbeat()
+	if len(restoredInfo.Deltas) != 1 || restoredInfo.Deltas[0].RU != 7 || restoredInfo.Deltas[0].WU != 3 {
+		t.Fatalf("失败回滚恢复增量异常: got=%+v", restoredInfo.Deltas)
 	}
 
 	// 7. 辅助函数单测

@@ -1,5 +1,7 @@
-// Package agentdata 提供运行在托管数据节点 Agent 内的就近 PG / Redis HTTP 数据代理，
-// 使业务容器通过内网直接访问同机房 Agent 的 /data/v1/sql 与 /data/v1/kv，彻底卸载 Hub 数据面压力并保持精确计费。
+// Package agentdata 提供运行在托管数据节点 Agent 内的就近三协议数据代理：
+//   - HTTP 数据代理（默认 :18081）：承接 /data/v1/sql 与 /data/v1/kv，零驱动依赖，最适合轻量云函数与 AI 迷你工具；
+//   - PG 原生线协议代理（默认 :15432）：兼容 PostgreSQL v3 协议，支持标准 DATABASE_URL / FNDECK_PG_*，底层真实 PG 端口与密码永不暴露；
+//   - Redis 原生 RESP 协议代理（默认 :16379）：兼容 RESP2 与 Cluster/Sentinel/单机，按应用前缀硬隔离，支持 REDIS_URL / FNDECK_REDIS_*。
 package agentdata
 
 import (
@@ -16,21 +18,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
 
 const (
-	// DefaultListenAddr 为 Agent 本地数据代理默认监听地址（设为空或 off 可关闭）。
+	// DefaultListenAddr 为 Agent 本地 HTTP 数据代理默认监听地址（设为空或 off 可关闭）。
 	DefaultListenAddr = ":18081"
 )
 
-// Config 定义 Agent 本地数据代理启动配置。
+// Config 定义 Agent 本地三协议数据代理启动配置。
 type Config struct {
-	ListenAddr   string // 本地监听地址（如 ":18081" 或 "0.0.0.0:18081"）
-	AdvertiseURL string // 可选：对外显式宣告基地址（不含 /data/v1，如 "http://10.7.0.10:18081"）
-	FallbackHub  string // 初始回退 Hub HTTP 基地址（快照未到达前兜底，通常从 FNDECK_HUB_WS_URL 推导）
+	ListenAddr      string // HTTP 数据代理监听地址（默认 ":18081"，设为 off 关闭）
+	AdvertiseURL    string // 可选：对外显式宣告 HTTP 基地址（不含 /data/v1，如 "http://10.7.0.10:18081"）
+	PGListenAddr    string // PG 原生线协议代理监听地址（默认 ":15432"，设为 off 关闭）
+	RedisListenAddr string // Redis 原生 RESP 协议代理监听地址（默认 ":16379"，设为 off 关闭）
+	AdvertiseHost   string // 可选：对外显式宣告 PG/Redis 线协议代理主机（如 "10.7.0.10"）
+	FallbackHub     string // 初始回退 Hub HTTP 基地址（快照未到达前兜底，通常从 FNDECK_HUB_WS_URL 推导）
 }
 
 type usageBucket struct {
@@ -38,19 +44,42 @@ type usageBucket struct {
 	wu int64
 }
 
-// Server 承载 Agent 本地 /data/v1/* 就近数据代理服务。
+type wireKind uint8
+
+const (
+	wireKindPG wireKind = iota + 1
+	wireKindRedis
+)
+
+type activeWireConn struct {
+	id    uint64
+	kind  wireKind
+	dsn   string
+	conns []net.Conn
+}
+
+// Server 承载 Agent 本地 HTTP (/data/v1/*) + PG (:15432) + Redis (:16379) 就近数据代理服务。
 type Server struct {
 	cfg   Config
 	pools *poolManager
 
 	mu            sync.RWMutex
 	port          int
+	pgPort        int
+	redisPort     int
 	snapVersion   int64
 	hubBaseURL    string
 	hubProxy      *httputil.ReverseProxy
 	appsByToken   map[string]*tunnel.DataProxyAppEntry
+	appsByID      map[int64]*tunnel.DataProxyAppEntry
 	httpServer    *http.Server
 	listener      net.Listener
+	pgListener    net.Listener
+	redisListener net.Listener
+
+	wireMu    sync.Mutex
+	wireSeq   atomic.Uint64
+	wireConns map[int64]map[uint64]*activeWireConn
 
 	usageMu sync.Mutex
 	usage   map[int64]*usageBucket
@@ -62,6 +91,8 @@ func New(cfg Config) *Server {
 		cfg:         cfg,
 		pools:       newPoolManager(),
 		appsByToken: make(map[string]*tunnel.DataProxyAppEntry),
+		appsByID:    make(map[int64]*tunnel.DataProxyAppEntry),
+		wireConns:   make(map[int64]map[uint64]*activeWireConn),
 		usage:       make(map[int64]*usageBucket),
 	}
 	if base := strings.TrimRight(strings.TrimSpace(cfg.FallbackHub), "/"); base != "" {
@@ -84,53 +115,77 @@ func DeriveHubHTTPBaseURL(hubWSURL string) string {
 	return scheme + "://" + u.Host
 }
 
-// Start 启动 Agent 本地 HTTP 数据代理监听（异步服务，受 ctx 生命周期控制）。
+// Start 启动 Agent 本地 HTTP、PG 与 Redis 三协议数据代理监听（受 ctx 生命周期控制）。
 func (s *Server) Start(ctx context.Context) error {
-	addr := strings.TrimSpace(s.cfg.ListenAddr)
-	if addr == "" || strings.EqualFold(addr, "off") || strings.EqualFold(addr, "none") || addr == "0" {
-		return nil
-	}
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	tcpAddr, _ := ln.Addr().(*net.TCPAddr)
-	port := 0
-	if tcpAddr != nil {
-		port = tcpAddr.Port
-	}
+	var firstErr error
 
-	srv := &http.Server{
-		Handler:           s,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       90 * time.Second,
-	}
+	// 1. HTTP 数据代理（:18081）
+	if !isDisabledListenAddr(s.cfg.ListenAddr) {
+		ln, err := net.Listen("tcp", strings.TrimSpace(s.cfg.ListenAddr))
+		if err != nil {
+			firstErr = err
+		} else {
+			port := tcpListenerPort(ln)
+			srv := &http.Server{
+				Handler:           s,
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       90 * time.Second,
+			}
+			s.mu.Lock()
+			s.listener = ln
+			s.httpServer = srv
+			s.port = port
+			s.mu.Unlock()
 
-	s.mu.Lock()
-	s.listener = ln
-	s.httpServer = srv
-	s.port = port
-	s.mu.Unlock()
-
-	go func() {
-		if serveErr := srv.Serve(ln); serveErr != nil && serveErr != http.ErrServerClosed {
-			fmt.Fprintf(os.Stderr, "[agent-data-proxy] HTTP 监听异常退出: %v\n", serveErr)
+			go func() {
+				if serveErr := srv.Serve(ln); serveErr != nil && serveErr != http.ErrServerClosed {
+					fmt.Fprintf(os.Stderr, "[agent-data-proxy] HTTP 监听异常退出: %v\n", serveErr)
+				}
+			}()
 		}
-	}()
+	}
+
+	// 2. PG 原生线协议代理（:15432）
+	if err := s.startPGProxy(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "[agent-data-proxy] PG 线协议代理监听(%s)启动失败: %v\n", s.cfg.PGListenAddr, err)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	// 3. Redis 原生 RESP 协议代理（:16379）
+	if err := s.startRedisProxy(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "[agent-data-proxy] Redis 线协议代理监听(%s)启动失败: %v\n", s.cfg.RedisListenAddr, err)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
 	go func() {
 		<-ctx.Done()
 		_ = s.Stop(context.Background())
 	}()
-	return nil
+
+	// 只要至少成功开启一个协议监听即认为可运行，全部失败才返回错误
+	if s.Port() > 0 || s.PGProxyPort() > 0 || s.RedisProxyPort() > 0 {
+		return nil
+	}
+	return firstErr
 }
 
-// Stop 优雅关闭 Agent 本地数据代理并释放全部数据库连接池。
+// Stop 优雅关闭 Agent 本地全部数据代理监听、踢断全部活跃线协议连接并释放连接池。
 func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.httpServer
+	pgLn := s.pgListener
+	rdLn := s.redisListener
 	s.httpServer = nil
 	s.listener = nil
+	s.pgListener = nil
+	s.redisListener = nil
 	s.port = 0
+	s.pgPort = 0
+	s.redisPort = 0
 	s.mu.Unlock()
 
 	var err error
@@ -139,20 +194,31 @@ func (s *Server) Stop(ctx context.Context) error {
 		err = srv.Shutdown(shutCtx)
 		cancel()
 	}
+	if pgLn != nil {
+		_ = pgLn.Close()
+	}
+	if rdLn != nil {
+		_ = rdLn.Close()
+	}
+	s.closeAllWireConns()
 	s.pools.closeAll()
 	return err
 }
 
-// Port 返回当前实际监听的数据代理端口（未启用时返回 0）。
+// Port 返回当前实际监听的 HTTP 数据代理端口（未启用时返回 0）。
 func (s *Server) Port() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.port
 }
 
-// HandleSyncDataProxy 实现 tunnel.DataProxyHandler，原子应用 Hub 下发的最新数据代理快照并回收无用连接池。
+// HandleSyncDataProxy 实现 tunnel.DataProxyHandler：
+// 1. 原子替换 Hub 下发的最新数据代理快照；
+// 2. 回收不再使用的 PG/Redis 连接池；
+// 3. 立即踢断已冻结、欠费拦截、被移除或底层 DSN 变更的应用活跃 PG/Redis 代理长连接。
 func (s *Server) HandleSyncDataProxy(_ context.Context, snap tunnel.DataProxySnapshot) error {
 	byToken := make(map[string]*tunnel.DataProxyAppEntry, len(snap.Apps))
+	byID := make(map[int64]*tunnel.DataProxyAppEntry, len(snap.Apps))
 	activePG := make(map[string]struct{}, len(snap.Apps)*2)
 	activeRedis := make(map[string]struct{}, len(snap.Apps))
 
@@ -162,39 +228,47 @@ func (s *Server) HandleSyncDataProxy(_ context.Context, snap tunnel.DataProxySna
 		if hash == "" || cp.AppID <= 0 {
 			continue
 		}
-		byToken[hash] = &cp
-		if cp.PgWriteDSN != "" {
-			activePG[strings.TrimSpace(cp.PgWriteDSN)] = struct{}{}
+		entry := &cp
+		byToken[hash] = entry
+		byID[entry.AppID] = entry
+		if entry.PgWriteDSN != "" {
+			activePG[strings.TrimSpace(entry.PgWriteDSN)] = struct{}{}
 		}
-		if cp.PgReadDSN != "" {
-			activePG[strings.TrimSpace(cp.PgReadDSN)] = struct{}{}
+		if entry.PgReadDSN != "" {
+			activePG[strings.TrimSpace(entry.PgReadDSN)] = struct{}{}
 		}
-		if cp.RedisDSN != "" {
-			activeRedis[redisPoolKey(cp.RedisDSN, cp.RedisMaster)] = struct{}{}
+		if entry.RedisDSN != "" {
+			activeRedis[redisPoolKey(entry.RedisDSN, entry.RedisMaster)] = struct{}{}
 		}
 	}
 
 	s.mu.Lock()
 	s.snapVersion = snap.Version
 	s.appsByToken = byToken
+	s.appsByID = byID
 	if hubURL := strings.TrimRight(strings.TrimSpace(snap.HubAPIURL), "/"); hubURL != "" && hubURL != s.hubBaseURL {
 		s.hubBaseURL = hubURL
 		s.hubProxy = buildReverseProxy(hubURL)
 	}
 	s.mu.Unlock()
 
+	s.reconcileWireConns(byID)
 	s.pools.retain(activePG, activeRedis)
 	return nil
 }
 
-// CollectDataProxyHeartbeat 返回当前监听端口、显式宣告地址及自上次心跳以来精确累积的 RU/WU 增量（原子取出清零）。
-func (s *Server) CollectDataProxyHeartbeat() (int, string, []tunnel.DataUsageDelta) {
+// CollectDataProxyHeartbeat 返回当前三协议监听端口、显式宣告地址及自上次心跳以来精确累积的 RU/WU 增量（原子取出清零）。
+func (s *Server) CollectDataProxyHeartbeat() tunnel.DataProxyHeartbeatInfo {
 	s.mu.RLock()
-	port := s.port
-	adv := strings.TrimRight(strings.TrimSpace(s.cfg.AdvertiseURL), "/")
+	httpPort := s.port
+	pgPort := s.pgPort
+	rdPort := s.redisPort
+	advURL := strings.TrimRight(strings.TrimSpace(s.cfg.AdvertiseURL), "/")
+	advHost := strings.TrimSpace(s.cfg.AdvertiseHost)
 	s.mu.RUnlock()
-	if port <= 0 {
-		return 0, "", nil
+
+	if httpPort <= 0 && pgPort <= 0 && rdPort <= 0 {
+		return tunnel.DataProxyHeartbeatInfo{}
 	}
 
 	s.usageMu.Lock()
@@ -213,7 +287,15 @@ func (s *Server) CollectDataProxyHeartbeat() (int, string, []tunnel.DataUsageDel
 		s.usage = make(map[int64]*usageBucket)
 	}
 	s.usageMu.Unlock()
-	return port, adv, deltas
+
+	return tunnel.DataProxyHeartbeatInfo{
+		HTTPPort:      httpPort,
+		HTTPURL:       advURL,
+		PGPort:        pgPort,
+		RedisPort:     rdPort,
+		AdvertiseHost: advHost,
+		Deltas:        deltas,
+	}
 }
 
 // RestoreDataUsageDeltas 在心跳发送失败时把未送达 Hub 的计量增量无损放回内存桶，防止漏计。
@@ -250,6 +332,89 @@ func (s *Server) recordUsage(appID, ru, wu int64) {
 	b.ru += ru
 	b.wu += wu
 	s.usageMu.Unlock()
+}
+
+func (s *Server) canAcceptWireConn(appID int64, kind wireKind, maxAllowed int) bool {
+	s.wireMu.Lock()
+	defer s.wireMu.Unlock()
+	m := s.wireConns[appID]
+	cnt := 0
+	for _, c := range m {
+		if c != nil && c.kind == kind {
+			cnt++
+		}
+	}
+	return cnt < maxAllowed
+}
+
+func (s *Server) registerWireConn(appID int64, kind wireKind, dsn string, conns ...net.Conn) uint64 {
+	id := s.wireSeq.Add(1)
+	s.wireMu.Lock()
+	m, ok := s.wireConns[appID]
+	if !ok {
+		m = make(map[uint64]*activeWireConn)
+		s.wireConns[appID] = m
+	}
+	m[id] = &activeWireConn{
+		id:    id,
+		kind:  kind,
+		dsn:   strings.TrimSpace(dsn),
+		conns: conns,
+	}
+	s.wireMu.Unlock()
+	return id
+}
+
+func (s *Server) unregisterWireConn(appID int64, id uint64) {
+	s.wireMu.Lock()
+	if m, ok := s.wireConns[appID]; ok {
+		delete(m, id)
+		if len(m) == 0 {
+			delete(s.wireConns, appID)
+		}
+	}
+	s.wireMu.Unlock()
+}
+
+// reconcileWireConns 在快照刷新时主动断开冻结、欠费、下线或底层 DSN 变更的 PG/Redis 代理长连接。
+func (s *Server) reconcileWireConns(latest map[int64]*tunnel.DataProxyAppEntry) {
+	var toClose []net.Conn
+	s.wireMu.Lock()
+	for appID, m := range s.wireConns {
+		entry := latest[appID]
+		for id, wc := range m {
+			kill := false
+			if entry == nil || entry.DataFrozen || entry.BlockedStatus > 0 {
+				kill = true
+			} else if wc.kind == wireKindPG {
+				if !entry.EnablePostgres || strings.TrimSpace(entry.PgWriteDSN) == "" || strings.TrimSpace(entry.PgWriteDSN) != wc.dsn {
+					kill = true
+				}
+			} else if wc.kind == wireKindRedis {
+				if strings.TrimSpace(entry.RedisDSN) == "" || strings.TrimSpace(entry.RedisDSN) != wc.dsn {
+					kill = true
+				}
+			}
+			if kill {
+				toClose = append(toClose, wc.conns...)
+				delete(m, id)
+			}
+		}
+		if len(m) == 0 {
+			delete(s.wireConns, appID)
+		}
+	}
+	s.wireMu.Unlock()
+
+	for _, c := range toClose {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+}
+
+func (s *Server) closeAllWireConns() {
+	s.reconcileWireConns(nil)
 }
 
 func (s *Server) lookupAppByAuthHeader(authHeader string) (*tunnel.DataProxyAppEntry, bool) {

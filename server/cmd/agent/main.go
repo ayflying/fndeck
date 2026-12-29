@@ -38,6 +38,9 @@ func main() {
 		selfUpdateHelper bool
 		dataProxyAddr    string
 		dataProxyURL     string
+		pgProxyAddr      string
+		redisProxyAddr   string
+		dataProxyHost    string
 	)
 
 	flag.StringVar(&hubWSURL, "hub", os.Getenv("FNDECK_HUB_WS_URL"), "Hub WebSocket 隧道地址（如 wss://fn.example.com/agent/connect）")
@@ -52,8 +55,11 @@ func main() {
 	flag.StringVar(&kourierAddr, "kourier-addr", envOr("FNDECK_KOURIER_ADDR", "kourier-internal.kourier-system.svc.cluster.local:80"), "K3s 集群内 Knative 内部入口地址")
 	flag.BoolVar(&kubeInsec, "kube-insecure", false, "是否跳过 K8s API TLS 证书校验（仅测试用）")
 	flag.BoolVar(&selfUpdateHelper, "self-update-helper", false, "内部模式：以短命自更新辅助容器身份执行容器替换")
-	flag.StringVar(&dataProxyAddr, "data-proxy-addr", envOr("FNDECK_DATA_PROXY_ADDR", agentdata.DefaultListenAddr), "Agent 本地 PG/Redis 就近数据代理监听地址（默认 :18081，设为 off 关闭）")
-	flag.StringVar(&dataProxyURL, "data-proxy-url", os.Getenv("FNDECK_DATA_PROXY_URL"), "可选：Agent 本地数据代理对外宣告地址（不含 /data/v1，如 http://10.7.0.10:18081）")
+	flag.StringVar(&dataProxyAddr, "data-proxy-addr", envOr("FNDECK_DATA_PROXY_ADDR", agentdata.DefaultListenAddr), "Agent 本地 HTTP 就近数据代理监听地址（默认 :18081，设为 off 关闭）")
+	flag.StringVar(&dataProxyURL, "data-proxy-url", os.Getenv("FNDECK_DATA_PROXY_URL"), "可选：Agent 本地 HTTP 数据代理对外宣告地址（不含 /data/v1，如 http://10.7.0.10:18081）")
+	flag.StringVar(&pgProxyAddr, "pg-proxy-addr", envOr("FNDECK_PG_PROXY_ADDR", agentdata.DefaultPGProxyListenAddr), "Agent 本地 PG 原生线协议代理监听地址（默认 :15432，设为 off 关闭）")
+	flag.StringVar(&redisProxyAddr, "redis-proxy-addr", envOr("FNDECK_REDIS_PROXY_ADDR", agentdata.DefaultRedisProxyListenAddr), "Agent 本地 Redis 原生 RESP 协议代理监听地址（默认 :16379，设为 off 关闭）")
+	flag.StringVar(&dataProxyHost, "data-proxy-host", os.Getenv("FNDECK_DATA_PROXY_HOST"), "可选：Agent 本地 PG/Redis 线协议代理对外宣告主机 IP/域名")
 	flag.Parse()
 
 	if selfUpdateHelper {
@@ -122,14 +128,18 @@ func main() {
 	})
 
 	dataProxy := agentdata.New(agentdata.Config{
-		ListenAddr:   dataProxyAddr,
-		AdvertiseURL: dataProxyURL,
-		FallbackHub:  agentdata.DeriveHubHTTPBaseURL(hubWSURL),
+		ListenAddr:      dataProxyAddr,
+		AdvertiseURL:    dataProxyURL,
+		PGListenAddr:    pgProxyAddr,
+		RedisListenAddr: redisProxyAddr,
+		AdvertiseHost:   dataProxyHost,
+		FallbackHub:     agentdata.DeriveHubHTTPBaseURL(hubWSURL),
 	})
 	if dpErr := dataProxy.Start(ctx); dpErr != nil {
-		fmt.Fprintf(os.Stderr, "警告：启动 Agent 本地数据代理（%s）失败，将回退由 Hub 代理数据面：%v\n", dataProxyAddr, dpErr)
-	} else if dataProxy.Port() > 0 {
-		fmt.Printf("fndeck Agent 就近数据代理已启动：listen=%s (port=%d)\n", dataProxyAddr, dataProxy.Port())
+		fmt.Fprintf(os.Stderr, "警告：启动 Agent 本地数据代理失败，将回退由 Hub 代理数据面：%v\n", dpErr)
+	} else if dataProxy.Port() > 0 || dataProxy.PGProxyPort() > 0 || dataProxy.RedisProxyPort() > 0 {
+		fmt.Printf("fndeck Agent 就近数据代理已启动：http=%d, pg=%d, redis=%d\n",
+			dataProxy.Port(), dataProxy.PGProxyPort(), dataProxy.RedisProxyPort())
 		defer func() {
 			_ = dataProxy.Stop(context.Background())
 		}()
@@ -174,9 +184,9 @@ func (d *monitoredDriver) HandleSyncDataProxy(ctx context.Context, snap tunnel.D
 	return d.dataProxy.HandleSyncDataProxy(ctx, snap)
 }
 
-func (d *monitoredDriver) CollectDataProxyHeartbeat() (int, string, []tunnel.DataUsageDelta) {
+func (d *monitoredDriver) CollectDataProxyHeartbeat() tunnel.DataProxyHeartbeatInfo {
 	if d.dataProxy == nil {
-		return 0, "", nil
+		return tunnel.DataProxyHeartbeatInfo{}
 	}
 	return d.dataProxy.CollectDataProxyHeartbeat()
 }

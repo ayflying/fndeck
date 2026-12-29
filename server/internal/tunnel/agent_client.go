@@ -46,10 +46,10 @@ type SelfUpdateHandler interface {
 	HandleSelfUpdate(ctx context.Context, req SelfUpdateRequest) (*SelfUpdateResult, error)
 }
 
-// DataProxyHandler 为支持就近 PG/Redis 数据代理的可选扩展接口（运行在托管数据节点上的 Agent 实现）。
+// DataProxyHandler 为支持就近 HTTP + PG/Redis 线协议数据代理的可选扩展接口（运行在托管数据节点上的 Agent 实现）。
 type DataProxyHandler interface {
 	HandleSyncDataProxy(ctx context.Context, snap DataProxySnapshot) error
-	CollectDataProxyHeartbeat() (port int, advertiseURL string, deltas []DataUsageDelta)
+	CollectDataProxyHeartbeat() DataProxyHeartbeatInfo
 	RestoreDataUsageDeltas(deltas []DataUsageDelta)
 }
 
@@ -239,11 +239,14 @@ func (c *AgentClient) sendHeartbeat(ctx context.Context, session *yamux.Session,
 	var takenDeltas []DataUsageDelta
 	dpHandler, hasDataProxy := c.Handler.(DataProxyHandler)
 	if hasDataProxy {
-		dpPort, dpURL, deltas := dpHandler.CollectDataProxyHeartbeat()
-		hb.DataProxyPort = dpPort
-		hb.DataProxyURL = dpURL
-		hb.DataUsageDeltas = deltas
-		takenDeltas = deltas
+		info := dpHandler.CollectDataProxyHeartbeat()
+		hb.DataProxyPort = info.HTTPPort
+		hb.DataProxyURL = info.HTTPURL
+		hb.PGProxyPort = info.PGPort
+		hb.RedisProxyPort = info.RedisPort
+		hb.DataProxyHost = info.AdvertiseHost
+		hb.DataUsageDeltas = info.Deltas
+		takenDeltas = info.Deltas
 	}
 	if state != nil {
 		state.slim(&hb, time.Now())

@@ -85,8 +85,8 @@
   - 应用级 `least_conn` / `round_robin` / `consistent_hash`（Jump Consistent Hash 粘性分房路由）与运行期 `/data/v1/endpoints` 自发现。
 - **分级内置数据层与数据节点 Agent 就近代理**：
   1. **KV 存储**：优先对接 Redis / Valkey（支持单机/哨兵/Cluster 分片，4 段 O(1) Lua 原子脚本），未配置自动降级回 PG `app_kv`。
-  2. **独立 PG Schema 纯代理**：统一通过免驱动 `/data/v1/sql`（单条免事务 1-RTT 直跑 + 自动读写分离）与 `/data/v1/sql/batch` 原子事务代理接入（专属低权限角色隔离，容器永不接触底层数据库端口与密码），支持独立 PG/Redis 数据池纳管与跨算力池一键全量迁移。
-  3. **数据节点 Agent 就近代理**：托管 PG / Redis 所在节点的 `fndeck-agent` 默认开启内网数据代理端口（`:18081`），由 Hub 下发最小权限路由快照并随心跳精确回收 RU/WU 增量，让算力容器就近读写同机房 PG/Redis，彻底卸载 Hub 数据面压力（外部无 Agent 数据库平滑回退 Hub）。
+  2. **独立 PG Schema 与 Redis 双协议代理**：同时提供免驱动 HTTP 代理（`/data/v1/sql` 单条 1-RTT 直跑 + 读写分离、`/data/v1/sql/batch` 原子事务与 `/data/v1/kv/*`）以及原生线协议代理（`DATABASE_URL` + `FNDECK_PG_*`、`REDIS_URL` + `FNDECK_REDIS_*`，兼容任意标准驱动、ORM 与第三方开源容器镜像），容器永不接触底层真实数据库端口与密码，支持独立 PG/Redis 数据池纳管与跨算力池一键全量迁移。
+  3. **数据节点 Agent 就近三协议代理**：托管 PG / Redis 所在节点的 `fndeck-agent` 默认开启 HTTP（`:18081`）、PG v3（`:15432`）与 Redis RESP（`:16379`）三协议就近代理，由 Hub 下发最小权限路由快照并随心跳精确回收 RU/WU 增量，欠费/冻结/迁移时秒级拦截并主动踢断活跃长连接，彻底卸载 Hub 数据面压力（外部无 Agent 数据库 HTTP 接口平滑回退 Hub）。
   4. **云存储与对象存储**：内置 `/data/v1/files` 应用云存储，代码包与静态产物支持对接任意 S3 兼容对象存储（如 MinIO / RustFS）或本地卷。
 - **完整治理、计费与多入口**：
   - 多用户 + 空间/应用双层协作者 RBAC（支持按昵称/用户名/邮箱搜索选人）+ 用户组配额 + 支持跨空间动态调整作用域的 PAT + OIDC 单点登录、自定义域名（含原生 SNI HTTPS 证书热加载）、分布式防重 Cron、按量计费/应用包月套餐、主动 Webhook 告警与审计日志。

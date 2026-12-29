@@ -784,8 +784,8 @@ async function confirmDeleteNode() {
                 required
                 :help="
                   engineType === 'pg'
-                    ? '此 IP 会同时用于三处访问：\n1. 数据节点 Agent 就近代理（/data/v1/sql，默认 :18081）供算力容器内网访问\n2. Hub 探活、数据迁移与回退代理\n3. PG 从库流复制默认连接主库地址\n\n请填写 Hub、算力节点与集群成员都能互通的组网/内网 IP（如 10.7.x.x），不要填 127.0.0.1。'
-                    : '此 IP 会同时用于三处访问：\n1. 数据节点 Agent 就近代理（/data/v1/kv，默认 :18081）供算力容器内网访问\n2. Hub 探活、数据迁移与回退代理\n3. Redis 哨兵 / Cluster 对外宣告地址（announce-ip）\n\n请填写 Hub、算力节点与集群成员都能互通的组网/内网 IP（如 10.7.x.x），不要填 127.0.0.1。'
+                    ? '此 IP 会同时用于三处访问：\n1. 数据节点 Agent 就近代理（HTTP :18081 与 PG 原生线协议 :15432）供算力容器内网访问\n2. Hub 探活、数据迁移与回退代理\n3. PG 从库流复制默认连接主库地址\n\n请填写 Hub、算力节点与集群成员都能互通的组网/内网 IP（如 10.7.x.x），不要填 127.0.0.1。'
+                    : '此 IP 会同时用于三处访问：\n1. 数据节点 Agent 就近代理（HTTP :18081 与 Redis 原生线协议 :16379）供算力容器内网访问\n2. Hub 探活、数据迁移与回退代理\n3. Redis 哨兵 / Cluster 对外宣告地址（announce-ip）\n\n请填写 Hub、算力节点与集群成员都能互通的组网/内网 IP（如 10.7.x.x），不要填 127.0.0.1。'
                 "
               >
                 <input v-model="autoForm.host" class="deck-input font-mono-num" placeholder="10.7.107.102" />

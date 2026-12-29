@@ -242,8 +242,12 @@ async def hello(name: str = "world"):
             ['PORT', '始终注入', '容器内部统一监听端口（默认 8080）'],
             ['FNDECK_APP_ID / FNDECK_RELEASE_ID / FNDECK_WORKSPACE_ID', '始终注入', '当前应用 ID、发布版本 ID 与所属工作空间 ID'],
             ['FNDECK_NODE_UID / FNDECK_INSTANCE_ID', '始终注入', '所在算力节点标识与当前副本标识（如 r0 或 Pod 名），便于分房注册与日志排障'],
-            ['FNDECK_DATA_URL', '始终注入', '内置数据代理 HTTP API 基地址（优先指向托管 PG/Redis 所在节点的就近 Agent 代理如 http://10.7.x.x:18081/data/v1，无 Agent 时回退 Hub）'],
-            ['FNDECK_DATA_TOKEN', '始终注入', '仅限当前应用命名空间有效的受限数据访问令牌（以 Bearer 认证调用）'],
+            ['FNDECK_DATA_URL', '始终注入', '【方式一：HTTP 代理】内置数据代理 HTTP 基地址（优先指向托管数据节点 Agent :18081，无 Agent 时回退 Hub）'],
+            ['FNDECK_DATA_TOKEN', '始终注入', '仅限当前应用命名空间有效的受限数据访问令牌（同时用于 HTTP Bearer 鉴权与原生 PG/Redis 代理密码认证）'],
+            ['DATABASE_URL', '开启独立 PG 且托管节点代理在线时注入', '【方式二：原生 PG 线协议代理】指向数据节点 Agent :15432，兼容任意标准 PG 驱动/ORM/第三方容器镜像'],
+            ['FNDECK_PG_HOST / PORT / USER / PASS / DATABASE / SCHEMA', '开启独立 PG 且托管节点代理在线时注入', '【方式二：PG 拆散变量】与 DATABASE_URL 同步注入，方便不支持标准 DSN 的框架直接拼接读取'],
+            ['REDIS_URL', '托管 Redis 节点代理在线时注入', '【方式二：原生 Redis RESP 协议代理】指向数据节点 Agent :16379，按应用前缀硬隔离且透明兼容单机/哨兵/Cluster'],
+            ['FNDECK_REDIS_HOST / PORT / PASS / DB', '托管 Redis 节点代理在线时注入', '【方式二：Redis 拆散变量】与 REDIS_URL 同步注入（DB 支持 0~15，均映射至本应用专属前缀）'],
           ],
         },
       ],
@@ -318,13 +322,23 @@ await fetch(\`\${DATA_URL}/kv/lock:room-101?expected_version=\${lockItem.version
     },
     {
       id: 'postgres',
-      title: '6. 云关系数据库 PostgreSQL（纯代理与 Agent 就近执行）',
-      shortTitle: 'PostgreSQL',
-      badge: '关系型数据',
-      summary: '应用可一键开通独立隔离 PostgreSQL Schema（app_<ws_id>_<app_id>）与专属低权限角色（无法访问平台主表或其他应用 Schema），全平台统一采用免驱动 HTTP SQL 代理接入，并优先由托管数据节点 Agent 就近直连执行。',
+      title: '6. 内置 PostgreSQL 与 Redis（双代理模式：HTTP API / 原生线协议）',
+      shortTitle: 'PG 与 Redis',
+      badge: '双模式数据层',
+      summary: '平台彻底隐藏底层真实 PG（5432）与 Redis（6379）端口及密码，统一由托管数据节点 Agent 就近提供两种纯代理接入方式，开发者与 AI 可按业务形态自由二选一（亦可混用）。',
+      tables: [
+        {
+          caption: '两种内置数据接入方式对比（均可实时精确计量 RU/WU、欠费/迁移秒级强拦截，零 Hub 数据面压力）',
+          headers: ['接入方式', '自动注入变量', '适用场景', '隔离与兼容性'],
+          rows: [
+            ['方式一：HTTP 数据代理（Agent :18081）', 'FNDECK_DATA_URL + FNDECK_DATA_TOKEN', '轻量云函数、单文件脚本、AI 迷你工具（免装数据库驱动）', '支持 /data/v1/sql（1-RTT 单条直跑 + 读写分离）、/sql/batch 原子事务、/kv/* O(1) Lua 原子锁/CAS'],
+            ['方式二：原生 PG / Redis 线协议代理（Agent :15432 / :16379）', 'DATABASE_URL + FNDECK_PG_*；REDIS_URL + FNDECK_REDIS_*', 'ORM 框架（GoFrame/GORM/Prisma/SQLAlchemy）、高并发事务、第三方开源 Docker 镜像零改造', '兼容原生 PG v3（预处理/事务/COPY）与 Redis RESP2（Hash/List/Set/ZSet/Stream/PubSub/MULTI），按应用角色与键前缀强制隔离'],
+          ],
+        },
+      ],
       codes: [
         {
-          title: '免驱动 HTTP SQL 代理与原子事务批处理示例',
+          title: '方式一：免驱动 HTTP SQL 代理与原子事务批处理示例',
           lang: 'javascript',
           code: `const DATA_URL = process.env.FNDECK_DATA_URL;
 const HEADERS = {
@@ -354,13 +368,29 @@ await fetch(\`\${DATA_URL}/sql/batch\`, {
   }),
 });`,
         },
+        {
+          title: '方式二：原生 PG / Redis 协议代理接入示例（标准驱动零改造）',
+          lang: 'javascript',
+          code: `import pg from 'pg';
+import Redis from 'ioredis';
+
+// 1. 原生 PG 驱动直连 Agent :15432 代理（亦可读取 FNDECK_PG_HOST/PORT/USER/PASS/DATABASE/SCHEMA）
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const { rows } = await pool.query('SELECT id, player FROM highscores ORDER BY id DESC LIMIT $1', [20]);
+
+// 2. 原生 Redis 驱动直连 Agent :16379 代理（亦可读取 FNDECK_REDIS_HOST/PORT/PASS/DB）
+// 代理自动隔离本应用键前缀并透明适配底层单机/哨兵/Cluster，支持 String/Hash/List/Set/ZSet/PubSub/MULTI
+const redis = new Redis(process.env.REDIS_URL);
+await redis.hset('room:101', { status: 'playing', players: '4' });
+const room = await redis.hgetall('room:101');`,
+        },
       ],
       callout: {
-        title: '纯代理模式与数据节点 Agent 就近执行规则',
+        title: '托管数据节点 Agent 就近三协议代理规则',
         items: [
-          '统一纯代理（不暴露数据库直连端口）：容器统一经 FNDECK_DATA_URL + FNDECK_DATA_TOKEN 访问 /data/v1/sql（单条免冗余事务 1-RTT 直跑，支持自动读写分离）与 /data/v1/sql/batch（多语句原子事务），严禁应用容器直连底层 PG/Redis 端口，彻底杜绝连接数打爆与绕过计费风险。',
-          '数据节点 Agent 就近加速（卸载 Hub 压力）：托管 PG / Redis 所在节点的 Agent 默认开启内网数据代理端口（:18081），由 Hub 下发最小权限路由快照；容器发版时 FNDECK_DATA_URL 自动指向就近 Agent，SQL 与 KV 读写完全不经 Hub，云存储与实例自发现自动透明透传回 Hub。',
-          '实时精确计量与欠费拦截：所有 SQL 与 KV 请求按响应/请求字节精确计算 RU/WU 并随心跳汇总至 Hub；欠费、冻结、超限或迁移冻结窗口通过快照秒级同步到数据节点 Agent 实时返回 402/429/503。',
+          '底层数据库零直连暴露：无论走 HTTP（:18081）还是原生线协议（PG :15432 / Redis :16379），应用容器都只连接同机房数据节点 Agent，真实 PG 5432 / Redis 6379 端口与底层密码永不进入业务容器，宿主机防火墙仅放行受控代理端口。',
+          '数据互通与隔离说明：PG 的 HTTP /data/v1/sql 与原生 DATABASE_URL 共享同一个应用独立 Schema（app_<ws_id>_<app_id>）；Redis 原生线协议代理使用独立应用前缀 fnd:r:{app:<id>}:*，与 HTTP KV 的 fnd:kv:{app:<id>}:* 隔离互不覆盖，且跨集群迁移与应用销毁会自动同步搬迁/清理。',
+          '实时精确计量与秒级断连：Agent 本地按每条 SQL/命令字节与行数精准累计 RU/WU 随心跳上报 Hub；欠费、冻结、限额或迁移冻结态下发至 Agent 后，新请求实时拦截且活跃 PG/Redis 长连接立即强断。',
         ],
       },
     },

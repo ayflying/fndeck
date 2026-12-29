@@ -476,9 +476,9 @@ func (s *Service) executeMigrationAsync(migID int64) {
 		if mig.TargetRedisNodeId != mig.SourceRedisNodeId || mig.MigrateRedis {
 			candidate.RedisNodeId = mig.TargetRedisNodeId
 		}
-		_, oldProxyBase := dataproxy.Default().ResolveAppDataBaseURL(ctx, state.appRec)
-		_, newProxyBase := dataproxy.Default().ResolveAppDataBaseURL(ctx, &candidate)
-		needRefreshDataURL := state.appRec.ActiveReleaseId > 0 && oldProxyBase != newProxyBase
+		oldProxyEP := dataproxy.Default().ResolveAppDataEndpoints(ctx, state.appRec)
+		newProxyEP := dataproxy.Default().ResolveAppDataEndpoints(ctx, &candidate)
+		needRefreshDataURL := state.appRec.ActiveReleaseId > 0 && !oldProxyEP.Equal(newProxyEP)
 		if !needRefreshDataURL {
 			reason := "同计算池数据迁移无需重启容器（切流后代理快照自动指向新数据集群）"
 			s.updateMigStage(ctx, mig, consts.MigrationStageDeployTarget, 85, reason)

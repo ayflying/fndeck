@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/dataproxy"
+	"github.com/ayflying/fndeck/server/internal/service/pgschema"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
 	"github.com/ayflying/fndeck/server/internal/tunnel"
 )
@@ -491,8 +493,9 @@ func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
 	pullAlways bool,
 ) (*tunnel.ApplyReleaseResult, error) {
 	scaleCfg := parseScaleConfig(appRec.ScaleConfigJson, targetNode.DriverType)
-	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel)
-	allowedEgress := s.collectControlledEgressEndpoints(ctx, appRec)
+	dataEP := dataproxy.Default().ResolveAppDataEndpoints(ctx, appRec)
+	envVars := s.buildRuntimeEnvMap(ctx, ws, appRec, rel, dataEP)
+	allowedEgress := collectControlledEgressEndpoints(dataEP)
 
 	artifactURL := ""
 	if rel.ArtifactPath != "" {
@@ -550,7 +553,7 @@ func (s *Service) dispatchReleaseToSpecificNodeWithOpts(
 	return &res, nil
 }
 
-func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases) map[string]string {
+func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces, appRec *entity.Apps, rel *entity.AppReleases, dataEP dataproxy.AppDataEndpoints) map[string]string {
 	res := make(map[string]string)
 	// 1. 先加载用户自定义加密环境变量（历史残留的系统保留键仅允许 FNDECK_DATA_TOKEN，绝不覆盖平台注入变量）
 	var envs []*entity.AppEnvs
@@ -564,12 +567,14 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 		}
 	}
 
-	// 2. 最后注入系统保留变量，确保系统级端口、应用标识与数据代理基地址始终优先且不可被用户覆盖。
-	// 平台统一收敛为纯数据代理模式：优先指向托管 PG/Redis 所在节点的就近 Agent 数据代理（不经 Hub），
-	// 无在线就近数据代理时平滑回退 Hub /data/v1。
+	// 2. 注入系统保留变量：同时提供两套纯代理接入方式，底层真实 PG/Redis 端口与密码永不暴露：
+	//    方式 A（HTTP 代理）：FNDECK_DATA_URL（优先指向就近 Agent :18081，无则回退 Hub）+ FNDECK_DATA_TOKEN；
+	//    方式 B（原生线协议代理）：DATABASE_URL + FNDECK_PG_*（指向就近 Agent :15432）与 REDIS_URL + FNDECK_REDIS_*（指向就近 Agent :16379）。
 	dataBaseURL := artifactDownloadBaseURL()
-	if _, agentDataBase := dataproxy.Default().ResolveAppDataBaseURL(ctx, appRec); agentDataBase != "" {
-		dataBaseURL = agentDataBase
+	if dataEP.HTTPBaseURL != "" {
+		dataBaseURL = dataEP.HTTPBaseURL
+	}
+	if dataEP.HasAnyProxy() {
 		dataproxy.Default().ScheduleSync()
 	}
 	res["PORT"] = fmt.Sprintf("%d", rel.ContainerPort)
@@ -577,13 +582,55 @@ func (s *Service) buildRuntimeEnvMap(ctx context.Context, ws *entity.Workspaces,
 	res["FNDECK_RELEASE_ID"] = fmt.Sprintf("%d", rel.Id)
 	res["FNDECK_WORKSPACE_ID"] = fmt.Sprintf("%d", ws.Id)
 	res["FNDECK_DATA_URL"] = dataBaseURL + "/data/v1"
+
+	dataToken := strings.TrimSpace(res["FNDECK_DATA_TOKEN"])
+	if appRec.EnablePostgres && dataEP.PGHost != "" && dataEP.PGPort > 0 && dataToken != "" {
+		pgUser := pgschema.RoleNameForApp(ws.Id, appRec.Id)
+		pgDB := strings.TrimSpace(appRec.PgSchemaName)
+		if pgDB == "" {
+			pgDB = pgUser
+		}
+		pgPortStr := strconv.Itoa(dataEP.PGPort)
+		res["DATABASE_URL"] = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable",
+			url.PathEscape(pgUser), url.QueryEscape(dataToken), net.JoinHostPort(dataEP.PGHost, pgPortStr), url.PathEscape(pgDB))
+		res["FNDECK_PG_HOST"] = dataEP.PGHost
+		res["FNDECK_PG_PORT"] = pgPortStr
+		res["FNDECK_PG_USER"] = pgUser
+		res["FNDECK_PG_PASS"] = dataToken
+		res["FNDECK_PG_DATABASE"] = pgDB
+		res["FNDECK_PG_SCHEMA"] = pgDB
+	}
+	if dataEP.RedisHost != "" && dataEP.RedisPort > 0 && dataToken != "" {
+		rdPortStr := strconv.Itoa(dataEP.RedisPort)
+		res["REDIS_URL"] = fmt.Sprintf("redis://:%s@%s/0",
+			url.QueryEscape(dataToken), net.JoinHostPort(dataEP.RedisHost, rdPortStr))
+		res["FNDECK_REDIS_HOST"] = dataEP.RedisHost
+		res["FNDECK_REDIS_PORT"] = rdPortStr
+		res["FNDECK_REDIS_PASS"] = dataToken
+		res["FNDECK_REDIS_DB"] = "0"
+	}
 	return res
 }
 
-// collectControlledEgressEndpoints 收集该应用需要写入宿主机 DOCKER-USER 出网白名单的平台受控端点。
-// 纯数据代理模式下严禁向应用容器直接放行底层 PG/Redis 数据库端口，仅放行数据代理地址（FNDECK_DATA_URL 已由 Agent 自动解析放行）。
-func (s *Service) collectControlledEgressEndpoints(ctx context.Context, appRec *entity.Apps) []string {
-	return nil
+// collectControlledEgressEndpoints 收集该应用需要写入宿主机 DOCKER-USER 出网白名单的平台受控 Agent 代理端点。
+// 严禁放行底层真实 PG/Redis 端口，仅放行托管数据节点 Agent 的线协议代理端口（:15432 / :16379）；HTTP 代理端口由 FNDECK_DATA_URL 自动放行。
+func collectControlledEgressEndpoints(dataEP dataproxy.AppDataEndpoints) []string {
+	var out []string
+	seen := make(map[string]struct{}, 2)
+	add := func(host string, port int) {
+		host = strings.TrimSpace(host)
+		if host == "" || port <= 0 || port > 65535 {
+			return
+		}
+		ep := net.JoinHostPort(host, strconv.Itoa(port))
+		if _, dup := seen[ep]; !dup {
+			seen[ep] = struct{}{}
+			out = append(out, ep)
+		}
+	}
+	add(dataEP.PGHost, dataEP.PGPort)
+	add(dataEP.RedisHost, dataEP.RedisPort)
+	return out
 }
 
 // extractHostPortsFromDSN 从单节点或多节点逗号分隔 DSN（如 Redis Cluster：redis://:pass@10.7.107.102:16380,10.7.166.87:16380

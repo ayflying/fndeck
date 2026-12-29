@@ -33,6 +33,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.RLock()
 		ver := s.snapVersion
 		appCnt := len(s.appsByToken)
+		httpPort := s.port
+		pgPort := s.pgPort
+		redisPort := s.redisPort
 		s.mu.RUnlock()
 		_ = writeAPIJSON(w, http.StatusOK, apiEnvelope{
 			Code: 0,
@@ -40,6 +43,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"status":           "ok",
 				"snapshot_version": ver,
 				"apps":             appCnt,
+				"http_port":        httpPort,
+				"pg_port":          pgPort,
+				"redis_port":       redisPort,
 			},
 		})
 		return
