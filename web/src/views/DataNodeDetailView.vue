@@ -23,6 +23,7 @@ import { getDataNodeDetailApi, listDataNodeMigrationsApi, removeDataNodeMemberAp
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import PageHeader from '@/components/ui/PageHeader.vue';
+import BaseModal from '@/components/ui/BaseModal.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
@@ -57,10 +58,16 @@ const migrateModalOpen = ref(false);
 const migrateInitialAppId = ref<number | undefined>(undefined);
 const migrations = ref<DataNodeAppMigrationItem[]>([]);
 const expandedMigId = ref<number>(0);
+const migHistoryOpen = ref(false);
 const provLogOpen = ref(false);
 let migPollTimer: number | null = null;
 let provPollTimer: number | null = null;
 let lastRunningCount = 0;
+
+// 仅在存在进行中/排队中的迁移任务时在主界面展示实时进度卡；已结束任务自动收起至「迁移记录」弹窗
+const activeMigrations = computed(() =>
+  migrations.value.filter((m) => m.status === 'running' || m.status === 'pending'),
+);
 
 const isProvisionRunning = computed(
   () => detail.value?.node.status === 'provisioning' || detail.value?.node.provision_task?.status === 'running',
@@ -155,9 +162,12 @@ async function loadMigrations() {
     } else if (curRunning === 0 && migPollTimer !== null) {
       stopMigPolling();
     }
-    // 任意一批/单个任务刚完成时自动刷新节点详情，让绑定应用数实时归零
+    // 任意一批/单个任务刚完成时自动刷新节点详情，让绑定应用数实时归零并在全部完成时提示
     if (lastRunningCount > curRunning) {
       void loadDetail();
+      if (curRunning === 0) {
+        toast.success('数据集群平滑迁移任务已全部结束');
+      }
     }
     lastRunningCount = curRunning;
   } catch {
@@ -329,6 +339,15 @@ onBeforeUnmount(() => {
           <Loader2 v-if="isProvisionRunning" class="w-3.5 h-3.5 animate-spin" style="color: var(--accent)" />
           <Terminal v-else class="w-3.5 h-3.5" />
           {{ isProvisionRunning ? `创建进度 ${detail.node.provision_task.progress}%` : '创建日志' }}
+        </button>
+        <button
+          v-if="isSuperAdmin && migrations.length > 0 && activeMigrations.length === 0"
+          type="button"
+          class="deck-btn"
+          @click="migHistoryOpen = true"
+        >
+          <ArrowRightLeft class="w-3.5 h-3.5" />
+          迁移记录 ({{ migrations.length }})
         </button>
         <button type="button" class="deck-btn" :disabled="loading" @click="loadDetail(false)">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
@@ -686,8 +705,8 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 近期应用平滑迁移进度 -->
-      <section v-if="isSuperAdmin && migrations.length > 0" class="deck-panel overflow-hidden">
+      <!-- 进行中的应用平滑迁移进度（全部结束后自动收起，历史记录可在右上角「迁移记录」查看） -->
+      <section v-if="isSuperAdmin && activeMigrations.length > 0" class="deck-panel overflow-hidden">
         <div class="px-4 py-3 border-b flex items-center justify-between gap-2" style="border-color: var(--border-line)">
           <div class="flex items-center gap-2">
             <ArrowRightLeft class="w-4 h-4" style="color: var(--accent)" />
@@ -699,7 +718,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <div class="divide-y" style="border-color: var(--border-line)">
-          <div v-for="m in migrations" :key="m.id" class="px-4 py-3 flex flex-col gap-2 text-xs">
+          <div v-for="m in activeMigrations" :key="m.id" class="px-4 py-3 flex flex-col gap-2 text-xs">
             <div class="flex items-center justify-between gap-3 flex-wrap">
               <div class="flex items-center gap-2 flex-wrap font-mono-num">
                 <StatusBadge :value="m.status" />
@@ -856,6 +875,56 @@ onBeforeUnmount(() => {
       @close="provLogOpen = false"
       @refresh="loadDetail(false)"
     />
+
+    <!-- 历史平滑迁移记录按需查看弹窗 -->
+    <BaseModal
+      :open="migHistoryOpen"
+      title="数据集群历史迁移记录"
+      subtitle="展示近期已完成或已回退的应用平滑迁移审计与执行日志"
+      width="lg"
+      @close="migHistoryOpen = false"
+    >
+      <div class="divide-y max-h-[60vh] overflow-y-auto" style="border-color: var(--border-line)">
+        <div v-for="m in migrations" :key="m.id" class="py-3 flex flex-col gap-2 text-xs">
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <div class="flex items-center gap-2 flex-wrap font-mono-num">
+              <StatusBadge :value="m.status" />
+              <span class="font-semibold">{{ m.app_slug || `app#${m.app_id}` }}</span>
+              <span style="color: var(--text-muted)">({{ m.workspace_slug || '-' }})</span>
+              <span style="color: var(--text-secondary)">
+                {{
+                  m.migrate_pg
+                    ? `PG #${m.source_pg_node_id} → #${m.target_pg_node_id}`
+                    : `Redis #${m.source_redis_node_id} → #${m.target_redis_node_id}`
+                }}
+              </span>
+              <span class="px-1.5 py-0.5 rounded text-[11px]" style="background: var(--bg-subtle); color: var(--text-secondary)">
+                {{ migStageLabel(m.stage) }} · {{ m.progress }}%
+              </span>
+            </div>
+            <button
+              type="button"
+              class="underline cursor-pointer"
+              style="color: var(--accent)"
+              @click="expandedMigId = expandedMigId === m.id ? 0 : m.id"
+            >
+              {{ expandedMigId === m.id ? '收起日志' : '查看日志' }}
+            </button>
+          </div>
+          <div v-if="m.error_message" class="text-[11px]" style="color: var(--danger)">
+            {{ m.error_message }}
+          </div>
+          <pre
+            v-if="expandedMigId === m.id && m.logs_text"
+            class="m-0 p-2.5 rounded text-[11px] font-mono-num overflow-x-auto max-h-48"
+            style="background: var(--bg-subtle); color: var(--text-secondary)"
+          >{{ m.logs_text }}</pre>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="deck-btn" @click="migHistoryOpen = false">关闭</button>
+      </template>
+    </BaseModal>
 
     <ConfirmModal
       :open="!!removeTarget"
