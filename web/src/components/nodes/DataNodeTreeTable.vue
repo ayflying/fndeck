@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import {
   Activity,
   ArrowLeftRight,
@@ -8,8 +8,10 @@ import {
   Cpu,
   ExternalLink,
   GitBranchPlus,
+  Loader2,
   Pencil,
   SlidersHorizontal,
+  Terminal,
   Trash2,
 } from 'lucide-vue-next';
 import type { DataNodeDetailRes, DataNodeItem, DataNodeMemberDetail } from '@/types/api';
@@ -19,6 +21,7 @@ import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import SwitchRoleModal from './SwitchRoleModal.vue';
+import DataNodeProvisionLogModal from './DataNodeProvisionLogModal.vue';
 
 const props = defineProps<{
   engineType: 'pg' | 'redis';
@@ -53,6 +56,23 @@ const removingMember = ref(false);
 
 // Redis Cluster 主从角色切换弹窗
 const switchRoleCtx = ref<{ node: DataNodeItem; member: DataNodeMemberDetail } | null>(null);
+
+// 创建/扩容进度与日志弹窗（仅记录节点 ID，随列表自动轮询实时更新进度与日志）
+const logModalNodeId = ref<number | null>(null);
+const logModalNode = computed<DataNodeItem | null>(
+  () => props.nodes.find((n) => n.id === logModalNodeId.value) || null,
+);
+const activeProvisioningNodes = computed<DataNodeItem[]>(() =>
+  props.nodes.filter((n) => n.status === 'provisioning' || n.provision_task?.status === 'running'),
+);
+
+function isNodeProvisioning(n: DataNodeItem) {
+  return n.status === 'provisioning' || n.provision_task?.status === 'running';
+}
+
+function openProvisionLogs(nodeId: number) {
+  logModalNodeId.value = nodeId;
+}
 
 function toggleCollapse(nodeId: number) {
   const next = !expandedMap[nodeId];
@@ -202,7 +222,71 @@ function handleRoleSwitched() {
 </script>
 
 <template>
-  <div class="deck-panel overflow-hidden">
+  <div class="w-full flex flex-col gap-3">
+    <!-- 正在后台创建 / 扩容中的数据节点进度列表 -->
+    <div
+      v-if="activeProvisioningNodes.length > 0"
+      class="deck-panel p-4 border flex flex-col gap-3"
+      style="border-color: var(--accent); background: var(--accent-soft)"
+    >
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2 text-xs font-semibold" style="color: var(--accent)">
+          <Loader2 class="w-4 h-4 animate-spin shrink-0" />
+          <span>
+            正在后台部署 {{ activeProvisioningNodes.length }} 个 {{ engineLabel }} 任务（自动每 2.5 秒刷新状态）
+          </span>
+        </div>
+        <span class="text-[11px]" style="color: var(--text-secondary)">
+          部署在后台持续执行，可随时切换页面或点击查看完整日志
+        </span>
+      </div>
+      <div class="flex flex-col gap-2">
+        <div
+          v-for="item in activeProvisioningNodes"
+          :key="`prov-${item.id}`"
+          class="rounded-md border px-3 py-2.5 flex flex-col gap-1.5"
+          style="border-color: var(--border-line); background: var(--bg-surface)"
+        >
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="font-semibold text-xs truncate" style="color: var(--text-primary)">
+                {{ item.name }}
+              </span>
+              <span class="text-[11px] font-mono-num" style="color: var(--text-muted)">
+                {{ item.provision_task?.action === 'provision_member' ? `扩容成员 ${item.provision_task?.target || ''}` : modeLabel(item.mode) }}
+              </span>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <span class="font-mono-num text-xs font-semibold" style="color: var(--accent)">
+                {{ item.provision_task?.progress ?? 10 }}%
+              </span>
+              <button
+                type="button"
+                class="deck-btn deck-btn-sm"
+                @click="openProvisionLogs(item.id)"
+              >
+                <Terminal class="w-3 h-3" />
+                <span>查看进度与日志</span>
+              </button>
+            </div>
+          </div>
+          <div class="w-full h-1.5 rounded-full overflow-hidden" style="background: rgba(0, 0, 0, 0.08)">
+            <div
+              class="h-full rounded-full transition-all duration-500"
+              :style="{
+                width: `${Math.max(8, Math.min(100, item.provision_task?.progress ?? 10))}%`,
+                background: 'var(--accent)',
+              }"
+            />
+          </div>
+          <div class="text-[11px] truncate" style="color: var(--text-secondary)">
+            {{ item.provision_task?.stage || '正在算力节点部署容器...' }}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="deck-panel overflow-hidden">
     <div class="px-4 py-3 border-b flex items-center justify-between" style="border-color: var(--border-line)">
       <h2 class="text-sm font-semibold">已纳管 {{ engineLabel }} 集群与成员实例</h2>
       <span class="text-xs" style="color: var(--text-muted)">
@@ -278,7 +362,40 @@ function handleRoleSwitched() {
                     ({{ membersForNode(n).length }} 实例)
                   </span>
                 </div>
-                <div v-if="n.last_error" class="text-[11px] pl-6 truncate max-w-xs" style="color: var(--danger)">
+                <div
+                  v-if="isNodeProvisioning(n)"
+                  class="mt-1.5 pl-6 flex flex-col gap-1 max-w-md"
+                >
+                  <div class="flex items-center gap-2 text-[11px]" style="color: var(--accent)">
+                    <Loader2 class="w-3 h-3 animate-spin shrink-0" />
+                    <span class="truncate">{{ n.provision_task?.stage || '正在后台部署容器...' }}</span>
+                    <span class="font-mono-num font-semibold shrink-0">{{ n.provision_task?.progress ?? 10 }}%</span>
+                  </div>
+                  <div class="w-full h-1.5 rounded-full overflow-hidden" style="background: rgba(0, 0, 0, 0.08)">
+                    <div
+                      class="h-full rounded-full transition-all duration-500"
+                      :style="{
+                        width: `${Math.max(8, Math.min(100, n.provision_task?.progress ?? 10))}%`,
+                        background: 'var(--accent)',
+                      }"
+                    />
+                  </div>
+                </div>
+                <div
+                  v-else-if="n.provision_task?.status === 'failed'"
+                  class="mt-1 pl-6 flex items-center gap-2 text-[11px] max-w-md"
+                  style="color: var(--danger)"
+                >
+                  <span class="truncate">{{ n.provision_task.error || n.last_error || '部署失败' }}</span>
+                  <button
+                    type="button"
+                    class="underline shrink-0 cursor-pointer"
+                    @click="openProvisionLogs(n.id)"
+                  >
+                    查看日志
+                  </button>
+                </div>
+                <div v-else-if="n.last_error" class="text-[11px] pl-6 truncate max-w-xs" style="color: var(--danger)">
                   {{ n.last_error }}
                 </div>
               </td>
@@ -304,6 +421,17 @@ function handleRoleSwitched() {
               </td>
               <td>
                 <div class="inline-flex items-center gap-1.5 flex-wrap">
+                  <button
+                    v-if="n.provision_task"
+                    type="button"
+                    class="deck-btn deck-btn-sm !px-2"
+                    :title="isNodeProvisioning(n) ? '查看实时创建进度与日志' : '查看最近一次部署创建日志'"
+                    @click="openProvisionLogs(n.id)"
+                  >
+                    <Loader2 v-if="isNodeProvisioning(n)" class="w-3.5 h-3.5 animate-spin" style="color: var(--accent)" />
+                    <Terminal v-else class="w-3.5 h-3.5" />
+                    <span>{{ isNodeProvisioning(n) ? '进度/日志' : '日志' }}</span>
+                  </button>
                   <RouterLink
                     :to="`/nodes/${engineType}/${n.id}`"
                     class="deck-btn deck-btn-sm !px-2"
@@ -512,5 +640,13 @@ function handleRoleSwitched() {
       @close="switchRoleCtx = null"
       @switched="handleRoleSwitched"
     />
+
+    <DataNodeProvisionLogModal
+      :open="!!logModalNode"
+      :node="logModalNode"
+      @close="logModalNodeId = null"
+      @refresh="emit('refresh')"
+    />
+    </div>
   </div>
 </template>

@@ -474,7 +474,7 @@ async function saveNode() {
         max_memory_policy: props.engineType === 'redis' ? autoForm.max_memory_policy : undefined,
         append_only: props.engineType === 'redis' ? autoForm.append_only : undefined,
       });
-      toast.success(res.message || '已在算力节点自动部署并纳管入池');
+      toast.success(res.message || '已提交后台部署任务，可在列表查看实时进度与日志');
     } else {
       await createDataNodeApi({
         pool_slug: nodeForm.pool_slug,
@@ -1045,7 +1045,7 @@ async function confirmDeleteNode() {
           {{
             savingNode
               ? !editingNode && createWay === 'auto'
-                ? '正在算力节点部署...'
+                ? '正在提交部署任务...'
                 : '保存中...'
               : !editingNode && createWay === 'auto'
                 ? '一键自动部署并入池'

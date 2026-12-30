@@ -742,6 +742,7 @@ func toDataNodeItem(n *entity.DataNodes, poolSlug string, boundApps int) v1.Data
 		Managed:             len(managedList) > 0,
 		ManagedMembers:      managedList,
 		Members:             members,
+		ProvisionTask:       extra.ProvisionTask,
 	}
 }
 

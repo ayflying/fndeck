@@ -235,7 +235,7 @@ async function handleProvisionAuto() {
       member_name: form.member_name.trim() || undefined,
       primary_repl_host: props.engineType === 'pg' ? form.primary_repl_host.trim() || undefined : undefined,
     });
-    toast.success(res.message || '已在算力节点自动部署并并入集群');
+    toast.success(res.message || '已提交后台扩容任务，可在列表查看实时进度与日志');
     emit('joined');
     emit('close');
   } catch (err) {
@@ -499,7 +499,7 @@ async function handleJoinMember() {
         @click="handleProvisionAuto"
       >
         <Rocket class="w-3.5 h-3.5" />
-        {{ joining ? '正在算力节点部署并并入...' : '一键自动部署并并入集群' }}
+        {{ joining ? '正在提交扩容任务...' : '一键自动部署并并入集群' }}
       </button>
       <button
         v-else

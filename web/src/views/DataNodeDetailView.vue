@@ -11,9 +11,11 @@ import {
   GitBranchPlus,
   HardDrive,
   Layers,
+  Loader2,
   RefreshCw,
   Server,
   SlidersHorizontal,
+  Terminal,
   Trash2,
 } from 'lucide-vue-next';
 import type { DataNodeAppMigrationItem, DataNodeDetailRes, DataNodeMemberDetail } from '@/types/api';
@@ -28,6 +30,7 @@ import DataNodeMemberModal from '@/components/nodes/DataNodeMemberModal.vue';
 import DataNodeMigrateModal from '@/components/nodes/DataNodeMigrateModal.vue';
 import ManagedNodeConfigModal from '@/components/nodes/ManagedNodeConfigModal.vue';
 import SwitchRoleModal from '@/components/nodes/SwitchRoleModal.vue';
+import DataNodeProvisionLogModal from '@/components/nodes/DataNodeProvisionLogModal.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -54,8 +57,28 @@ const migrateModalOpen = ref(false);
 const migrateInitialAppId = ref<number | undefined>(undefined);
 const migrations = ref<DataNodeAppMigrationItem[]>([]);
 const expandedMigId = ref<number>(0);
+const provLogOpen = ref(false);
 let migPollTimer: number | null = null;
+let provPollTimer: number | null = null;
 let lastRunningCount = 0;
+
+const isProvisionRunning = computed(
+  () => detail.value?.node.status === 'provisioning' || detail.value?.node.provision_task?.status === 'running',
+);
+
+function stopProvPolling() {
+  if (provPollTimer !== null) {
+    window.clearInterval(provPollTimer);
+    provPollTimer = null;
+  }
+}
+
+function ensureProvPolling() {
+  if (provPollTimer !== null) return;
+  provPollTimer = window.setInterval(() => {
+    void loadDetail(true);
+  }, 2500);
+}
 
 const selectedMember = computed<DataNodeMemberDetail | null>(() => {
   const list = detail.value?.members || [];
@@ -193,9 +216,9 @@ function modeLabel(mode: string) {
   }
 }
 
-async function loadDetail() {
+async function loadDetail(silent = false) {
   if (!nodeId.value) return;
-  loading.value = true;
+  if (!silent) loading.value = true;
   try {
     const res = await getDataNodeDetailApi(nodeId.value);
     detail.value = res;
@@ -205,10 +228,17 @@ async function loadDetail() {
     } else if (!selectedAddr.value || !res.members.some((m) => m.addr === selectedAddr.value)) {
       selectedAddr.value = res.members[0]?.addr || '';
     }
+    if (res.node.status === 'provisioning' || res.node.provision_task?.status === 'running') {
+      ensureProvPolling();
+    } else {
+      stopProvPolling();
+    }
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : '加载数据节点详情失败');
+    if (!silent) {
+      toast.error(err instanceof Error ? err.message : '加载数据节点详情失败');
+    }
   } finally {
-    loading.value = false;
+    if (!silent) loading.value = false;
   }
 }
 
@@ -247,7 +277,10 @@ onMounted(() => {
   void loadMigrations();
 });
 
-onBeforeUnmount(() => stopMigPolling());
+onBeforeUnmount(() => {
+  stopMigPolling();
+  stopProvPolling();
+});
 </script>
 
 <template>
@@ -287,7 +320,17 @@ onBeforeUnmount(() => stopMigPolling());
         </span>
       </template>
       <template #actions>
-        <button type="button" class="deck-btn" :disabled="loading" @click="loadDetail">
+        <button
+          v-if="detail?.node.provision_task"
+          type="button"
+          class="deck-btn"
+          @click="provLogOpen = true"
+        >
+          <Loader2 v-if="isProvisionRunning" class="w-3.5 h-3.5 animate-spin" style="color: var(--accent)" />
+          <Terminal v-else class="w-3.5 h-3.5" />
+          {{ isProvisionRunning ? `创建进度 ${detail.node.provision_task.progress}%` : '创建日志' }}
+        </button>
+        <button type="button" class="deck-btn" :disabled="loading" @click="loadDetail(false)">
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新指标
         </button>
@@ -322,6 +365,36 @@ onBeforeUnmount(() => stopMigPolling());
     </PageHeader>
 
     <template v-if="detail">
+      <!-- 后台异步创建 / 扩容实时进度条幅 -->
+      <div
+        v-if="isProvisionRunning && detail.node.provision_task"
+        class="deck-panel p-4 border flex flex-col gap-2.5"
+        style="border-color: var(--accent); background: var(--accent-soft)"
+      >
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-2 text-xs font-semibold" style="color: var(--accent)">
+            <Loader2 class="w-4 h-4 animate-spin shrink-0" />
+            <span>
+              {{ detail.node.provision_task.stage || '正在算力节点后台部署容器...' }}
+              （{{ detail.node.provision_task.progress }}%）
+            </span>
+          </div>
+          <button type="button" class="deck-btn deck-btn-sm" @click="provLogOpen = true">
+            <Terminal class="w-3.5 h-3.5" />
+            查看实时日志
+          </button>
+        </div>
+        <div class="w-full h-1.5 rounded-full overflow-hidden" style="background: rgba(0, 0, 0, 0.08)">
+          <div
+            class="h-full rounded-full transition-all duration-500"
+            :style="{
+              width: `${Math.max(8, Math.min(100, detail.node.provision_task.progress))}%`,
+              background: 'var(--accent)',
+            }"
+          />
+        </div>
+      </div>
+
       <!-- 集群成员拓扑与实时指标总表 -->
       <section class="deck-panel overflow-hidden">
         <div class="px-4 py-3 border-b flex items-center justify-between gap-2" style="border-color: var(--border-line)">
@@ -774,7 +847,14 @@ onBeforeUnmount(() => stopMigPolling());
       :member="switchRoleTarget"
       :all-members="detail.members"
       @close="switchRoleTarget = null"
-      @switched="loadDetail"
+      @switched="loadDetail(false)"
+    />
+
+    <DataNodeProvisionLogModal
+      :open="provLogOpen"
+      :node="detail?.node || null"
+      @close="provLogOpen = false"
+      @refresh="loadDetail(false)"
     />
 
     <ConfirmModal

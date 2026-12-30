@@ -142,7 +142,8 @@ const hasActiveUpdates = computed(
     agentRolloutRunning.value ||
     gatewayRolloutRunning.value ||
     nodes.value.some((n) => n.update_status === 'updating') ||
-    gateways.value.some((g) => g.update_status === 'updating'),
+    gateways.value.some((g) => g.update_status === 'updating') ||
+    dataNodes.value.some((d) => d.status === 'provisioning' || d.provision_task?.status === 'running'),
 );
 
 function formatVersion(ver?: string) {
@@ -183,7 +184,7 @@ function ensureUpdatePolling() {
   if (updatePollTimer) return;
   updatePollTimer = setInterval(() => {
     void loadData(true);
-  }, 4000);
+  }, 2500);
 }
 
 const pgPools = computed(() => dataPools.value.filter((p) => p.engine_type === 'pg'));

@@ -3,7 +3,6 @@ package datapool
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -13,9 +12,7 @@ import (
 
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
-	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/os/gtime"
-	"github.com/redis/go-redis/v9"
 
 	v1 "github.com/ayflying/fndeck/server/api/datapool/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
@@ -64,10 +61,11 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 	}
 
 	var (
-		dsn        string
-		masterName string
-		memberMeta v1.ManagedMemberMeta
-		probeNote  string
+		dsn          string
+		masterName   string
+		memberMeta   v1.ManagedMemberMeta
+		primarySpec  tunnel.DataContainerSpec
+		sentinelSpec *tunnel.DataContainerSpec
 	)
 
 	switch pool.EngineType {
@@ -108,11 +106,8 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 			SharedBuffers:  sharedBuf,
 			DbName:         dbName,
 		}
-		spec := buildManagedPGPrimarySpec(memberMeta, pwd)
-		spec.CreateOnly = true
-		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
-			return nil, err
-		}
+		primarySpec = buildManagedPGPrimarySpec(memberMeta, pwd)
+		primarySpec.CreateOnly = true
 		dsn = fmt.Sprintf("postgres://fndeck_apps:%s@%s:%d/%s?sslmode=disable", pwd, host, req.Port, dbName)
 
 	case consts.DataEngineRedis:
@@ -168,19 +163,12 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 			memberMeta.SentinelContainer = containerName + "-sentinel"
 		}
 
-		spec := buildManagedRedisSpec(mode, memberMeta, pwd, "", 0)
-		spec.CreateOnly = true
-		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
-			return nil, err
-		}
+		primarySpec = buildManagedRedisSpec(mode, memberMeta, pwd, "", 0)
+		primarySpec.CreateOnly = true
 		if mode == consts.DataModeSentinel {
-			sentSpec := buildManagedRedisSentinelSpec(memberMeta, pwd, masterName, host, req.Port)
-			sentSpec.CreateOnly = true
-			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, sentSpec); err != nil {
-				// 哨兵启动失败时同步回滚刚创建的数据容器与数据卷，不留残留
-				_ = callAgentDataContainerRemove(ctx, agentNode.NodeUid, memberMeta.ContainerName, memberMeta.VolumeName, true)
-				return nil, err
-			}
+			sent := buildManagedRedisSentinelSpec(memberMeta, pwd, masterName, host, req.Port)
+			sent.CreateOnly = true
+			sentinelSpec = &sent
 			dsn = fmt.Sprintf("redis://:%s@%s:%d", pwd, host, sentPort)
 		} else if mode == consts.DataModeCluster {
 			dsn = fmt.Sprintf("redis://:%s@%s:%d", pwd, host, req.Port)
@@ -192,18 +180,25 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "不支持的数据引擎类型")
 	}
 
-	// 容器拉起成功后立即先持久化记录，确保无论后续等待是否超时或页面断开，节点均已在平台可见可删、绝不残留孤儿容器
+	// 快速校验通过后立刻落盘「创建中」记录并秒级返回，所有拉镜像/启容器/探活在后台异步执行并实时写入进度与日志
 	dsnCipher, err := crypto.EncryptSecret(dsn)
 	if err != nil {
 		return nil, gerror.Wrap(err, "加密连接串失败")
 	}
+	initTask := newProvisionTask(
+		"provision_node",
+		memberMeta.ContainerName,
+		"已提交部署任务，准备下发至算力节点...",
+		fmt.Sprintf("创建任务已提交：目标算力节点「%s」，容器 %s，形态 %s，镜像 %s",
+			agentNode.Name, memberMeta.ContainerName, mode, memberMeta.Image),
+	)
 	extra := nodeExtra{
 		MasterName:     masterName,
 		ManagedMembers: []v1.ManagedMemberMeta{memberMeta},
+		ProvisionTask:  initTask,
 	}
 	extraBytes, _ := json.Marshal(extra)
 	preview := MaskEndpointPreview(pool.EngineType, dsn)
-	initMsg := "容器已启动，正在等待初始化就绪..."
 
 	id, err := dao.DataNodes.Ctx(ctx).Data(do.DataNodes{
 		PoolId:          pool.Id,
@@ -213,52 +208,33 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 		DsnCipher:       dsnCipher,
 		ExtraJson:       string(extraBytes),
 		EndpointPreview: preview,
-		Status:          consts.NodeStatusOffline,
+		Status:          consts.NodeStatusProvisioning,
 		LastCheckAt:     gtime.Now(),
-		LastError:       initMsg,
+		LastError:       "",
 	}).InsertAndGetId()
 	if err != nil {
-		// 仅在写库失败时清理已启动容器，避免孤儿容器残留
-		_ = cleanupManagedMemberContainers(context.Background(), memberMeta, true)
 		return nil, gerror.Wrap(err, "写入托管数据节点记录失败")
 	}
 	InvalidateCache(id)
 	clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(id, 10))
 
-	// 使用独立超时上下文做短窗口就绪探测，避免客户端断开导致误报；超时后自动转后台续接探测直至上线
-	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 35*time.Second)
-	var waitErr error
-	if pool.EngineType == consts.DataEnginePG {
-		waitErr = waitPGReady(probeCtx, dsn, false, 35*time.Second)
-	} else {
-		waitErr = waitRedisReady(probeCtx, host, req.Port, pwd, 20*time.Second)
-	}
-	cancelProbe()
-
-	if waitErr == nil {
-		if _, _, detectedVer, memberVers, pErr := ProbeConnectionWithVersion(context.Background(), pool.EngineType, mode, dsn, "", masterName); pErr == nil && (detectedVer != "" || len(memberVers) > 0) {
-			extra.EngineVersion = detectedVer
-			extra.MemberVersions = memberVers
-			_ = saveNodeExtra(context.Background(), id, extra)
-		}
-		_, _ = dao.DataNodes.Ctx(context.Background()).Where(do.DataNodes{Id: id}).Data(do.DataNodes{
-			Status:      consts.NodeStatusOnline,
-			LastCheckAt: gtime.Now(),
-			LastError:   "",
-		}).Update()
-		InvalidateCache(id)
-		clusterbus.Publish(context.Background(), clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(id, 10))
-	} else {
-		probeNote = "已保存节点记录，容器正在后台初始化（就绪后自动置为在线）：" + truncateStr(waitErr.Error(), 120)
-		_, _ = dao.DataNodes.Ctx(context.Background()).Where(do.DataNodes{Id: id}).Data(do.DataNodes{
-			LastCheckAt: gtime.Now(),
-			LastError:   probeNote,
-		}).Update()
-		go continueProvisionNodeReadyAsync(id, strings.TrimSpace(req.Name), pool.EngineType, dsn, host, req.Port, pwd)
-	}
+	go runProvisionNodeAsync(asyncProvisionNodeJob{
+		NodeID:       id,
+		NodeName:     strings.TrimSpace(req.Name),
+		EngineType:   pool.EngineType,
+		Mode:         mode,
+		AgentUID:     agentNode.NodeUid,
+		AgentName:    agentNode.Name,
+		MemberMeta:   memberMeta,
+		PrimarySpec:  primarySpec,
+		SentinelSpec: sentinelSpec,
+		DSN:          dsn,
+		Password:     pwd,
+		MasterName:   masterName,
+	})
 
 	var created *entity.DataNodes
-	_ = dao.DataNodes.Ctx(context.Background()).Where(do.DataNodes{Id: id}).Scan(&created)
+	_ = dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: id}).Scan(&created)
 	audit.Record(ctx, "datanode.provision", "data_node", created.Name, map[string]any{
 		"node_id":        id,
 		"agent_node_uid": agentNode.NodeUid,
@@ -267,13 +243,9 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 		"endpoint":       preview,
 	})
 
-	msg := fmt.Sprintf("已在算力节点「%s」自动部署 %s 容器并入池", agentNode.Name, memberMeta.ContainerName)
-	if probeNote != "" {
-		msg = probeNote
-	}
 	return &v1.ProvisionNodeRes{
 		Node:    toDataNodeItem(created, pool.Slug, 0),
-		Message: msg,
+		Message: fmt.Sprintf("已提交后台部署任务，正在算力节点「%s」创建 %s，可在列表中实时查看进度与日志", agentNode.Name, memberMeta.ContainerName),
 	}, nil
 }
 
@@ -303,7 +275,15 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 
 	var (
 		newMeta v1.ManagedMemberMeta
-		joinMsg string
+		job     = asyncProvisionMemberJob{
+			NodeID:     target.Id,
+			NodeName:   target.Name,
+			EngineType: target.EngineType,
+			Mode:       target.Mode,
+			AgentUID:   agentNode.NodeUid,
+			AgentName:  agentNode.Name,
+			PrimaryDSN: plainDSN,
+		}
 	)
 
 	switch target.EngineType {
@@ -362,30 +342,8 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 		}
 		spec := buildManagedPGReplicaSpec(newMeta, replPG)
 		spec.CreateOnly = true
-		if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
-			return nil, err
-		}
-		// 容器拉起后第一时间先落盘托管元数据，确保无论等待是否超时或页面断开，界面均可立刻看到并管理/删除该从库，绝不留孤儿容器
-		extra.ManagedMembers = upsertManagedMember(extra.ManagedMembers, newMeta)
-		_ = saveNodeExtra(context.Background(), target.Id, extra)
-		InvalidateCache(target.Id)
-		clusterbus.Publish(context.Background(), clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(target.Id, 10))
-
-		// 同步等待 45 秒（避开公网反代超时）：开启服务端 gzip 压缩后中小库通常 5~25 秒内就绪并立即并入；
-		// 若因数据库体积较大或跨网链路较慢仍在拉取基线，不再强杀删卷，改为保持已保存状态并在后台续接自动并入。
-		readDSN := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, host, req.Port, pg.DBName, pg.SSLMode)
-		waitCtx, cancelWait := context.WithTimeout(context.Background(), 45*time.Second)
-		waitErr := waitPGReady(waitCtx, readDSN, true, 45*time.Second)
-		cancelWait()
-		if waitErr != nil {
-			joinMsg = fmt.Sprintf("已登记从库容器 %s，正在后台拉取压缩全量快照，同步完成后自动并入集群开启读写分离（也可随时在列表中移除）", svcName)
-			go continuePGReplicaJoinAsync(target.Id, target.Name, plainDSN, host, req.Port, readDSN)
-		} else {
-			if joinMsg, err = joinPGReplica(context.Background(), target, plainDSN, host, req.Port); err != nil {
-				joinMsg = fmt.Sprintf("已登记从库容器 %s，暂未完成并入（%s），后台将继续重试并入", svcName, truncateStr(err.Error(), 100))
-				go continuePGReplicaJoinAsync(target.Id, target.Name, plainDSN, host, req.Port, readDSN)
-			}
-		}
+		job.PrimarySpec = &spec
+		job.PGReadDSN = fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s", pg.User, pg.Password, host, req.Port, pg.DBName, pg.SSLMode)
 
 	case consts.DataEngineRedis:
 		if target.Mode == consts.DataModeStandalone {
@@ -397,7 +355,6 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 		}
 		img := strings.TrimSpace(req.Image)
 		if img == "" {
-			// 扩容成员优先沿用集群现有成员镜像，无托管元数据时回落最新默认镜像
 			for _, mm := range extra.ManagedMembers {
 				if strings.TrimSpace(mm.Image) != "" {
 					img = strings.TrimSpace(mm.Image)
@@ -414,6 +371,7 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 		}
 		policy := sanitizeRedisPolicy(req.MaxMemoryPolicy)
 		desiredSvc := buildManagedContainerName(req.MemberName, fmt.Sprintf("%s-n%d", target.Name, len(opts.Addrs)+1))
+		job.Password = opts.Password
 
 		if target.Mode == consts.DataModeSentinel {
 			sentPort := req.SentinelPort
@@ -427,10 +385,6 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 			masterName := strings.TrimSpace(extra.MasterName)
 			if masterName == "" {
 				masterName = "mymaster"
-			}
-			primaryHost, primaryPort, mErr := resolveSentinelCurrentMaster(ctx, opts.Addrs, masterName)
-			if mErr != nil {
-				return nil, mErr
 			}
 			newMeta = v1.ManagedMemberMeta{
 				Addr:              net.JoinHostPort(host, strconv.Itoa(req.Port)),
@@ -449,36 +403,9 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 				MaxMemoryPolicy:   policy,
 				AppendOnly:        appendOnly,
 			}
-			dataSpec := buildManagedRedisSpec(consts.DataModeSentinel, newMeta, opts.Password, primaryHost, primaryPort)
-			dataSpec.CreateOnly = true
-			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, dataSpec); err != nil {
-				return nil, err
-			}
-			sentSpec := buildManagedRedisSentinelSpec(newMeta, opts.Password, masterName, primaryHost, primaryPort)
-			sentSpec.CreateOnly = true
-			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, sentSpec); err != nil {
-				_ = cleanupManagedMemberContainers(ctx, newMeta, true)
-				return nil, err
-			}
-			// 容器拉起后第一时间保存托管元数据，避免等待超时或断连导致宿主机残留孤儿容器
-			extra.ManagedMembers = upsertManagedMember(extra.ManagedMembers, newMeta)
-			_ = saveNodeExtra(context.Background(), target.Id, extra)
-			InvalidateCache(target.Id)
-			clusterbus.Publish(context.Background(), clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(target.Id, 10))
-
-			waitCtx, cancelWait := context.WithTimeout(context.Background(), 20*time.Second)
-			waitErr := waitRedisReady(waitCtx, host, req.Port, opts.Password, 20*time.Second)
-			cancelWait()
-			if waitErr != nil {
-				joinMsg = fmt.Sprintf("已登记哨兵与从库容器 %s，正在后台等待就绪并自动并入集群", svcBase)
-				go continueRedisMemberJoinAsync(target.Id, target.Name, target.Mode, plainDSN, opts.Password, host, req.Port, sentPort, "replica")
-			} else {
-				time.Sleep(1500 * time.Millisecond)
-				if joinMsg, err = joinRedisSentinelMember(context.Background(), target, plainDSN, host, req.Port, sentPort); err != nil {
-					joinMsg = fmt.Sprintf("已登记哨兵与从库容器 %s，暂未完成并入（%s），后台将继续重试并入", svcBase, truncateStr(err.Error(), 100))
-					go continueRedisMemberJoinAsync(target.Id, target.Name, target.Mode, plainDSN, opts.Password, host, req.Port, sentPort, "replica")
-				}
-			}
+			job.MasterName = masterName
+			job.SentinelAddrs = opts.Addrs
+			job.NeedResolveSent = true
 		} else {
 			if req.Port > 55535 {
 				return nil, gerror.NewCode(gcode.CodeValidationFailed, "Redis Cluster 端口需 <= 55535")
@@ -507,39 +434,35 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 			}
 			spec := buildManagedRedisSpec(consts.DataModeCluster, newMeta, opts.Password, "", 0)
 			spec.CreateOnly = true
-			if err = callAgentDataContainerUp(ctx, agentNode.NodeUid, spec); err != nil {
-				return nil, err
-			}
-			// 容器拉起后第一时间保存托管元数据，避免等待超时或断连导致宿主机残留孤儿容器
-			extra.ManagedMembers = upsertManagedMember(extra.ManagedMembers, newMeta)
-			_ = saveNodeExtra(context.Background(), target.Id, extra)
-			InvalidateCache(target.Id)
-			clusterbus.Publish(context.Background(), clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(target.Id, 10))
-
-			waitCtx, cancelWait := context.WithTimeout(context.Background(), 20*time.Second)
-			waitErr := waitRedisReady(waitCtx, host, req.Port, opts.Password, 20*time.Second)
-			cancelWait()
-			if waitErr != nil {
-				joinMsg = fmt.Sprintf("已登记 Cluster 成员容器 %s，正在后台等待就绪并自动并入集群", svcBase)
-				go continueRedisMemberJoinAsync(target.Id, target.Name, target.Mode, plainDSN, opts.Password, host, req.Port, 0, role)
-			} else {
-				if joinMsg, err = joinRedisClusterMember(context.Background(), target, plainDSN, host, req.Port, role); err != nil {
-					joinMsg = fmt.Sprintf("已登记 Cluster 成员容器 %s，暂未完成并入（%s），后台将继续重试并入", svcBase, truncateStr(err.Error(), 100))
-					go continueRedisMemberJoinAsync(target.Id, target.Name, target.Mode, plainDSN, opts.Password, host, req.Port, 0, role)
-				}
-			}
+			job.PrimarySpec = &spec
 		}
 
 	default:
 		return nil, gerror.NewCode(gcode.CodeBusinessValidationFailed, "不支持的数据引擎类型")
 	}
 
-	// 持久化新托管成员元数据（按 Addr/Role 去重更新）
+	// 校验通过后立即登记托管成员元数据与异步扩容进度任务并秒级返回
+	job.MemberMeta = newMeta
+	provisionExtraMu.Lock()
+	var freshForSave *entity.DataNodes
+	if dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: target.Id}).Scan(&freshForSave) == nil && freshForSave != nil {
+		extra = parseNodeExtra(freshForSave.ExtraJson)
+	}
 	extra.ManagedMembers = upsertManagedMember(extra.ManagedMembers, newMeta)
+	extra.ProvisionTask = newProvisionTask(
+		"provision_member",
+		newMeta.Addr,
+		"已提交扩容任务，准备向算力节点下发成员容器...",
+		fmt.Sprintf("成员扩容任务已提交：目标算力节点「%s」，成员 %s（容器 %s，角色 %s，镜像 %s）",
+			agentNode.Name, newMeta.Addr, newMeta.ContainerName, newMeta.Role, newMeta.Image),
+	)
 	_ = saveNodeExtra(ctx, target.Id, extra)
+	provisionExtraMu.Unlock()
 
 	InvalidateCache(target.Id)
 	clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(target.Id, 10))
+
+	go runProvisionMemberAsync(job)
 
 	var refreshed *entity.DataNodes
 	_ = dao.DataNodes.Ctx(ctx).Where(do.DataNodes{Id: target.Id}).Scan(&refreshed)
@@ -557,7 +480,7 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 	})
 	return &v1.ProvisionMemberRes{
 		Ok:      true,
-		Message: fmt.Sprintf("已在算力节点「%s」部署并入池：%s", agentNode.Name, joinMsg),
+		Message: fmt.Sprintf("已提交后台扩容任务，正在算力节点「%s」部署成员 %s，可在列表中实时查看进度与日志", agentNode.Name, newMeta.Addr),
 		Node:    toDataNodeItem(refreshed, pool.Slug, bound),
 	}, nil
 }
@@ -1205,164 +1128,12 @@ func callAgentDataContainerRemove(ctx context.Context, nodeUID, containerName, v
 	}, nil)
 }
 
-// continueProvisionNodeReadyAsync 在新建托管节点已先落盘后，于后台继续等待容器就绪并自动切换状态为 online。
-func continueProvisionNodeReadyAsync(nodeID int64, nodeName, engineType, dsn, host string, port int, pwd string) {
-	bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	var waitErr error
-	if engineType == consts.DataEnginePG {
-		waitErr = waitPGReady(bgCtx, dsn, false, 10*time.Minute)
-	} else {
-		waitErr = waitRedisReady(bgCtx, host, port, pwd, 10*time.Minute)
-	}
-	if waitErr != nil {
-		g.Log().Warningf(bgCtx, "数据节点 %s(%d) 后台等待就绪失败: %v", nodeName, nodeID, waitErr)
-		return
-	}
-	// 确认节点尚未被人工删除后再置为 online
-	var fresh *entity.DataNodes
-	if err := dao.DataNodes.Ctx(bgCtx).Where(do.DataNodes{Id: nodeID}).Scan(&fresh); err != nil || fresh == nil {
-		return
-	}
-	if ver, memberVers := probeNodeVersionQuick(bgCtx, fresh); ver != "" || len(memberVers) > 0 {
-		ex := parseNodeExtra(fresh.ExtraJson)
-		if ver != "" {
-			ex.EngineVersion = ver
-		}
-		if len(memberVers) > 0 {
-			ex.MemberVersions = memberVers
-		}
-		_ = saveNodeExtra(bgCtx, nodeID, ex)
-	}
-	_, _ = dao.DataNodes.Ctx(bgCtx).Where(do.DataNodes{Id: nodeID}).Data(do.DataNodes{
-		Status:      consts.NodeStatusOnline,
-		LastCheckAt: gtime.Now(),
-		LastError:   "",
-	}).Update()
-	InvalidateCache(nodeID)
-	clusterbus.Publish(bgCtx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(nodeID, 10))
-	g.Log().Infof(bgCtx, "数据节点 %s(%d) 后台初始化已就绪并自动置为在线", nodeName, nodeID)
-}
-
-// continuePGReplicaJoinAsync 用于大库或跨网慢链路场景：在同步窗口外继续等待从库完成全量基线拉取并自动并入只读流复制。
-func continuePGReplicaJoinAsync(nodeID int64, nodeName, primaryDSN, host string, port int, readDSN string) {
-	bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	defer cancel()
-
-	if err := waitPGReady(bgCtx, readDSN, true, 15*time.Minute); err != nil {
-		g.Log().Warningf(bgCtx, "数据节点 %s(%d) 后台等待从库 %s:%d 就绪失败: %v", nodeName, nodeID, host, port, err)
-		return
-	}
-
-	var freshTarget *entity.DataNodes
-	if err := dao.DataNodes.Ctx(bgCtx).Where(do.DataNodes{Id: nodeID}).Scan(&freshTarget); err != nil || freshTarget == nil {
-		return
-	}
-	// 若期间已被管理员手动移除托管记录，不再自动并入
-	extra := parseNodeExtra(freshTarget.ExtraJson)
-	if findManagedMember(extra.ManagedMembers, net.JoinHostPort(host, strconv.Itoa(port))) == nil {
-		return
-	}
-	msg, err := joinPGReplica(bgCtx, freshTarget, primaryDSN, host, port)
-	if err != nil {
-		g.Log().Warningf(bgCtx, "数据节点 %s(%d) 后台自动并入从库 %s:%d 失败: %v", nodeName, nodeID, host, port, err)
-		return
-	}
-	InvalidateCache(nodeID)
-	clusterbus.Publish(bgCtx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(nodeID, 10))
-	g.Log().Infof(bgCtx, "数据节点 %s(%d) 后台从库自动并入完成: %s", nodeName, nodeID, msg)
-}
-
-// continueRedisMemberJoinAsync 在 Redis 新成员容器已落盘后于后台继续等待就绪并自动并入哨兵或分片集群。
-func continueRedisMemberJoinAsync(nodeID int64, nodeName, mode, primaryDSN, pwd, host string, port, sentPort int, role string) {
-	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	if err := waitRedisReady(bgCtx, host, port, pwd, 5*time.Minute); err != nil {
-		g.Log().Warningf(bgCtx, "Redis 节点 %s(%d) 后台等待新成员 %s:%d 就绪失败: %v", nodeName, nodeID, host, port, err)
-		return
-	}
-	var freshTarget *entity.DataNodes
-	if err := dao.DataNodes.Ctx(bgCtx).Where(do.DataNodes{Id: nodeID}).Scan(&freshTarget); err != nil || freshTarget == nil {
-		return
-	}
-	extra := parseNodeExtra(freshTarget.ExtraJson)
-	if findManagedMember(extra.ManagedMembers, net.JoinHostPort(host, strconv.Itoa(port))) == nil {
-		return
-	}
-	var (
-		msg string
-		err error
-	)
-	if mode == consts.DataModeSentinel {
-		time.Sleep(1500 * time.Millisecond)
-		msg, err = joinRedisSentinelMember(bgCtx, freshTarget, primaryDSN, host, port, sentPort)
-	} else {
-		msg, err = joinRedisClusterMember(bgCtx, freshTarget, primaryDSN, host, port, role)
-	}
-	if err != nil {
-		g.Log().Warningf(bgCtx, "Redis 节点 %s(%d) 后台自动并入成员 %s:%d 失败: %v", nodeName, nodeID, host, port, err)
-		return
-	}
-	InvalidateCache(nodeID)
-	clusterbus.Publish(bgCtx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(nodeID, 10))
-	g.Log().Infof(bgCtx, "Redis 节点 %s(%d) 后台新成员自动并入完成: %s", nodeName, nodeID, msg)
-}
-
 func waitPGReady(ctx context.Context, dsn string, expectRecovery bool, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		db, err := sql.Open("postgres", dsn)
-		if err == nil {
-			var inRec bool
-			err = db.QueryRowContext(pCtx, "SELECT pg_is_in_recovery()").Scan(&inRec)
-			_ = db.Close()
-			if err == nil && (!expectRecovery || inRec) {
-				cancel()
-				return nil
-			}
-		}
-		cancel()
-		if err != nil {
-			lastErr = err
-		}
-		time.Sleep(1500 * time.Millisecond)
-	}
-	if lastErr != nil {
-		return lastErr
-	}
-	return gerror.New("等待 PostgreSQL 就绪超时")
+	return waitPGReadyWithProgress(ctx, dsn, expectRecovery, timeout, nil)
 }
 
 func waitRedisReady(ctx context.Context, host string, port int, pwd string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	var lastErr error
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		rc := redis.NewClient(&redis.Options{Addr: addr, Password: pwd})
-		err := rc.Ping(pCtx).Err()
-		_ = rc.Close()
-		cancel()
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		time.Sleep(800 * time.Millisecond)
-	}
-	if lastErr != nil {
-		return lastErr
-	}
-	return gerror.New("等待 Redis 就绪超时")
+	return waitRedisReadyWithProgress(ctx, host, port, pwd, timeout, nil)
 }
 
 func saveNodeExtra(ctx context.Context, nodeID int64, extra nodeExtra) error {

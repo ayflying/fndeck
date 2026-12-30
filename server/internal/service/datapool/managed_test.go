@@ -242,3 +242,17 @@ func TestManagedContainerUniquenessAndSharedRefGuard(t *testing.T) {
 		t.Fatalf("应识别到被 fndeck-fndeck_apps 共享引用，实际 cShared=%q vShared=%q", cShared, vShared)
 	}
 }
+
+
+func TestProvisionTaskProgressAndLogCap(t *testing.T) {
+	task := newProvisionTask("provision_node", "fndeck-redis-kv-02", "已提交任务", "初始日志")
+	if task.Status != "running" || task.Progress != 10 || len(task.Logs) != 1 {
+		t.Fatalf("初始异步任务快照异常: %+v", task)
+	}
+	for i := 0; i < maxProvisionTaskLogs+25; i++ {
+		appendProvisionLogLine(task, "step")
+	}
+	if len(task.Logs) != maxProvisionTaskLogs {
+		t.Fatalf("任务日志应限制在最近 %d 行内，实际=%d", maxProvisionTaskLogs, len(task.Logs))
+	}
+}

@@ -27,10 +27,11 @@ import (
 )
 
 type nodeExtra struct {
-	MasterName     string                 `json:"master_name,omitempty"`
-	EngineVersion  string                 `json:"engine_version,omitempty"`
-	MemberVersions map[string]string      `json:"member_versions,omitempty"`
-	ManagedMembers []v1.ManagedMemberMeta `json:"managed_members,omitempty"`
+	MasterName     string                    `json:"master_name,omitempty"`
+	EngineVersion  string                    `json:"engine_version,omitempty"`
+	MemberVersions map[string]string         `json:"member_versions,omitempty"`
+	ManagedMembers []v1.ManagedMemberMeta    `json:"managed_members,omitempty"`
+	ProvisionTask  *v1.DataNodeProvisionTask `json:"provision_task,omitempty"`
 }
 
 type cachedAppRedisEntry struct {

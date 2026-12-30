@@ -51,9 +51,10 @@ const (
 	PoolVisibilityWhitelist = "whitelist"
 	PoolVisibilityAdminOnly = "admin_only"
 
-	NodeStatusOnline   = "online"
-	NodeStatusOffline  = "offline"
-	NodeStatusDraining = "draining"
+	NodeStatusOnline       = "online"
+	NodeStatusOffline      = "offline"
+	NodeStatusDraining     = "draining"
+	NodeStatusProvisioning = "provisioning"
 
 	// Hub 运行角色常量（默认 all 兼容单机；control 为中枢总控关闭公网业务流量；gateway 为纯边缘入口）
 	HubRoleAll     = "all"

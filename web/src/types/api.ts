@@ -150,6 +150,18 @@ export interface ManagedMemberMeta {
   db_name?: string;
 }
 
+export interface DataNodeProvisionTask {
+  action: 'provision_node' | 'provision_member' | string;
+  target?: string;
+  status: 'running' | 'succeeded' | 'failed' | string;
+  progress: number;
+  stage: string;
+  logs: string[];
+  started_at?: string;
+  finished_at?: string;
+  error?: string;
+}
+
 export interface DataNodeItem {
   id: number;
   pool_id: number;
@@ -161,7 +173,7 @@ export interface DataNodeItem {
   read_endpoint_preview?: string;
   has_read_replica: boolean;
   master_name: string;
-  status: 'online' | 'offline' | 'draining' | string;
+  status: 'online' | 'offline' | 'draining' | 'provisioning' | string;
   version?: string;
   bound_apps: number;
   last_check_at: string;
@@ -169,6 +181,7 @@ export interface DataNodeItem {
   managed?: boolean;
   managed_members?: ManagedMemberMeta[];
   members?: DataNodeMemberSummary[];
+  provision_task?: DataNodeProvisionTask | null;
 }
 
 export interface PGActivityItem {

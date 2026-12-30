@@ -17,7 +17,7 @@ const tone = computed(() => {
   if (['offline', 'error', 'failed', 'revoked', 'overdue', 'frozen', 'rolled_back'].includes(v)) {
     return { bg: 'var(--danger-soft)', color: 'var(--danger)' };
   }
-  if (['k3s-knative', 'super_admin', 'workspace_owner', 'public', 'static'].includes(v)) {
+  if (['k3s-knative', 'super_admin', 'workspace_owner', 'public', 'static', 'provisioning'].includes(v)) {
     return { bg: 'var(--accent-soft)', color: 'var(--accent)' };
   }
   return { bg: 'var(--bg-subtle)', color: 'var(--text-secondary)' };
@@ -31,6 +31,7 @@ const displayText = computed(() => {
     disabled: '未启用',
     offline: '离线',
     draining: '排水中',
+    provisioning: '创建中',
     running: '运行中',
     static: '静态托管',
     sleeping: '休眠中',
@@ -63,7 +64,11 @@ const displayText = computed(() => {
     class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium leading-tight whitespace-nowrap"
     :style="{ background: tone.bg, color: tone.color }"
   >
-    <span class="w-1.5 h-1.5 rounded-full" :style="{ background: tone.color }" />
+    <span
+      class="w-1.5 h-1.5 rounded-full"
+      :class="{ 'animate-pulse': ['provisioning', 'deploying', 'migrating'].includes((props.value || '').toLowerCase()) }"
+      :style="{ background: tone.color }"
+    />
     {{ displayText }}
   </span>
 </template>

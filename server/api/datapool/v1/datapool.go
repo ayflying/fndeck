@@ -50,6 +50,19 @@ type ManagedMemberMeta struct {
 	DbName            string `json:"db_name"            dc:"PostgreSQL 数据库名"`
 }
 
+// DataNodeProvisionTask 记录算力托管数据节点或集群成员后台异步部署的实时进度与步骤日志。
+type DataNodeProvisionTask struct {
+	Action     string   `json:"action"                dc:"任务类型（provision_node / provision_member）"`
+	Target     string   `json:"target,omitempty"      dc:"目标容器名或成员地址"`
+	Status     string   `json:"status"                dc:"任务状态（running / succeeded / failed）"`
+	Progress   int      `json:"progress"              dc:"进度百分比（0~100）"`
+	Stage      string   `json:"stage"                 dc:"当前执行阶段说明"`
+	Logs       []string `json:"logs"                  dc:"带时间戳的完整创建步骤日志"`
+	StartedAt  string   `json:"started_at,omitempty"  dc:"任务开始时间（RFC3339）"`
+	FinishedAt string   `json:"finished_at,omitempty" dc:"任务结束时间（RFC3339）"`
+	Error      string   `json:"error,omitempty"       dc:"失败原因摘要"`
+}
+
 // DataNodeItem 数据节点实例概览（绝不回显明文连接串或密码，仅展示脱敏主机摘要）。
 type DataNodeItem struct {
 	Id                  int64                   `json:"id"                    dc:"数据节点主键 ID"`
@@ -63,13 +76,14 @@ type DataNodeItem struct {
 	ReadEndpointPreview string                  `json:"read_endpoint_preview" dc:"脱敏后的只读副本主机端口摘要（仅 PG 主从）"`
 	HasReadReplica      bool                    `json:"has_read_replica"      dc:"是否已配置只读从库"`
 	MasterName          string                  `json:"master_name"           dc:"Redis 哨兵 Master 名称（仅 sentinel 模式）"`
-	Status              string                  `json:"status"                dc:"节点状态（online / offline / draining）"`
+	Status              string                  `json:"status"                dc:"节点状态（online / offline / draining / provisioning）"`
 	BoundApps           int                     `json:"bound_apps"            dc:"当前绑定在此节点上的应用数"`
 	LastCheckAt         string                  `json:"last_check_at"         dc:"最近一次连通性探测时间"`
 	LastError           string                  `json:"last_error"            dc:"最近探测失败原因"`
 	Managed             bool                    `json:"managed"               dc:"是否包含算力节点自动托管的容器实例"`
 	ManagedMembers      []ManagedMemberMeta     `json:"managed_members"       dc:"算力托管成员参数快照（用于在线修改参数与切换模式）"`
 	Members             []DataNodeMemberSummary `json:"members"               dc:"成员实例列表（用于树形展示与单独管理）"`
+	ProvisionTask       *DataNodeProvisionTask  `json:"provision_task,omitempty" dc:"最近一次算力托管异步创建/扩容任务进度与日志"`
 }
 
 // ListReq 列出当前用户/空间有权查看的数据池与数据节点。
