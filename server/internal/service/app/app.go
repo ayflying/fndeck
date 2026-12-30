@@ -987,7 +987,7 @@ func (s *Service) toAppItem(a *entity.Apps, wsSlug, poolSlug, driverType string)
 		PgNodeId:        a.PgNodeId,
 		RedisNodeId:     a.RedisNodeId,
 		ActiveReleaseId: a.ActiveReleaseId,
-		Status:          resolveEffectiveAppStatus(a.Status, a.ActiveReleaseId, replicas, replicasKnown),
+		Status:          ResolveEffectiveAppStatus(a.Status, a.ActiveReleaseId, replicas, replicasKnown),
 		Replicas:        replicas,
 		RateLimitQps:    a.RateLimitQps,
 		RoutingStrategy: strategy,
@@ -997,16 +997,20 @@ func (s *Service) toAppItem(a *entity.Apps, wsSlug, poolSlug, driverType string)
 	}
 }
 
-// resolveEffectiveAppStatus 结合数据库持久化状态与实时副本观测推导对外展示状态：
+// ResolveEffectiveAppStatus 结合数据库持久化状态与实时副本观测推导对外展示状态：
 // - 迁移中、发布中、异常、尚未发版等控制面状态原样保留；
+// - 尚未发布后端代码/镜像（activeReleaseID <= 0）但已发布纯静态托管的站点，统一呈现 static（零容器静态托管）；
 // - 已发版应用在冷启动唤醒后（replicas > 0）实时呈现 running，避免卡在发版时写入的 sleeping；
 // - 已收到心跳确认缩容为 0（replicas == 0 && replicasKnown）时实时呈现 sleeping。
-func resolveEffectiveAppStatus(dbStatus string, activeReleaseID int64, replicas int, replicasKnown bool) string {
+func ResolveEffectiveAppStatus(dbStatus string, activeReleaseID int64, replicas int, replicasKnown bool) string {
 	switch dbStatus {
 	case consts.AppStatusMigrating, consts.AppStatusDeploying, consts.AppStatusError, consts.AppStatusCreated:
 		return dbStatus
 	}
 	if activeReleaseID <= 0 {
+		if dbStatus == consts.AppStatusRunning || dbStatus == consts.AppStatusStatic {
+			return consts.AppStatusStatic
+		}
 		return dbStatus
 	}
 	if replicas > 0 {

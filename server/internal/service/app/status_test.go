@@ -55,13 +55,29 @@ func TestResolveEffectiveAppStatus(t *testing.T) {
 			replicasKnown:   true,
 			want:            consts.AppStatusError,
 		},
+		{
+			name:            "存量纯静态托管站点（旧库running且无后端版本）应推导为static",
+			dbStatus:        consts.AppStatusRunning,
+			activeReleaseID: 0,
+			replicas:        0,
+			replicasKnown:   false,
+			want:            consts.AppStatusStatic,
+		},
+		{
+			name:            "新发布的纯静态托管站点保持static状态",
+			dbStatus:        consts.AppStatusStatic,
+			activeReleaseID: 0,
+			replicas:        0,
+			replicasKnown:   false,
+			want:            consts.AppStatusStatic,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := resolveEffectiveAppStatus(tc.dbStatus, tc.activeReleaseID, tc.replicas, tc.replicasKnown)
+			got := ResolveEffectiveAppStatus(tc.dbStatus, tc.activeReleaseID, tc.replicas, tc.replicasKnown)
 			if got != tc.want {
-				t.Fatalf("resolveEffectiveAppStatus(%q, %d, %d, %v) = %q, want %q",
+				t.Fatalf("ResolveEffectiveAppStatus(%q, %d, %d, %v) = %q, want %q",
 					tc.dbStatus, tc.activeReleaseID, tc.replicas, tc.replicasKnown, got, tc.want)
 			}
 		})

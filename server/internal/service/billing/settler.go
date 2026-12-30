@@ -120,7 +120,7 @@ func (s *Service) RecordIdleInstancesMinute(ctx context.Context) {
 	}
 	wsOwners := loadWorkspaceOwnersMap(ctx)
 	for _, a := range apps {
-		if a.Status == consts.AppStatusSleeping || a.Status == consts.AppStatusCreated {
+		if a.ActiveReleaseId <= 0 || a.Status == consts.AppStatusSleeping || a.Status == consts.AppStatusCreated || a.Status == consts.AppStatusStatic {
 			continue
 		}
 		cpuCores, memMB, minScale := ParseAppResources(a.ScaleConfigJson)

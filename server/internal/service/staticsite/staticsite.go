@@ -278,10 +278,10 @@ func (s *Service) commitStaticVersion(ctx context.Context, appID, userID int64, 
 			return err
 		}
 		newID = id
-		// 若应用尚未发布后端代码/镜像版本，发布静态站点后自动将状态置为 running（零容器纯静态托管）
+		// 若应用尚未发布后端代码/镜像版本，发布静态站点后自动将状态置为 static（零容器纯静态托管）
 		var appRec *entity.Apps
 		if err = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Scan(&appRec); err == nil && appRec != nil && appRec.ActiveReleaseId <= 0 {
-			_, _ = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Data(do.Apps{Status: consts.AppStatusRunning}).Update()
+			_, _ = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Data(do.Apps{Status: consts.AppStatusStatic}).Update()
 		}
 		return nil
 	})

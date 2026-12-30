@@ -13,6 +13,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/dao"
 	"github.com/ayflying/fndeck/server/internal/model/do"
 	"github.com/ayflying/fndeck/server/internal/model/entity"
+	svcApp "github.com/ayflying/fndeck/server/internal/service/app"
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
@@ -73,13 +74,15 @@ func (s *Service) Dashboard(ctx context.Context, req *v1.DashboardReq) (*v1.Dash
 	appIDs := make([]int64, 0, len(apps))
 	var runningApps, totalReplicas int
 	for _, a := range apps {
-		res.AppStatuses[a.Status]++
+		replicas, replicasKnown := s.hub.LookupAppReplicas(a.Id)
+		effStatus := svcApp.ResolveEffectiveAppStatus(a.Status, a.ActiveReleaseId, replicas, replicasKnown)
+		res.AppStatuses[effStatus]++
 		appMap[a.Id] = a
 		appIDs = append(appIDs, a.Id)
-		if a.Status == consts.AppStatusRunning {
+		if effStatus == consts.AppStatusRunning {
 			runningApps++
 		}
-		totalReplicas += s.hub.GetAppReplicas(a.Id)
+		totalReplicas += replicas
 	}
 
 	// 3. 查询近期发版事件（最多 8 条）

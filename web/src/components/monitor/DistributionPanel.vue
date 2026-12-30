@@ -7,7 +7,7 @@ const props = withDefaults(defineProps<{ data: DashboardData; range: string; sho
   showNodes: true,
 });
 const states: Record<string, [string, string]> = {
-  running: ['运行中', 'var(--ok)'], deploying: ['部署中', 'var(--accent)'],
+  running: ['运行中', 'var(--ok)'], static: ['静态托管', '#0ea5e9'], deploying: ['部署中', 'var(--accent)'],
   error: ['异常', 'var(--danger)'], sleeping: ['休眠', '#9176db'], created: ['已创建', 'var(--text-muted)'],
 };
 const tooltip = { renderMode: 'richText', confine: true };

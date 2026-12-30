@@ -280,7 +280,7 @@ func (s *Service) PatchActiveFiles(ctx context.Context, appID, userID int64, in 
 		newID = id
 		var appRec *entity.Apps
 		if err = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Scan(&appRec); err == nil && appRec != nil && appRec.ActiveReleaseId <= 0 {
-			_, _ = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Data(do.Apps{Status: consts.AppStatusRunning}).Update()
+			_, _ = dao.Apps.Ctx(ctx).TX(tx).Where(do.Apps{Id: appID}).Data(do.Apps{Status: consts.AppStatusStatic}).Update()
 		}
 		return nil
 	})

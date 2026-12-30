@@ -98,6 +98,7 @@ const (
 	AppStatusMigrating = "migrating"
 	AppStatusSleeping  = "sleeping"
 	AppStatusRunning   = "running"
+	AppStatusStatic    = "static"
 	AppStatusError     = "error"
 
 	// 跨节点池异步迁移任务状态与执行阶段常量

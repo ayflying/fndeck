@@ -17,7 +17,7 @@ const tone = computed(() => {
   if (['offline', 'error', 'failed', 'revoked', 'overdue', 'frozen', 'rolled_back'].includes(v)) {
     return { bg: 'var(--danger-soft)', color: 'var(--danger)' };
   }
-  if (['k3s-knative', 'super_admin', 'workspace_owner', 'public'].includes(v)) {
+  if (['k3s-knative', 'super_admin', 'workspace_owner', 'public', 'static'].includes(v)) {
     return { bg: 'var(--accent-soft)', color: 'var(--accent)' };
   }
   return { bg: 'var(--bg-subtle)', color: 'var(--text-secondary)' };
@@ -32,6 +32,7 @@ const displayText = computed(() => {
     offline: '离线',
     draining: '排水中',
     running: '运行中',
+    static: '静态托管',
     sleeping: '休眠中',
     created: '已创建',
     deploying: '发布中',

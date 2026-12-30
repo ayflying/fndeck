@@ -109,6 +109,7 @@ onMounted(() => {
       <select v-model="statusFilter" class="deck-select !w-36">
         <option value="">全部状态</option>
         <option value="running">运行中</option>
+        <option value="static">静态托管</option>
         <option value="sleeping">休眠中</option>
         <option value="created">已创建</option>
         <option value="error">异常</option>
@@ -173,7 +174,8 @@ onMounted(() => {
                 </div>
               </td>
               <td class="font-mono-num">
-                {{ item.replicas }} / {{ item.scale_config?.max_scale ?? 1 }}
+                <span v-if="item.status === 'static'" class="text-xs" style="color: var(--text-muted)">纯静态</span>
+                <template v-else>{{ item.replicas }} / {{ item.scale_config?.max_scale ?? 1 }}</template>
               </td>
               <td>
                 <StatusBadge
