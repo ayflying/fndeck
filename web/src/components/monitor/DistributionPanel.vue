@@ -1,15 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { DashboardData } from '@/types/api';
+import { resolveStatusMeta } from '@/utils/statusStandard';
 import MonitorChart from './MonitorChart.vue';
 
 const props = withDefaults(defineProps<{ data: DashboardData; range: string; showNodes?: boolean }>(), {
   showNodes: true,
 });
-const states: Record<string, [string, string]> = {
-  running: ['运行中', 'var(--ok)'], static: ['静态托管', '#0ea5e9'], deploying: ['部署中', 'var(--accent)'],
-  error: ['异常', 'var(--danger)'], sleeping: ['休眠', '#9176db'], created: ['已创建', 'var(--text-muted)'],
-};
 const tooltip = { renderMode: 'richText', confine: true };
 function pie(title: string, ring: boolean, values: [string, number, string][]) {
   const items = values.filter(([, count]) => count > 0).map(([name, value, color]) => ({ name, value, itemStyle: { color } }));
@@ -21,13 +18,13 @@ function pie(title: string, ring: boolean, values: [string, number, string][]) {
 const distributions = computed(() => {
   const list = [
     pie('应用状态', true, Object.entries(props.data.app_statuses || {}).map(([key, count]) => {
-      const [name, color] = states[key] ?? [key, 'var(--text-muted)'];
-      return [name, count, color];
+      const meta = resolveStatusMeta(key);
+      return [meta.label, count, meta.chartColor];
     })),
   ];
   if (props.showNodes) {
     list.push(
-      pie('在线节点类型', false, [['Docker', props.data.docker_online_nodes, 'var(--accent)'], ['K3s', props.data.k3s_online_nodes, '#9176db']]),
+      pie('在线节点类型', false, [['Docker', props.data.docker_online_nodes, 'var(--accent)'], ['K3s', props.data.k3s_online_nodes, 'var(--sleep)']]),
     );
   }
   return list;
