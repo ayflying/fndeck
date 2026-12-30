@@ -50,7 +50,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "create_app",
-			"description": "在指定工作空间新建免费版迷你应用（仅支持绑定平台免费套餐且强制关闭超额按量，零扣费；受用户组免费应用数量上限约束，付费套餐请在控制台创建）。创建后直接返回公网地址与可选访问令牌，可紧接着调用 deploy_code / deploy_image / deploy_static 发布上线。运行期内置数据层同时提供两种纯代理接入方式供按需选择：① HTTP 代理（免驱动零依赖，FNDECK_DATA_URL + FNDECK_DATA_TOKEN 调 /data/v1/sql 与 /data/v1/kv）；② 原生 PG/Redis 线协议代理（托管数据节点 Agent 就近提供，自动注入 DATABASE_URL + FNDECK_PG_* 与 REDIS_URL + FNDECK_REDIS_*，兼容任意 ORM、驱动与第三方镜像）。",
+			"description": "在指定工作空间新建免费版迷你应用（仅支持绑定平台免费套餐且强制关闭超额按量，零扣费；受用户组免费应用数量上限约束，付费套餐请在控制台创建）。创建后直接返回公网地址与可选访问令牌，可紧接着调用 deploy_code / deploy_image / deploy_static 发布上线。运行期内置数据与存储能力：① HTTP 代理（免驱动零依赖，FNDECK_DATA_URL + Bearer FNDECK_DATA_TOKEN 调 /data/v1/sql、/data/v1/kv 与内置云存储 /data/v1/files，支持 PUT 上传/GET 列表与下载/POST /sign 签发私有直链/DELETE 删除及 /files/{app_id}/{path} 公开直链，避免把文件存进易失容器本地磁盘）；② 原生 PG/Redis 线协议代理（自动注入 DATABASE_URL + FNDECK_PG_* 与 REDIS_URL + FNDECK_REDIS_*，兼容任意 ORM、驱动与第三方镜像）。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"slug"},
@@ -80,7 +80,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "deploy_code",
-			"description": "发布热加载后端代码并秒级上线。支持两种提交方式（二选一）：① 小体量源码（<20KB）直接传 files；② 大体量目录/打包产物请先调 prepare_deploy_upload(target=\"code\") 直传 .tar.gz/.zip 后传 upload_id（归档内含 package.json/requirements.txt 时自动识别依赖）。前后端混合项目建议前端构建产物走 deploy_static（零容器直出，/api/* 与 WebSocket Upgrade 自动穿透后端）、后端逻辑走 deploy_code。数据访问可自由二选一：① 免驱动 HTTP 代理（FNDECK_DATA_URL + Bearer FNDECK_DATA_TOKEN 调 /data/v1/sql、/data/v1/kv）；② 原生 PG/Redis 协议代理（直接使用自动注入的 DATABASE_URL / FNDECK_PG_* 与 REDIS_URL / FNDECK_REDIS_*，经数据节点 Agent 就近代理，不暴露底层真实端口与密码）。源码兼容 Bun/Node 标准 export default { fetch(req, envOrServer, ctx), websocket?: { open, message, close } }（支持 ctx.upgrade(req, { data }) 或 server.upgrade(req, { data })）、Vercel (req,res)、AWS Lambda / SCF 与 Python FastAPI / Flask。",
+			"description": "发布热加载后端代码并秒级上线。支持两种提交方式（二选一）：① 小体量源码（<20KB）直接传 files；② 大体量目录/打包产物请先调 prepare_deploy_upload(target=\"code\") 直传 .tar.gz/.zip 后传 upload_id（归档内含 package.json/requirements.txt 时自动识别依赖）。前后端混合项目建议前端构建产物走 deploy_static（零容器直出，/api/* 与 WebSocket Upgrade 自动穿透后端）、后端逻辑走 deploy_code。运行期数据与云存储能力：① 免驱动 HTTP 代理（FNDECK_DATA_URL + Bearer FNDECK_DATA_TOKEN）：/data/v1/sql（PG Schema）、/data/v1/kv（KV）、以及应用专属云存储 /data/v1/files（PUT ?path=&public=true|false 上传原始流、GET 列表、GET /download?path= 读取、POST /sign 签发私有直链、DELETE ?path= 删除；容器本地磁盘无状态，图片/附件请存云存储）；② 原生 PG/Redis 协议代理（自动注入 DATABASE_URL / FNDECK_PG_* 与 REDIS_URL / FNDECK_REDIS_*）。源码兼容 Bun/Node 标准 export default { fetch(req, envOrServer, ctx), websocket?: { open, message, close } }（支持 ctx.upgrade(req, { data }) 或 server.upgrade(req, { data })）、Vercel (req,res)、AWS Lambda / SCF 与 Python FastAPI / Flask。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app"},
@@ -97,7 +97,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "deploy_image",
-			"description": "提交自定义 OCI 容器镜像发布。容器运行期会自动注入平台双模式数据代理变量：既可通过原生 PG/Redis 线协议变量（DATABASE_URL、FNDECK_PG_HOST/PORT/USER/PASS/DATABASE/SCHEMA、REDIS_URL、FNDECK_REDIS_HOST/PORT/PASS/DB，指向托管数据节点 Agent 就近代理，兼容任意标准数据库驱动与第三方镜像），也可通过免驱动 HTTP 数据代理（FNDECK_DATA_URL + FNDECK_DATA_TOKEN）访问内置数据层。",
+			"description": "提交自定义 OCI 容器镜像发布。容器运行期会自动注入平台数据与云存储能力：既可通过原生 PG/Redis 线协议变量（DATABASE_URL、FNDECK_PG_HOST/PORT/USER/PASS/DATABASE/SCHEMA、REDIS_URL、FNDECK_REDIS_HOST/PORT/PASS/DB，兼容任意标准数据库驱动与第三方镜像），也可通过免驱动 HTTP 代理（FNDECK_DATA_URL + Bearer FNDECK_DATA_TOKEN）调用 /data/v1/sql、/data/v1/kv 及应用专属云存储 /data/v1/files（PUT 上传、GET 列举/download、POST /sign 签发私有直链、DELETE 删除，替代易失本地磁盘）。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app", "image"},
@@ -114,7 +114,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "set_env",
-			"description": "批量新增、更新或删除应用环境变量（值为 null 表示删除；值中支持使用 ${FNDECK_PG_HOST}、${FNDECK_PG_PASS}、${FNDECK_REDIS_HOST}、${DATABASE_URL} 等占位符设置别名或自定义拼接格式，发版时服务端自动展开；系统保留键 PORT、FNDECK_*、DATABASE_URL、REDIS_URL 不可直接覆盖）",
+			"description": "批量新增、更新或删除应用环境变量（值为 null 表示删除；支持 ${FNDECK_PG_HOST}、${FNDECK_PG_PASS}、${FNDECK_REDIS_HOST}、${DATABASE_URL} 等占位符设置别名或拼接格式，系统保留键 PORT、FNDECK_*、DATABASE_URL、REDIS_URL 不可直接覆盖）。默认 apply=true，保存后自动对已发布应用执行零停机滚动生效，无需额外重新 deploy_code。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app", "vars"},
@@ -122,6 +122,7 @@ func toolDefinitions() []map[string]any {
 					"workspace": map[string]any{"type": "string"},
 					"app":       map[string]any{"type": "string"},
 					"vars":      map[string]any{"type": "object"},
+					"apply":     map[string]any{"type": "boolean", "description": "保存后是否立即对已发布应用零停机滚动生效（默认 true；传 false 仅写库暂不重启）"},
 				},
 			},
 		},
@@ -331,6 +332,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			Workspace string             `json:"workspace"`
 			App       string             `json:"app"`
 			Vars      map[string]*string `json:"vars"`
+			Apply     *bool              `json:"apply"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return nil, gerror.Wrap(err, "解析 set_env 参数失败")
@@ -339,7 +341,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err != nil {
 			return nil, err
 		}
-		return s.appSvc.SetEnv(ctx, &appv1.SetEnvReq{Ws: ws, App: args.App, Vars: args.Vars})
+		return s.appSvc.SetEnv(ctx, &appv1.SetEnvReq{Ws: ws, App: args.App, Vars: args.Vars, Apply: args.Apply})
 
 	case "query_kv":
 		return s.handleQueryKV(ctx, rawArgs)

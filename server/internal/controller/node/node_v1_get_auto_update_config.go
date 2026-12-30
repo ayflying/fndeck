@@ -10,6 +10,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/consts"
 	"github.com/ayflying/fndeck/server/internal/service/autoupdate"
 	"github.com/ayflying/fndeck/server/internal/service/bizctx"
+	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
 	"github.com/ayflying/fndeck/server/internal/service/sysconfig"
 )
 
@@ -26,37 +27,21 @@ func (c *ControllerV1) GetAutoUpdateConfig(ctx context.Context, _ *v1.GetAutoUpd
 	consensus := autoupdate.SnapshotHubCluster(ctx)
 	hubInstances := make([]v1.HubInstanceItem, 0, len(consensus.Instances))
 	for _, inst := range consensus.Instances {
-		status := "online"
-		if !inst.Online {
-			status = "offline"
-		} else if inst.Draining {
-			status = "draining"
-		}
-		role := inst.Role
-		if role == "" {
-			role = "all"
-		}
-		hubInstances = append(hubInstances, v1.HubInstanceItem{
-			Id:                inst.ID,
-			Hostname:          inst.Hostname,
-			PeerUrl:           inst.PeerURL,
-			PeerUrls:          inst.PeerURLs,
-			Role:              role,
-			Version:           inst.Version,
-			Commit:            inst.Commit,
-			Status:            status,
-			Online:            inst.Online,
-			Draining:          inst.Draining,
-			IsCurrent:         inst.IsCurrent,
-			ConnectedAgents:   inst.ConnectedAgents,
-			ConnectedGateways: inst.ConnectedGateways,
-			StartedAt:         inst.StartedAt,
-			UpdatedAt:         inst.UpdatedAt,
-		})
+		hubInstances = append(hubInstances, svcNode.ToHubInstanceItem(inst))
+	}
+	latestVer := consensus.LatestVersion
+	if latestVer == "" {
+		latestVer = consts.CurrentVersion()
+	}
+	latestCommit := consensus.LatestCommit
+	if latestCommit == "" {
+		latestCommit = consts.CurrentBuildCommit()
 	}
 	return &v1.GetAutoUpdateConfigRes{
 		HubVersion:        consts.CurrentVersion(),
 		HubBuildCommit:    consts.CurrentBuildCommit(),
+		HubLatestVersion:  latestVer,
+		HubLatestCommit:   latestCommit,
 		HubClusterMode:    consensus.ClusterMode,
 		HubClusterReady:   consensus.Ready,
 		HubOnlineCount:    consensus.OnlineCount,

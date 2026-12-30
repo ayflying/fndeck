@@ -44,6 +44,40 @@ type ListRes struct {
 	Gateways       []EdgeGatewayItem `json:"gateways"         dc:"边缘网关列表"`
 }
 
+// GatewayConnectedAgentItem 边缘网关当前直连的算力节点摘要。
+type GatewayConnectedAgentItem struct {
+	NodeId   int64  `json:"node_id"   dc:"算力节点主键 ID（未入库时为 0）"`
+	NodeUid  string `json:"node_uid"  dc:"算力节点唯一标识"`
+	Name     string `json:"name"      dc:"算力节点名称"`
+	PoolSlug string `json:"pool_slug" dc:"归属节点池标识"`
+	Region   string `json:"region"    dc:"所属地域"`
+	Status   string `json:"status"    dc:"当前运行状态"`
+	Arch     string `json:"arch"      dc:"CPU 架构"`
+}
+
+// DetailReq 查看单台边缘入口网关运行详情请求（仅 super_admin）。
+type DetailReq struct {
+	g.Meta `path:"/admin/gateways/{id}/detail" method:"get" tags:"边缘网关" summary:"查看边缘入口网关详情"`
+	Id     int64 `in:"path" v:"required|min:1" dc:"边缘网关主键 ID"`
+}
+
+// DetailRes 单台边缘入口网关完整详情响应。
+type DetailRes struct {
+	HubVersion          string                      `json:"hub_version"            dc:"当前 Hub 控制面版本号"`
+	HubBuildCommit      string                      `json:"hub_build_commit"       dc:"当前 Hub 控制面构建短提交号"`
+	Gateway             EdgeGatewayItem             `json:"gateway"                dc:"边缘网关基础与运行状态信息"`
+	TunnelAlive         bool                        `json:"tunnel_alive"           dc:"与 Hub 控制面长连接是否在线"`
+	EffectiveAgentWsUrl string                      `json:"effective_agent_ws_url" dc:"当前生效的 Agent 数据隧道地址"`
+	AgentWsSource       string                      `json:"agent_ws_source"        dc:"生效隧道地址来源（manual / reported / auto）"`
+	EffectivePeerUrl    string                      `json:"effective_peer_url"     dc:"当前生效的跨网关转发地址"`
+	ReportedPublicUrl   string                      `json:"reported_public_url"    dc:"网关容器自上报的公网入口地址"`
+	HostIps             []string                    `json:"host_ips"               dc:"网关探测上报的宿主机多 IP 池"`
+	PendingLogs         int64                       `json:"pending_logs"           dc:"边缘待上报访问日志队列条数"`
+	DroppedLogs         int64                       `json:"dropped_logs"           dc:"边缘日志采样/过载丢弃条数"`
+	ActiveLongConns     int64                       `json:"active_long_conns"      dc:"当前活跃长连接数（WebSocket / SSE）"`
+	ConnectedAgents     []GatewayConnectedAgentItem `json:"connected_agents"       dc:"当前已连入该网关的算力节点列表"`
+}
+
 // CreateReq 注册新的独立边缘入口网关请求（仅 super_admin）。
 type CreateReq struct {
 	g.Meta     `path:"/admin/gateways" method:"post" tags:"边缘网关" summary:"创建边缘入口网关并签发接入令牌"`

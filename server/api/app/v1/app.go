@@ -301,11 +301,14 @@ type SetEnvReq struct {
 	Ws     string             `in:"path" v:"required" dc:"工作空间 slug"`
 	App    string             `in:"path" v:"required" dc:"应用 slug"`
 	Vars   map[string]*string `json:"vars" v:"required" dc:"环境变量键值映射（值为 null 表示删除）"`
+	Apply  *bool              `json:"apply"             dc:"保存后是否立即对已发布应用触发零停机滚动生效（默认 true；传 false 仅写库暂不重启）"`
 }
 
 // SetEnvRes 设置环境变量响应（仅返回生效的键名列表，永不回显密文）。
 type SetEnvRes struct {
-	EnvKeys []string `json:"env_keys" dc:"当前生效的环境变量键名列表"`
+	EnvKeys      []string `json:"env_keys"      dc:"当前生效的环境变量键名列表"`
+	Applied      bool     `json:"applied"       dc:"是否已自动触发运行中容器零停机滚动生效"`
+	ApplyMessage string   `json:"apply_message" dc:"生效状态说明"`
 }
 
 // LogsReq 查询应用运行日志或构建装包日志。

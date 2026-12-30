@@ -246,6 +246,24 @@ func (gh *GatewayHub) EffectiveEndpoint(gatewayUID string) (effectiveWS, source,
 	return effectiveWS, source, effectivePeer, reportedPublic, hostIPs, true
 }
 
+// ConnectedNodeUIDs 返回当前实时会话中直连到指定边缘网关的算力节点 UID 列表（升序稳定输出）。
+func (gh *GatewayHub) ConnectedNodeUIDs(gatewayUID string) []string {
+	gh.mu.RLock()
+	gs := gh.sessions[strings.TrimSpace(gatewayUID)]
+	gh.mu.RUnlock()
+	if gs == nil || gs.session == nil || gs.session.IsClosed() {
+		return nil
+	}
+	gs.mu.RLock()
+	out := make([]string, 0, len(gs.nodeUIDs))
+	for uid := range gs.nodeUIDs {
+		out = append(out, uid)
+	}
+	gs.mu.RUnlock()
+	sort.Strings(out)
+	return out
+}
+
 // IsOnline 判断指定边缘网关当前是否保持活跃控制长连接（多 Hub 集群下自动兼容远端副本）。
 func (gh *GatewayHub) IsOnline(gatewayUID string) bool {
 	uid := strings.TrimSpace(gatewayUID)

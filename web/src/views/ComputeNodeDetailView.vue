@@ -244,7 +244,7 @@ onBeforeUnmount(() => stopUpdatePolling());
           ? `${detail.node.node_uid} · 计算池 ${detail.pool.name} (${detail.pool.slug}) · 架构 ${detail.node.arch || '-'}${detail.node.client_ip ? ` · IP ${detail.node.client_ip}` : ''}`
           : '正在加载算力节点详情...'
       "
-      back-to="/nodes"
+      back-to="/nodes/compute"
     >
       <template #badges>
         <StatusBadge v-if="detail" :value="detail.node.status" />
@@ -278,6 +278,13 @@ onBeforeUnmount(() => stopUpdatePolling());
           style="background: var(--danger-soft); color: var(--danger)"
         >
           更新失败
+        </span>
+        <span
+          v-else-if="detail && (detail.tunnel_alive || detail.node.status === 'online')"
+          class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium"
+          style="background: var(--ok-soft); color: var(--ok)"
+        >
+          已是最新
         </span>
       </template>
       <template #actions>

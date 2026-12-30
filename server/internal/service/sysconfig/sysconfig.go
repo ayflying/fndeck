@@ -33,8 +33,9 @@ const (
 	KeyBilling   = "billing"
 	KeyCasdoor    = "casdoor"
 	KeyAntiAbuse  = "anti_abuse"
-	KeySecurity   = "security"
-	KeyAutoUpdate = "auto_update"
+	KeySecurity     = "security"
+	KeyAutoUpdate   = "auto_update"
+	KeyHubNodesMeta = "hub_nodes_meta"
 
 	maskedPlaceholder = "********"
 )
@@ -225,6 +226,9 @@ func (s *Service) Bootstrap(ctx context.Context) {
 		autoupdate.ApplyConfig(auCfg)
 		g.Log().Infof(ctx, "已从系统管理加载自动更新配置（agent=%v, gateway=%v, interval=%dm）", auCfg.AutoUpdateAgent, auCfg.AutoUpdateGateway, auCfg.CheckIntervalMin)
 	}
+	if hubMeta, ok := s.loadHubNodesMeta(ctx); ok {
+		autoupdate.ApplyHubNodesMeta(hubMeta)
+	}
 }
 
 // ReloadKey 根据集群广播按需热重载单个配置分片（多副本下确保全部 Hub 实例内存配置实时一致）。
@@ -262,6 +266,9 @@ func (s *Service) ReloadKey(ctx context.Context, key string) {
 		if auCfg, ok := s.loadAutoUpdate(ctx); ok {
 			autoupdate.ApplyConfig(auCfg)
 		}
+	case KeyHubNodesMeta:
+		hubMeta, _ := s.loadHubNodesMeta(ctx)
+		autoupdate.ApplyHubNodesMeta(hubMeta)
 	default:
 		s.Bootstrap(ctx)
 	}
@@ -622,6 +629,71 @@ func (s *Service) loadGeneral(ctx context.Context) (GeneralConfig, bool) {
 	}
 	ok := s.loadEncrypted(ctx, KeyGeneral, &cfg)
 	return cfg, ok
+}
+
+func (s *Service) loadHubNodesMeta(ctx context.Context) (map[string]autoupdate.HubNodeMeta, bool) {
+	var meta map[string]autoupdate.HubNodeMeta
+	ok := s.loadEncrypted(ctx, KeyHubNodesMeta, &meta)
+	if meta == nil {
+		meta = make(map[string]autoupdate.HubNodeMeta)
+	}
+	return meta, ok
+}
+
+// GetHubNodesMeta 返回主库持久化的 Hub 控制面节点元数据映射。
+func (s *Service) GetHubNodesMeta(ctx context.Context) map[string]autoupdate.HubNodeMeta {
+	meta, _ := s.loadHubNodesMeta(ctx)
+	return meta
+}
+
+// UpsertHubNodeMeta 更新单个 Hub 控制面节点的自定义元数据（主机名、地域、备注、排空态），
+// 落盘后热应用本实例并通过集群事件总线秒级同步至全部在线 Hub 副本。
+func (s *Service) UpsertHubNodeMeta(ctx context.Context, userID int64, hubID string, mutate func(*autoupdate.HubNodeMeta)) (autoupdate.HubNodeMeta, error) {
+	normID := autoupdate.NormalizeHubID(hubID)
+	if normID == "" {
+		return autoupdate.HubNodeMeta{}, gerror.NewCode(gcode.CodeValidationFailed, "Hub 实例标识不能为空")
+	}
+	meta, _ := s.loadHubNodesMeta(ctx)
+	cur := meta[normID]
+	if mutate != nil {
+		mutate(&cur)
+	}
+	cur.DisplayHostname = strings.TrimSpace(cur.DisplayHostname)
+	cur.Region = strings.TrimSpace(cur.Region)
+	cur.Note = strings.TrimSpace(cur.Note)
+	if cur.DisplayHostname == "" && cur.Region == "" && cur.Note == "" && !cur.Draining {
+		delete(meta, normID)
+	} else {
+		meta[normID] = cur
+	}
+	if err := s.saveEncrypted(ctx, KeyHubNodesMeta, userID, meta); err != nil {
+		return autoupdate.HubNodeMeta{}, err
+	}
+	autoupdate.ApplyHubNodesMeta(meta)
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyHubNodesMeta)
+	return cur, nil
+}
+
+// DeleteHubNodeMeta 移除指定 Hub 控制面节点的持久化元数据并同步集群缓存。
+func (s *Service) DeleteHubNodeMeta(ctx context.Context, userID int64, hubID string) error {
+	normID := autoupdate.NormalizeHubID(hubID)
+	if normID == "" {
+		return nil
+	}
+	meta, ok := s.loadHubNodesMeta(ctx)
+	if !ok {
+		return nil
+	}
+	if _, exists := meta[normID]; !exists {
+		return nil
+	}
+	delete(meta, normID)
+	if err := s.saveEncrypted(ctx, KeyHubNodesMeta, userID, meta); err != nil {
+		return err
+	}
+	autoupdate.ApplyHubNodesMeta(meta)
+	clusterbus.Publish(ctx, clusterbus.TopicSysConfigReload, KeyHubNodesMeta)
+	return nil
 }
 
 func (s *Service) loadEncrypted(ctx context.Context, key string, dest any) bool {

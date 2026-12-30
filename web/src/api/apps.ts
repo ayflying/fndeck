@@ -216,10 +216,15 @@ export function rollbackAppApi(ws: string, app: string, releaseId?: number) {
   );
 }
 
-export function setAppEnvApi(ws: string, app: string, vars: Record<string, string | null>) {
-  return requestApi<{ env_keys: string[] }>(
+export function setAppEnvApi(
+  ws: string,
+  app: string,
+  vars: Record<string, string | null>,
+  apply = true,
+) {
+  return requestApi<{ env_keys: string[]; applied?: boolean; apply_message?: string }>(
     `/api/v1/workspaces/${encodeURIComponent(ws)}/apps/${encodeURIComponent(app)}/env`,
-    { method: 'PUT', body: { vars } },
+    { method: 'PUT', body: { vars, apply } },
   );
 }
 

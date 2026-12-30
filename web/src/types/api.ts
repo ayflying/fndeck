@@ -43,6 +43,32 @@ export interface EdgeGatewayItem {
   last_heartbeat_at: string;
 }
 
+export interface GatewayConnectedAgentItem {
+  node_id: number;
+  node_uid: string;
+  name: string;
+  pool_slug: string;
+  region: string;
+  status: string;
+  arch: string;
+}
+
+export interface EdgeGatewayDetailRes {
+  hub_version?: string;
+  hub_build_commit?: string;
+  gateway: EdgeGatewayItem;
+  tunnel_alive: boolean;
+  effective_agent_ws_url: string;
+  agent_ws_source: string;
+  effective_peer_url: string;
+  reported_public_url: string;
+  host_ips: string[];
+  pending_logs: number;
+  dropped_logs: number;
+  active_long_conns: number;
+  connected_agents: GatewayConnectedAgentItem[];
+}
+
 export interface UserInfo {
   id: number;
   username: string;
@@ -388,11 +414,15 @@ export interface AutoUpdateConfigView {
 export interface HubInstanceItem {
   id: string;
   hostname?: string;
+  system_hostname?: string;
+  region?: string;
+  note?: string;
   peer_url?: string;
   peer_urls?: string[];
   role?: string;
   version: string;
   commit: string;
+  update_available?: boolean;
   status: 'online' | 'draining' | 'offline' | string;
   online: boolean;
   draining: boolean;
@@ -401,6 +431,43 @@ export interface HubInstanceItem {
   connected_gateways: number;
   started_at?: string;
   updated_at: string;
+}
+
+export interface HubConnectedAgentItem {
+  node_id: number;
+  node_uid: string;
+  name: string;
+  pool_slug: string;
+  region: string;
+  status: string;
+  arch: string;
+}
+
+export interface HubConnectedGatewayItem {
+  gateway_id: number;
+  gateway_uid: string;
+  name: string;
+  region: string;
+  status: string;
+  version: string;
+}
+
+export interface HubDetailRes {
+  hub_version?: string;
+  hub_build_commit?: string;
+  hub_latest_version?: string;
+  hub_latest_commit?: string;
+  hub_cluster_mode: boolean;
+  hub_cluster_ready: boolean;
+  hub_cluster_message: string;
+  hub: HubInstanceItem;
+  connected_agents: HubConnectedAgentItem[];
+  connected_gateways: HubConnectedGatewayItem[];
+}
+
+export interface DrainHubRes {
+  hub: HubInstanceItem;
+  message: string;
 }
 
 export interface IssueHubJoinTokenRes {
@@ -414,6 +481,8 @@ export interface IssueHubJoinTokenRes {
 export interface AutoUpdateConfigRes {
   hub_version: string;
   hub_build_commit: string;
+  hub_latest_version?: string;
+  hub_latest_commit?: string;
   hub_cluster_mode?: boolean;
   hub_cluster_ready?: boolean;
   hub_online_count?: number;

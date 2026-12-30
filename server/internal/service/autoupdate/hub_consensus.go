@@ -32,51 +32,60 @@ const (
 type HubInstanceInfo struct {
 	ID                string   `json:"id"`
 	Hostname          string   `json:"hostname,omitempty"`
+	SystemHostname    string   `json:"system_hostname,omitempty"`
+	Region            string   `json:"region,omitempty"`
+	Note              string   `json:"note,omitempty"`
 	PeerURL           string   `json:"peer_url,omitempty"`
 	PeerURLs          []string `json:"peer_urls,omitempty"`
 	Role              string   `json:"role,omitempty"`
-	Version           string `json:"version"`
-	Commit            string `json:"commit"`
-	Draining          bool   `json:"draining"`
-	Online            bool   `json:"online"`
-	IsCurrent         bool   `json:"is_current,omitempty"`
-	ConnectedAgents   int    `json:"connected_agents"`
-	ConnectedGateways int    `json:"connected_gateways"`
-	StartedAt         string `json:"started_at,omitempty"`
-	UpdatedAt         string `json:"updated_at"`
+	Version           string   `json:"version"`
+	Commit            string   `json:"commit"`
+	UpdateAvailable   bool     `json:"update_available,omitempty"`
+	Draining          bool     `json:"draining"`
+	Online            bool     `json:"online"`
+	IsCurrent         bool     `json:"is_current,omitempty"`
+	ConnectedAgents   int      `json:"connected_agents"`
+	ConnectedGateways int      `json:"connected_gateways"`
+	AgentUIDs         []string `json:"agent_uids,omitempty"`
+	GatewayUIDs       []string `json:"gateway_uids,omitempty"`
+	StartedAt         string   `json:"started_at,omitempty"`
+	UpdatedAt         string   `json:"updated_at"`
 }
 
 // HubConsensusSummary 描述当前多 Hub 集群版本齐平状态，供自动更新门禁与控制台展示。
 type HubConsensusSummary struct {
-	ClusterMode bool              `json:"cluster_mode"`
-	Ready       bool              `json:"ready"`
-	Expected    int               `json:"expected"`
-	OnlineCount int               `json:"online_count"`
-	Aligned     bool              `json:"aligned"`
-	Message     string            `json:"message"`
-	Instances   []HubInstanceInfo `json:"instances"`
+	ClusterMode   bool              `json:"cluster_mode"`
+	Ready         bool              `json:"ready"`
+	Expected      int               `json:"expected"`
+	OnlineCount   int               `json:"online_count"`
+	Aligned       bool              `json:"aligned"`
+	LatestVersion string            `json:"latest_version,omitempty"`
+	LatestCommit  string            `json:"latest_commit,omitempty"`
+	Message       string            `json:"message"`
+	Instances     []HubInstanceInfo `json:"instances"`
 }
 
 var (
 	hubProcessStartedAt = time.Now()
-	hubDrainingFlag     atomic.Bool
+	hubShutdownDraining atomic.Bool
+	hubAdminDraining    atomic.Bool
 
-	hubConsensusMu       sync.Mutex
-	hubConsensusSince    time.Time
+	hubConsensusMu        sync.Mutex
+	hubConsensusSince     time.Time
 	hubConsensusStableDur = defaultHubStableDur
 
 	// 供单元测试覆盖的多 Hub 共识检查钩子
 	hubConsensusCheckFn func(ctx context.Context) (bool, string, HubConsensusSummary)
 )
 
-// IsHubDraining 返回当前 Hub 实例是否已进入停机排空态（/health 返回 503）。
+// IsHubDraining 返回当前 Hub 实例是否已进入停机或管理员手动排空态（/health 返回 503）。
 func IsHubDraining() bool {
-	return hubDrainingFlag.Load()
+	return hubShutdownDraining.Load() || hubAdminDraining.Load()
 }
 
-// SetHubDraining 切换当前 Hub 实例的排空状态，并立即同步写入 Redis 令同集群其他 Hub 副本感知。
+// SetHubDraining 切换当前 Hub 实例的停机排空状态，并立即同步写入 Redis 令同集群其他 Hub 副本感知。
 func SetHubDraining(draining bool) {
-	hubDrainingFlag.Store(draining)
+	hubShutdownDraining.Store(draining)
 	if draining {
 		hubConsensusMu.Lock()
 		hubConsensusSince = time.Time{}
@@ -121,9 +130,13 @@ func currentHubRole() string {
 
 func selfHubInstanceInfo(now time.Time) HubInstanceInfo {
 	host, _ := os.Hostname()
-	return HubInstanceInfo{
+	sysHost := strings.TrimSpace(host)
+	agentUIDs := tunnel.DefaultHub().OnlineLocalNodeUIDs()
+	gwUIDs := tunnel.DefaultGatewayHub().OnlineGatewayUIDs()
+	info := HubInstanceInfo{
 		ID:                currentHubInstanceID(),
-		Hostname:          strings.TrimSpace(host),
+		Hostname:          sysHost,
+		SystemHostname:    sysHost,
 		PeerURL:           tunnel.DefaultHub().PeerURL(),
 		PeerURLs:          tunnel.DefaultHub().PeerURLs(),
 		Role:              currentHubRole(),
@@ -131,11 +144,14 @@ func selfHubInstanceInfo(now time.Time) HubInstanceInfo {
 		Commit:            consts.CurrentBuildCommit(),
 		Draining:          IsHubDraining(),
 		Online:            true,
-		ConnectedAgents:   len(tunnel.DefaultHub().OnlineLocalNodeUIDs()),
-		ConnectedGateways: len(tunnel.DefaultGatewayHub().OnlineGatewayUIDs()),
+		ConnectedAgents:   len(agentUIDs),
+		ConnectedGateways: len(gwUIDs),
+		AgentUIDs:         agentUIDs,
+		GatewayUIDs:       gwUIDs,
 		StartedAt:         hubProcessStartedAt.Format(time.RFC3339),
 		UpdatedAt:         now.Format(time.RFC3339),
 	}
+	return overlayHubMeta(info)
 }
 
 func publishHubRegistryOnce(ctx context.Context) {
@@ -185,32 +201,33 @@ func CheckHubClusterConsensus(ctx context.Context) (bool, string, HubConsensusSu
 	expected := expectedHubReplicas()
 	clusterMode := tunnel.DefaultHub().ClusterMode() || expected > 1
 
-	if self.Draining {
-		selfCopy := self
-		selfCopy.IsCurrent = true
-		summary := HubConsensusSummary{
-			ClusterMode: clusterMode,
-			Ready:       false,
-			Expected:    maxInt(expected, 1),
-			OnlineCount: 1,
-			Aligned:     false,
-			Message:     "当前 Hub 正在排空停机，暂缓下游滚动升级",
-			Instances:   []HubInstanceInfo{selfCopy},
-		}
-		return false, summary.Message, summary
-	}
-
 	if !clusterMode {
 		selfCopy := self
 		selfCopy.IsCurrent = true
+		if self.Draining {
+			summary := HubConsensusSummary{
+				ClusterMode:   false,
+				Ready:         false,
+				Expected:      1,
+				OnlineCount:   1,
+				Aligned:       false,
+				LatestVersion: selfCopy.Version,
+				LatestCommit:  selfCopy.Commit,
+				Message:       "当前 Hub 正在排空维护，暂缓下游滚动升级",
+				Instances:     []HubInstanceInfo{selfCopy},
+			}
+			return false, summary.Message, summary
+		}
 		summary := HubConsensusSummary{
-			ClusterMode: false,
-			Ready:       true,
-			Expected:    1,
-			OnlineCount: 1,
-			Aligned:     true,
-			Message:     fmt.Sprintf("单副本 Hub 已就绪（v%s）", strings.TrimPrefix(self.Version, "v")),
-			Instances:   []HubInstanceInfo{selfCopy},
+			ClusterMode:   false,
+			Ready:         true,
+			Expected:      1,
+			OnlineCount:   1,
+			Aligned:       true,
+			LatestVersion: selfCopy.Version,
+			LatestCommit:  selfCopy.Commit,
+			Message:       fmt.Sprintf("单副本 Hub 已就绪（v%s）", strings.TrimPrefix(self.Version, "v")),
+			Instances:     []HubInstanceInfo{selfCopy},
 		}
 		return true, summary.Message, summary
 	}
@@ -306,6 +323,7 @@ func evaluateHubConsensus(
 	var mismatchMsg string
 
 	for _, inst := range allMap {
+		inst = overlayHubMeta(inst)
 		inst.IsCurrent = inst.ID == self.ID
 		instances = append(instances, inst)
 		if !inst.Online {
@@ -329,15 +347,20 @@ func evaluateHubConsensus(
 	sort.Strings(offlineIDs)
 	sort.Strings(drainingIDs)
 
+	latestVer, latestCommit := resolveLatestHubVersion(self, instances)
+	markHubUpdateAvailability(instances, latestVer, latestCommit)
+
 	totalExpected := len(instances)
 	if expected > totalExpected {
 		totalExpected = expected
 	}
 	summary = HubConsensusSummary{
-		ClusterMode: true,
-		Expected:    totalExpected,
-		OnlineCount: onlineCount,
-		Instances:   instances,
+		ClusterMode:   true,
+		Expected:      totalExpected,
+		OnlineCount:   onlineCount,
+		LatestVersion: latestVer,
+		LatestCommit:  latestCommit,
+		Instances:     instances,
 	}
 
 	if self.Draining {

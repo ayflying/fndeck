@@ -242,26 +242,32 @@ type GetAutoUpdateConfigReq struct {
 // HubInstanceItem 集群内单个 Hub 副本的运行态与在线观测摘要。
 type HubInstanceItem struct {
 	Id                string   `json:"id"                 dc:"Hub 实例唯一标识（集群模式为 FNDECK_HUB_PEER_URL）"`
-	Hostname          string   `json:"hostname"           dc:"容器或宿主机主机名"`
+	Hostname          string   `json:"hostname"           dc:"显示主机名（管理员可自定义编辑，留空回退系统主机名）"`
+	SystemHostname    string   `json:"system_hostname"    dc:"容器或宿主机原始系统主机名"`
+	Region            string   `json:"region"             dc:"所属地域/机房标签"`
+	Note              string   `json:"note"               dc:"节点备注说明"`
 	PeerUrl           string   `json:"peer_url"           dc:"Hub 副本间主通讯地址"`
 	PeerUrls          []string `json:"peer_urls"          dc:"Hub 副本对外可达的全部候选通讯地址池（局域网/组网/显式配置）"`
 	Role              string   `json:"role"               dc:"Hub 运行角色（all / control）"`
-	Version           string `json:"version"            dc:"运行版本号"`
-	Commit            string `json:"commit"             dc:"构建短提交号"`
-	Status            string `json:"status"             dc:"标准运行状态（online / draining / offline）"`
-	Online            bool   `json:"online"             dc:"是否在线"`
-	Draining          bool   `json:"draining"           dc:"是否处于排空停机态"`
-	IsCurrent         bool   `json:"is_current"         dc:"是否为当前响应本次请求的 Hub 副本"`
-	ConnectedAgents   int    `json:"connected_agents"   dc:"本副本当前直连的在线算力节点 Agent 数"`
-	ConnectedGateways int    `json:"connected_gateways" dc:"本副本当前直连的在线边缘网关数"`
-	StartedAt         string `json:"started_at"         dc:"进程启动时间（RFC3339）"`
-	UpdatedAt         string `json:"updated_at"         dc:"最近一次集群心跳上报时间（RFC3339）"`
+	Version           string   `json:"version"            dc:"运行版本号"`
+	Commit            string   `json:"commit"             dc:"构建短提交号"`
+	UpdateAvailable   bool     `json:"update_available"   dc:"是否落后于集群最新版本"`
+	Status            string   `json:"status"             dc:"标准运行状态（online / draining / offline）"`
+	Online            bool     `json:"online"             dc:"是否在线"`
+	Draining          bool     `json:"draining"           dc:"是否处于排空停机态"`
+	IsCurrent         bool     `json:"is_current"         dc:"是否为当前响应本次请求的 Hub 副本"`
+	ConnectedAgents   int      `json:"connected_agents"   dc:"本副本当前直连的在线算力节点 Agent 数"`
+	ConnectedGateways int      `json:"connected_gateways" dc:"本副本当前直连的在线边缘网关数"`
+	StartedAt         string   `json:"started_at"         dc:"进程启动时间（RFC3339）"`
+	UpdatedAt         string   `json:"updated_at"         dc:"最近一次集群心跳上报时间（RFC3339）"`
 }
 
 // GetAutoUpdateConfigRes 查询自动更新策略响应。
 type GetAutoUpdateConfigRes struct {
 	HubVersion            string               `json:"hub_version"             dc:"当前 Hub 版本号"`
 	HubBuildCommit        string               `json:"hub_build_commit"        dc:"当前 Hub 构建短提交号"`
+	HubLatestVersion      string               `json:"hub_latest_version"      dc:"集群内观测到的最新 Hub 版本号"`
+	HubLatestCommit       string               `json:"hub_latest_commit"       dc:"集群内观测到的最新 Hub 构建短提交号"`
 	HubClusterMode        bool                 `json:"hub_cluster_mode"        dc:"当前是否处于多 Hub 集群模式"`
 	HubClusterReady       bool                 `json:"hub_cluster_ready"       dc:"多 Hub 版本共识门禁是否已就绪"`
 	HubOnlineCount        int                  `json:"hub_online_count"        dc:"当前在线 Hub 副本数"`
@@ -271,6 +277,86 @@ type GetAutoUpdateConfigRes struct {
 	Config                AutoUpdateConfigView `json:"config"                  dc:"当前生效的自动更新策略"`
 	AgentRolloutRunning   bool                 `json:"agent_rollout_running"   dc:"当前是否有 Agent 批量滚动更新任务运行中"`
 	GatewayRolloutRunning bool                 `json:"gateway_rollout_running" dc:"当前是否有边缘网关批量滚动更新任务运行中"`
+}
+
+// HubConnectedAgentItem 直连在指定 Hub 副本上的算力节点摘要。
+type HubConnectedAgentItem struct {
+	NodeId   int64  `json:"node_id"   dc:"算力节点主键 ID"`
+	NodeUid  string `json:"node_uid"  dc:"算力节点 UID"`
+	Name     string `json:"name"      dc:"算力节点名称"`
+	PoolSlug string `json:"pool_slug" dc:"归属节点池标识"`
+	Region   string `json:"region"    dc:"所属地域"`
+	Status   string `json:"status"    dc:"运行状态"`
+	Arch     string `json:"arch"      dc:"CPU 架构"`
+}
+
+// HubConnectedGatewayItem 直连在指定 Hub 副本上的边缘网关摘要。
+type HubConnectedGatewayItem struct {
+	GatewayId  int64  `json:"gateway_id"  dc:"边缘网关主键 ID"`
+	GatewayUid string `json:"gateway_uid" dc:"边缘网关 UID"`
+	Name       string `json:"name"        dc:"边缘网关名称"`
+	Region     string `json:"region"      dc:"所属区域"`
+	Status     string `json:"status"      dc:"运行状态"`
+	Version    string `json:"version"     dc:"程序版本号"`
+}
+
+// GetHubDetailReq 查看单个 Hub 控制面节点详情请求（仅 super_admin）。
+type GetHubDetailReq struct {
+	g.Meta `path:"/admin/hubs/detail" method:"get" tags:"节点管理" summary:"查看 Hub 控制面节点详情"`
+	Id     string `in:"query" v:"required" dc:"Hub 实例唯一标识"`
+}
+
+// GetHubDetailRes 单个 Hub 控制面节点详情响应。
+type GetHubDetailRes struct {
+	HubVersion        string                    `json:"hub_version"         dc:"当前响应 Hub 版本号"`
+	HubBuildCommit    string                    `json:"hub_build_commit"    dc:"当前响应 Hub 构建短提交号"`
+	HubLatestVersion  string                    `json:"hub_latest_version"  dc:"集群最新 Hub 版本号"`
+	HubLatestCommit   string                    `json:"hub_latest_commit"   dc:"集群最新 Hub 构建短提交号"`
+	HubClusterMode    bool                      `json:"hub_cluster_mode"    dc:"是否处于多 Hub 集群模式"`
+	HubClusterReady   bool                      `json:"hub_cluster_ready"   dc:"多 Hub 版本共识是否就绪"`
+	HubClusterMessage string                    `json:"hub_cluster_message" dc:"多 Hub 共识状态说明"`
+	Hub               HubInstanceItem           `json:"hub"                 dc:"Hub 实例完整信息"`
+	ConnectedAgents   []HubConnectedAgentItem   `json:"connected_agents"    dc:"直连在该 Hub 上的算力节点列表"`
+	ConnectedGateways []HubConnectedGatewayItem `json:"connected_gateways"  dc:"直连在该 Hub 上的边缘网关列表"`
+}
+
+// UpdateHubReq 编辑 Hub 控制面节点展示信息（主机名、地域、备注，仅 super_admin）。
+type UpdateHubReq struct {
+	g.Meta   `path:"/admin/hubs/update" method:"put" tags:"节点管理" summary:"编辑 Hub 控制面节点信息"`
+	Id       string `json:"id"       v:"required|max-length:255" dc:"Hub 实例唯一标识"`
+	Hostname string `json:"hostname" v:"max-length:128"          dc:"自定义显示主机名（留空恢复系统默认主机名）"`
+	Region   string `json:"region"   v:"max-length:64"           dc:"所属地域/机房标签"`
+	Note     string `json:"note"     v:"max-length:255"          dc:"节点备注说明"`
+}
+
+// UpdateHubRes 编辑 Hub 控制面节点信息响应。
+type UpdateHubRes struct {
+	Hub HubInstanceItem `json:"hub" dc:"更新后的 Hub 节点信息"`
+}
+
+// DrainHubReq 切换 Hub 控制面节点排空维护状态请求（仅 super_admin）。
+type DrainHubReq struct {
+	g.Meta   `path:"/admin/hubs/drain" method:"post" tags:"节点管理" summary:"切换 Hub 控制面节点排空维护状态"`
+	Id       string `json:"id"       v:"required|max-length:255" dc:"Hub 实例唯一标识"`
+	Draining bool   `json:"draining"                             dc:"true=开启排空维护（/health 返回 503），false=恢复正常服务"`
+}
+
+// DrainHubRes 切换 Hub 排空维护状态响应。
+type DrainHubRes struct {
+	Hub     HubInstanceItem `json:"hub"     dc:"更新后的 Hub 节点信息"`
+	Message string          `json:"message" dc:"操作结果说明"`
+}
+
+// DeleteHubReq 删除离线或已下线的 Hub 控制面节点记录请求（仅 super_admin）。
+type DeleteHubReq struct {
+	g.Meta `path:"/admin/hubs" method:"delete" tags:"节点管理" summary:"删除已下线的 Hub 控制面节点记录"`
+	Id     string `in:"query" v:"required|max-length:255" dc:"Hub 实例唯一标识"`
+}
+
+// DeleteHubRes 删除 Hub 节点记录响应。
+type DeleteHubRes struct {
+	Deleted bool   `json:"deleted" dc:"是否已删除"`
+	Message string `json:"message" dc:"删除结果说明"`
 }
 
 // SaveAutoUpdateConfigReq 保存并热生效算力节点与边缘网关自动更新策略（仅 super_admin）。

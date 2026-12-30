@@ -1,4 +1,4 @@
-import type { EdgeGatewayItem, UpgradeAllRes, UpgradeSingleRes } from '@/types/api';
+import type { EdgeGatewayDetailRes, EdgeGatewayItem, UpgradeAllRes, UpgradeSingleRes } from '@/types/api';
 import { requestApi } from './http';
 
 export interface EdgeGatewayTokenResult {
@@ -14,6 +14,10 @@ export function listGatewaysApi() {
     hub_build_commit?: string;
     gateways: EdgeGatewayItem[];
   }>('/api/v1/admin/gateways');
+}
+
+export function getGatewayDetailApi(id: number) {
+  return requestApi<EdgeGatewayDetailRes>(`/api/v1/admin/gateways/${id}/detail`);
 }
 
 export function createGatewayApi(payload: {

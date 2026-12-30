@@ -11,6 +11,7 @@ import (
 
 	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/frame/g"
 
 	v1 "github.com/ayflying/fndeck/server/api/app/v1"
 	"github.com/ayflying/fndeck/server/internal/consts"
@@ -693,8 +694,9 @@ func (s *Service) Delete(ctx context.Context, req *v1.DeleteReq) (*v1.DeleteRes,
 }
 
 // SetEnv 批量写入或删除应用加密环境变量（AES-256-GCM 密文存储，永不回显明文）。
+// 若应用已有活跃版本且未显式传入 apply=false，则自动调用 dispatchReleaseToDeployments 触发零停机滚动生效（休眠应用仅刷新冷备壳不唤醒）。
 func (s *Service) SetEnv(ctx context.Context, req *v1.SetEnvReq) (*v1.SetEnvRes, error) {
-	_, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleDev, consts.ScopeEnvWrite)
+	ws, appRec, _, err := s.resolveApp(ctx, req.Ws, req.App, consts.WorkspaceRoleDev, consts.ScopeEnvWrite)
 	if err != nil {
 		return nil, err
 	}
@@ -736,14 +738,44 @@ func (s *Service) SetEnv(ctx context.Context, req *v1.SetEnvReq) (*v1.SetEnvRes,
 	if err != nil {
 		return nil, err
 	}
+
+	shouldApply := req.Apply == nil || *req.Apply
+	applied := false
+	applyMessage := ""
+	switch {
+	case !shouldApply:
+		applyMessage = "环境变量已保存（已跳过实时生效，下次发版或重启生效）"
+	case appRec.ActiveReleaseId <= 0:
+		applyMessage = "环境变量已保存，将在首次发版时自动注入容器"
+	case migrationguard.IsAppMigratingStatus(appRec.Status):
+		applyMessage = "环境变量已保存，应用正在数据迁移中，将在迁移完成后自动生效"
+	default:
+		var rel *entity.AppReleases
+		_ = dao.AppReleases.Ctx(ctx).Where(do.AppReleases{Id: appRec.ActiveReleaseId}).Scan(&rel)
+		if rel == nil {
+			applyMessage = "环境变量已保存，将在下次发版时生效"
+		} else if _, dErr := s.dispatchReleaseToDeployments(ctx, ws, appRec, rel, nil); dErr != nil {
+			g.Log().Warningf(ctx, "应用 %s/%s 更新环境变量后自动滚动生效未完成: %v", ws.Slug, appRec.Slug, dErr)
+			applyMessage = fmt.Sprintf("环境变量已保存，但实时滚动下发未完成（%v），将在节点恢复或下次发版时自动生效", dErr)
+		} else {
+			applied = true
+			applyMessage = "环境变量已保存并零停机滚动生效"
+		}
+	}
+
 	changedKeys := make([]string, 0, len(req.Vars))
 	for k := range req.Vars {
 		changedKeys = append(changedKeys, strings.TrimSpace(k))
 	}
 	audit.Record(ctx, "app.env.update", "app", req.Ws+"/"+appRec.Slug, map[string]any{
 		"changed_keys": changedKeys,
+		"applied":      applied,
 	})
-	return &v1.SetEnvRes{EnvKeys: keys}, nil
+	return &v1.SetEnvRes{
+		EnvKeys:      keys,
+		Applied:      applied,
+		ApplyMessage: applyMessage,
+	}, nil
 }
 
 // EnsurePostgres 为尚未开启独立 PG Schema 的应用幂等补开并回写 apps 记录（供 PATCH 与 MCP 共用）。

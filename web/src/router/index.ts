@@ -9,6 +9,8 @@ import AppDetailView from '@/views/AppDetailView.vue';
 import NodesView from '@/views/NodesView.vue';
 import DataNodeDetailView from '@/views/DataNodeDetailView.vue';
 import ComputeNodeDetailView from '@/views/ComputeNodeDetailView.vue';
+import EdgeGatewayDetailView from '@/views/EdgeGatewayDetailView.vue';
+import HubNodeDetailView from '@/views/HubNodeDetailView.vue';
 import ProfileView from '@/views/ProfileView.vue';
 import UsersView from '@/views/UsersView.vue';
 import GroupsView from '@/views/GroupsView.vue';
@@ -63,6 +65,11 @@ export function appLegacyDetailPath(workspace: string, slug: string): string {
   return `/apps/${encodeURIComponent(ws)}/${encodeURIComponent(app)}`;
 }
 
+// 统一构造 Hub 控制面节点详情路径（使用 query 传递含协议/端口的实例 ID，避免反向代理折行或编码歧义）
+export function hubNodeDetailPath(hubId: string): string {
+  return `/nodes/hub/detail?id=${encodeURIComponent(hubId.trim())}`;
+}
+
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
@@ -92,6 +99,18 @@ const router = createRouter({
         { path: 'apps/:workspace/:slug', name: 'app-detail-legacy', component: AppDetailView },
         { path: 'apps/:slug/releases/editor', name: 'app-release-editor-legacy-short', component: AppReleaseEditorView },
         { path: 'apps/:slug', name: 'app-detail-legacy-short', component: AppDetailView },
+        {
+          path: 'nodes/hub/detail',
+          name: 'hub-node-detail',
+          component: HubNodeDetailView,
+          meta: { superAdmin: true },
+        },
+        {
+          path: 'nodes/gateway/:id(\\d+)',
+          name: 'edge-gateway-detail',
+          component: EdgeGatewayDetailView,
+          meta: { superAdmin: true },
+        },
         {
           path: 'nodes/compute/:id(\\d+)',
           name: 'compute-node-detail',

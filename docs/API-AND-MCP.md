@@ -54,6 +54,7 @@
 | `PUT` | `/api/v1/admin/nodes/{id}` | 修改计算节点配置（节点名称、所属地域 `region`、归属节点池、CPU 架构、直连入口地址；修改 `region` 即时触发边缘网关亲和重调度；已绑定应用或在线时保护底层驱动类型不被误改） | `super_admin` |
 | `POST` | `/api/v1/admin/nodes/{id}/drain` | 开启/取消算力节点排空维护（`draining=true/false`），开启后阻断新应用调度与边缘入口流量，并可选 `evict_apps=true` 将本节点应用零停机平滑驱逐至同池其他在线节点（支持指定 `target_node_id` 或自动均衡挑选，不中断业务与数据） | `super_admin` |
 | `GET/POST` | `/api/v1/admin/gateways` | 列出全部已纳管的独立边缘入口网关（实时返回生效地址与来源、`active_conns`、`active_long_conns`、`connected_agents`），或注册新边缘网关并一次性签发 `fng_` 接入令牌（仅 `name` 必填，`agent_ws_url`/`public_url`/`peer_url` 均可留空以自动采用网关容器编排上报或网卡自动发现地址） | `super_admin` |
+| `GET` | `/api/v1/admin/gateways/{id}/detail` | 查看单台边缘入口网关运行详情（实时控制隧道状态、生效 Agent 隧道地址及来源、宿主机多 IP 池、活跃长连接、日志队列水位与当前已连入该网关的算力节点清单） | `super_admin` |
 | `PUT/DELETE` | `/api/v1/admin/gateways/{id}` | 更新边缘网关名称/区域/权重/可选覆盖地址/排空状态并即时触发 Agent 调度同步，或移除网关并断开连接 | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/drain` | 一键切换边缘网关排空维护状态（网关 `/health` 即时返回 `503` 且通知 Agent 摘除隧道） | `super_admin` |
 | `POST` | `/api/v1/admin/gateways/{id}/reset-token` | 重置边缘网关接入令牌并主动断开旧会话 | `super_admin` |
@@ -63,6 +64,10 @@
 | `POST` | `/api/v1/admin/gateways/upgrade-all` | 触发全部待更新在线边缘网关顺序滚动更新（每台先排空摘流与长连接等待、确认重连恢复后再推进下一台） | `super_admin` |
 | `GET/PUT` | `/api/v1/admin/auto-update/config` | 查询或保存并热生效算力节点与边缘网关自动更新策略（含多 Hub 版本共识门禁状态、集群全部已登记 Hub 实例在线/排空/候选通讯地址池 `peer_urls`/直连隧道明细 `hub_instances`、Agent/Gateway 开关、巡检周期、金丝雀等待上限、60s 长连接排空上限、10s 网关摘流缓冲、可选维护时间窗与单副本忙碌延后保护） | `super_admin` |
 | `POST` | `/api/v1/admin/hubs/join-token` | 签发新 Hub 副本一次性集群加入令牌（`fnh_` 前缀，10 分钟过期、用完即焚，返回引导 Hub 地址池与预期副本数，供新 Hub 零手抄 `.env` 极简入群） | `super_admin` |
+| `GET` | `/api/v1/admin/hubs/detail` | 按 `?id=<hubId>` 查看单个 Hub 控制面节点详情（含自定义与原始系统主机名、集群最新版本对比、多 IP 候选池与直连算力节点/边缘网关清单） | `super_admin` |
+| `PUT` | `/api/v1/admin/hubs/update` | 编辑 Hub 控制面节点的自定义主机名、所属地域与备注，加密持久化于主库并通过集群事件总线秒级同步至全集群副本 | `super_admin` |
+| `POST` | `/api/v1/admin/hubs/drain` | 切换指定 Hub 控制面节点的排空维护状态（`draining=true` 时目标副本 `/health` 即时返回 503 供上游反代摘流，跨重启持久生效） | `super_admin` |
+| `DELETE` | `/api/v1/admin/hubs` | 按 `?id=<hubId>` 删除已停机离线的 Hub 控制面节点记录与残留元数据（拒绝删除当前响应或仍在线心跳中的 Hub） | `super_admin` |
 | `POST` | `/internal/cluster/join` | 新 Hub 启动时凭一次性 `join_token` 换取集群共享 PG/Redis 候选地址池与核心密钥（受防爆破守卫与 Redis 原子 `GETDEL` 用完即焚保护） | 一次性入群令牌 |
 | `GET` | `/api/v1/admin/settings` | 读取系统动态配置快照（平台基础策略 / 防刷保护 / OTLP / S3 / Casdoor，敏感密钥脱敏，附平台今日防刷消耗汇总） | `super_admin` |
 | `PUT` | `/api/v1/admin/settings/otlp` | 保存并热生效 OTLP 日志与指标上报配置（独立 `stream_name` 字段指定日志流名，对应 OpenObserve 的 `stream-name` 请求头，兼容旧版自定义 Headers 中的同名项；统一异步批量上报云函数、定时任务、静态托管、数据读写与云存储四类扣费事件，超过 1KB 自动 gzip 压缩并附带 `fndeck.user_id`、`fndeck.workspace_id`、`fndeck.app_id` 归属属性） | `super_admin` |
@@ -111,7 +116,7 @@
 | `POST` | `/apps/{app}/releases/image` | 提交自定义镜像地址与启动参数发版（需开启对应权限） | `developer+` |
 | `GET` | `/apps/{app}/releases/{release}/files` | 按发布版本 ID（非版本号）读取该应用代码归档，返回 `release` 摘要和按路径排序的 `files` 列表。每项含 `path`、原始字节数 `size`、`binary` 和 `content`（文本为 UTF-8，二进制为无前缀 Base64） | `viewer+` |
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |
-| `PUT` | `/apps/{app}/env` | 批量新增/更新/删除加密环境变量（仅返回键名，不回显明文） | `developer+` |
+| `PUT` | `/apps/{app}/env` | 批量新增/更新/删除加密环境变量（默认 `apply=true` 保存后自动触发当前活跃版本零停机滚动生效，休眠应用仅刷新冷备壳不唤醒；仅返回键名与 `applied`/`apply_message`，不回显明文） | `developer+` |
 | `GET` | `/apps/{app}/logs` | 查询最近 N 行运行日志或装包日志（支持 `node_uid` / `instance` 精准按节点或副本筛选，多实例默认自动汇总前缀） | `viewer+` |
 | `GET/POST/PATCH/DELETE` | `/apps/{app}/domains[/{domainId}]` | 绑定、启停或解绑应用自定义独立域名，支持按域名开关 HTTPS 并上传/加密保存 TLS 证书（支持原生 SNI 热加载，永不回显私钥明文） | `developer+` |
 | `GET/POST/PATCH/DELETE` | `/apps/{app}/crons[/{cronId}]` | 管理应用标准 5 段 Cron 定时任务触发器 | `developer+` |
@@ -225,7 +230,7 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `chunked_upload`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，支持大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 整包直传或分片上传） |
 | `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（数据访问可按需二选一：免驱动 `FNDECK_DATA_URL` HTTP 代理，或标准驱动直连 Agent 线协议代理 `DATABASE_URL`/`FNDECK_PG_*` 与 `REDIS_URL`/`FNDECK_REDIS_*`；源码兼容标准 Fetch/WebSocket 与 FastAPI/Flask） |
 | `deploy_image` | `app`, `image` | `port`(主端口，默认 `8080`), `port_routes`(可选多端口路径映射数组 `[{"path":"/api","port":8081}]`，仅纯 Docker 节点生效), `command`, `note` | `release_id`, `status`, `url`（自动注入 HTTP 代理与原生 PG/Redis 线协议代理环境变量，第三方开源镜像无需改造即可接入平台内置 PG/Redis） |
-| `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除；值中支持 `${FNDECK_PG_HOST}`、`${FNDECK_PG_PASS}`、`${DATABASE_URL}`、`${REDIS_URL}` 等占位符起别名或自定义拼接格式，发版时服务端自动展开) | 无 | 已生效的键名列表 |
+| `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除；值中支持 `${FNDECK_PG_HOST}`、`${FNDECK_PG_PASS}`、`${DATABASE_URL}`、`${REDIS_URL}` 等占位符起别名或自定义拼接格式) | `apply`(默认 `true`，保存后自动对已发布应用触发零停机滚动生效，传 `false` 仅写库) | 已生效的键名列表及 `applied`/`apply_message` |
 | `query_kv` | `app`, `action`(`list`/`get`/`set`/`delete`) | `key`, `prefix`, `value` | 对应 KV 结果（自动适配 Redis/PG 后端，方便 AI 联调验证） |
 | `query_app_sql` | `app`, `sql` | `params`(参数数组), `statements`(多语句事务批处理), `enable_postgres`(未开启时可自动补开) | `columns`, `rows`, `rows_affected`, `truncated`（方便 AI 直接在应用独立 Schema 建表、跑迁移与查库验收） |
 | `get_logs` | `app` | `lines`(默认 `100`), `type`(`runtime`/`build`) | 按时间排序的日志文本（已自动脱敏环境变量值） |

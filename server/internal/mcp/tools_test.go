@@ -67,6 +67,27 @@ func TestToolDefinitionsPreciselyThirteen(t *testing.T) {
 		}
 	}
 
+	// 验证 create_app / deploy_code / deploy_image 描述及全局 instructions 均完整说明云存储 /data/v1/files 用法
+	if !strings.Contains(mcpServerInstructions, "/data/v1/files") || !strings.Contains(mcpServerInstructions, "/data/v1/files/sign") {
+		t.Fatalf("MCP initialize instructions 缺少云存储 /data/v1/files 用法说明")
+	}
+	for _, toolName := range []string{"create_app", "deploy_code", "deploy_image"} {
+		desc, _ := seen[toolName]["description"].(string)
+		if !strings.Contains(desc, "/data/v1/files") {
+			t.Fatalf("MCP 工具 %s 描述缺少内置云存储 /data/v1/files 说明", toolName)
+		}
+	}
+	// 验证 set_env 暴露 apply 参数并说明默认自动零停机滚动生效
+	setEnvSchema, _ := seen["set_env"]["inputSchema"].(map[string]any)
+	setEnvProps, _ := setEnvSchema["properties"].(map[string]any)
+	if _, ok := setEnvProps["apply"]; !ok {
+		t.Fatalf("MCP set_env 缺少 apply 参数定义")
+	}
+	setEnvDesc, _ := seen["set_env"]["description"].(string)
+	if !strings.Contains(setEnvDesc, "零停机滚动生效") {
+		t.Fatalf("MCP set_env 描述应注明默认零停机滚动生效")
+	}
+
 	srv := New()
 	for _, removed := range []string{"delete_app", "rollback_app", "manage_domain", "manage_files"} {
 		if _, ok := seen[removed]; ok {

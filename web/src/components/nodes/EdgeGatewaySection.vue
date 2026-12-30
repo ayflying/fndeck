@@ -2,6 +2,7 @@
 import { computed, reactive, ref } from 'vue';
 import {
   ArrowUpCircle,
+  ExternalLink,
   KeyRound,
   PauseCircle,
   Pencil,
@@ -23,6 +24,7 @@ import {
   upgradeGatewayApi,
 } from '@/api/gateways';
 import { useToast } from '@/composables/useToast';
+import { formatLatestVersionBadge, formatNodeVersion } from '@/utils/nodeVersion';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
 import BaseModal from '@/components/ui/BaseModal.vue';
@@ -30,6 +32,7 @@ import ConfirmModal from '@/components/ui/ConfirmModal.vue';
 import FormField from '@/components/ui/FormField.vue';
 import HelpTip from '@/components/ui/HelpTip.vue';
 import EdgeGatewayDeployModal, { type GatewayTokenInfo } from './EdgeGatewayDeployModal.vue';
+import NodeVersionCell from './NodeVersionCell.vue';
 
 const props = defineProps<{
   gateways: EdgeGatewayItem[];
@@ -83,17 +86,11 @@ const onlineCapableCount = computed(
   () => props.gateways.filter((gw) => gw.status === 'online' && gw.self_update_capable !== false).length,
 );
 
-function formatVersion(ver?: string) {
-  const raw = (ver || '').trim();
-  if (!raw) return '-';
-  return raw.startsWith('v') ? raw : `v${raw}`;
-}
-
 function gatewayVersionTipLines(gw: EdgeGatewayItem): string[] {
   const lines: string[] = [];
   if (props.hubVersion) {
     lines.push(
-      `当前 Hub 版本：${formatVersion(props.hubVersion)}${props.hubBuildCommit ? ` (${props.hubBuildCommit})` : ''}`,
+      `最新版本：${formatNodeVersion(props.hubVersion)}${props.hubBuildCommit ? ` (${props.hubBuildCommit})` : ''}`,
     );
   }
   if (gw.running_image) {
@@ -306,7 +303,7 @@ function endpointSourceLabel(gw: EdgeGatewayItem): string {
           class="text-[11px] font-mono-num px-1.5 py-0.5 rounded"
           style="background: var(--bg-subtle); color: var(--text-muted)"
         >
-          Hub {{ formatVersion(hubVersion) }}{{ hubBuildCommit ? ` · ${hubBuildCommit}` : '' }}
+          最新 {{ formatLatestVersionBadge(hubVersion, hubBuildCommit) }}
         </span>
         <HelpTip
           title="纯边缘零主库入口网关"
@@ -392,7 +389,15 @@ function endpointSourceLabel(gw: EdgeGatewayItem): string {
           <tbody>
             <tr v-for="gw in gateways" :key="gw.id">
               <td>
-                <div class="font-medium text-sm">{{ gw.name }}</div>
+                <div class="font-medium text-sm">
+                  <RouterLink
+                    :to="`/nodes/gateway/${gw.id}`"
+                    class="hover:underline"
+                    style="color: var(--accent)"
+                  >
+                    {{ gw.name }}
+                  </RouterLink>
+                </div>
                 <div class="text-xs font-mono-num" style="color: var(--text-muted)">{{ gw.gateway_uid }}</div>
               </td>
               <td>
@@ -436,50 +441,28 @@ function endpointSourceLabel(gw: EdgeGatewayItem): string {
                 </div>
               </td>
               <td class="font-mono-num text-xs">
-                <div class="flex items-center gap-1.5 flex-wrap">
-                  <span>{{ formatVersion(gw.version) }}</span>
-                  <span v-if="gw.build_commit" class="text-[11px]" style="color: var(--text-muted)">
-                    {{ gw.build_commit }}
-                  </span>
-                  <span v-if="gw.arch" class="text-[11px]" style="color: var(--text-muted)">({{ gw.arch }})</span>
-                  <span
-                    v-if="gw.update_status === 'updating'"
-                    class="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style="background: var(--accent-soft); color: var(--accent)"
-                  >
-                    更新中
-                  </span>
-                  <span
-                    v-else-if="gw.update_available"
-                    class="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style="background: var(--warn-soft); color: var(--warn)"
-                  >
-                    可更新
-                  </span>
-                  <span
-                    v-else-if="gw.update_status === 'failed'"
-                    class="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style="background: var(--danger-soft); color: var(--danger)"
-                  >
-                    失败
-                  </span>
-                  <span
-                    v-else-if="gw.update_status === 'succeeded'"
-                    class="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style="background: var(--ok-soft); color: var(--ok)"
-                  >
-                    已更新
-                  </span>
-                  <HelpTip
-                    v-if="gatewayVersionTipLines(gw).length > 0"
-                    :title="`网关「${gw.name}」版本与更新`"
-                    :lines="gatewayVersionTipLines(gw)"
-                  />
-                </div>
+                <NodeVersionCell
+                  :version="gw.version"
+                  :commit="gw.build_commit"
+                  :arch="gw.arch"
+                  :online="gw.status === 'online' || gw.status === 'draining'"
+                  :update-available="gw.update_available"
+                  :update-status="gw.update_status"
+                  :tip-title="`网关「${gw.name}」版本与更新`"
+                  :tip-lines="gatewayVersionTipLines(gw)"
+                />
                 <div class="text-[11px]" style="color: var(--text-muted)">{{ gw.last_heartbeat_at || '从未连入' }}</div>
               </td>
               <td class="text-right">
                 <div v-if="isSuperAdmin" class="inline-flex items-center justify-end gap-1.5">
+                  <RouterLink
+                    :to="`/nodes/gateway/${gw.id}`"
+                    class="deck-btn deck-btn-sm !px-2"
+                    title="查看边缘网关详情与已连算力节点"
+                  >
+                    <ExternalLink class="w-3.5 h-3.5" />
+                    <span>详情</span>
+                  </RouterLink>
                   <button
                     v-if="gw.status === 'online'"
                     type="button"

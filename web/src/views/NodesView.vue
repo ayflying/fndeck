@@ -49,6 +49,7 @@ import { listGatewaysApi } from '@/api/gateways';
 import { useSession } from '@/composables/useSession';
 import { useToast } from '@/composables/useToast';
 import { buildNodeJoinManifest } from '@/utils/nodeManifest';
+import { formatLatestVersionBadge, formatNodeVersion } from '@/utils/nodeVersion';
 import PageHeader from '@/components/ui/PageHeader.vue';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
@@ -62,6 +63,7 @@ import EdgeGatewaySection from '@/components/nodes/EdgeGatewaySection.vue';
 import HubClusterSection from '@/components/nodes/HubClusterSection.vue';
 import HubDeployModal from '@/components/nodes/HubDeployModal.vue';
 import ComputeNodeDrainModal from '@/components/nodes/ComputeNodeDrainModal.vue';
+import NodeVersionCell from '@/components/nodes/NodeVersionCell.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -94,6 +96,8 @@ const dataPools = ref<DataPoolItem[]>([]);
 const dataNodes = ref<DataNodeItem[]>([]);
 const hubVersion = ref('');
 const hubBuildCommit = ref('');
+const hubLatestVersion = ref('');
+const hubLatestCommit = ref('');
 const loading = ref(false);
 
 // 自动更新策略与滚动更新状态
@@ -156,17 +160,11 @@ const hasActiveUpdates = computed(
     dataNodes.value.some((d) => d.status === 'provisioning' || d.provision_task?.status === 'running'),
 );
 
-function formatVersion(ver?: string) {
-  const raw = (ver || '').trim();
-  if (!raw) return '-';
-  return raw.startsWith('v') ? raw : `v${raw}`;
-}
-
 function nodeVersionTipLines(n: NodeItem): string[] {
   const lines: string[] = [];
   if (hubVersion.value) {
     lines.push(
-      `当前 Hub 版本：${formatVersion(hubVersion.value)}${hubBuildCommit.value ? ` (${hubBuildCommit.value})` : ''}`,
+      `最新版本：${formatNodeVersion(hubVersion.value)}${hubBuildCommit.value ? ` (${hubBuildCommit.value})` : ''}`,
     );
   }
   if (n.running_image) {
@@ -321,6 +319,8 @@ async function loadData(silent = false) {
       hubExpectedCount.value = cfgRes.hub_expected_count ?? Math.max(cfgRes.hub_instances?.length || 1, 1);
       hubClusterMessage.value = cfgRes.hub_cluster_message || '';
       hubInstances.value = cfgRes.hub_instances || [];
+      hubLatestVersion.value = cfgRes.hub_latest_version || hubVersion.value;
+      hubLatestCommit.value = cfgRes.hub_latest_commit || hubBuildCommit.value;
       agentRolloutRunning.value = !!cfgRes.agent_rollout_running;
       gatewayRolloutRunning.value = !!cfgRes.gateway_rollout_running;
     }
@@ -726,8 +726,11 @@ onBeforeUnmount(() => stopUpdatePolling());
       :cluster-message="hubClusterMessage"
       :hub-version="hubVersion"
       :hub-build-commit="hubBuildCommit"
+      :latest-version="hubLatestVersion"
+      :latest-commit="hubLatestCommit"
       @open-auto-update-settings="openAutoUpdateModal"
       @add-hub="hubDeployOpen = true"
+      @refresh="loadData"
     />
 
     <!-- 算力节点视图 -->
@@ -783,7 +786,7 @@ onBeforeUnmount(() => stopUpdatePolling());
               class="text-[11px] font-mono-num px-1.5 py-0.5 rounded"
               style="background: var(--bg-subtle); color: var(--text-muted)"
             >
-              Hub {{ formatVersion(hubVersion) }}{{ hubBuildCommit ? ` · ${hubBuildCommit}` : '' }}
+              最新 {{ formatLatestVersionBadge(hubVersion, hubBuildCommit) }}
             </span>
           </div>
           <div v-if="isSuperAdmin" class="flex items-center gap-2 flex-wrap">
@@ -875,46 +878,16 @@ onBeforeUnmount(() => stopUpdatePolling());
                 <td class="font-mono-num text-xs">{{ n.region || '-' }}</td>
                 <td class="font-mono-num text-xs">{{ n.pool_slug }}</td>
                 <td><StatusBadge :value="n.driver_type" /></td>
-                <td class="font-mono-num text-xs whitespace-nowrap">
-                  <div class="inline-flex items-center gap-1.5 flex-wrap">
-                    <span>{{ formatVersion(n.agent_version) }}</span>
-                    <span v-if="n.build_commit" class="text-[11px]" style="color: var(--text-muted)">
-                      {{ n.build_commit }}
-                    </span>
-                    <span
-                      v-if="n.update_status === 'updating'"
-                      class="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                      style="background: var(--accent-soft); color: var(--accent)"
-                    >
-                      更新中
-                    </span>
-                    <span
-                      v-else-if="n.update_available"
-                      class="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                      style="background: var(--warn-soft); color: var(--warn)"
-                    >
-                      可更新
-                    </span>
-                    <span
-                      v-else-if="n.update_status === 'failed'"
-                      class="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                      style="background: var(--danger-soft); color: var(--danger)"
-                    >
-                      失败
-                    </span>
-                    <span
-                      v-else-if="n.update_status === 'succeeded'"
-                      class="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                      style="background: var(--ok-soft); color: var(--ok)"
-                    >
-                      已更新
-                    </span>
-                    <HelpTip
-                      v-if="nodeVersionTipLines(n).length > 0"
-                      :title="`节点「${n.name}」Agent 版本`"
-                      :lines="nodeVersionTipLines(n)"
-                    />
-                  </div>
+                <td class="whitespace-nowrap">
+                  <NodeVersionCell
+                    :version="n.agent_version"
+                    :commit="n.build_commit"
+                    :online="n.tunnel_alive ?? (n.status === 'online' || n.status === 'draining')"
+                    :update-available="n.update_available"
+                    :update-status="n.update_status"
+                    :tip-title="`节点「${n.name}」Agent 版本`"
+                    :tip-lines="nodeVersionTipLines(n)"
+                  />
                 </td>
                 <td class="font-mono-num text-xs" style="color: var(--text-secondary)">
                   <template v-if="n.cpu_percent !== undefined && n.cpu_percent >= 0">

@@ -139,8 +139,10 @@ async function saveEnv() {
   if (!k) return;
   saving.value = true;
   try {
-    await setAppEnvApi(props.workspace, props.appSlug, { [k]: form.value });
-    toast.success(`环境变量 ${k} 已保存，下次发版或重启生效`);
+    const res = await setAppEnvApi(props.workspace, props.appSlug, { [k]: form.value });
+    toast.success(
+      res.apply_message || (res.applied ? `环境变量 ${k} 已保存并零停机滚动生效` : `环境变量 ${k} 已保存`),
+    );
     modalOpen.value = false;
     emit('updated');
   } catch (err) {
@@ -152,8 +154,12 @@ async function saveEnv() {
 
 async function removeEnv(k: string) {
   try {
-    await setAppEnvApi(props.workspace, props.appSlug, { [k]: null });
-    toast.success(`已删除环境变量 ${k}`);
+    const res = await setAppEnvApi(props.workspace, props.appSlug, { [k]: null });
+    toast.success(
+      res.apply_message
+        ? `已删除环境变量 ${k}（${res.apply_message}）`
+        : `已删除环境变量 ${k}`,
+    );
     emit('updated');
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '删除环境变量失败');
@@ -171,7 +177,7 @@ async function removeEnv(k: string) {
         <div>
           <h2 class="text-sm font-semibold">自定义环境变量</h2>
           <p class="text-xs" style="color: var(--text-muted)">
-            支持在值中使用 <code class="font-mono-num">${变量名}</code> 引用下方系统变量设置别名或自定义拼接（发版时自动展开，系统令牌日志仍自动脱敏）
+            保存后自动对已发布应用零停机滚动生效；支持使用 <code class="font-mono-num">${变量名}</code> 引用下方系统变量设置别名或拼接（系统令牌日志自动脱敏）
           </p>
         </div>
         <button type="button" class="deck-btn deck-btn-primary" @click="openEdit()">

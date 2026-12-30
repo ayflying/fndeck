@@ -2,7 +2,10 @@ import type {
   AutoUpdateConfigRes,
   AutoUpdateConfigView,
   ComputeNodeDetailRes,
+  DrainHubRes,
   DrainNodeRes,
+  HubDetailRes,
+  HubInstanceItem,
   IssueHubJoinTokenRes,
   NodeItem,
   NodePoolItem,
@@ -146,4 +149,34 @@ export function issueHubJoinTokenApi(payload?: {
     method: 'POST',
     body: payload || {},
   });
+}
+
+export function getHubDetailApi(id: string) {
+  return requestApi<HubDetailRes>(`/api/v1/admin/hubs/detail?id=${encodeURIComponent(id)}`);
+}
+
+export function updateHubApi(payload: {
+  id: string;
+  hostname: string;
+  region?: string;
+  note?: string;
+}) {
+  return requestApi<{ hub: HubInstanceItem }>('/api/v1/admin/hubs/update', {
+    method: 'PUT',
+    body: payload,
+  });
+}
+
+export function drainHubApi(payload: { id: string; draining: boolean }) {
+  return requestApi<DrainHubRes>('/api/v1/admin/hubs/drain', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function deleteHubApi(id: string) {
+  return requestApi<{ deleted: boolean; message?: string }>(
+    `/api/v1/admin/hubs?id=${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  );
 }
