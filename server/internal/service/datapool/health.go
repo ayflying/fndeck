@@ -205,6 +205,7 @@ func reconcileNodeHealthFromDetail(ctx context.Context, target *entity.DataNodes
 	}
 
 	resetHealthFailCount(target.Id)
+	markDataNodeClusterHealthy(ctx, target.Id)
 
 	needStatusHeal := target.Status == consts.NodeStatusOffline || target.Status == consts.NodeStatusProvisioning
 	needClearErr := strings.TrimSpace(target.LastError) != ""
@@ -476,6 +477,7 @@ func probeAndSyncSingleDataNode(ctx context.Context, n *entity.DataNodes, recove
 	_, _, detectedVer, memberVers, probeErr := ProbeConnectionWithVersion(ctx, n.EngineType, n.Mode, plainDSN, readDSN, extra.MasterName)
 	if probeErr == nil {
 		resetHealthFailCount(n.Id)
+		markDataNodeClusterHealthy(ctx, n.Id)
 
 		provisionExtraMu.Lock()
 		defer provisionExtraMu.Unlock()
@@ -532,6 +534,13 @@ func probeAndSyncSingleDataNode(ctx context.Context, n *entity.DataNodes, recove
 		return false, probeErr
 	}
 
+	// 多 Hub 防脑裂保护：若集群内其他 Hub 副本在最近 95 秒内刚确认该数据节点在线健康，
+	// 说明仅本副本到该内网段存在网络隔离，不得误覆盖数据库状态为 offline 引发反复抖动。
+	if isDataNodeClusterHealthy(ctx, n.Id) {
+		g.Log().Debugf(ctx, "数据节点 %s(%d) 本副本探测失败，但集群内其他 Hub 刚确认在线，跳过写离线", n.Name, n.Id)
+		return false, probeErr
+	}
+
 	failCnt := incHealthFailCount(n.Id)
 	friendlyErr := truncateStr(errfmt.Friendly(probeErr), 240)
 
@@ -540,6 +549,15 @@ func probeAndSyncSingleDataNode(ctx context.Context, n *entity.DataNodes, recove
 	if n.Status == consts.NodeStatusOnline && failCnt < dataNodeHealthFailThreshold {
 		g.Log().Debugf(ctx, "数据节点 %s(%d) 健康巡检第 %d 次失败（暂不切离线）: %s", n.Name, n.Id, failCnt, friendlyErr)
 		return false, probeErr
+	}
+
+	// 对 Agent 托管的数据节点执行自动自愈（优先纠偏漂移/错误 IP，单实例容器停止时自动拉起，带 3 分钟分布式冷却锁）
+	if len(extra.ManagedMembers) > 0 && n.Status != consts.NodeStatusDraining {
+		if healed, healErr := trySelfHealManagedDataNode(ctx, n, plainDSN, readDSN, extra); healed {
+			return true, nil
+		} else if strings.TrimSpace(healErr) != "" {
+			friendlyErr = healErr
+		}
 	}
 
 	provisionExtraMu.Lock()
