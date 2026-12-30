@@ -564,20 +564,24 @@ function endpointSourceLabel(gw: EdgeGatewayItem): string {
           </FormField>
         </div>
         <div class="text-xs p-2.5 rounded-md" style="background: var(--accent-soft); color: var(--text-primary)">
-          外网地址与 Agent 数据隧道地址默认直接配在边缘网关容器编排的 <code class="font-mono-num">FNDECK_PUBLIC_URL</code> 中（未配时也会自动探测本机 IP + 监听端口上报给 Hub），以下地址均无需必填，仅在需要控制台强制覆盖时填写。
+          边缘网关启动时仅需填写 <b>1 个 Hub 地址</b>，自动采集本机物理与虚拟组网 IP 池上报给 Hub 并供全网 Agent 并发测速择优。以下地址覆盖项默认无需填写。
         </div>
-        <FormField
-          label="Agent 数据隧道地址覆盖（可选）"
-          hint="留空则自动采用网关编排上报的 FNDECK_PUBLIC_URL / FNDECK_AGENT_WS_URL 或自动发现地址"
-        >
-          <input v-model="form.agent_ws_url" class="deck-input font-mono-num" placeholder="留空自动上报/发现（需要覆盖时填 ws(s)://.../agent/connect）" />
-        </FormField>
-        <FormField label="公网入口展示地址（可选）" hint="留空时自动展示网关编排上报的 FNDECK_PUBLIC_URL">
-          <input v-model="form.public_url" class="deck-input font-mono-num" placeholder="https://gw1.example.com" />
-        </FormField>
-        <FormField label="跨网关兜底转发地址 Peer URL（可选）" hint="留空时自动由网关入口推导，多网关跨机兜底转发使用">
-          <input v-model="form.peer_url" class="deck-input font-mono-num" placeholder="留空自动推导" />
-        </FormField>
+        <details class="rounded-md border px-3 py-2" style="border-color: var(--border-line)">
+          <summary class="text-xs font-medium cursor-pointer select-none" style="color: var(--text-secondary)">
+            高级地址覆盖（可选，默认自动发现多 IP 池）
+          </summary>
+          <div class="flex flex-col gap-3 mt-3">
+            <FormField label="公网入口地址（可选）" help="若网关前端有独立公网域名或反代入口可填，留空自动上报宿主机多 IP 池。">
+              <input v-model="form.public_url" class="deck-input font-mono-num" placeholder="留空自动发现（如 https://gw.example.com）" />
+            </FormField>
+            <FormField label="Agent 隧道地址覆盖（可选）" help="仅在需要强制指定单条隧道地址时填写，留空自动下发完整多 IP 候选池。">
+              <input v-model="form.agent_ws_url" class="deck-input font-mono-num" placeholder="留空自动下发多 IP 池" />
+            </FormField>
+            <FormField label="跨网关转发地址（可选）" help="留空自动由网关入口与多 IP 池推导。">
+              <input v-model="form.peer_url" class="deck-input font-mono-num" placeholder="留空自动推导" />
+            </FormField>
+          </div>
+        </details>
         <div class="flex justify-end gap-2 pt-2">
           <button type="button" class="deck-btn" @click="editorOpen = false">取消</button>
           <button type="submit" class="deck-btn deck-btn-primary" :disabled="saving">

@@ -242,21 +242,6 @@ const manualManifest = computed(() =>
 
       <!-- 模式一：极简一键入群 -->
       <template v-if="mode === 'quick'">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          <FormField
-            label="共享 PG 地址覆盖（可选）"
-            help="留空时自动基于主 Hub 可达 IP 与 FNDECK_PG_PORT 推导多 IP 候选池；跨网特殊端口时可手动填写如 10.7.122.184:5434。"
-          >
-            <input v-model="form.pgOverride" class="deck-input font-mono-num" placeholder="留空自动推导" />
-          </FormField>
-          <FormField
-            label="共享 Redis 地址覆盖（可选）"
-            help="留空时自动基于主 Hub 可达 IP 与 FNDECK_REDIS_PORT 推导多 IP 候选池；特殊端口可手动填写如 10.7.122.184:6381。"
-          >
-            <input v-model="form.redisOverride" class="deck-input font-mono-num" placeholder="留空自动推导" />
-          </FormField>
-        </div>
-
         <FormField
           v-if="!form.useHostNetwork"
           label="新副本对外通讯地址"
@@ -264,6 +249,26 @@ const manualManifest = computed(() =>
         >
           <input v-model="form.peerHost" class="deck-input font-mono-num" placeholder="例如 10.7.204.166" />
         </FormField>
+
+        <details class="rounded-md border px-3 py-2" style="border-color: var(--border-line)">
+          <summary class="text-xs font-medium cursor-pointer select-none" style="color: var(--text-secondary)">
+            高级地址覆盖（可选，默认自动推导 PG / Redis 多 IP 候选池）
+          </summary>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 mt-3">
+            <FormField
+              label="共享 PG 地址覆盖（可选）"
+              help="留空时自动基于主 Hub 可达 IP 与 FNDECK_PG_PORT 推导多 IP 候选池；跨网特殊端口时可手动填写如 10.7.122.184:5434。"
+            >
+              <input v-model="form.pgOverride" class="deck-input font-mono-num" placeholder="留空自动推导" />
+            </FormField>
+            <FormField
+              label="共享 Redis 地址覆盖（可选）"
+              help="留空时自动基于主 Hub 可达 IP 与 FNDECK_REDIS_PORT 推导多 IP 候选池；特殊端口可手动填写如 10.7.122.184:6381。"
+            >
+              <input v-model="form.redisOverride" class="deck-input font-mono-num" placeholder="留空自动推导" />
+            </FormField>
+          </div>
+        </details>
 
         <div
           v-if="!issuedToken"

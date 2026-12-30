@@ -63,6 +63,7 @@ spec:
           env:
             - name: FNDECK_DRIVER
               value: "k3s-knative"
+            # 仅需填写任意 1 个 Hub 地址，自动发现全集群 Hub 与边缘网关多 IP 池并并发测速择优
             - name: FNDECK_HUB_WS_URL
               value: "wss://fn.example.com/agent/connect"
             - name: FNDECK_NODE_UID

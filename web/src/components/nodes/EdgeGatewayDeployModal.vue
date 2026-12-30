@@ -29,45 +29,43 @@ const hubGatewayWsUrl = computed(() => {
 const dockerComposeSnippet = computed(() => {
   const info = props.tokenInfo;
   if (!info) return '';
-  const publicUrl = info.public_url?.trim() || 'http://<网关外网IP或域名>:8000';
+  const publicUrl = info.public_url?.trim() || '';
+  const publicUrlLine = publicUrl
+    ? `      FNDECK_PUBLIC_URL: "${publicUrl}"`
+    : `      # 可选：若挂载独立公网域名/反代入口可取消注释，留空则自动上报本机全部物理与组网 IP 池\n      # FNDECK_PUBLIC_URL: "https://gw.example.com"`;
   return `services:
   fndeck-gateway:
     image: ghcr.io/ayflying/fndeck-gateway:latest
+    container_name: fndeck-gateway-${info.gateway_uid.slice(-6)}
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    # 推荐使用 host 网络，自动采集宿主机局域网与虚拟组网 IP 池供 Agent 并发测速择优直连
+    network_mode: host
     # 挂载宿主机 Docker Socket 以支持控制台一键与自动滚动更新（无需自动更新可移除此项）
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       TZ: Asia/Shanghai
+      # 仅需填写任意 1 个 Hub 地址，连上后自动发现全集群 Hub 并断线 300ms 自动接力
       FNDECK_HUB_WS_URL: "${hubGatewayWsUrl.value}"
       FNDECK_GATEWAY_UID: "${info.gateway_uid}"
       FNDECK_GATEWAY_TOKEN: "${info.gateway_token}"
-      FNDECK_LISTEN_ADDR: ":8000"
-      # 推荐直接配置本网关的外网 IP/域名入口，连上 Hub 后会自动上报并推导 Agent 数据隧道与 Peer 地址
-      FNDECK_PUBLIC_URL: "${publicUrl}"
-      # 可选：WebSocket 独立长连接并发上限（默认 50000）与差量心跳间隔秒数（默认 20s，支持 5~60）
-      # FNDECK_MAX_LONG_CONNS: "50000"
-      # FNDECK_HEARTBEAT_INTERVAL_SEC: "20"
-      # 可选：若 Agent 需走独立内网/组网 IP 连接本网关，可显式取消注释覆盖
-      # FNDECK_AGENT_WS_URL: "ws://<内网或组网IP>:8000/agent/connect"
-      # 可选：前置反代/CDN 可信网段与标准 CDN 源 IP 头识别开关
-      # FNDECK_TRUSTED_PROXIES: "10.0.0.0/8,172.16.0.0/12"
-      # FNDECK_TRUST_CDN_HEADERS: "false"`;
+      FNDECK_LISTEN_ADDR: ":18080"
+${publicUrlLine}`;
 });
 
 const dockerRunSnippet = computed(() => {
   const info = props.tokenInfo;
   if (!info) return '';
-  const publicUrl = info.public_url?.trim() || 'http://<网关外网IP或域名>:8000';
-  return `docker run -d --name fndeck-gateway-${info.gateway_uid} --restart unless-stopped \\
-  -p 8000:8000 \\
+  const publicUrl = info.public_url?.trim() || '';
+  const publicFlag = publicUrl ? ` \\\n  -e FNDECK_PUBLIC_URL="${publicUrl}"` : '';
+  return `docker run -d --name fndeck-gateway-${info.gateway_uid.slice(-6)} --restart unless-stopped \\
+  --network host \\
   -v /var/run/docker.sock:/var/run/docker.sock \\
+  -e TZ=Asia/Shanghai \\
   -e FNDECK_HUB_WS_URL="${hubGatewayWsUrl.value}" \\
   -e FNDECK_GATEWAY_UID="${info.gateway_uid}" \\
   -e FNDECK_GATEWAY_TOKEN="${info.gateway_token}" \\
-  -e FNDECK_PUBLIC_URL="${publicUrl}" \\
+  -e FNDECK_LISTEN_ADDR=":18080"${publicFlag} \\
   ghcr.io/ayflying/fndeck-gateway:latest`;
 });
 </script>
@@ -81,7 +79,7 @@ const dockerRunSnippet = computed(() => {
   >
     <div v-if="tokenInfo" class="flex flex-col gap-3.5">
       <div class="text-xs p-3 rounded-md leading-relaxed" style="background: var(--accent-soft); color: var(--text-primary)">
-        令牌仅在本次完整展示一次。边缘网关完全无需数据库和 Redis 凭据，只需在下方编排中填入该网关的 <code class="font-mono-num">FNDECK_PUBLIC_URL</code>（外网 IP 或域名，未填也会自动探测本机 IP + 监听端口上报），启动连上 Hub 后即自动启用 gzip 压缩与哈希判重同步路由快照、联防黑名单并调度所有 Agent 按需建连。所有业务统一通过 HTTP / HTTPS / WebSocket 单入口转发，零额外公网端口暴露。
+        令牌仅在本次完整展示一次。边缘网关完全无需数据库和 Redis，也只需填写<b>任意 1 个 Hub 地址</b>：默认使用 <code class="font-mono-num">network_mode: host</code> 自动采集宿主机物理与组网 IP 池并上报 Hub，Hub 会自动同步全集群 Hub 候选池并下发多路径地址供全网 Agent 并发测速择优直连。
       </div>
       <CopyBlock label="Docker Compose（推荐）" :content="dockerComposeSnippet" />
       <CopyBlock label="Docker Run 快速启动" :content="dockerRunSnippet" />

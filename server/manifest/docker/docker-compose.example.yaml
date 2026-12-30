@@ -91,28 +91,26 @@ services:
     volumes:
       - fndeck_minio_data:/data
 
-  # 可选：纯边缘零主库入口网关（独立部署在任意公网服务器时仅需此服务，不依赖 PostgreSQL / Redis）
+  # 可选：纯边缘零主库入口网关（独立部署在任意服务器时仅需此服务，不依赖 PostgreSQL / Redis）
   # 启动方式：docker compose --profile gateway up -d
   gateway:
     image: ghcr.io/ayflying/fndeck-gateway:${FNDECK_IMAGE_TAG:-latest}
     profiles: ["gateway"]
     restart: unless-stopped
-    ports:
-      - "18080:8000"
+    # 推荐使用 host 网络，自动采集宿主机物理与虚拟组网 IP 池上报给 Hub，供全网 Agent 并发测速择优
+    network_mode: host
     # 挂载宿主机 Docker Socket 以支持控制台一键更新与自动滚动更新（无需自动更新可移除此项）
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       TZ: Asia/Shanghai
-      FNDECK_HUB_WS_URL: ${FNDECK_GATEWAY_HUB_WS_URL:-ws://hub:8000/gateway/connect}
+      # 仅需填写任意 1 个 Hub 地址，自动发现全集群 Hub 并断线 300ms 自动接力
+      FNDECK_HUB_WS_URL: ${FNDECK_GATEWAY_HUB_WS_URL:-ws://127.0.0.1:8000/gateway/connect}
       FNDECK_GATEWAY_UID: ${FNDECK_GATEWAY_UID:-}
       FNDECK_GATEWAY_TOKEN: ${FNDECK_GATEWAY_TOKEN:-}
-      FNDECK_LISTEN_ADDR: ":8000"
-      # 推荐直接配置本网关的外网入口地址（如 https://gw1.example.com 或 http://外网IP:18080），自动上报给 Hub 并推导 Agent 隧道与 Peer 地址
+      FNDECK_LISTEN_ADDR: ":18080"
+      # 可选：若挂载独立公网域名/反代入口可填写，留空自动上报宿主机多 IP 池
       FNDECK_PUBLIC_URL: ${FNDECK_GATEWAY_PUBLIC_URL:-}
-      # 可选：若 Agent 需走独立内网/组网 IP 建连，可单独指定以覆盖 FNDECK_PUBLIC_URL 自动推导
-      FNDECK_AGENT_WS_URL: ${FNDECK_GATEWAY_AGENT_WS_URL:-}
-      FNDECK_PEER_URL: ${FNDECK_GATEWAY_PEER_URL:-}
       # 可选：WebSocket 长连接并发上限与低流量差量心跳（默认 20s）
       FNDECK_MAX_LONG_CONNS: ${FNDECK_GATEWAY_MAX_LONG_CONNS:-50000}
       FNDECK_HEARTBEAT_INTERVAL_SEC: ${FNDECK_HEARTBEAT_INTERVAL_SEC:-20}

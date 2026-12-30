@@ -35,7 +35,9 @@ export interface ManualHubManifestInput {
 export function buildQuickHubJoinManifest(input: QuickHubJoinManifestInput) {
   const image = input.image.trim() || 'ghcr.io/ayflying/fndeck-hub:latest';
   const port = Number(input.listenPort) || 18000;
-  const hubs = input.bootstrapHubs.length > 0 ? input.bootstrapHubs.join(',') : `${location.protocol}//${location.host}`;
+  // 按新标准仅填写任意 1 个在线 Hub 地址，入群后自动拉取全网多 IP 池并测速择优
+  const primaryBootstrapHub =
+    input.bootstrapHubs.find((u) => u && u.trim())?.trim() || `${location.protocol}//${location.host}`;
   const peerOverride = (input.peerUrlOverride || '').trim();
 
   const networkLines = input.useHostNetwork
@@ -59,7 +61,8 @@ ${networkLines}
       TZ: Asia/Shanghai
       FNDECK_ROLE: "${input.role}"
 ${listenEnvLine}
-      FNDECK_BOOTSTRAP_HUB: "${hubs}"
+      # 仅需填写任意 1 个在线 Hub 地址，入群后自动发现集群多 IP 池并本地持久化
+      FNDECK_BOOTSTRAP_HUB: "${primaryBootstrapHub}"
       FNDECK_HUB_JOIN_TOKEN: "${input.joinToken}"
       FNDECK_HUB_REPLICAS: "${input.expectedReplicas}"
       FNDECK_ARTIFACT_DIR: /data/artifacts
@@ -81,7 +84,7 @@ volumes:
   -e TZ=Asia/Shanghai \\
   -e FNDECK_ROLE="${input.role}" \\
   ${listenFlag} \\
-  -e FNDECK_BOOTSTRAP_HUB="${hubs}" \\
+  -e FNDECK_BOOTSTRAP_HUB="${primaryBootstrapHub}" \\
   -e FNDECK_HUB_JOIN_TOKEN="${input.joinToken}" \\
   -e FNDECK_HUB_REPLICAS="${input.expectedReplicas}"${peerFlag} \\
   ${image} /bin/sh -c "/app/fndeck-migrate -action up && exec /app/fndeck-hub"`;
