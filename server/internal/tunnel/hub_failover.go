@@ -88,13 +88,13 @@ func (p *HubEndpointPool) MarkFailure(failedTarget ...string) (fastRetry bool, n
 	return p.inner.MarkFailure(target)
 }
 
-// FormatFailoverWait 格式化多 Hub 重连日志提示。
+// FormatFailoverWait 格式化多路径故障转移重连日志提示（供 Hub 与边缘网关共用）。
 func FormatFailoverWait(fastRetry bool, nextTarget string, total int, backoff time.Duration) string {
 	if fastRetry && total > 1 {
-		return fmt.Sprintf("300ms 后快速故障转移至备用 Hub %s（共 %d 个候选）", nextTarget, total)
+		return fmt.Sprintf("300ms 后快速故障转移至备用入口 %s（共 %d 个候选）", nextTarget, total)
 	}
 	if total > 1 {
-		return fmt.Sprintf("%s 后继续轮询重连下一 Hub %s（共 %d 个候选）", backoff, nextTarget, total)
+		return fmt.Sprintf("%s 后继续轮询重连下一入口 %s（共 %d 个候选）", backoff, nextTarget, total)
 	}
 	return fmt.Sprintf("%s 后自动重连", backoff)
 }

@@ -339,7 +339,7 @@ type ProvisionNodeReq struct {
 	Name            string `json:"name"              v:"required|length:1,64"                            dc:"节点显示名称"`
 	Mode            string `json:"mode"              v:"in:,standalone,primary_replica,sentinel,cluster" dc:"初始部署形态"`
 	AgentNodeUid    string `json:"agent_node_uid"    v:"required|max-length:64"                          dc:"目标 Docker 算力节点 UID"`
-	Host            string `json:"host"              v:"required|max-length:128"                         dc:"对外可达宿主机 IP"`
+	Host            string `json:"host"              v:"max-length:128"                                  dc:"可选：对外可达宿主机 IP（留空自动从目标算力节点上报的多 IP 池优选）"`
 	Port            int    `json:"port"              v:"required|min:1|max:65535"                        dc:"宿主机映射数据端口"`
 	SentinelPort    int    `json:"sentinel_port"     v:"min:0|max:65535"                                 dc:"Redis 哨兵端口（仅 sentinel 模式，默认 26380）"`
 	MasterName      string `json:"master_name"       v:"max-length:64"                                   dc:"Redis 哨兵 Master 名（默认 mymaster）"`
@@ -363,7 +363,7 @@ type ProvisionMemberReq struct {
 	g.Meta          `path:"/admin/data-nodes/{id}/provision-member" method:"post" tags:"数据池管理" summary:"在算力节点自动部署并并入集群成员"`
 	Id              int64  `in:"path"                v:"required|min:1"             dc:"已有主节点/集群 ID"`
 	AgentNodeUid    string `json:"agent_node_uid"    v:"required|max-length:64"     dc:"目标 Docker 算力节点 UID"`
-	Host            string `json:"host"              v:"required|max-length:128"    dc:"新成员对外可达宿主机 IP"`
+	Host            string `json:"host"              v:"max-length:128"             dc:"可选：新成员对外可达宿主机 IP（留空自动从目标算力节点上报的多 IP 池优选）"`
 	Port            int    `json:"port"              v:"required|min:1|max:65535"   dc:"宿主机映射数据端口"`
 	SentinelPort    int    `json:"sentinel_port"     v:"min:0|max:65535"            dc:"Redis 哨兵端口（仅 sentinel 模式）"`
 	Role            string `json:"role"              v:"in:,master,replica"         dc:"Redis Cluster 新成员角色（master / replica）"`

@@ -36,7 +36,7 @@ type ConnectCallback func(ctx context.Context, nodeUID string)
 // AgentVersionCallback 在 Agent 上报版本与自更新能力心跳时触发，供自动更新引擎实现“重连即检版本”。
 type AgentVersionCallback func(ctx context.Context, nodeUID, version, commit string, selfUpdateCapable bool)
 
-// AgentRuntimeMeta 保存内存中枢最近一次从在线 Agent 心跳观测到的版本、自更新能力与就近数据代理元信息。
+// AgentRuntimeMeta 保存内存中枢最近一次从在线 Agent 心跳观测到的版本、自更新能力、宿主机 IP 池与就近数据代理元信息。
 type AgentRuntimeMeta struct {
 	AgentVersion      string
 	BuildCommit       string
@@ -49,6 +49,8 @@ type AgentRuntimeMeta struct {
 	PGProxyPort       int
 	RedisProxyPort    int
 	DataProxyHost     string
+	ClientIP          string
+	HostIPs           []string
 }
 
 type agentSession struct {
@@ -249,15 +251,18 @@ func (h *Hub) UnmarkAppHosted(nodeUID string, appID int64) {
 	as.mu.Unlock()
 }
 
-// ClientIP 返回在线 Agent 握手时记录的客户端来源 IP（供同宿主机数据节点匹配宿主机 CPU/内存指标）。
+// ClientIP 返回在线 Agent 握手时记录的客户端来源 IP（多 Hub 集群下自动回落读取 Redis 共享缓存）。
 func (h *Hub) ClientIP(nodeUID string) string {
 	h.mu.RLock()
 	as := h.sessions[nodeUID]
 	h.mu.RUnlock()
-	if as == nil {
-		return ""
+	if as != nil && as.isAlive() {
+		return as.clientIP
 	}
-	return as.clientIP
+	if meta, ok := h.loadPeerAgentMeta(context.Background(), nodeUID); ok {
+		return strings.TrimSpace(meta.ClientIP)
+	}
+	return ""
 }
 
 // AgentMeta 返回在线 Agent 最近上报的版本与自更新能力元信息（多 Hub 集群下自动回落读取 Redis 共享缓存）。
@@ -329,7 +334,7 @@ func (h *Hub) syncPeerAgentRuntime(ctx context.Context, nodeUID string, meta Age
 	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	pipe := rc.Pipeline()
-	if meta.AgentVersion != "" || meta.BuildCommit != "" {
+	if meta.AgentVersion != "" || meta.BuildCommit != "" || meta.ClientIP != "" || len(meta.HostIPs) > 0 {
 		if raw, err := json.Marshal(meta); err == nil {
 			pipe.Set(rCtx, peerAgentMetaKey(nodeUID), raw, peerOwnerTTL)
 		}
@@ -376,17 +381,24 @@ func (h *Hub) loadPeerNodeConns(ctx context.Context, nodeUID string) (peerNodeCo
 	return out, true
 }
 
-// HostIPs 返回在线 Agent 上报的宿主机候选可达 IP 列表（自动将隧道来源 clientIP 置顶去重）。
+// HostIPs 返回在线 Agent 上报的宿主机候选可达 IP 列表（自动将隧道来源 clientIP 置顶去重，多 Hub 下回落读取 Redis 共享缓存）。
 func (h *Hub) HostIPs(nodeUID string) []string {
+	var clientIP string
+	var reported []string
 	h.mu.RLock()
 	as := h.sessions[nodeUID]
 	h.mu.RUnlock()
-	if as == nil {
+	if as != nil && as.isAlive() {
+		clientIP = as.clientIP
+		as.mu.Lock()
+		reported = append([]string(nil), as.hostIPs...)
+		as.mu.Unlock()
+	} else if meta, ok := h.loadPeerAgentMeta(context.Background(), nodeUID); ok {
+		clientIP = meta.ClientIP
+		reported = meta.HostIPs
+	} else {
 		return nil
 	}
-	as.mu.Lock()
-	reported := append([]string(nil), as.hostIPs...)
-	as.mu.Unlock()
 
 	out := make([]string, 0, len(reported)+1)
 	seen := make(map[string]struct{}, len(reported)+1)
@@ -401,7 +413,7 @@ func (h *Hub) HostIPs(nodeUID string) []string {
 		seen[ip] = struct{}{}
 		out = append(out, ip)
 	}
-	add(as.clientIP)
+	add(clientIP)
 	for _, ip := range reported {
 		add(ip)
 	}
@@ -638,6 +650,8 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 				as.appActiveConns = byApp
 				as.totalActiveConns = totalConns
 				curMeta := as.meta
+				curMeta.ClientIP = as.clientIP
+				curMeta.HostIPs = append([]string(nil), as.hostIPs...)
 				as.mu.Unlock()
 				h.syncPeerAgentRuntime(context.Background(), as.nodeUID, curMeta, totalConns, byApp)
 

@@ -1155,9 +1155,9 @@ onBeforeUnmount(() => stopUpdatePolling());
             <input v-model="joinForm.name" class="deck-input" placeholder="如 shanghai-k3s-01" />
           </FormField>
         </div>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          <FormField label="所属地域/机房" hint="与边缘网关同区亲和（如 cn-east / hk）">
-            <input v-model="joinForm.region" class="deck-input font-mono-num" placeholder="如 cn-east" />
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <FormField label="所属地域/机房（可选）" help="用于与边缘网关同区亲和调度（如 cn-east / hk），留空全局调度。">
+            <input v-model="joinForm.region" class="deck-input font-mono-num" placeholder="留空默认全局" />
           </FormField>
           <FormField label="CPU 架构">
             <select v-model="joinForm.arch" class="deck-select">
@@ -1165,10 +1165,21 @@ onBeforeUnmount(() => stopUpdatePolling());
               <option value="arm64">arm64 (ARM)</option>
             </select>
           </FormField>
-          <FormField label="可选直连 Ingress 地址">
-            <input v-model="joinForm.direct_ingress_url" class="deck-input font-mono-num" placeholder="留空默认走加密隧道" />
-          </FormField>
         </div>
+        <details
+          v-if="pools.find((p) => p.slug === joinForm.pool_slug)?.driver_type === 'k3s-knative'"
+          class="rounded-md border px-3 py-2"
+          style="border-color: var(--border-line)"
+        >
+          <summary class="text-xs font-medium cursor-pointer select-none" style="color: var(--text-secondary)">
+            K3s 直连旁路覆盖（可选，默认走加密隧道无需填写）
+          </summary>
+          <div class="mt-3">
+            <FormField label="直连 Ingress 地址（可选）" help="仅当 K3s 集群本身已有稳定直连 Ingress 入口时填写，留空自动走加密隧道。">
+              <input v-model="joinForm.direct_ingress_url" class="deck-input font-mono-num" placeholder="留空默认走加密隧道" />
+            </FormField>
+          </div>
+        </details>
       </div>
 
       <template #footer>

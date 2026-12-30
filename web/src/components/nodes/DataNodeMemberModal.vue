@@ -88,9 +88,8 @@ function pickDefaultAgentNode() {
   const first = onlineDockerNodes.value[0];
   if (first) {
     form.agent_node_uid = first.node_uid;
-    if (first.client_ip) {
-      form.host = first.client_ip;
-    }
+    // 自动托管模式默认留空，由 Hub 从节点上报的多 IP 池自动优选
+    form.host = '';
     deployWay.value = 'auto';
   } else {
     form.agent_node_uid = '';
@@ -136,12 +135,9 @@ watch(
 
 watch(
   () => form.agent_node_uid,
-  (uid) => {
-    if (!uid || deployWay.value !== 'auto') return;
-    const found = onlineDockerNodes.value.find((n) => n.node_uid === uid);
-    if (found?.client_ip) {
-      form.host = found.client_ip;
-    }
+  () => {
+    if (deployWay.value !== 'auto') return;
+    form.host = '';
   },
 );
 
@@ -216,15 +212,11 @@ async function handleProvisionAuto() {
     toast.error('请选择一台在线的 Docker 算力节点');
     return;
   }
-  if (!form.host.trim()) {
-    toast.error('请填写该算力节点对外可达的 IP 地址');
-    return;
-  }
   joining.value = true;
   try {
     const res = await provisionDataNodeMemberApi(form.targetNodeId, {
       agent_node_uid: form.agent_node_uid,
-      host: form.host.trim(),
+      host: form.host.trim() || undefined,
       port: Number(form.port),
       sentinel_port: isRedisSentinel.value ? Number(form.sentinel_port) || 26380 : undefined,
       role: isRedisCluster.value ? form.role : undefined,
@@ -336,7 +328,7 @@ async function handleJoinMember() {
         </button>
       </div>
 
-      <!-- 方式 A：算力节点自动部署 -->
+      <!-- 方式 A：算力节点自动部署（仅需选节点与端口，IP 由 Hub 自动优选） -->
       <template v-if="deployWay === 'auto'">
         <div
           v-if="onlineDockerNodes.length === 0"
@@ -345,48 +337,36 @@ async function handleJoinMember() {
         >
           当前没有在线的 Docker 算力节点可用于自动托管部署；请先在「算力节点」页接入节点，或切换到右侧「手动粘贴 Compose 编排」。
         </div>
-        <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <FormField label="选择目标算力节点" required hint="Hub 将通过加密隧道自动拉起带数据卷的官方容器">
+        <div v-else class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <FormField
+            label="选择目标算力节点"
+            required
+            help="仅需选择承载节点，Hub 会自动从该节点上报的多 IP 池中优选互通地址；PG 主从同局域网时自动走内网高速复制。"
+          >
             <select v-model="form.agent_node_uid" class="deck-select">
               <option v-for="cn in onlineDockerNodes" :key="cn.node_uid" :value="cn.node_uid">
-                {{ cn.name }}（{{ cn.client_ip || cn.node_uid }} · {{ cn.pool_slug }}）
+                {{ cn.name }}（{{ cn.pool_slug }}）
               </option>
             </select>
           </FormField>
-          <FormField
-            label="成员接入 IP"
-            required
-            :help="
-              engineType === 'pg'
-                ? '用于 Hub 只读查询路由与主从监控探测，请填写 Hub 与主库都能连通的组网/内网 IP（不要填 127.0.0.1）。'
-                : '同时作为集群宣告地址（announce-ip），请填写 Hub 与集群内所有节点都能互通的组网/内网 IP（不要填 127.0.0.1）。'
-            "
-          >
-            <input v-model="form.host" class="deck-input font-mono-num" placeholder="例如 10.7.166.87" />
-            <div v-if="hostIPOptions.length > 1" class="flex flex-wrap gap-1.5 mt-1.5">
-              <button
-                v-for="opt in hostIPOptions"
-                :key="opt.ip"
-                type="button"
-                class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
-                :style="
-                  form.host.trim() === opt.ip
-                    ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
-                    : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
-                "
-                @click="form.host = opt.ip"
-              >
-                {{ opt.ip }} ({{ opt.tag }})
-              </button>
-            </div>
+          <FormField :label="engineType === 'pg' ? '从库映射端口' : 'Redis 数据端口'" required>
+            <input v-model.number="form.port" type="number" class="deck-input font-mono-num" />
+          </FormField>
+          <FormField v-if="isRedisSentinel" label="哨兵映射端口" required help="默认 26380">
+            <input v-model.number="form.sentinel_port" type="number" class="deck-input font-mono-num" />
+          </FormField>
+          <FormField v-else-if="isRedisCluster" label="加入角色" help="前 3 个节点选主分片，第 4 个起可挂载从副本">
+            <select v-model="form.role" class="deck-select">
+              <option value="master">主分片 (master)</option>
+              <option value="replica">从副本 (replica)</option>
+            </select>
           </FormField>
         </div>
       </template>
 
-      <!-- 通用端口与角色参数 -->
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <!-- 方式 B（手动模式）：成员接入 IP 与端口参数 -->
+      <div v-else class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <FormField
-          v-if="deployWay === 'manual'"
           label="新成员接入 IP"
           required
           help="请填写 Hub 与原集群各节点都能直连的组网/内网 IP；Redis 集群会同时将其写入 announce-ip（不要填 127.0.0.1）。"
@@ -396,44 +376,14 @@ async function handleJoinMember() {
         <FormField :label="engineType === 'pg' ? '从库映射端口' : 'Redis 数据端口'" required>
           <input v-model.number="form.port" type="number" class="deck-input font-mono-num" />
         </FormField>
-        <FormField v-if="isRedisSentinel" label="哨兵映射端口" required hint="默认 26380">
+        <FormField v-if="isRedisSentinel" label="哨兵映射端口" required help="默认 26380">
           <input v-model.number="form.sentinel_port" type="number" class="deck-input font-mono-num" />
         </FormField>
-        <FormField v-else-if="isRedisCluster" label="加入角色" hint="前 3 个节点选主分片，第 4 个起可挂载从副本">
+        <FormField v-else-if="isRedisCluster" label="加入角色" help="前 3 个节点选主分片，第 4 个起可挂载从副本">
           <select v-model="form.role" class="deck-select">
             <option value="master">主分片 (master)</option>
             <option value="replica">从副本 (replica)</option>
           </select>
-        </FormField>
-        <FormField label="可选：容器名后缀">
-          <input v-model="form.member_name" class="deck-input font-mono-num" placeholder="留空自动命名" />
-        </FormField>
-        <FormField
-          v-if="engineType === 'pg'"
-          label="可选：主库复制内网 IP"
-          hint="仅用于从库拉取主库同步；留空走主库接入地址，同局域网可填内网 IP 提速"
-        >
-          <input
-            v-model="form.primary_repl_host"
-            class="deck-input font-mono-num"
-            placeholder="例如 192.168.50.140"
-          />
-          <div v-if="primaryReplIPOptions.length > 0" class="flex flex-wrap gap-1.5 mt-1.5">
-            <button
-              v-for="opt in primaryReplIPOptions"
-              :key="opt.ip"
-              type="button"
-              class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
-              :style="
-                form.primary_repl_host.trim() === opt.ip
-                  ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
-                  : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
-              "
-              @click="form.primary_repl_host = opt.ip"
-            >
-              主库 {{ opt.ip }} ({{ opt.tag }})
-            </button>
-          </div>
         </FormField>
       </div>
 
@@ -457,6 +407,68 @@ async function handleJoinMember() {
           </label>
         </FormField>
       </div>
+
+      <!-- 高级覆盖项（默认折叠，正常无需填写任何 IP） -->
+      <details class="rounded-md border px-3 py-2" style="border-color: var(--border-line)">
+        <summary class="text-xs font-medium cursor-pointer select-none" style="color: var(--text-secondary)">
+          高级覆盖选项（可选，默认自动优选同网/组网 IP 与命名）
+        </summary>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+          <FormField
+            v-if="deployWay === 'auto'"
+            label="手动指定成员接入 IP（可选）"
+            help="留空时由 Hub 自动从目标算力节点上报的多 IP 池优选全网互通地址。"
+          >
+            <input v-model="form.host" class="deck-input font-mono-num" placeholder="留空自动优选" />
+            <div v-if="hostIPOptions.length > 0" class="flex flex-wrap gap-1.5 mt-1.5">
+              <button
+                v-for="opt in hostIPOptions"
+                :key="opt.ip"
+                type="button"
+                class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
+                :style="
+                  form.host.trim() === opt.ip
+                    ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
+                    : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
+                "
+                @click="form.host = form.host.trim() === opt.ip ? '' : opt.ip"
+              >
+                {{ opt.ip }} ({{ opt.tag }})
+              </button>
+            </div>
+          </FormField>
+          <FormField
+            v-if="engineType === 'pg'"
+            label="主库复制内网 IP（可选）"
+            help="同局域网托管主从已自动优选内网 IP；仅特殊跨网路由时需要手动指定。"
+          >
+            <input
+              v-model="form.primary_repl_host"
+              class="deck-input font-mono-num"
+              placeholder="留空自动优选"
+            />
+            <div v-if="primaryReplIPOptions.length > 0" class="flex flex-wrap gap-1.5 mt-1.5">
+              <button
+                v-for="opt in primaryReplIPOptions"
+                :key="opt.ip"
+                type="button"
+                class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
+                :style="
+                  form.primary_repl_host.trim() === opt.ip
+                    ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
+                    : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
+                "
+                @click="form.primary_repl_host = form.primary_repl_host.trim() === opt.ip ? '' : opt.ip"
+              >
+                主库 {{ opt.ip }} ({{ opt.tag }})
+              </button>
+            </div>
+          </FormField>
+          <FormField label="容器名后缀（可选）">
+            <input v-model="form.member_name" class="deck-input font-mono-num" placeholder="留空自动命名" />
+          </FormField>
+        </div>
+      </details>
 
       <!-- 手动模式：Compose 编排区 -->
       <template v-if="deployWay === 'manual'">

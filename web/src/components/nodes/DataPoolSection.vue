@@ -250,7 +250,8 @@ function openCreateNodeModal(mode: 'auto' | 'compose' | 'dsn') {
   const defaultPort = props.engineType === 'pg' ? 5435 : 6380;
 
   autoForm.agent_node_uid = onlineDockerNodes.value[0]?.node_uid || '';
-  autoForm.host = defaultHost;
+  // 留空由 Hub 自动从所选算力节点上报的多 IP 池优选互通地址
+  autoForm.host = '';
   autoForm.port = defaultPort;
   autoForm.sentinel_port = 26380;
   autoForm.image = props.engineType === 'pg' ? 'postgres:19-alpine' : 'redis:8-alpine';
@@ -343,7 +344,7 @@ function regenerateCompose(newPassword = false) {
   nodeForm.dsn = res.dsn;
 }
 
-// 切换算力节点时自动带出其 IP
+// 切换算力节点时清理残留手动覆盖 IP，保持默认自动优选
 const selectedAutoAgentNode = computed(
   () => onlineDockerNodes.value.find((n) => n.node_uid === autoForm.agent_node_uid) || null,
 );
@@ -351,12 +352,9 @@ const autoHostIPOptions = computed(() => buildNodeHostIPOptions(selectedAutoAgen
 
 watch(
   () => autoForm.agent_node_uid,
-  (uid) => {
-    if (!uid || !nodeOpen.value || editingNode.value) return;
-    const found = onlineDockerNodes.value.find((n) => n.node_uid === uid);
-    if (found?.client_ip) {
-      autoForm.host = found.client_ip;
-    }
+  () => {
+    if (!nodeOpen.value || editingNode.value) return;
+    autoForm.host = '';
   },
 );
 
@@ -456,7 +454,7 @@ async function saveNode() {
         name: nodeForm.name.trim(),
         mode: nodeForm.mode,
         agent_node_uid: autoForm.agent_node_uid,
-        host: autoForm.host.trim(),
+        host: autoForm.host.trim() || undefined,
         port: Number(autoForm.port),
         sentinel_port:
           props.engineType === 'redis' && nodeForm.mode === 'sentinel'
@@ -771,40 +769,17 @@ async function confirmDeleteNode() {
             当前暂无在线的 Docker 算力节点，请先在「算力节点」页接入并上线 Docker 节点，或切换到右侧「手动部署 / 外部数据库接入」。
           </div>
           <template v-else>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <FormField label="目标 Docker 算力节点" required hint="由该节点的 Agent 自动创建持久化容器">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <FormField
+                label="目标 Docker 算力节点"
+                required
+                help="仅需选择承载容器的算力节点，Hub 会自动从该节点上报的多 IP 池中优选全网互通地址，无需手填 IP。"
+              >
                 <select v-model="autoForm.agent_node_uid" class="deck-select">
                   <option v-for="cn in onlineDockerNodes" :key="cn.node_uid" :value="cn.node_uid">
-                    {{ cn.name }}（{{ cn.client_ip || cn.node_uid }}）
+                    {{ cn.name }}（{{ cn.pool_slug }}）
                   </option>
                 </select>
-              </FormField>
-              <FormField
-                label="数据库接入 IP"
-                required
-                :help="
-                  engineType === 'pg'
-                    ? '此 IP 会同时用于三处访问：\n1. 数据节点 Agent 就近代理（HTTP :18081 与 PG 原生线协议 :15432）供算力容器内网访问\n2. Hub 探活、数据迁移与回退代理\n3. PG 从库流复制默认连接主库地址\n\n请填写 Hub、算力节点与集群成员都能互通的组网/内网 IP（如 10.7.x.x），不要填 127.0.0.1。'
-                    : '此 IP 会同时用于三处访问：\n1. 数据节点 Agent 就近代理（HTTP :18081 与 Redis 原生线协议 :16379）供算力容器内网访问\n2. Hub 探活、数据迁移与回退代理\n3. Redis 哨兵 / Cluster 对外宣告地址（announce-ip）\n\n请填写 Hub、算力节点与集群成员都能互通的组网/内网 IP（如 10.7.x.x），不要填 127.0.0.1。'
-                "
-              >
-                <input v-model="autoForm.host" class="deck-input font-mono-num" placeholder="10.7.107.102" />
-                <div v-if="autoHostIPOptions.length > 1" class="flex flex-wrap gap-1.5 mt-1.5">
-                  <button
-                    v-for="opt in autoHostIPOptions"
-                    :key="opt.ip"
-                    type="button"
-                    class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
-                    :style="
-                      autoForm.host.trim() === opt.ip
-                        ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
-                        : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
-                    "
-                    @click="autoForm.host = opt.ip"
-                  >
-                    {{ opt.ip }} ({{ opt.tag }})
-                  </button>
-                </div>
               </FormField>
               <FormField :label="engineType === 'pg' ? '映射端口' : 'Redis 数据端口'" required>
                 <input v-model.number="autoForm.port" type="number" min="1" max="65535" class="deck-input font-mono-num" />
@@ -812,7 +787,7 @@ async function confirmDeleteNode() {
             </div>
 
             <!-- PG 自动部署专项参数 -->
-            <div v-if="engineType === 'pg'" class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div v-if="engineType === 'pg'" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <FormField label="数据库名">
                 <input v-model="autoForm.db_name" class="deck-input font-mono-num" placeholder="fndeck_apps" />
               </FormField>
@@ -822,14 +797,11 @@ async function confirmDeleteNode() {
               <FormField label="shared_buffers">
                 <input v-model="autoForm.shared_buffers" class="deck-input font-mono-num" placeholder="128MB" />
               </FormField>
-              <FormField label="容器镜像">
-                <input v-model="autoForm.image" class="deck-input font-mono-num" placeholder="postgres:19-alpine" />
-              </FormField>
             </div>
 
             <!-- Redis 自动部署专项参数 -->
             <template v-else>
-              <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <FormField label="内存上限 (MB)">
                   <input v-model.number="autoForm.max_memory_mb" type="number" min="64" class="deck-input font-mono-num" />
                 </FormField>
@@ -847,12 +819,9 @@ async function confirmDeleteNode() {
                     <span>{{ autoForm.append_only ? '已开启 AOF' : '关闭 AOF' }}</span>
                   </label>
                 </FormField>
-                <FormField label="容器镜像">
-                  <input v-model="autoForm.image" class="deck-input font-mono-num" placeholder="redis:8-alpine" />
-                </FormField>
               </div>
               <div v-if="nodeForm.mode === 'sentinel'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <FormField label="哨兵映射端口" hint="将自动伴随拉起哨兵监控容器">
+                <FormField label="哨兵映射端口" help="将自动伴随拉起哨兵监控容器">
                   <input v-model.number="autoForm.sentinel_port" type="number" class="deck-input font-mono-num" />
                 </FormField>
                 <FormField label="哨兵 Master 名称">
@@ -860,6 +829,43 @@ async function confirmDeleteNode() {
                 </FormField>
               </div>
             </template>
+
+            <details class="rounded-md border px-3 py-2" style="border-color: var(--border-line)">
+              <summary class="text-xs font-medium cursor-pointer select-none" style="color: var(--text-secondary)">
+                高级覆盖选项（可选，默认自动优选节点上报 IP 与官方镜像）
+              </summary>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+                <FormField
+                  label="手动指定接入 IP（可选）"
+                  help="留空时由 Hub 自动从所选算力节点上报的多 IP 池中优选全网互通地址；仅跨特殊网段时需要覆盖。"
+                >
+                  <input v-model="autoForm.host" class="deck-input font-mono-num" placeholder="留空自动优选" />
+                  <div v-if="autoHostIPOptions.length > 0" class="flex flex-wrap gap-1.5 mt-1.5">
+                    <button
+                      v-for="opt in autoHostIPOptions"
+                      :key="opt.ip"
+                      type="button"
+                      class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
+                      :style="
+                        autoForm.host.trim() === opt.ip
+                          ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
+                          : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
+                      "
+                      @click="autoForm.host = autoForm.host.trim() === opt.ip ? '' : opt.ip"
+                    >
+                      {{ opt.ip }} ({{ opt.tag }})
+                    </button>
+                  </div>
+                </FormField>
+                <FormField label="自定义容器镜像（可选）">
+                  <input
+                    v-model="autoForm.image"
+                    class="deck-input font-mono-num"
+                    :placeholder="engineType === 'pg' ? 'postgres:19-alpine' : 'redis:8-alpine'"
+                  />
+                </FormField>
+              </div>
+            </details>
 
             <p class="text-[11px] leading-relaxed" style="color: var(--text-muted)">
               系统将自动生成 22 位随机强密码并通过加密隧道下发给算力节点拉起容器、挂载独立数据卷、等待探测就绪后自动加密入池；后续可在列表或详情页一键修改运行参数及在线切换单机/集群模式。

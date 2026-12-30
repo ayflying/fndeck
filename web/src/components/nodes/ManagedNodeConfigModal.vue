@@ -211,14 +211,14 @@ async function handleSave() {
         <span class="font-mono-num">数据卷：{{ activeMemberMeta.volume_name }}</span>
       </div>
 
-      <!-- 部署模式与连接地址 -->
+      <!-- 部署模式与端口 -->
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <FormField
           label="部署形态 / 运行模式"
-          :hint="
+          :help="
             canChangeMode
-              ? '支持单机与集群模式在线互切（保留原数据卷原地重建）'
-              : '当前集群有多个成员，切换模式前请先移除多余成员缩容至单节点'
+              ? '支持单机与集群模式在线互切（保留原数据卷原地重建）。'
+              : '当前集群有多个成员，切换模式前请先移除多余成员缩容至单节点。'
           "
         >
           <select v-model="form.mode" class="deck-select" :disabled="!canChangeMode">
@@ -226,45 +226,9 @@ async function handleSave() {
           </select>
         </FormField>
 
-        <FormField label="容器镜像">
-          <input v-model="form.image" class="deck-input font-mono-num" />
-        </FormField>
-
-        <FormField
-          label="数据库接入 IP"
-          :help="
-            isSingleMemberScope
-              ? '供数据节点 Agent 就近代理、Hub 探活迁移及集群成员互连；修改 IP 会同步更新连接串与 Redis announce-ip，请填各方可互通的组网/内网 IP（不要填 127.0.0.1）。'
-              : '仅在选择了单个成员范围时支持单独修改该成员接入 IP。'
-          "
-        >
-          <input
-            v-model="form.host"
-            class="deck-input font-mono-num"
-            placeholder="例如 10.7.107.102 或 192.168.50.140"
-            :disabled="!isSingleMemberScope"
-          />
-          <div v-if="isSingleMemberScope && hostIPOptions.length > 0" class="flex flex-wrap gap-1.5 mt-1.5">
-            <button
-              v-for="opt in hostIPOptions"
-              :key="opt.ip"
-              type="button"
-              class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
-              :style="
-                form.host.trim() === opt.ip
-                  ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
-                  : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
-              "
-              @click="form.host = opt.ip"
-            >
-              {{ opt.ip }} ({{ opt.tag }})
-            </button>
-          </div>
-        </FormField>
-
         <FormField
           label="宿主机映射端口"
-          :hint="isSingleMemberScope ? '改端口会保留数据卷原地重建并同步更新连接串' : '修改单个成员时可调整端口'"
+          :help="isSingleMemberScope ? '改端口会保留数据卷原地重建并同步更新连接串。' : '修改单个成员时可调整端口。'"
         >
           <input
             v-model.number="form.port"
@@ -276,6 +240,49 @@ async function handleSave() {
           />
         </FormField>
       </div>
+
+      <details class="rounded-md border px-3 py-2" style="border-color: var(--border-line)">
+        <summary class="text-xs font-medium cursor-pointer select-none" style="color: var(--text-secondary)">
+          高级网络与镜像覆盖（当前接入 IP：{{ form.host || '自动' }}）
+        </summary>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+          <FormField
+            label="数据库接入 IP（可选覆盖）"
+            :help="
+              isSingleMemberScope
+                ? '仅在跨特殊网段需要覆盖时修改；修改会同步更新连接串与 Redis announce-ip（不要填 127.0.0.1）。'
+                : '仅在选择了单个成员范围时支持单独修改该成员接入 IP。'
+            "
+          >
+            <input
+              v-model="form.host"
+              class="deck-input font-mono-num"
+              placeholder="例如 10.7.107.102"
+              :disabled="!isSingleMemberScope"
+            />
+            <div v-if="isSingleMemberScope && hostIPOptions.length > 0" class="flex flex-wrap gap-1.5 mt-1.5">
+              <button
+                v-for="opt in hostIPOptions"
+                :key="opt.ip"
+                type="button"
+                class="px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors"
+                :style="
+                  form.host.trim() === opt.ip
+                    ? 'border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent)'
+                    : 'border-color: var(--border-line); color: var(--text-muted); background: var(--bg-subtle)'
+                "
+                @click="form.host = opt.ip"
+              >
+                {{ opt.ip }} ({{ opt.tag }})
+              </button>
+            </div>
+          </FormField>
+
+          <FormField label="容器镜像">
+            <input v-model="form.image" class="deck-input font-mono-num" />
+          </FormField>
+        </div>
+      </details>
 
       <div
         v-if="isModeChanging"

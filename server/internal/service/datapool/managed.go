@@ -37,15 +37,15 @@ func (s *Service) ProvisionNode(ctx context.Context, req *v1.ProvisionNodeReq) (
 	if _, err := requireSuperAdmin(ctx); err != nil {
 		return nil, err
 	}
-	host, err := sanitizeMemberHost(req.Host)
-	if err != nil {
-		return nil, err
-	}
 	var pool *entity.DataPools
-	if err = dao.DataPools.Ctx(ctx).Where(do.DataPools{Slug: strings.TrimSpace(req.PoolSlug)}).Scan(&pool); err != nil || pool == nil {
+	if err := dao.DataPools.Ctx(ctx).Where(do.DataPools{Slug: strings.TrimSpace(req.PoolSlug)}).Scan(&pool); err != nil || pool == nil {
 		return nil, gerror.NewCode(gcode.CodeNotFound, "目标数据池不存在")
 	}
 	agentNode, err := requireOnlineDockerAgent(ctx, req.AgentNodeUid)
+	if err != nil {
+		return nil, err
+	}
+	host, err := resolveManagedNodeHost(agentNode, req.Host)
 	if err != nil {
 		return nil, err
 	}
@@ -254,15 +254,15 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 	if _, err := requireSuperAdmin(ctx); err != nil {
 		return nil, err
 	}
-	host, err := sanitizeMemberHost(req.Host)
-	if err != nil {
-		return nil, err
-	}
 	target, pool, plainDSN, err := loadNodeForExpansion(ctx, req.Id)
 	if err != nil {
 		return nil, err
 	}
 	agentNode, err := requireOnlineDockerAgent(ctx, req.AgentNodeUid)
+	if err != nil {
+		return nil, err
+	}
+	host, err := resolveManagedNodeHost(agentNode, req.Host)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +292,8 @@ func (s *Service) ProvisionMember(ctx context.Context, req *v1.ProvisionMemberRe
 		if pErr != nil {
 			return nil, pErr
 		}
-		replPG, replErr := applyPGPrimaryReplHost(pg, req.PrimaryReplHost)
+		effectiveReplHost := resolvePGPrimaryReplHost(extra.ManagedMembers, agentNode.NodeUid, req.PrimaryReplHost)
+		replPG, replErr := applyPGPrimaryReplHost(pg, effectiveReplHost)
 		if replErr != nil {
 			return nil, replErr
 		}

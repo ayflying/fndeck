@@ -169,7 +169,7 @@ export function provisionDataNodeApi(payload: {
   name: string;
   mode?: string;
   agent_node_uid: string;
-  host: string;
+  host?: string;
   port: number;
   sentinel_port?: number;
   master_name?: string;
@@ -191,7 +191,7 @@ export function provisionDataNodeMemberApi(
   nodeId: number,
   payload: {
     agent_node_uid: string;
-    host: string;
+    host?: string;
     port: number;
     sentinel_port?: number;
     role?: 'master' | 'replica';
