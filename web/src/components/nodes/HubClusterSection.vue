@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { Settings } from 'lucide-vue-next';
+import { Plus, Settings } from 'lucide-vue-next';
 import type { HubInstanceItem } from '@/types/api';
 import StatusBadge from '@/components/ui/StatusBadge.vue';
 import EmptyState from '@/components/ui/EmptyState.vue';
@@ -20,6 +20,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'openAutoUpdateSettings'): void;
+  (e: 'addHub'): void;
 }>();
 
 const displayExpected = computed(() =>
@@ -157,6 +158,15 @@ function roleLabel(role?: string) {
           >
             <Settings class="w-3.5 h-3.5" />
             <span>自动更新策略</span>
+          </button>
+          <button
+            type="button"
+            class="deck-btn deck-btn-sm deck-btn-primary"
+            title="生成新 Hub 副本的手动部署清单"
+            @click="emit('addHub')"
+          >
+            <Plus class="w-3.5 h-3.5" />
+            <span>新增 Hub</span>
           </button>
         </div>
       </div>

@@ -60,6 +60,7 @@ import HelpTip from '@/components/ui/HelpTip.vue';
 import DataPoolSection from '@/components/nodes/DataPoolSection.vue';
 import EdgeGatewaySection from '@/components/nodes/EdgeGatewaySection.vue';
 import HubClusterSection from '@/components/nodes/HubClusterSection.vue';
+import HubDeployModal from '@/components/nodes/HubDeployModal.vue';
 import ComputeNodeDrainModal from '@/components/nodes/ComputeNodeDrainModal.vue';
 
 const route = useRoute();
@@ -112,6 +113,7 @@ const hubOnlineCount = ref(0);
 const hubExpectedCount = ref(1);
 const hubClusterMessage = ref('');
 const hubInstances = ref<HubInstanceItem[]>([]);
+const hubDeployOpen = ref(false);
 const agentRolloutRunning = ref(false);
 const gatewayRolloutRunning = ref(false);
 const autoUpdateSaving = ref(false);
@@ -604,6 +606,12 @@ onBeforeUnmount(() => stopUpdatePolling());
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           刷新
         </button>
+        <template v-if="isSuperAdmin && activeTab === 'hub'">
+          <button type="button" class="deck-btn deck-btn-primary" @click="hubDeployOpen = true">
+            <Plus class="w-3.5 h-3.5" />
+            新增 Hub 副本
+          </button>
+        </template>
         <template v-if="isSuperAdmin && activeTab === 'compute'">
           <button type="button" class="deck-btn" @click="openPoolModal()">
             <Plus class="w-3.5 h-3.5" />
@@ -717,6 +725,7 @@ onBeforeUnmount(() => stopUpdatePolling());
       :hub-version="hubVersion"
       :hub-build-commit="hubBuildCommit"
       @open-auto-update-settings="openAutoUpdateModal"
+      @add-hub="hubDeployOpen = true"
     />
 
     <!-- 算力节点视图 -->
@@ -1042,6 +1051,15 @@ onBeforeUnmount(() => stopUpdatePolling());
       :loading="loading"
       :is-super-admin="isSuperAdmin"
       @refresh="loadData"
+    />
+
+    <!-- 新增 Hub 副本部署指引弹框 -->
+    <HubDeployModal
+      :open="hubDeployOpen"
+      :instances="hubInstances"
+      :expected-count="hubExpectedCount"
+      :hub-version="hubVersion"
+      @close="hubDeployOpen = false"
     />
 
     <!-- 新建/编辑计算节点池弹框 -->
