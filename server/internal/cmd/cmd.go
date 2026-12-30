@@ -522,6 +522,8 @@ var (
 			// 启动数据节点 Agent 就近代理快照兜底同步（每 20 秒，内容无变化 0 字节跳过），并注册端点漂移/缺失自动自愈回调
 			dataproxy.Default().SetAppRefreshHook(svcApp.New().RefreshAppDataEndpoints)
 			dataproxy.Default().StartLoop(ctx)
+			// 启动数据节点开机自愈恢复与低频健康巡检（每 60 秒自动感知断线/恢复，防止重启卡死部署状态）
+			datapool.StartHealthMonitor(ctx)
 			// 注册算力节点自动/手动更新前的自动排空驱逐与恢复调度钩子（多节点池升级 Agent 前先零停机迁走应用，恢复后自动解除排空）
 			registerNodeAutoUpdateHooks()
 			// 启动算力节点 Agent 与边缘网关自动更新后台巡检（金丝雀顺序滚动 + 冷却熔断）

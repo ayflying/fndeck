@@ -153,6 +153,9 @@ type asyncProvisionNodeJob struct {
 // runProvisionNodeAsync 在后台异步完成新建托管 PG/Redis 容器拉起、就绪探测、版本采集与上线切换；
 // 若中途节点被管理员删除，自动清理刚启动的宿主机容器与数据卷，绝不留孤儿资源。
 func runProvisionNodeAsync(job asyncProvisionNodeJob) {
+	release := acquireActiveProvision(job.NodeID)
+	defer release()
+
 	bgCtx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
 	defer cancel()
 
@@ -300,6 +303,9 @@ type asyncProvisionMemberJob struct {
 
 // runProvisionMemberAsync 在后台异步完成 PG 从库 / Redis 哨兵 / Redis 分片成员的容器部署、同步等待与集群并入。
 func runProvisionMemberAsync(job asyncProvisionMemberJob) {
+	release := acquireActiveProvision(job.NodeID)
+	defer release()
+
 	timeout := 10 * time.Minute
 	if job.EngineType == consts.DataEnginePG {
 		timeout = 15 * time.Minute

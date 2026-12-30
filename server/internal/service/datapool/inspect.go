@@ -176,6 +176,9 @@ func (s *Service) DetailNode(ctx context.Context, req *v1.DetailNodeReq) (*v1.De
 			_ = saveNodeExtra(ctx, target.Id, extra)
 		}
 	}
+	// 若实时探测已确认主实例/集群健康在线，但数据库仍残留旧的 offline/provisioning 或 last_error，
+	// 自动自愈写回 online，避免控制台出现「父行离线、展开子实例在线」的状态矛盾。
+	reconcileNodeHealthFromDetail(ctx, target, &extra, members)
 
 	return &v1.DetailNodeRes{
 		Node:      toDataNodeItem(target, pool.Slug, len(boundApps)),

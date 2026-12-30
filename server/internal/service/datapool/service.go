@@ -524,6 +524,8 @@ func (s *Service) TestNode(ctx context.Context, req *v1.TestNodeReq) (*v1.TestNo
 		if probeErr != nil {
 			nextStatus = consts.NodeStatusOffline
 			lastErr = truncateStr(errfmt.Friendly(probeErr), 240)
+		} else {
+			resetHealthFailCount(existing.Id)
 		}
 		if existing.Status == consts.NodeStatusDraining && probeErr == nil {
 			nextStatus = consts.NodeStatusDraining
@@ -533,26 +535,30 @@ func (s *Service) TestNode(ctx context.Context, req *v1.TestNodeReq) (*v1.TestNo
 			LastCheckAt: gtime.Now(),
 			LastError:   lastErr,
 		}
-		if probeErr == nil && (detectedVer != "" || len(memberVers) > 0) {
+		if probeErr == nil {
 			extra := parseNodeExtra(existing.ExtraJson)
-			if detectedVer != "" {
-				extra.EngineVersion = detectedVer
-			}
-			if len(memberVers) > 0 {
-				if extra.MemberVersions == nil {
-					extra.MemberVersions = make(map[string]string, len(memberVers))
-				}
-				for k, v := range memberVers {
-					extra.MemberVersions[k] = v
+			extraChanged := mergeDetectedVersions(&extra, detectedVer, memberVers)
+			if !isActiveProvisionRunning(existing.Id) &&
+				extra.ProvisionTask != nil &&
+				extra.ProvisionTask.Status == "running" &&
+				extra.ProvisionTask.Action != "provision_member" {
+				if finalizeStuckProvisionTask(&extra, "手动探测通过，节点已上线", "手动连通性探测通过，自动收尾残留部署任务") {
+					extraChanged = true
 				}
 			}
-			if rawExtra, mErr := json.Marshal(extra); mErr == nil {
-				updateData.ExtraJson = string(rawExtra)
+			if extraChanged {
+				if rawExtra, mErr := json.Marshal(extra); mErr == nil {
+					updateData.ExtraJson = string(rawExtra)
+				}
 			}
 		}
 		_, _ = dao.DataNodes.Ctx(ctx).
 			Where(do.DataNodes{Id: existing.Id}).
 			Data(updateData).Update()
+		if existing.Status != nextStatus {
+			InvalidateCache(existing.Id)
+			clusterbus.Publish(ctx, clusterbus.TopicDataPoolInvalidate, strconv.FormatInt(existing.Id, 10))
+		}
 	}
 
 	if probeErr != nil {

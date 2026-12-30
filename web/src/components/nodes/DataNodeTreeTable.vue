@@ -166,7 +166,17 @@ function membersForNode(n: DataNodeItem): DataNodeMemberDetail[] {
 
 async function fetchSingleDetail(nodeId: number) {
   try {
-    detailMap[nodeId] = await getDataNodeDetailApi(nodeId);
+    const res = await getDataNodeDetailApi(nodeId);
+    detailMap[nodeId] = res;
+    // 若后端实时探测自动自愈了父节点状态或清除了陈旧报错，立即同步刷新列表消除父子状态不一致
+    const cur = props.nodes.find((item) => item.id === nodeId);
+    if (
+      cur &&
+      res?.node &&
+      (cur.status !== res.node.status || (cur.last_error || '') !== (res.node.last_error || ''))
+    ) {
+      emit('refresh');
+    }
   } catch {
     // 单节点详情探测失败不影响整表展示
   }
