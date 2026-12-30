@@ -3,6 +3,7 @@ import type {
   AutoUpdateConfigView,
   ComputeNodeDetailRes,
   DrainNodeRes,
+  IssueHubJoinTokenRes,
   NodeItem,
   NodePoolItem,
   UpgradeAllRes,
@@ -133,5 +134,16 @@ export function saveAutoUpdateConfigApi(payload: AutoUpdateConfigView) {
   return requestApi<{ config: AutoUpdateConfigView }>('/api/v1/admin/auto-update/config', {
     method: 'PUT',
     body: payload,
+  });
+}
+
+export function issueHubJoinTokenApi(payload?: {
+  ttl_sec?: number;
+  pg_host_override?: string;
+  redis_host_override?: string;
+}) {
+  return requestApi<IssueHubJoinTokenRes>('/api/v1/admin/hubs/join-token', {
+    method: 'POST',
+    body: payload || {},
   });
 }

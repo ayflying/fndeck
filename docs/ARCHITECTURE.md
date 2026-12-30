@@ -154,7 +154,7 @@
   - 边缘网关 WebSocket 走原生 `Hijack()` 零拷贝直通、普通 HTTP 复用共享 `Transport` 与缓冲池，HTTP 与长连接使用独立并发配额（单网关默认支持 5 万长连接）；
   - Agent ↔ 边缘网关默认维护多条并行 `yamux` 数据通道消除单 TCP 队头阻塞；
   - 应用级支持 `least_conn` / `round_robin` / `consistent_hash`（按 `query:room_id` / `header:X-Room-ID` / `client_ip` 实现跨机与同机多副本实例级 Jump Consistent Hash，支持 `X-Fndeck-Instance` 定向与 `min_scale == max_scale` 锁定固定副本防脑裂），单实例并发上限放开至 `50000`，容器显式注入 `FNDECK_NODE_UID` / `FNDECK_INSTANCE_ID`、配置 `nofile=65535` 与可配排空宽限期 + `/__drain` 提前通知，并支持边缘网关与算力节点按 `region` 同区亲和调度及可信代理/标准 CDN 源 IP 头防伪造提取。
-- **Hub 多副本水平扩容与自动故障转移（已落地）**：多副本部署时通过共享 Redis 承担 **Agent/边缘网关归属路由、分布式 Lua QPS 限流、分布式任务/结算防重锁、网关 60 分钟流量指标全局聚合、以及 Pub/Sub 热配置与缓存失效跨副本广播**，配合共享 S3 兼容对象存储存放代码包、云存储文件与静态站点产物，彻底消除控制面与网关进程内单点状态。Hub 在心跳回执中自动向 Agent 与边缘网关下发集群全部在线非排空 Hub 列表（同时支持 `FNDECK_HUB_WS_URL` 逗号分隔多地址），当前 Hub 掉线或停机排空时下游客户端可在 300ms 内自动故障转移切至健康备用 Hub 接力。
+- **Hub 多副本水平扩容、全链路多 IP 池择优与一次性令牌入群（已落地）**：多副本部署时通过共享 Redis 承担 **Agent/边缘网关归属路由、分布式 Lua QPS 限流、分布式任务/结算防重锁、网关 60 分钟流量指标全局聚合、以及 Pub/Sub 热配置与缓存失效跨副本广播**，配合共享 S3 兼容对象存储存放代码包、云存储文件与静态站点产物，彻底消除控制面与网关进程内单点状态。Hub、边缘网关与 Agent 统一自动采集本机有效网卡 IP（物理局域网 + 虚拟组网，剔除容器网桥）并由 Hub 汇总下发多 IP 候选池，客户端经公共 `netpool` 并发竞速择优（同局域网优先、跨网走虚拟组网、异网兜底公网）并在断线或排空时 300ms 内快速故障转移接力；新 Hub 副本支持仅配任意 1 个在线 Hub 地址与 10 分钟一次性加入令牌自动拉取集群配置并本地持久化，告别手抄多环境变量。
 - **Hub 中枢总控 + 纯边缘零主库 Gateway 架构（已落地）**：
   - **Hub 角色隔离（`FNDECK_ROLE=all | control`）**：单机或小规模默认 `all`（兼容既有部署）；大规模可切为 `control` 中枢模式，Hub 关闭泛域名公网业务流量，仅暴露带鉴权的控制面入口（控制台、API、MCP、`/agent/connect`、`/gateway/connect`、`/data/v1/*`），确保单台低配总控不被公网业务洪峰或泛域名攻击拖垮。
   - **零主库纯边缘入口（`fndeck-gateway`）**：公网可水平部署 1～N 台独立边缘网关，启动仅需 `Hub 地址 + 网关凭据`，**不直连 PostgreSQL 与 Redis**；通过加密长连接接收 Hub 下发的全量/增量内存路由快照、SNI 证书、静态索引与安全策略，热路径 100% 纯内存查表，并支持排空维护（`/health` 自动返回 `503` 供外层负载均衡/CDN 自动摘流）。
@@ -178,7 +178,7 @@
 当生产环境部署 **≥ 2 台 Hub + ≥ 2 台边缘网关 + ≥ 2 台同池算力节点** 时，可实现端到端平滑升级流水线：
 
 1. **阶段一：双 Hub 顺序升级（前置 Nginx 零报错摘流）**
-   - 每台 Hub 配置唯一的 `FNDECK_HUB_PEER_URL`（如 `http://10.0.0.11:18000`、`http://10.0.0.12:18000`）、相同的 `FNDECK_HUB_REPLICAS=2` 与共享 Redis / PostgreSQL；
+   - 每台 Hub 可在 `network_mode: host` 下自动采集物理局域网与虚拟组网 IP 池（或显式配置 `FNDECK_HUB_PEER_URL`，支持逗号分隔多地址），新 Hub 可凭 `FNDECK_BOOTSTRAP_HUB` + 10 分钟一次性加入令牌自动接入共享 Redis / PostgreSQL；
    - Hub 收到 `SIGTERM` 停机信号时自动将 `/health` 置为 `503`（`status: "draining"`）并维持 `FNDECK_HUB_SHUTDOWN_DRAIN_SEC`（默认 5 秒）供前置反代摘流与在途请求排空；
    - 外层部署先升级 `hub-1` 至 `/health` 返回 `200`，再升级 `hub-2` 至 `/health` 返回 `200`。
 2. **阶段二：多 Hub 版本共识门禁 + 重连即检版本**

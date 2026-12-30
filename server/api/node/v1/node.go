@@ -241,10 +241,11 @@ type GetAutoUpdateConfigReq struct {
 
 // HubInstanceItem 集群内单个 Hub 副本的运行态与在线观测摘要。
 type HubInstanceItem struct {
-	Id                string `json:"id"                 dc:"Hub 实例唯一标识（集群模式为 FNDECK_HUB_PEER_URL）"`
-	Hostname          string `json:"hostname"           dc:"容器或宿主机主机名"`
-	PeerUrl           string `json:"peer_url"           dc:"Hub 副本间通讯地址（FNDECK_HUB_PEER_URL）"`
-	Role              string `json:"role"               dc:"Hub 运行角色（all / control）"`
+	Id                string   `json:"id"                 dc:"Hub 实例唯一标识（集群模式为 FNDECK_HUB_PEER_URL）"`
+	Hostname          string   `json:"hostname"           dc:"容器或宿主机主机名"`
+	PeerUrl           string   `json:"peer_url"           dc:"Hub 副本间主通讯地址"`
+	PeerUrls          []string `json:"peer_urls"          dc:"Hub 副本对外可达的全部候选通讯地址池（局域网/组网/显式配置）"`
+	Role              string   `json:"role"               dc:"Hub 运行角色（all / control）"`
 	Version           string `json:"version"            dc:"运行版本号"`
 	Commit            string `json:"commit"             dc:"构建短提交号"`
 	Status            string `json:"status"             dc:"标准运行状态（online / draining / offline）"`
@@ -319,4 +320,21 @@ type DrainNodeRes struct {
 	FailedCount  int                  `json:"failed_count"  dc:"驱逐失败的应用数量（失败应用保持原位不中断）"`
 	Items        []NodeEvictAppResult `json:"items"         dc:"逐应用驱逐明细"`
 	Message      string               `json:"message"       dc:"中文操作结果摘要"`
+}
+
+// IssueHubJoinTokenReq 签发新 Hub 副本一次性集群加入令牌请求（仅 super_admin）。
+type IssueHubJoinTokenReq struct {
+	g.Meta            `path:"/admin/hubs/join-token" method:"post" tags:"节点管理" summary:"签发新 Hub 副本一次性集群加入令牌"`
+	TtlSec            int    `json:"ttl_sec"             v:"min:0|max:3600" dc:"令牌有效期（秒，默认 600，范围 60~3600）"`
+	PgHostOverride    string `json:"pg_host_override"    v:"max-length:255" dc:"可选：覆盖共享 PostgreSQL 对外主机:端口（逗号分隔）"`
+	RedisHostOverride string `json:"redis_host_override" v:"max-length:255" dc:"可选：覆盖共享 Redis 对外主机:端口（逗号分隔）"`
+}
+
+// IssueHubJoinTokenRes 签发新 Hub 副本一次性集群加入令牌响应。
+type IssueHubJoinTokenRes struct {
+	JoinToken        string   `json:"join_token"        dc:"一次性 Hub 入群令牌（fnh_ 前缀，仅展示一次、用完即焚）"`
+	ExpiresAt        string   `json:"expires_at"        dc:"令牌过期时间（RFC3339）"`
+	TtlSec           int      `json:"ttl_sec"           dc:"令牌有效秒数"`
+	BootstrapHubs    []string `json:"bootstrap_hubs"    dc:"当前集群可供新 Hub 引导连接的在线 Hub 地址池"`
+	ExpectedReplicas int      `json:"expected_replicas" dc:"加入新副本后建议的集群预期副本数"`
 }

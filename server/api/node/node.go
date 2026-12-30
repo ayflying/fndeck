@@ -24,4 +24,5 @@ type INodeV1 interface {
 	GetAutoUpdateConfig(ctx context.Context, req *v1.GetAutoUpdateConfigReq) (res *v1.GetAutoUpdateConfigRes, err error)
 	SaveAutoUpdateConfig(ctx context.Context, req *v1.SaveAutoUpdateConfigReq) (res *v1.SaveAutoUpdateConfigRes, err error)
 	DrainNode(ctx context.Context, req *v1.DrainNodeReq) (res *v1.DrainNodeRes, err error)
+	IssueHubJoinToken(ctx context.Context, req *v1.IssueHubJoinTokenReq) (res *v1.IssueHubJoinTokenRes, err error)
 }

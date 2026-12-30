@@ -1,222 +1,91 @@
 package tunnel
 
 import (
+	"context"
 	"fmt"
-	"net/url"
-	"sort"
-	"strings"
-	"sync"
 	"time"
+
+	"github.com/ayflying/fndeck/server/internal/netpool"
 )
 
-// HubEndpointPool 维护 Agent / 边缘网关可用的多 Hub 隧道入口池，支持：
-// 1. 启动时通过 FNDECK_HUB_WS_URL 配置单个或多个（逗号分隔）入口地址；
-// 2. 运行期自动接收 Hub 心跳下发的集群在线副本列表（FNDECK_HUB_PEER_URL）；
-// 3. 当前 Hub 断线或升级排空时，优先在 300ms 内快速故障转移至下一个健康备用 Hub，
-//    仅当一整轮全部候选 Hub 均不可达时才进入指数退避，实现秒级无感接力。
+// HubEndpointPool 复用公共 netpool.EndpointPool，为 Agent 与边缘网关提供多 Hub 候选池、
+// 并发测速择优（PickFastest）与 300ms 快速故障转移能力。
 type HubEndpointPool struct {
-	mu           sync.Mutex
-	defaultPath  string
-	configured   []string
-	discovered   []string
-	currentIndex int
-	triedInRound int
-	lastSynced   string
+	inner *netpool.EndpointPool
 }
 
 // NewHubEndpointPool 解析初始 Hub 地址串并构建多 Hub 故障转移端点池。
 func NewHubEndpointPool(rawURLs, defaultPath string) *HubEndpointPool {
 	return &HubEndpointPool{
-		defaultPath: defaultPath,
-		configured:  ParseHubWSURLs(rawURLs, defaultPath),
+		inner: netpool.NewEndpointPool(rawURLs, netpool.SchemeWS, defaultPath),
 	}
 }
 
 // ParseHubWSURLs 解析逗号或空白分隔的一个或多个 Hub 地址，统一规范化为 ws:// 或 wss:// 完整隧道地址。
 func ParseHubWSURLs(raw, defaultPath string) []string {
-	fields := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
-	})
-	seen := make(map[string]struct{}, len(fields))
-	out := make([]string, 0, len(fields))
-	for _, item := range fields {
-		norm := normalizeHubWSURL(item, defaultPath, false)
-		if norm == "" {
-			continue
-		}
-		if _, ok := seen[norm]; ok {
-			continue
-		}
-		seen[norm] = struct{}{}
-		out = append(out, norm)
-	}
-	return out
+	return netpool.NormalizeURLs([]string{raw}, netpool.SchemeWS, defaultPath, false)
 }
 
 // DerivePeerWSURL 将集群内 Hub 登记的 HTTP PeerURL（如 http://10.7.204.166:18001）
 // 转换为跨机可达的 WebSocket 隧道地址；过滤仅容器内或本机回环有效的地址，防止污染跨机节点。
 func DerivePeerWSURL(peerHTTPURL, defaultPath string) string {
-	return normalizeHubWSURL(peerHTTPURL, defaultPath, true)
-}
-
-func normalizeHubWSURL(raw, defaultPath string, rejectLocalOnly bool) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return ""
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http":
-		u.Scheme = "ws"
-	case "https":
-		u.Scheme = "wss"
-	case "ws", "wss":
-		u.Scheme = strings.ToLower(u.Scheme)
-	default:
-		return ""
-	}
-	if rejectLocalOnly {
-		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-		if host == "" || host == "hub" || host == "localhost" || host == "127.0.0.1" || host == "::1" {
-			return ""
-		}
-	}
-	if strings.TrimSpace(u.Path) == "" || u.Path == "/" {
-		if defaultPath != "" {
-			if !strings.HasPrefix(defaultPath, "/") {
-				defaultPath = "/" + defaultPath
-			}
-			u.Path = defaultPath
-		}
-	}
-	u.Fragment = ""
-	return u.String()
+	return netpool.NormalizeURL(peerHTTPURL, netpool.SchemeWS, defaultPath, true)
 }
 
 // UpdateDiscovered 更新从 Hub 心跳回执同步来的集群在线 Hub 列表；返回是否有变化及当前候选总数。
 func (p *HubEndpointPool) UpdateDiscovered(peerHTTPURLs []string) (changed bool, total int) {
-	if p == nil {
+	if p == nil || p.inner == nil {
 		return false, 0
 	}
-	seen := make(map[string]struct{}, len(peerHTTPURLs))
-	next := make([]string, 0, len(peerHTTPURLs))
-	for _, raw := range peerHTTPURLs {
-		wsURL := DerivePeerWSURL(raw, p.defaultPath)
-		if wsURL == "" {
-			continue
-		}
-		if _, ok := seen[wsURL]; ok {
-			continue
-		}
-		seen[wsURL] = struct{}{}
-		next = append(next, wsURL)
-	}
-	sort.Strings(next)
-	sig := strings.Join(next, ",")
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if sig != p.lastSynced {
-		p.discovered = next
-		p.lastSynced = sig
-		changed = true
-	}
-	return changed, len(p.mergedLocked())
+	return p.inner.UpdateDiscovered(peerHTTPURLs)
 }
 
 // Candidates 返回合并初始配置与动态发现后的去重有序 Hub 隧道地址列表。
 func (p *HubEndpointPool) Candidates() []string {
-	if p == nil {
+	if p == nil || p.inner == nil {
 		return nil
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.mergedLocked()
+	return p.inner.Candidates()
 }
 
-func (p *HubEndpointPool) mergedLocked() []string {
-	seen := make(map[string]struct{}, len(p.configured)+len(p.discovered))
-	out := make([]string, 0, len(p.configured)+len(p.discovered))
-	for _, u := range p.configured {
-		if _, ok := seen[u]; ok {
-			continue
-		}
-		seen[u] = struct{}{}
-		out = append(out, u)
-	}
-	for _, u := range p.discovered {
-		if _, ok := seen[u]; ok {
-			continue
-		}
-		seen[u] = struct{}{}
-		out = append(out, u)
-	}
-	return out
-}
-
-// NextTarget 返回本次建连应当拨号的目标 Hub 地址。
+// NextTarget 返回当前游标指向的候选 Hub 地址（不触发网络探测）。
 func (p *HubEndpointPool) NextTarget() string {
-	if p == nil {
+	if p == nil || p.inner == nil {
 		return ""
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	all := p.mergedLocked()
-	if len(all) == 0 {
-		return ""
-	}
-	if p.currentIndex < 0 || p.currentIndex >= len(all) {
-		p.currentIndex = 0
-	}
-	return all[p.currentIndex]
+	return p.inner.NextTarget()
 }
 
-// MarkConnected 在某个 Hub 成功建立会话后重置当前轮次计数，保留该 Hub 为优先目标直至断线。
-func (p *HubEndpointPool) MarkConnected(target string) {
-	if p == nil {
+// PickFastest 并发探测当前非冷却候选 Hub 池，返回最快可达的目标地址与探测延迟。
+func (p *HubEndpointPool) PickFastest(ctx context.Context) (string, time.Duration) {
+	if p == nil || p.inner == nil {
+		return "", 0
+	}
+	return p.inner.PickFastest(ctx)
+}
+
+// MarkConnected 在某个 Hub 成功建立会话后清除其冷却并重置本轮故障切换计数。
+func (p *HubEndpointPool) MarkConnected(target string, latency ...time.Duration) {
+	if p == nil || p.inner == nil {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.triedInRound = 0
-	all := p.mergedLocked()
-	for i, u := range all {
-		if u == target {
-			p.currentIndex = i
-			return
-		}
+	var rtt time.Duration
+	if len(latency) > 0 {
+		rtt = latency[0]
 	}
+	p.inner.MarkConnected(target, rtt)
 }
 
-// MarkFailure 记录一次建连失败或会话异常断开并轮转到下一个候选 Hub。
-// 返回 fastRetry=true 表示本轮尚有未尝试的备用 Hub，调用方应短延迟（如 300ms）立即故障转移；
-// 返回 fastRetry=false 表示本轮全部候选 Hub 均已尝试完毕，调用方应进入指数退避。
-func (p *HubEndpointPool) MarkFailure() (fastRetry bool, nextTarget string, total int) {
-	if p == nil {
+// MarkFailure 记录一次建连失败或会话异常断开，冷却刚失效的目标并轮转到下一个候选 Hub。
+func (p *HubEndpointPool) MarkFailure(failedTarget ...string) (fastRetry bool, nextTarget string, total int) {
+	if p == nil || p.inner == nil {
 		return false, "", 0
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	all := p.mergedLocked()
-	total = len(all)
-	if total <= 1 {
-		p.triedInRound = 0
-		if total == 1 {
-			return false, all[0], 1
-		}
-		return false, "", 0
+	target := ""
+	if len(failedTarget) > 0 {
+		target = failedTarget[0]
 	}
-	p.currentIndex = (p.currentIndex + 1) % total
-	p.triedInRound++
-	nextTarget = all[p.currentIndex]
-	if p.triedInRound < total {
-		return true, nextTarget, total
-	}
-	p.triedInRound = 0
-	return false, nextTarget, total
+	return p.inner.MarkFailure(target)
 }
 
 // FormatFailoverWait 格式化多 Hub 重连日志提示。

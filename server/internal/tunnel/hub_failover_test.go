@@ -71,93 +71,80 @@ func TestHubEndpointPoolFailoverRotation(t *testing.T) {
 func TestAgentClientAutoFailoverOnHubDisconnect(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
-	var hub2Connected atomic.Bool
-	hub2Ready := make(chan struct{}, 1)
-	hub2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer ws.Close()
-		sess, err := yamux.Client(WrapWebSocketConn(ws), NewYamuxConfig())
-		if err != nil {
-			return
-		}
-		defer sess.Close()
-		if hub2Connected.CompareAndSwap(false, true) {
-			hub2Ready <- struct{}{}
-		}
-		// 接受心跳并保持连接直至测试取消
-		for {
-			st, aErr := sess.AcceptStream()
-			if aErr != nil {
+	connectedCh := make(chan string, 4)
+	var firstHub atomic.Value
+
+	makeHub := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
 				return
 			}
-			env, rErr := ReadControlEnvelope(st)
-			if rErr == nil && env.Command == CmdHeartbeat {
-				_ = WriteControlResponseEnvelope(st, ControlEnvelope{
-					ReqID:   env.ReqID,
-					Command: CmdHeartbeat,
-				}, false)
+			defer ws.Close()
+			sess, err := yamux.Client(WrapWebSocketConn(ws), NewYamuxConfig())
+			if err != nil {
+				return
 			}
-			_ = st.Close()
-		}
-	}))
-	defer hub2Srv.Close()
+			defer sess.Close()
 
-	// 将 hub2Srv 地址转成跨机非回环兼容形式：httptest.Server 默认绑定 127.0.0.1，
-	// 因此通过测试专用端口构造两个地址：hub1 作为初始地址，同时在测试中直接配置 hub1 + hub2 验证自动故障转移，
-	// 并额外验证心跳回执携带 HubPeers 的解析流程。
-	hub1Done := make(chan struct{})
-	hub1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer ws.Close()
-		sess, err := yamux.Client(WrapWebSocketConn(ws), NewYamuxConfig())
-		if err != nil {
-			return
-		}
-		defer sess.Close()
+			isFirst := firstHub.CompareAndSwap(nil, name)
+			select {
+			case connectedCh <- name:
+			default:
+			}
 
-		// 接收首次心跳并下发包含远端 Peer 的 HeartbeatReply 后主动断开模拟 Hub-1 掉线
-		st, aErr := sess.AcceptStream()
-		if aErr != nil {
-			return
-		}
-		env, rErr := ReadControlEnvelope(st)
-		if rErr == nil && env.Command == CmdHeartbeat {
-			payload, _ := json.Marshal(HeartbeatReply{
-				HubPeers: []string{"http://10.7.204.166:18001"},
-			})
-			_ = WriteControlResponseEnvelope(st, ControlEnvelope{
-				ReqID:   env.ReqID,
-				Command: CmdHeartbeat,
-				Payload: payload,
-			}, false)
-		}
-		_ = st.Close()
-		time.Sleep(150 * time.Millisecond)
-		close(hub1Done)
-	}))
-	defer hub1Srv.Close()
+			for {
+				st, aErr := sess.AcceptStream()
+				if aErr != nil {
+					return
+				}
+				env, rErr := ReadControlEnvelope(st)
+				if rErr == nil && env.Command == CmdHeartbeat {
+					payload, _ := json.Marshal(HeartbeatReply{
+						HubPeers: []string{"http://10.7.204.166:18001"},
+					})
+					_ = WriteControlResponseEnvelope(st, ControlEnvelope{
+						ReqID:   env.ReqID,
+						Command: CmdHeartbeat,
+						Payload: payload,
+					}, false)
+					_ = st.Close()
+					if isFirst {
+						// 首个胜出 Hub 完成首次心跳与列表下发后主动断开，验证 Agent 自动故障转移到另一台 Hub
+						time.Sleep(120 * time.Millisecond)
+						return
+					}
+					continue
+				}
+				_ = st.Close()
+			}
+		}))
+	}
 
-	hub1WS := "ws" + strings.TrimPrefix(hub1Srv.URL, "http") + "/agent/connect"
-	hub2WS := "ws" + strings.TrimPrefix(hub2Srv.URL, "http") + "/agent/connect"
+	hubA := makeHub("hub-a")
+	defer hubA.Close()
+	hubB := makeHub("hub-b")
+	defer hubB.Close()
+
+	hubAWS := "ws" + strings.TrimPrefix(hubA.URL, "http") + "/agent/connect"
+	hubBWS := "ws" + strings.TrimPrefix(hubB.URL, "http") + "/agent/connect"
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	switchedToHub2 := make(chan struct{}, 1)
+	var seenHubs atomic.Int32
+	var lastActive atomic.Value
+	switchedCh := make(chan string, 4)
 	client := &AgentClient{
-		HubWSURL:   hub1WS + "," + hub2WS,
+		HubWSURL:   hubAWS + "," + hubBWS,
 		NodeUID:    "node-failover-test",
 		AgentToken: "test-token",
 		OnHubConnected: func(activeWSURL string) {
-			if activeWSURL == hub2WS {
+			prev, _ := lastActive.Swap(activeWSURL).(string)
+			if prev != activeWSURL {
+				seenHubs.Add(1)
 				select {
-				case switchedToHub2 <- struct{}{}:
+				case switchedCh <- activeWSURL:
 				default:
 				}
 			}
@@ -170,20 +157,46 @@ func TestAgentClientAutoFailoverOnHubDisconnect(t *testing.T) {
 		_ = client.RunForever(ctx)
 	}()
 
+	var firstName string
 	select {
-	case <-hub1Done:
-		hub1Srv.Close()
+	case firstName = <-connectedCh:
 	case <-time.After(3 * time.Second):
-		t.Fatal("等待 Agent 首次连上 Hub-1 并完成心跳超时")
+		t.Fatal("等待 Agent 并发竞速连上首个 Hub 超时")
 	}
 
-	select {
-	case <-hub2Ready:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Hub-1 掉线后 Agent 未在 3 秒内自动故障转移至 Hub-2")
+	// 等首次心跳完成后关闭首个胜出 Hub，强迫 Agent 切到另一台备用 Hub
+	time.Sleep(250 * time.Millisecond)
+	if firstName == "hub-a" {
+		hubA.Close()
+	} else {
+		hubB.Close()
 	}
 
-	// 验证动态下发的 Peer 已并入候选池，且 OnHubConnected 已通知切换为 Hub-2
+	// 等待切到另一台 Hub
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case nextName := <-connectedCh:
+			if nextName != firstName {
+				goto failoverOK
+			}
+		case <-deadline:
+			t.Fatalf("首个 Hub(%s) 掉线后 Agent 未在 3 秒内自动故障转移至备用 Hub", firstName)
+		}
+	}
+
+failoverOK:
+	// 等待 OnHubConnected 回调确认已切到两台不同 Hub
+	deadline2 := time.After(2 * time.Second)
+	for seenHubs.Load() < 2 {
+		select {
+		case <-switchedCh:
+		case <-deadline2:
+			t.Fatalf("OnHubConnected 回调未记录切换到备用 Hub，当前计数=%d", seenHubs.Load())
+		}
+	}
+
+	// 验证心跳下发的动态 Peer 已并入候选池
 	cands := client.ensureHubPool().Candidates()
 	foundDynamic := false
 	for _, u := range cands {
@@ -193,11 +206,6 @@ func TestAgentClientAutoFailoverOnHubDisconnect(t *testing.T) {
 	}
 	if !foundDynamic {
 		t.Fatalf("心跳下发的动态 Hub Peer 未并入候选池: %v", cands)
-	}
-	select {
-	case <-switchedToHub2:
-	case <-time.After(2 * time.Second):
-		t.Fatal("OnHubConnected 回调未收到切换至 Hub-2 的通知")
 	}
 
 	cancel()

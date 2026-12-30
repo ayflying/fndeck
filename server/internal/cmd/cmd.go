@@ -48,6 +48,7 @@ import (
 	"github.com/ayflying/fndeck/server/internal/service/dataproxy"
 	"github.com/ayflying/fndeck/server/internal/service/domaintls"
 	"github.com/ayflying/fndeck/server/internal/service/gatewaymgr"
+	"github.com/ayflying/fndeck/server/internal/service/hubjoin"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	"github.com/ayflying/fndeck/server/internal/service/migrationguard"
 	svcNode "github.com/ayflying/fndeck/server/internal/service/node"
@@ -186,6 +187,31 @@ func RegisterRoutes(s *ghttp.Server) {
 	// 多副本 Hub 内部跨节点控制指令转发入口（HMAC 签名校验）
 	s.BindHandler("POST:/internal/peer/control", tunnelHub.HandlePeerControl)
 	s.BindHandler("POST:/internal/peer/gateway-control", gwHub.HandlePeerGatewayControl)
+
+	// 新 Hub 副本一次性令牌自动入群引导接口（防爆破前置守卫 + Redis GETDEL 原子用完即焚）
+	s.BindHandler("POST:/internal/cluster/join", func(r *ghttp.Request) {
+		if _, dec := secguard.CheckTunnelAuthPrecheck(r.Context(), r.Request); dec != nil {
+			r.Response.WriteHeader(dec.HTTPStatus)
+			r.Response.WriteJson(g.Map{"error": dec.Message})
+			return
+		}
+		var body struct {
+			JoinToken string `json:"join_token"`
+		}
+		if err := r.Parse(&body); err != nil {
+			r.Response.WriteHeader(http.StatusBadRequest)
+			r.Response.WriteJson(g.Map{"error": "无效的入群引导请求体"})
+			return
+		}
+		bundle, err := hubjoin.ExchangeJoinToken(r.Context(), body.JoinToken)
+		if err != nil {
+			secguard.RecordAuthFailure(r.Context(), r.Request, "hub_join_bad_token")
+			r.Response.WriteHeader(http.StatusForbidden)
+			r.Response.WriteJson(g.Map{"error": err.Error()})
+			return
+		}
+		r.Response.WriteJson(g.Map{"bundle": bundle})
+	})
 
 	// Agent 短期签名代码包下载接口（防爆破前置拦截 + HMAC 签名与有效期校验）
 	s.BindHandler("GET:/internal/artifacts/download", func(r *ghttp.Request) {
@@ -529,6 +555,10 @@ var (
 			// 启动算力节点 Agent 与边缘网关自动更新后台巡检（金丝雀顺序滚动 + 冷却熔断）
 			autoupdate.Start(ctx)
 			s := g.Server()
+			if listenAddr := strings.TrimSpace(os.Getenv("FNDECK_LISTEN_ADDR")); listenAddr != "" {
+				s.SetAddr(listenAddr)
+				g.Log().Infof(ctx, "已按 FNDECK_LISTEN_ADDR 覆盖 Hub HTTP 监听地址: %s", listenAddr)
+			}
 			RegisterRoutes(s)
 			// 可选启用原生 SNI HTTPS 监听（配置 FNDECK_HTTPS_ADDR 如 :8443 时直接按自定义域名上传的证书完成 TLS 握手）
 			if httpsAddr := strings.TrimSpace(os.Getenv("FNDECK_HTTPS_ADDR")); httpsAddr != "" {

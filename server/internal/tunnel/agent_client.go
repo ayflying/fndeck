@@ -85,12 +85,12 @@ func (c *AgentClient) RunForever(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		targetURL := pool.NextTarget()
+		targetURL, latency := pool.PickFastest(ctx)
 		if targetURL == "" {
 			targetURL = c.HubWSURL
 		}
 		start := time.Now()
-		err := c.connectAndServe(ctx, targetURL)
+		err := c.connectAndServe(ctx, targetURL, latency)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -98,7 +98,7 @@ func (c *AgentClient) RunForever(ctx context.Context) error {
 		if time.Since(start) > 30*time.Second {
 			backoff = time.Second
 		}
-		fastRetry, nextTarget, total := pool.MarkFailure()
+		fastRetry, nextTarget, total := pool.MarkFailure(targetURL)
 		waitDur := backoff
 		if fastRetry {
 			waitDur = 300 * time.Millisecond
@@ -122,7 +122,7 @@ func (c *AgentClient) RunForever(ctx context.Context) error {
 }
 
 // connectAndServe 建立单次 WebSocket + yamux 会话并阻塞处理全部控制与流量流。
-func (c *AgentClient) connectAndServe(ctx context.Context, targetURL string) error {
+func (c *AgentClient) connectAndServe(ctx context.Context, targetURL string, latency time.Duration) error {
 	header := http.Header{}
 	header.Set("X-Agent-ID", c.NodeUID)
 	header.Set("X-Agent-Token", c.AgentToken)
@@ -148,7 +148,7 @@ func (c *AgentClient) connectAndServe(ctx context.Context, targetURL string) err
 		return gerror.Wrap(err, "初始化 Agent yamux 会话失败")
 	}
 	defer session.Close()
-	c.ensureHubPool().MarkConnected(targetURL)
+	c.ensureHubPool().MarkConnected(targetURL, latency)
 	if c.OnHubConnected != nil {
 		c.OnHubConnected(targetURL)
 	}

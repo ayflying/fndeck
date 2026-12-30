@@ -30,10 +30,11 @@ const (
 
 // HubInstanceInfo 描述集群内单个 Hub 副本的在线、版本与直连隧道快照。
 type HubInstanceInfo struct {
-	ID                string `json:"id"`
-	Hostname          string `json:"hostname,omitempty"`
-	PeerURL           string `json:"peer_url,omitempty"`
-	Role              string `json:"role,omitempty"`
+	ID                string   `json:"id"`
+	Hostname          string   `json:"hostname,omitempty"`
+	PeerURL           string   `json:"peer_url,omitempty"`
+	PeerURLs          []string `json:"peer_urls,omitempty"`
+	Role              string   `json:"role,omitempty"`
 	Version           string `json:"version"`
 	Commit            string `json:"commit"`
 	Draining          bool   `json:"draining"`
@@ -124,6 +125,7 @@ func selfHubInstanceInfo(now time.Time) HubInstanceInfo {
 		ID:                currentHubInstanceID(),
 		Hostname:          strings.TrimSpace(host),
 		PeerURL:           tunnel.DefaultHub().PeerURL(),
+		PeerURLs:          tunnel.DefaultHub().PeerURLs(),
 		Role:              currentHubRole(),
 		Version:           consts.CurrentVersion(),
 		Commit:            consts.CurrentBuildCommit(),

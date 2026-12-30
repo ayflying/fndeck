@@ -21,6 +21,7 @@ import (
 	"github.com/gogf/gf/v2/net/ghttp"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/ayflying/fndeck/server/internal/netpool"
 	"github.com/ayflying/fndeck/server/internal/service/crypto"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
@@ -40,42 +41,47 @@ const (
 )
 
 type liveHubRecord struct {
-	ID       string `json:"id"`
-	PeerURL  string `json:"peer_url"`
-	Draining bool   `json:"draining"`
-	Online   bool   `json:"online"`
+	ID       string   `json:"id"`
+	PeerURL  string   `json:"peer_url"`
+	PeerURLs []string `json:"peer_urls,omitempty"`
+	Draining bool     `json:"draining"`
+	Online   bool     `json:"online"`
 }
 
 var (
-	livePeersCacheMu sync.RWMutex
-	livePeersCache   []string
-	livePeersCacheAt time.Time
+	livePeersCacheMu     sync.RWMutex
+	livePeersCache       []string
+	livePeerMapCache     map[string][]string // primary peerID -> 该 Hub 全部候选地址池
+	livePeersCacheAt     time.Time
 )
 
-// ListLiveHubPeerURLs 返回集群中当前在线且未进入排空态的 Hub 通讯地址列表（带 5 秒内存缓存），
-// 供心跳回执自动下发给 Agent 与边缘网关实现无感故障转移接力。
-func (h *Hub) ListLiveHubPeerURLs(ctx context.Context) []string {
+func (h *Hub) refreshLivePeersCache(ctx context.Context) ([]string, map[string][]string) {
 	if !h.ClusterMode() {
-		return nil
+		return nil, nil
 	}
 	now := time.Now()
 	livePeersCacheMu.RLock()
 	if !livePeersCacheAt.IsZero() && now.Sub(livePeersCacheAt) < livePeersCacheTTL {
 		out := append([]string(nil), livePeersCache...)
+		byID := make(map[string][]string, len(livePeerMapCache))
+		for k, v := range livePeerMapCache {
+			byID[k] = append([]string(nil), v...)
+		}
 		livePeersCacheMu.RUnlock()
-		return out
+		return out, byID
 	}
 	livePeersCacheMu.RUnlock()
 
 	rc := redisclient.Default()
 	if rc == nil {
-		return nil
+		return nil, nil
 	}
 	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	keys, err := redisclient.ScanAllKeys(rCtx, rc, hubLiveRegistryPrefix+"*")
-	seen := make(map[string]struct{}, len(keys)+1)
-	out := make([]string, 0, len(keys)+1)
+	seen := make(map[string]struct{}, len(keys)*2+2)
+	out := make([]string, 0, len(keys)*2+2)
+	byID := make(map[string][]string, len(keys)+1)
 	if err == nil {
 		for _, k := range keys {
 			raw, gErr := rc.Get(rCtx, k).Bytes()
@@ -86,31 +92,59 @@ func (h *Hub) ListLiveHubPeerURLs(ctx context.Context) []string {
 			if json.Unmarshal(raw, &rec) != nil || rec.Draining {
 				continue
 			}
-			peer := strings.TrimRight(strings.TrimSpace(rec.PeerURL), "/")
-			if peer == "" {
-				peer = strings.TrimRight(strings.TrimSpace(rec.ID), "/")
-			}
-			if peer == "" || (!strings.HasPrefix(peer, "http://") && !strings.HasPrefix(peer, "https://")) {
+			rawList := append([]string{rec.PeerURL, rec.ID}, rec.PeerURLs...)
+			hubURLs := netpool.NormalizeURLs(rawList, netpool.SchemeHTTP, "", true)
+			if len(hubURLs) == 0 {
 				continue
 			}
-			if _, ok := seen[peer]; ok {
-				continue
+			keyID := strings.TrimRight(strings.TrimSpace(rec.ID), "/")
+			if keyID != "" {
+				byID[keyID] = hubURLs
 			}
-			seen[peer] = struct{}{}
-			out = append(out, peer)
+			if peerKey := strings.TrimRight(strings.TrimSpace(rec.PeerURL), "/"); peerKey != "" {
+				byID[peerKey] = hubURLs
+			}
+			for _, u := range hubURLs {
+				if _, ok := seen[u]; ok {
+					continue
+				}
+				seen[u] = struct{}{}
+				out = append(out, u)
+			}
 		}
 	}
-	// 若本机刚启动尚未被扫描到，仍补入自身 PeerURL（仅在列表为空或自身未记录时）
-	if selfPeer := h.PeerURL(); selfPeer != "" && len(out) == 0 {
-		out = append(out, selfPeer)
+	// 若本机刚启动尚未被扫描到，补入自身地址池
+	if len(out) == 0 {
+		out = append(out, h.PeerURLs()...)
 	}
 	sort.Strings(out)
 
 	livePeersCacheMu.Lock()
 	livePeersCache = append([]string(nil), out...)
+	livePeerMapCache = byID
 	livePeersCacheAt = now
 	livePeersCacheMu.Unlock()
-	return out
+	return out, byID
+}
+
+// ListLiveHubPeerURLs 返回集群中当前在线且未进入排空态的全部 Hub 候选地址池（带 5 秒内存缓存），
+// 供心跳回执自动下发给 Agent 与边缘网关实现并发竞速择优与无感故障转移接力。
+func (h *Hub) ListLiveHubPeerURLs(ctx context.Context) []string {
+	urls, _ := h.refreshLivePeersCache(ctx)
+	return urls
+}
+
+// resolvePeerCandidates 根据目标 Hub 的登记主地址扩展出其全部候选 IP 池（供跨副本转发择优直连）。
+func (h *Hub) resolvePeerCandidates(ctx context.Context, ownerPeer string) []string {
+	ownerPeer = strings.TrimRight(strings.TrimSpace(ownerPeer), "/")
+	if ownerPeer == "" {
+		return nil
+	}
+	_, byID := h.refreshLivePeersCache(ctx)
+	if list := byID[ownerPeer]; len(list) > 0 {
+		return netpool.MergeEndpoints([]string{ownerPeer}, list)
+	}
+	return []string{ownerPeer}
 }
 
 // BuildHeartbeatReplyPayload 构造下发给 Agent / 边缘网关的心跳确认载荷（仅在集群模式下携带 Hub 列表）。
@@ -149,12 +183,17 @@ type peerControlResponse struct {
 	Error   string          `json:"error,omitempty"`
 }
 
-// PeerURL 返回本 Hub 实例对同集群其他副本可达的内网地址（通过 FNDECK_HUB_PEER_URL 配置）。
+// PeerURL 返回本 Hub 实例对同集群其他副本可达的主内网地址（优先显式 FNDECK_HUB_PEER_URL，否则自动探测宿主机网卡）。
 func (h *Hub) PeerURL() string {
-	return strings.TrimRight(strings.TrimSpace(os.Getenv("FNDECK_HUB_PEER_URL")), "/")
+	return PrimaryHubPeerURL()
 }
 
-// ClusterMode 判断当前 Hub 是否运行在多副本集群协作模式（已启用 Redis 且配置了 FNDECK_HUB_PEER_URL）。
+// PeerURLs 返回本 Hub 实例对外可达的全部候选通讯地址池（合并显式配置与本机物理/组网网卡）。
+func (h *Hub) PeerURLs() []string {
+	return CollectSelfHubPeerURLs()
+}
+
+// ClusterMode 判断当前 Hub 是否运行在多副本集群协作模式（已启用 Redis 且具备对外可达地址）。
 func (h *Hub) ClusterMode() bool {
 	return h.PeerURL() != "" && redisclient.Default() != nil
 }
@@ -334,26 +373,50 @@ func (h *Hub) forwardControlToPeerWithTimeout(ctx context.Context, peerURL, node
 	}
 
 	const endpointPath = "/internal/peer/control"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, peerURL+endpointPath, bytes.NewReader(reqBody))
-	if err != nil {
-		return gerror.Wrap(err, "构造跨副本控制请求失败")
+	candidates := h.resolvePeerCandidates(ctx, peerURL)
+	if len(candidates) > 1 {
+		if win, _, ok := netpool.RaceFastest(ctx, candidates, 1500*time.Millisecond); ok {
+			candidates = netpool.MergeEndpoints([]string{win}, candidates)
+		}
 	}
-	ts, sig := SignPeerRequest(http.MethodPost, endpointPath, nodeUID)
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set(HeaderPeerHop, "1")
-	httpReq.Header.Set(HeaderPeerTs, ts)
-	httpReq.Header.Set(HeaderPeerSig, sig)
 
 	httpTimeout := 60 * time.Second
 	if timeout+15*time.Second > httpTimeout {
 		httpTimeout = timeout + 15*time.Second
 	}
 	client := &http.Client{Timeout: httpTimeout}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return gerror.Wrapf(err, "跨副本转发控制指令至 %s 失败", peerURL)
+
+	var (
+		resp    *http.Response
+		usedURL string
+		lastErr error
+	)
+	for _, targetPeer := range candidates {
+		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, targetPeer+endpointPath, bytes.NewReader(reqBody))
+		if reqErr != nil {
+			lastErr = gerror.Wrap(reqErr, "构造跨副本控制请求失败")
+			continue
+		}
+		ts, sig := SignPeerRequest(http.MethodPost, endpointPath, nodeUID)
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set(HeaderPeerHop, "1")
+		httpReq.Header.Set(HeaderPeerTs, ts)
+		httpReq.Header.Set(HeaderPeerSig, sig)
+
+		resp, err = client.Do(httpReq)
+		if err != nil {
+			lastErr = gerror.Wrapf(err, "跨副本转发控制指令至 %s 失败", targetPeer)
+			continue
+		}
+		usedURL = targetPeer
+		lastErr = nil
+		break
+	}
+	if lastErr != nil || resp == nil {
+		return lastErr
 	}
 	defer resp.Body.Close()
+	peerURL = usedURL
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {

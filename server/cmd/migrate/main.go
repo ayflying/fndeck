@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	_ "github.com/golang-migrate/migrate/v4/database/postgres"
 	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/joho/godotenv"
+
+	"github.com/ayflying/fndeck/server/internal/service/hubjoin"
 )
 
 func main() {
@@ -36,6 +39,11 @@ func main() {
 	// 自动加载本地 .env（文件不存在时不报错，允许直接通过系统环境变量注入）
 	if envFile != "" {
 		_ = godotenv.Load(envFile)
+	}
+	// 新 Hub 副本采用一次性加入令牌模式时，在迁移阶段自动拉取并落盘集群连接配置
+	if err := hubjoin.EnsureBootstrappedFromEnv(context.Background()); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：Hub 集群自动引导失败：%v\n", err)
+		os.Exit(1)
 	}
 
 	if dsn == "" {

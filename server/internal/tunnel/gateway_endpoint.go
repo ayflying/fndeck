@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/ayflying/fndeck/server/internal/netpool"
 )
 
 // 边缘网关握手时向 Hub 主动上报自身编排配置与自动发现地址的请求头。
@@ -106,6 +108,25 @@ func ResolveEffectiveGatewayMeta(
 	case effective.AgentWSURL != "":
 		effective.PeerURL = derivePeerHTTPFromWS(effective.AgentWSURL)
 	}
+	// 汇总该边缘网关全部可用数据隧道候选地址（主地址 + 编排显式地址 + 网关上报多网卡 IP 池 + 观测源 IP），
+	// 供不同网段的算力节点 Agent 通过 netpool 并发竞速择优（同局域网走 <1ms 内网、跨网走虚拟组网、异网兜底公网）。
+	var poolInputs []string
+	if effective.AgentWSURL != "" {
+		poolInputs = append(poolInputs, effective.AgentWSURL)
+	}
+	if strings.TrimSpace(adv.AgentWSURL) != "" {
+		poolInputs = append(poolInputs, DeriveAgentWSFromBaseURL(adv.AgentWSURL))
+	}
+	if strings.TrimSpace(adv.PublicURL) != "" {
+		poolInputs = append(poolInputs, DeriveAgentWSFromBaseURL(adv.PublicURL))
+	}
+	if adv.ListenPort > 0 && len(adv.HostIPs) > 0 {
+		poolInputs = append(poolInputs, netpool.BuildHostEndpoints("ws", adv.HostIPs, adv.ListenPort, "/agent/connect")...)
+	}
+	if fallbackIP := sanitizeFallbackClientIP(clientIP); fallbackIP != "" && adv.ListenPort > 0 {
+		poolInputs = append(poolInputs, buildWSURLFromHostPort(fallbackIP, adv.ListenPort))
+	}
+	effective.AgentWSURLs = netpool.MergeEndpoints(poolInputs)
 	return effective, source
 }
 

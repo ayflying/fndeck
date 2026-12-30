@@ -204,6 +204,20 @@ function roleLabel(role?: string) {
                   >
                     当前响应
                   </span>
+                  <span
+                    v-if="(item.peer_urls?.length || 0) > 1"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    style="background: var(--bg-subtle); color: var(--text-secondary)"
+                  >
+                    <span>{{ item.peer_urls?.length }} 条候选路径</span>
+                    <HelpTip
+                      title="Hub 多路径通讯 IP 池"
+                      :lines="[
+                        '其他 Hub、算力节点与边缘网关建连时将并发测速择优，断线自动切换：',
+                        ...(item.peer_urls || []),
+                      ]"
+                    />
+                  </span>
                 </div>
               </td>
               <td class="font-mono-num text-xs" style="color: var(--text-secondary)">

@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 
+	"github.com/ayflying/fndeck/server/internal/netpool"
 	"github.com/ayflying/fndeck/server/internal/service/secguard"
 )
 
@@ -40,6 +41,8 @@ type laneSlot struct {
 type edgeGatewayConn struct {
 	uid      string
 	wsURL    string
+	wsSig    string
+	epPool   *netpool.EndpointPool
 	minLanes int
 	maxLanes int
 	rootCtx  context.Context
@@ -48,6 +51,16 @@ type edgeGatewayConn struct {
 	mu         sync.Mutex
 	lanes      map[int]*laneSlot
 	lowLoadAt  time.Time
+}
+
+func gatewayCandidateList(gw AssignedGateway) ([]string, string) {
+	raw := make([]string, 0, len(gw.AgentWSURLs)+1)
+	if u := strings.TrimSpace(gw.AgentWSURL); u != "" {
+		raw = append(raw, u)
+	}
+	raw = append(raw, gw.AgentWSURLs...)
+	list := netpool.NormalizeURLs(raw, netpool.SchemeWS, "/agent/connect", false)
+	return list, strings.Join(list, ",")
 }
 
 func resolveAgentTunnelLaneBounds() (minLanes, maxLanes int) {
@@ -139,14 +152,23 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 		desired[uid] = gw
 	}
 
-	// 1. 移除已下线、被排空或地址变更的旧网关连接
+	// 1. 移除已下线或被排空的旧网关；若仅是候选 IP 池增减则热更新端点池避免无谓踢断在途隧道
 	for uid, cur := range p.conns {
 		next, ok := desired[uid]
-		if !ok || strings.TrimSpace(next.AgentWSURL) != cur.wsURL {
+		if !ok {
 			cur.cancel()
 			delete(p.conns, uid)
 			fmt.Printf("[%s] 已按 Hub 调度摘除边缘网关数据隧道：gateway=%s\n",
 				time.Now().Format("2006-01-02 15:04:05"), uid)
+			continue
+		}
+		candList, sig := gatewayCandidateList(next)
+		if sig != cur.wsSig {
+			cur.wsURL = strings.TrimSpace(next.AgentWSURL)
+			cur.wsSig = sig
+			if cur.epPool != nil {
+				cur.epPool.ReplaceConfigured(candList)
+			}
 		}
 	}
 
@@ -157,10 +179,14 @@ func (p *edgeGatewayPool) Sync(payload SyncGatewaysPayload) {
 			continue
 		}
 		wsURL := strings.TrimSpace(gw.AgentWSURL)
+		candList, sig := gatewayCandidateList(gw)
+		epPool := netpool.NewEndpointPool(strings.Join(candList, ","), netpool.SchemeWS, "/agent/connect")
 		cCtx, cancel := context.WithCancel(p.rootCtx)
 		conn := &edgeGatewayConn{
 			uid:      uid,
 			wsURL:    wsURL,
+			wsSig:    sig,
+			epPool:   epPool,
 			minLanes: minLanes,
 			maxLanes: maxLanes,
 			rootCtx:  cCtx,
@@ -272,23 +298,41 @@ func (p *edgeGatewayPool) runGatewayLoop(ctx context.Context, conn *edgeGatewayC
 		if ctx.Err() != nil {
 			return
 		}
+		targetURL := conn.wsURL
+		var latency time.Duration
+		if conn.epPool != nil {
+			if picked, rtt := conn.epPool.PickFastest(ctx); picked != "" {
+				targetURL = picked
+				latency = rtt
+			}
+		}
 		start := time.Now()
-		err := p.connectOnce(ctx, conn, slot)
+		err := p.connectOnce(ctx, conn, slot, targetURL, latency)
 		if ctx.Err() != nil {
 			return
 		}
 		if time.Since(start) > 30*time.Second {
 			backoff = time.Second
 		}
+		fastRetry := false
+		nextTarget := targetURL
+		total := 1
+		if conn.epPool != nil {
+			fastRetry, nextTarget, total = conn.epPool.MarkFailure(targetURL)
+		}
+		waitDur := backoff
+		if fastRetry {
+			waitDur = 300 * time.Millisecond
+		}
 		if err != nil && slot.lane == 0 {
-			fmt.Fprintf(os.Stderr, "[%s] 边缘网关(%s)数据隧道断开：%v（%s 后自动重连）\n",
-				time.Now().Format("2006-01-02 15:04:05"), conn.uid, err, backoff)
+			fmt.Fprintf(os.Stderr, "[%s] 边缘网关(%s %s)数据隧道断开：%v（%s）\n",
+				time.Now().Format("2006-01-02 15:04:05"), conn.uid, targetURL, err, FormatFailoverWait(fastRetry, nextTarget, total, backoff))
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backoff):
-			if backoff < 30*time.Second {
+		case <-time.After(waitDur):
+			if !fastRetry && backoff < 30*time.Second {
 				backoff *= 2
 				if backoff > 30*time.Second {
 					backoff = 30 * time.Second
@@ -298,7 +342,7 @@ func (p *edgeGatewayPool) runGatewayLoop(ctx context.Context, conn *edgeGatewayC
 	}
 }
 
-func (p *edgeGatewayPool) connectOnce(ctx context.Context, conn *edgeGatewayConn, slot *laneSlot) error {
+func (p *edgeGatewayPool) connectOnce(ctx context.Context, conn *edgeGatewayConn, slot *laneSlot, targetURL string, latency time.Duration) error {
 	header := http.Header{}
 	header.Set("X-Agent-ID", p.parent.NodeUID)
 	header.Set("X-Agent-Token", p.parent.AgentToken)
@@ -308,7 +352,7 @@ func (p *edgeGatewayPool) connectOnce(ctx context.Context, conn *edgeGatewayConn
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
 	}
-	ws, resp, err := dialer.DialContext(ctx, conn.wsURL, header)
+	ws, resp, err := dialer.DialContext(ctx, targetURL, header)
 	if err != nil {
 		if resp != nil {
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
@@ -322,6 +366,9 @@ func (p *edgeGatewayPool) connectOnce(ctx context.Context, conn *edgeGatewayConn
 	if err != nil {
 		_ = ws.Close()
 		return err
+	}
+	if conn.epPool != nil {
+		conn.epPool.MarkConnected(targetURL, latency)
 	}
 	conn.mu.Lock()
 	slot.session = session
@@ -337,7 +384,7 @@ func (p *edgeGatewayPool) connectOnce(ctx context.Context, conn *edgeGatewayConn
 
 	if slot.lane == 0 {
 		fmt.Printf("[%s] 已建立边缘网关数据隧道池（最小 %d / 最大 %d 通道按需懒扩）：node=%s -> gateway=%s (%s)\n",
-			time.Now().Format("2006-01-02 15:04:05"), conn.minLanes, conn.maxLanes, p.parent.NodeUID, conn.uid, conn.wsURL)
+			time.Now().Format("2006-01-02 15:04:05"), conn.minLanes, conn.maxLanes, p.parent.NodeUID, conn.uid, targetURL)
 	}
 
 	go func() {

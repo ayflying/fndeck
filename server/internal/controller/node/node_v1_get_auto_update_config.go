@@ -40,6 +40,7 @@ func (c *ControllerV1) GetAutoUpdateConfig(ctx context.Context, _ *v1.GetAutoUpd
 			Id:                inst.ID,
 			Hostname:          inst.Hostname,
 			PeerUrl:           inst.PeerURL,
+			PeerUrls:          inst.PeerURLs,
 			Role:              role,
 			Version:           inst.Version,
 			Commit:            inst.Commit,

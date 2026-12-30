@@ -85,19 +85,19 @@ func (c *HubClient) RunForever(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		targetURL := pool.NextTarget()
+		targetURL, latency := pool.PickFastest(ctx)
 		if targetURL == "" {
 			targetURL = c.HubWSURL
 		}
 		start := time.Now()
-		err := c.connectAndServe(ctx, targetURL)
+		err := c.connectAndServe(ctx, targetURL, latency)
 		if ctx.Err() != nil {
 			return
 		}
 		if time.Since(start) > 30*time.Second {
 			backoff = time.Second
 		}
-		fastRetry, nextTarget, total := pool.MarkFailure()
+		fastRetry, nextTarget, total := pool.MarkFailure(targetURL)
 		waitDur := backoff
 		if fastRetry {
 			waitDur = 300 * time.Millisecond
@@ -120,7 +120,7 @@ func (c *HubClient) RunForever(ctx context.Context) {
 	}
 }
 
-func (c *HubClient) connectAndServe(ctx context.Context, targetURL string) error {
+func (c *HubClient) connectAndServe(ctx context.Context, targetURL string, latency time.Duration) error {
 	header := http.Header{}
 	header.Set("X-Gateway-ID", c.GatewayUID)
 	header.Set("X-Gateway-Token", c.GatewayToken)
@@ -158,7 +158,7 @@ func (c *HubClient) connectAndServe(ctx context.Context, targetURL string) error
 	c.session = session
 	c.supportsGzip = supportsGzip
 	c.mu.Unlock()
-	c.ensureHubPool().MarkConnected(targetURL)
+	c.ensureHubPool().MarkConnected(targetURL, latency)
 
 	fmt.Printf("[%s] 纯边缘网关已接入 Hub 中枢：gateway=%s, hub=%s, gzip=%v\n",
 		time.Now().Format("2006-01-02 15:04:05"), c.GatewayUID, targetURL, supportsGzip)

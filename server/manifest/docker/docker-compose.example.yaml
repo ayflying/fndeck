@@ -55,8 +55,13 @@ services:
       FNDECK_HUB_INTERNAL_URL: ${FNDECK_HUB_INTERNAL_URL:-https://fn.example.com}
       # Hub 运行角色：默认 all（兼任入口，兼容单机）；control 为纯中枢总控（关闭泛域名公网业务入口，配合独立边缘网关使用）
       FNDECK_ROLE: ${FNDECK_ROLE:-all}
-      # 多副本 Hub 协作时填入本副本内网可达地址（如 http://hub-1:8000）；单副本留空即可
+      # 可选：覆盖 Hub HTTP 监听地址（推荐多副本 host 网络部署时设为 :18001 并自动探测本机多 IP 池）
+      FNDECK_LISTEN_ADDR: ${FNDECK_LISTEN_ADDR:-:8000}
+      # 多副本 Hub 协作时填入本副本可达地址（支持逗号分隔多地址；host 网络下留空自动探测物理局域网与虚拟组网 IP）
       FNDECK_HUB_PEER_URL: ${FNDECK_HUB_PEER_URL:-}
+      # 可选：新 Hub 极简入群引导地址与 10 分钟一次性加入令牌（配置后无需手抄 PG/Redis 与密钥，自动持久化至 /data/artifacts/hub-cluster.env）
+      FNDECK_BOOTSTRAP_HUB: ${FNDECK_BOOTSTRAP_HUB:-}
+      FNDECK_HUB_JOIN_TOKEN: ${FNDECK_HUB_JOIN_TOKEN:-}
       # 可选：多副本 Hub 预期副本数（如 2），自动更新前须等待全部副本版本齐平稳定后才滚动下游 Gateway 与 Agent
       FNDECK_HUB_REPLICAS: ${FNDECK_HUB_REPLICAS:-0}
       # 可选：Hub 收到停机信号后 /health 返回 503 的前置反代摘流等待秒数（默认 5，范围 0~60）

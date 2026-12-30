@@ -248,13 +248,14 @@ type ProxyHeader struct {
 
 // AssignedGateway 表示 Hub 自动调度分配给某个算力节点 Agent 的边缘入口网关信息。
 type AssignedGateway struct {
-	GatewayUID string `json:"gateway_uid"`
-	Name       string `json:"name,omitempty"`
-	Region     string `json:"region,omitempty"`
-	AgentWSURL string `json:"agent_ws_url"`
-	PeerURL    string `json:"peer_url,omitempty"`
-	Weight     int    `json:"weight,omitempty"`
-	MaxAgents  int    `json:"max_agents,omitempty"`
+	GatewayUID  string   `json:"gateway_uid"`
+	Name        string   `json:"name,omitempty"`
+	Region      string   `json:"region,omitempty"`
+	AgentWSURL  string   `json:"agent_ws_url"`
+	AgentWSURLs []string `json:"agent_ws_urls,omitempty"` // 多路径候选隧道地址池（局域网/组网/公网），供 Agent 并发竞速择优与断线切池
+	PeerURL     string   `json:"peer_url,omitempty"`
+	Weight      int      `json:"weight,omitempty"`
+	MaxAgents   int      `json:"max_agents,omitempty"`
 }
 
 // SyncGatewaysPayload 为 Hub 下发给 Agent 的目标边缘网关清单（Agent 据此自动增删数据隧道）。

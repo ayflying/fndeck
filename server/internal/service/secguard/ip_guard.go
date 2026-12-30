@@ -70,6 +70,8 @@ func IsBypassPath(rawPath string) bool {
 		p == "/agent/connect",
 		p == "/gateway/connect",
 		p == "/internal/peer/control",
+		p == "/internal/peer/gateway-control",
+		p == "/internal/cluster/join",
 		p == "/internal/artifacts/download":
 		return true
 	default:

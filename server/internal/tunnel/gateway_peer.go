@@ -14,6 +14,7 @@ import (
 	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/net/ghttp"
 
+	"github.com/ayflying/fndeck/server/internal/netpool"
 	"github.com/ayflying/fndeck/server/internal/service/redisclient"
 )
 
@@ -173,25 +174,53 @@ func (gh *GatewayHub) forwardGatewayControlToPeer(
 	}
 
 	const endpointPath = "/internal/peer/gateway-control"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, peerURL+endpointPath, bytes.NewReader(reqBody))
-	if err != nil {
-		return gerror.Wrap(err, "构造跨副本网关控制请求失败")
+	candidates := []string{peerURL}
+	if gh.agentHub != nil {
+		candidates = gh.agentHub.resolvePeerCandidates(ctx, peerURL)
 	}
-	ts, sig := SignPeerRequest(http.MethodPost, endpointPath, gatewayUID)
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set(HeaderPeerHop, "1")
-	httpReq.Header.Set(HeaderPeerTs, ts)
-	httpReq.Header.Set(HeaderPeerSig, sig)
+	if len(candidates) > 1 {
+		if win, _, ok := netpool.RaceFastest(ctx, candidates, 1500*time.Millisecond); ok {
+			candidates = netpool.MergeEndpoints([]string{win}, candidates)
+		}
+	}
 
 	httpTimeout := 60 * time.Second
 	if timeout+15*time.Second > httpTimeout {
 		httpTimeout = timeout + 15*time.Second
 	}
-	resp, err := (&http.Client{Timeout: httpTimeout}).Do(httpReq)
-	if err != nil {
-		return gerror.Wrapf(err, "跨副本转发边缘网关控制指令至 %s 失败", peerURL)
+	client := &http.Client{Timeout: httpTimeout}
+
+	var (
+		resp    *http.Response
+		usedURL string
+		lastErr error
+	)
+	for _, targetPeer := range candidates {
+		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, targetPeer+endpointPath, bytes.NewReader(reqBody))
+		if reqErr != nil {
+			lastErr = gerror.Wrap(reqErr, "构造跨副本网关控制请求失败")
+			continue
+		}
+		ts, sig := SignPeerRequest(http.MethodPost, endpointPath, gatewayUID)
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set(HeaderPeerHop, "1")
+		httpReq.Header.Set(HeaderPeerTs, ts)
+		httpReq.Header.Set(HeaderPeerSig, sig)
+
+		resp, err = client.Do(httpReq)
+		if err != nil {
+			lastErr = gerror.Wrapf(err, "跨副本转发边缘网关控制指令至 %s 失败", targetPeer)
+			continue
+		}
+		usedURL = targetPeer
+		lastErr = nil
+		break
+	}
+	if lastErr != nil || resp == nil {
+		return lastErr
 	}
 	defer resp.Body.Close()
+	peerURL = usedURL
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {

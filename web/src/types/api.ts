@@ -389,6 +389,7 @@ export interface HubInstanceItem {
   id: string;
   hostname?: string;
   peer_url?: string;
+  peer_urls?: string[];
   role?: string;
   version: string;
   commit: string;
@@ -400,6 +401,14 @@ export interface HubInstanceItem {
   connected_gateways: number;
   started_at?: string;
   updated_at: string;
+}
+
+export interface IssueHubJoinTokenRes {
+  join_token: string;
+  expires_at: string;
+  ttl_sec: number;
+  bootstrap_hubs: string[];
+  expected_replicas: number;
 }
 
 export interface AutoUpdateConfigRes {

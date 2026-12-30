@@ -80,6 +80,34 @@
 | Agent | `FNDECK_AGENT_TUNNEL_MIN_LANES` | `1` | 单网关空闲最小保活通道数（默认 `1` 节省保活包，高并发长连接可预热设为 `4`） |
 | Agent / Gateway | `FNDECK_HEARTBEAT_INTERVAL_SEC` | `20` | 差量心跳间隔秒数（范围 `5~60`，默认 `20s`） |
 | Agent | `FNDECK_EGRESS_ALLOW_ENDPOINTS` | 空 | 可选：宿主机管理员级内网出站白名单（逗号分隔 `IP:Port` 或内网域名`:Port`，用于放行外部私有 Redis / PG 从库；严禁普通租户越权修改） |
+| Hub | `FNDECK_LISTEN_ADDR` | `:8000` | 可选：覆盖 Hub HTTP 监听地址（`network_mode: host` 多副本部署时可直接设为 `:18001` 免冲突） |
+| Hub | `FNDECK_ADVERTISE_PORT` | 自动推导 | 可选：bridge 映射端口模式下显式宣告宿主机外部端口，辅助自动探测多 IP 池 |
+| Hub | `FNDECK_BOOTSTRAP_HUB` | 空 | 可选：新 Hub 副本极简入群引导地址（任意一台在线 Hub，支持逗号分隔多地址） |
+| Hub | `FNDECK_HUB_JOIN_TOKEN` | 空 | 可选：10 分钟一次性 Hub 入群令牌（`fnh_` 前缀，用完即焚），配合 `FNDECK_BOOTSTRAP_HUB` 自动拉取共享 PG/Redis 与集群密钥并持久化到本地卷 |
+
+### 1.5 全网多 IP 池自动上报、并发竞速择优与新 Hub 一次性入群协议
+
+为了彻底消除多机、混合内网与虚拟组网环境下的手工 IP 编排复杂度，全网组件统一遵循 **“只需配置任意 1 个 Hub 地址 + 令牌 → 自动上报本机有效 IP 池 → Hub 汇总下发 → 客户端并发测速择优 + 断线自动切池”** 契约：
+
+1. **统一有效 IP 池采集与过滤规范（`internal/netpool` + `hostmetrics.CollectHostIPs`）**：
+   - 自动扫描宿主机处于 `UP` 状态的非回环网卡，过滤 Docker/CNI 虚拟网桥（`lo`、`docker*`、`br-*`、`veth*`、`cni*`、`flannel*`、`calico*`、`kube*`、`virbr*`、`podman*`、`tunl*`、`dummy*`、`vxlan*`）以及链路本地/多播地址，保留真实物理局域网 IPv4、虚拟组网 IPv4（如 `10.7.0.0/16` 等）及可选公网地址；
+   - Hub 副本启动时自动汇总 `FNDECK_HUB_PEER_URL`（支持逗号分隔）与本机探测 IP + 监听端口（支持 `FNDECK_LISTEN_ADDR` / `FNDECK_ADVERTISE_PORT`），形成该 Hub 的候选通讯池 `peer_urls[]` 写入共享 Redis 存活表；
+   - 边缘网关在握手与心跳中上报的 `host_ips` + `listen_port` + `advertised_*` 由 Hub 合并生成完整多路径隧道候选池 `AssignedGateway.agent_ws_urls[]` 下发给 Agent（同时保留 `agent_ws_url` 向后兼容旧版 Agent）。
+
+2. **公共并发竞速择优与冷却故障转移（`internal/netpool.EndpointPool`）**：
+   - **建连/重连竞速（Happy Eyeballs）**：对目标候选池中未处于冷却期的地址并发发起短超时 TCP 握手探测（默认 `2s`），**最先握手成功且延迟最低的地址立即胜出**并取消其余探测协程——同局域网自动走 `<1ms` 局域网直连、跨网自动命中虚拟组网地址、异网自动兜底公网入口；
+   - **稳态保活不抖动**：长连接建立后保持当前胜出链路不动，避免在途流抖动；
+   - **失败冷却与秒级切换**：当某地址建连失败或异常断开时标记短期冷却（默认 `15s`），若池内尚有其他未尝试候选地址，**300ms 内快速故障转移**切至下一个最快可达地址；仅当一整轮全部候选均不可达时进入 `1s → 30s` 指数退避；
+   - **统一复用范围**：`Agent → Hub`、`Gateway → Hub`、`Agent → Gateway`（数据隧道池）、`Hub ↔ Hub`（跨副本控制转发）与新 Hub 启动引导均复用同一套 `internal/netpool`。
+
+3. **新 Hub 副本一次性令牌自动入群与本地持久化（`internal/service/hubjoin`）**：
+   - 超管在控制台通过 `POST /api/v1/admin/hubs/join-token` 签发 32 字节随机一次性令牌（`fnh_` 前缀，共享 Redis 仅存 SHA-256 哈希，默认 10 分钟 TTL）；
+   - 新 Hub 仅需配置 `FNDECK_BOOTSTRAP_HUB`（任意在线 Hub 地址，支持逗号分隔）与 `FNDECK_HUB_JOIN_TOKEN`（推荐 `network_mode: host` + `FNDECK_LISTEN_ADDR` 实现零手配 IP）；
+   - `fndeck-migrate` 与 `fndeck-hub` 在启动最早期调用 `hubjoin.EnsureBootstrappedFromEnv()`：
+     1. 若环境变量已显式提供 `FNDECK_DB_DSN`（传统 `.env` 模式），直接跳过、100% 向后兼容；
+     2. 否则若本地持久化引导文件（默认 `<FNDECK_ARTIFACT_DIR>/hub-cluster.env`，权限 `0600`）已存在，直接加载补齐环境变量（容器重启无需再次签发令牌）；
+     3. 若尚无本地文件，先经 `netpool` 择优连接 `FNDECK_BOOTSTRAP_HUB` 调用 `POST /internal/cluster/join`（受前置防爆破守卫保护，服务端通过 Redis `GETDEL` 原子消费令牌用完即焚）获取集群引导包（含 PG / Redis 候选主机池、凭据与公共配置）；
+     4. 新 Hub 用 `netpool` 对引导包中的 PG 与 Redis 候选地址池分别竞速选出**从本机出发最快可达的 PG 与 Redis 地址**拼装连接串，原子写入本地 `hub-cluster.env`（`0600`）并注入当前进程环境后继续正常迁移与启动。
 
 ---
 
