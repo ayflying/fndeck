@@ -11,15 +11,22 @@ const tone = computed(() => {
   if (['online', 'running', 'active', 'ok', 'redis', 's3', 'cluster', 'enabled', '1', 'succeeded'].includes(v)) {
     return { bg: 'var(--ok-soft)', color: 'var(--ok)' };
   }
-  if (['sleeping', 'pending', 'building_deps', 'draining', 'deploying', 'migrating', 'whitelist', 'created'].includes(v)) {
+  if (v === 'static') {
+    return { bg: 'var(--info-soft)', color: 'var(--info)' };
+  }
+  if (v === 'sleeping') {
+    return { bg: 'var(--sleep-soft)', color: 'var(--sleep)' };
+  }
+  if (['deploying', 'provisioning', 'building_deps', 'k3s-knative', 'super_admin', 'workspace_owner', 'public'].includes(v)) {
+    return { bg: 'var(--accent-soft)', color: 'var(--accent)' };
+  }
+  if (['pending', 'draining', 'migrating', 'whitelist'].includes(v)) {
     return { bg: 'var(--warn-soft)', color: 'var(--warn)' };
   }
   if (['offline', 'error', 'failed', 'revoked', 'overdue', 'frozen', 'rolled_back'].includes(v)) {
     return { bg: 'var(--danger-soft)', color: 'var(--danger)' };
   }
-  if (['k3s-knative', 'super_admin', 'workspace_owner', 'public', 'static', 'provisioning'].includes(v)) {
-    return { bg: 'var(--accent-soft)', color: 'var(--accent)' };
-  }
+  // created / disabled / superseded / docker 等未活跃或中性状态使用独立石板灰，与休眠中、警告色明确区分
   return { bg: 'var(--bg-subtle)', color: 'var(--text-secondary)' };
 });
 

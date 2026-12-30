@@ -22,6 +22,10 @@
   --accent: #205ed6;
   --accent-hover: #184cb4;
   --accent-soft: #eaf1ff;
+  --info: #0369a1;
+  --info-soft: #e0f2fe;
+  --sleep: #6d28d9;
+  --sleep-soft: #f3e8ff;
   --ok: #087454;
   --ok-soft: #e1f7ed;
   --warn: #995110;
@@ -47,6 +51,10 @@ html.dark {
   --accent: #8cbaff;
   --accent-hover: #a8ccff;
   --accent-soft: #203658;
+  --info: #38bdf8;
+  --info-soft: rgba(56, 189, 248, 0.16);
+  --sleep: #c084fc;
+  --sleep-soft: rgba(192, 132, 252, 0.16);
   --ok: #34d399;
   --ok-soft: rgba(52, 211, 153, 0.16);
   --warn: #fbbf24;
