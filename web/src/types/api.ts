@@ -481,6 +481,8 @@ export interface AppItem {
   auth_mode: 'public' | 'token' | string;
   enable_postgres: boolean;
   pg_schema_name: string;
+  pg_node_id?: number;
+  redis_node_id?: number;
   active_release_id: number;
   status: string;
   replicas: number;

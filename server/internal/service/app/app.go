@@ -878,72 +878,79 @@ func (s *Service) buildSystemEnvItems(ctx context.Context, ws *entity.Workspaces
 		containerPort = releases[0].ContainerPort
 	}
 
-	pgActive := appRec.EnablePostgres && ep.PGHost != "" && ep.PGPort > 0
-	pgUser := pgschema.RoleNameForApp(ws.Id, appRec.Id)
-	pgDB := strings.TrimSpace(appRec.PgSchemaName)
-	if pgDB == "" {
-		pgDB = pgUser
-	}
-	pgStatusLabel := "未开启独立 PG"
-	if appRec.EnablePostgres && !pgActive {
-		pgStatusLabel = "无在线托管 PG 代理"
-	} else if pgActive {
-		pgStatusLabel = "已生效注入"
-	}
-
-	pgURLPreview := "未启用"
-	pgHostPreview, pgPortPreview, pgUserPreview, pgPassPreview, pgDBPreview := "—", "—", "—", "—", "—"
-	if pgActive {
-		pgHostPreview = ep.PGHost
-		pgPortPreview = fmt.Sprintf("%d", ep.PGPort)
-		pgUserPreview = pgUser
-		pgPassPreview = "••••••••（可用 ${FNDECK_PG_PASS} 引用）"
-		pgDBPreview = pgDB
-		pgURLPreview = fmt.Sprintf("postgres://%s:••••••@%s:%d/%s?sslmode=disable", pgUser, ep.PGHost, ep.PGPort, pgDB)
-	}
-
-	redisActive := ep.RedisHost != "" && ep.RedisPort > 0
-	redisStatusLabel := "无在线托管 Redis 代理"
-	redisURLPreview, redisHostPreview, redisPortPreview, redisPassPreview, redisDBPreview := "—", "—", "—", "—", "—"
-	if redisActive {
-		redisStatusLabel = "已生效注入"
-		redisHostPreview = ep.RedisHost
-		redisPortPreview = fmt.Sprintf("%d", ep.RedisPort)
-		redisPassPreview = "••••••••（可用 ${FNDECK_REDIS_PASS} 引用）"
-		redisDBPreview = "0"
-		redisURLPreview = fmt.Sprintf("redis://:••••••@%s:%d/0", ep.RedisHost, ep.RedisPort)
-	}
-
 	relIDPreview := fmt.Sprintf("%d", appRec.ActiveReleaseId)
 	if appRec.ActiveReleaseId <= 0 {
 		relIDPreview = "发版时生成"
 	}
 
-	return []v1.SystemEnvItem{
+	items := []v1.SystemEnvItem{
 		{Key: "PORT", Active: true, StatusLabel: "始终注入", Value: fmt.Sprintf("%d", containerPort), Description: "容器内部监听端口，服务需监听该端口接收流量"},
 		{Key: "FNDECK_DATA_URL", Active: true, StatusLabel: "始终注入", Value: dataBaseURL + "/data/v1", Description: "【方式一：HTTP 代理】内置数据 API 基地址（就近 Agent :18081 或 Hub），免驱动访问 SQL/KV/云存储"},
 		{Key: "FNDECK_DATA_TOKEN", Active: true, StatusLabel: "始终注入", Value: "••••••••（可用 ${FNDECK_DATA_TOKEN} 引用）", Description: "当前应用专属数据访问令牌，用于 HTTP Bearer 鉴权及 PG/Redis 代理密码"},
-
-		{Key: "DATABASE_URL", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgURLPreview, Description: "【方式二：PG 原生代理】标准 PostgreSQL 连接串，指向数据节点 Agent 协议代理端口"},
-		{Key: "FNDECK_PG_HOST", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgHostPreview, Description: "【方式二：PG 拆散】PG 协议代理主机地址"},
-		{Key: "FNDECK_PG_PORT", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgPortPreview, Description: "【方式二：PG 拆散】PG 协议代理端口（默认 15432）"},
-		{Key: "FNDECK_PG_USER", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgUserPreview, Description: "【方式二：PG 拆散】应用专属低权限 PG 代理用户名"},
-		{Key: "FNDECK_PG_PASS", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgPassPreview, Description: "【方式二：PG 拆散】PG 代理认证密码（复用 FNDECK_DATA_TOKEN，非底层真密码）"},
-		{Key: "FNDECK_PG_DATABASE", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgDBPreview, Description: "【方式二：PG 拆散】应用专属逻辑库/Schema 名称"},
-		{Key: "FNDECK_PG_SCHEMA", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgDBPreview, Description: "【方式二：PG 拆散】应用专属 PostgreSQL Schema 名称"},
-
-		{Key: "REDIS_URL", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisURLPreview, Description: "【方式二：Redis 原生代理】标准 Redis 连接串，指向数据节点 Agent RESP 协议代理端口（按应用前缀硬隔离）"},
-		{Key: "FNDECK_REDIS_HOST", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisHostPreview, Description: "【方式二：Redis 拆散】Redis 协议代理主机地址"},
-		{Key: "FNDECK_REDIS_PORT", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisPortPreview, Description: "【方式二：Redis 拆散】Redis 协议代理端口（默认 16379）"},
-		{Key: "FNDECK_REDIS_PASS", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisPassPreview, Description: "【方式二：Redis 拆散】Redis 代理认证密码（复用 FNDECK_DATA_TOKEN）"},
-		{Key: "FNDECK_REDIS_DB", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisDBPreview, Description: "【方式二：Redis 拆散】默认逻辑库编号（支持 SELECT 0~15，均映射到本应用独立前缀）"},
-
-		{Key: "FNDECK_APP_ID", Active: true, StatusLabel: "始终注入", Value: fmt.Sprintf("%d", appRec.Id), Description: "当前应用唯一数字 ID"},
-		{Key: "FNDECK_WORKSPACE_ID", Active: true, StatusLabel: "始终注入", Value: fmt.Sprintf("%d", ws.Id), Description: "当前应用所属工作空间 ID"},
-		{Key: "FNDECK_RELEASE_ID", Active: true, StatusLabel: "始终注入", Value: relIDPreview, Description: "当前运行版本 ID"},
-		{Key: "FNDECK_NODE_UID", Active: true, StatusLabel: "运行期注入", Value: "容器启动时由节点 Agent 注入", Description: "当前副本所在算力节点唯一标识"},
-		{Key: "FNDECK_INSTANCE_ID", Active: true, StatusLabel: "运行期注入", Value: "容器启动时由节点 Agent 注入", Description: "当前副本实例标识（Docker 为 r0/r1，K3s 为 Pod 名）"},
 	}
+
+	// 仅在应用开启独立 PostgreSQL 时展示 PG 原生代理环境变量，避免未开通时刷屏干扰
+	if appRec.EnablePostgres {
+		pgActive := ep.PGHost != "" && ep.PGPort > 0
+		pgUser := pgschema.RoleNameForApp(ws.Id, appRec.Id)
+		pgDB := strings.TrimSpace(appRec.PgSchemaName)
+		if pgDB == "" {
+			pgDB = pgUser
+		}
+		pgStatusLabel := "PG 代理暂离线"
+		pgURLPreview := "—"
+		pgHostPreview, pgPortPreview, pgUserPreview, pgPassPreview, pgDBPreview := "—", "—", "—", "—", "—"
+		if pgActive {
+			pgStatusLabel = "已生效注入"
+			pgHostPreview = ep.PGHost
+			pgPortPreview = fmt.Sprintf("%d", ep.PGPort)
+			pgUserPreview = pgUser
+			pgPassPreview = "••••••••（可用 ${FNDECK_PG_PASS} 引用）"
+			pgDBPreview = pgDB
+			pgURLPreview = fmt.Sprintf("postgres://%s:••••••@%s:%d/%s?sslmode=disable", pgUser, ep.PGHost, ep.PGPort, pgDB)
+		}
+		items = append(items,
+			v1.SystemEnvItem{Key: "DATABASE_URL", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgURLPreview, Description: "【方式二：PG 原生代理】标准 PostgreSQL 连接串，指向数据节点 Agent 协议代理端口"},
+			v1.SystemEnvItem{Key: "FNDECK_PG_HOST", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgHostPreview, Description: "【方式二：PG 拆散】PG 协议代理主机地址"},
+			v1.SystemEnvItem{Key: "FNDECK_PG_PORT", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgPortPreview, Description: "【方式二：PG 拆散】PG 协议代理端口（默认 15432）"},
+			v1.SystemEnvItem{Key: "FNDECK_PG_USER", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgUserPreview, Description: "【方式二：PG 拆散】应用专属低权限 PG 代理用户名"},
+			v1.SystemEnvItem{Key: "FNDECK_PG_PASS", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgPassPreview, Description: "【方式二：PG 拆散】PG 代理认证密码（复用 FNDECK_DATA_TOKEN，非底层真密码）"},
+			v1.SystemEnvItem{Key: "FNDECK_PG_DATABASE", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgDBPreview, Description: "【方式二：PG 拆散】应用专属逻辑库/Schema 名称"},
+			v1.SystemEnvItem{Key: "FNDECK_PG_SCHEMA", Active: pgActive, StatusLabel: pgStatusLabel, Value: pgDBPreview, Description: "【方式二：PG 拆散】应用专属 PostgreSQL Schema 名称"},
+		)
+	}
+
+	// 仅在解析到在线 Redis 原生代理或应用显式绑定了 Redis 数据节点时展示 REDIS_URL / FNDECK_REDIS_*；
+	// 未绑定托管 Redis 数据池的应用直接隐藏，避免出现“无在线托管 Redis 代理”干扰（KV 仍可通过 FNDECK_DATA_URL 使用）
+	redisActive := ep.RedisHost != "" && ep.RedisPort > 0
+	if redisActive || appRec.RedisNodeId > 0 {
+		redisStatusLabel := "Redis 代理暂离线"
+		redisURLPreview, redisHostPreview, redisPortPreview, redisPassPreview, redisDBPreview := "—", "—", "—", "—", "—"
+		if redisActive {
+			redisStatusLabel = "已生效注入"
+			redisHostPreview = ep.RedisHost
+			redisPortPreview = fmt.Sprintf("%d", ep.RedisPort)
+			redisPassPreview = "••••••••（可用 ${FNDECK_REDIS_PASS} 引用）"
+			redisDBPreview = "0"
+			redisURLPreview = fmt.Sprintf("redis://:••••••@%s:%d/0", ep.RedisHost, ep.RedisPort)
+		}
+		items = append(items,
+			v1.SystemEnvItem{Key: "REDIS_URL", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisURLPreview, Description: "【方式二：Redis 原生代理】标准 Redis 连接串，指向数据节点 Agent RESP 协议代理端口（按应用前缀硬隔离）"},
+			v1.SystemEnvItem{Key: "FNDECK_REDIS_HOST", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisHostPreview, Description: "【方式二：Redis 拆散】Redis 协议代理主机地址"},
+			v1.SystemEnvItem{Key: "FNDECK_REDIS_PORT", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisPortPreview, Description: "【方式二：Redis 拆散】Redis 协议代理端口（默认 16379）"},
+			v1.SystemEnvItem{Key: "FNDECK_REDIS_PASS", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisPassPreview, Description: "【方式二：Redis 拆散】Redis 代理认证密码（复用 FNDECK_DATA_TOKEN）"},
+			v1.SystemEnvItem{Key: "FNDECK_REDIS_DB", Active: redisActive, StatusLabel: redisStatusLabel, Value: redisDBPreview, Description: "【方式二：Redis 拆散】默认逻辑库编号（支持 SELECT 0~15，均映射到本应用独立前缀）"},
+		)
+	}
+
+	items = append(items,
+		v1.SystemEnvItem{Key: "FNDECK_APP_ID", Active: true, StatusLabel: "始终注入", Value: fmt.Sprintf("%d", appRec.Id), Description: "当前应用唯一数字 ID"},
+		v1.SystemEnvItem{Key: "FNDECK_WORKSPACE_ID", Active: true, StatusLabel: "始终注入", Value: fmt.Sprintf("%d", ws.Id), Description: "当前应用所属工作空间 ID"},
+		v1.SystemEnvItem{Key: "FNDECK_RELEASE_ID", Active: true, StatusLabel: "始终注入", Value: relIDPreview, Description: "当前运行版本 ID"},
+		v1.SystemEnvItem{Key: "FNDECK_NODE_UID", Active: true, StatusLabel: "运行期注入", Value: "容器启动时由节点 Agent 注入", Description: "当前副本所在算力节点唯一标识"},
+		v1.SystemEnvItem{Key: "FNDECK_INSTANCE_ID", Active: true, StatusLabel: "运行期注入", Value: "容器启动时由节点 Agent 注入", Description: "当前副本实例标识（Docker 为 r0/r1，K3s 为 Pod 名）"},
+	)
+	return items
 }
 
 func (s *Service) loadPoolMap(ctx context.Context) map[int64]*entity.NodePools {

@@ -44,37 +44,48 @@ const systemEnvRows = computed<SystemEnvItem[]>(() => {
     return props.systemEnvs;
   }
   const pgEnabled = !!props.app?.enable_postgres;
+  const hasRedis = (props.app?.redis_node_id || 0) > 0;
   const appId = props.app?.id ? String(props.app.id) : '12';
   const schema = props.app?.pg_schema_name || `app_1_${appId}`;
   const pgUser = `fnd_${schema}`;
-  const pgStatus = pgEnabled ? '已生效注入' : '未开启独立 PG';
 
-  return [
+  const rows: SystemEnvItem[] = [
     { key: 'PORT', active: true, status_label: '始终注入', value: '8080', description: '容器内部监听端口，服务需监听该端口接收流量' },
     { key: 'FNDECK_DATA_URL', active: true, status_label: '始终注入', value: 'http://10.7.x.x:18081/data/v1', description: '【方式一：HTTP 代理】内置数据 API 基地址（就近 Agent :18081 或 Hub），免驱动访问 SQL/KV/云存储' },
     { key: 'FNDECK_DATA_TOKEN', active: true, status_label: '始终注入', value: '••••••••（可用 ${FNDECK_DATA_TOKEN} 引用）', description: '当前应用专属数据访问令牌，用于 HTTP Bearer 鉴权及 PG/Redis 代理密码' },
-    { key: 'DATABASE_URL', active: pgEnabled, status_label: pgStatus, value: pgEnabled ? `postgres://${pgUser}:••••••@<agent>:15432/${schema}?sslmode=disable` : '未启用', description: '【方式二：PG 原生代理】标准 PostgreSQL 连接串，指向数据节点 Agent 协议代理端口' },
-    { key: 'FNDECK_PG_HOST', active: pgEnabled, status_label: pgStatus, value: pgEnabled ? '<agent_host>' : '—', description: '【方式二：PG 拆散】PG 协议代理主机地址' },
-    { key: 'FNDECK_PG_PORT', active: pgEnabled, status_label: pgStatus, value: pgEnabled ? '15432' : '—', description: '【方式二：PG 拆散】PG 协议代理端口' },
-    { key: 'FNDECK_PG_USER', active: pgEnabled, status_label: pgStatus, value: pgEnabled ? pgUser : '—', description: '【方式二：PG 拆散】应用专属低权限 PG 代理用户名' },
-    { key: 'FNDECK_PG_PASS', active: pgEnabled, status_label: pgStatus, value: pgEnabled ? '••••••••（可用 ${FNDECK_PG_PASS} 引用）' : '—', description: '【方式二：PG 拆散】PG 代理认证密码（复用 FNDECK_DATA_TOKEN）' },
-    { key: 'FNDECK_PG_DATABASE', active: pgEnabled, status_label: pgStatus, value: pgEnabled ? schema : '—', description: '【方式二：PG 拆散】应用专属逻辑库/Schema 名称' },
-    { key: 'FNDECK_PG_SCHEMA', active: pgEnabled, status_label: pgStatus, value: pgEnabled ? schema : '—', description: '【方式二：PG 拆散】应用专属 PostgreSQL Schema 名称' },
-    { key: 'REDIS_URL', active: true, status_label: '按需注入', value: 'redis://:••••••@<agent>:16379/0', description: '【方式二：Redis 原生代理】标准 Redis 连接串，指向数据节点 Agent RESP 协议代理端口' },
-    { key: 'FNDECK_REDIS_HOST', active: true, status_label: '按需注入', value: '<agent_host>', description: '【方式二：Redis 拆散】Redis 协议代理主机地址' },
-    { key: 'FNDECK_REDIS_PORT', active: true, status_label: '按需注入', value: '16379', description: '【方式二：Redis 拆散】Redis 协议代理端口' },
-    { key: 'FNDECK_REDIS_PASS', active: true, status_label: '按需注入', value: '••••••••（可用 ${FNDECK_REDIS_PASS} 引用）', description: '【方式二：Redis 拆散】Redis 代理认证密码（复用 FNDECK_DATA_TOKEN）' },
-    { key: 'FNDECK_REDIS_DB', active: true, status_label: '按需注入', value: '0', description: '【方式二：Redis 拆散】默认逻辑库编号（0~15）' },
+  ];
+  if (pgEnabled) {
+    rows.push(
+      { key: 'DATABASE_URL', active: true, status_label: '已生效注入', value: `postgres://${pgUser}:••••••@<agent>:15432/${schema}?sslmode=disable`, description: '【方式二：PG 原生代理】标准 PostgreSQL 连接串，指向数据节点 Agent 协议代理端口' },
+      { key: 'FNDECK_PG_HOST', active: true, status_label: '已生效注入', value: '<agent_host>', description: '【方式二：PG 拆散】PG 协议代理主机地址' },
+      { key: 'FNDECK_PG_PORT', active: true, status_label: '已生效注入', value: '15432', description: '【方式二：PG 拆散】PG 协议代理端口' },
+      { key: 'FNDECK_PG_USER', active: true, status_label: '已生效注入', value: pgUser, description: '【方式二：PG 拆散】应用专属低权限 PG 代理用户名' },
+      { key: 'FNDECK_PG_PASS', active: true, status_label: '已生效注入', value: '••••••••（可用 ${FNDECK_PG_PASS} 引用）', description: '【方式二：PG 拆散】PG 代理认证密码（复用 FNDECK_DATA_TOKEN）' },
+      { key: 'FNDECK_PG_DATABASE', active: true, status_label: '已生效注入', value: schema, description: '【方式二：PG 拆散】应用专属逻辑库/Schema 名称' },
+      { key: 'FNDECK_PG_SCHEMA', active: true, status_label: '已生效注入', value: schema, description: '【方式二：PG 拆散】应用专属 PostgreSQL Schema 名称' },
+    );
+  }
+  if (hasRedis) {
+    rows.push(
+      { key: 'REDIS_URL', active: true, status_label: '按需注入', value: 'redis://:••••••@<agent>:16379/0', description: '【方式二：Redis 原生代理】标准 Redis 连接串，指向数据节点 Agent RESP 协议代理端口' },
+      { key: 'FNDECK_REDIS_HOST', active: true, status_label: '按需注入', value: '<agent_host>', description: '【方式二：Redis 拆散】Redis 协议代理主机地址' },
+      { key: 'FNDECK_REDIS_PORT', active: true, status_label: '按需注入', value: '16379', description: '【方式二：Redis 拆散】Redis 协议代理端口' },
+      { key: 'FNDECK_REDIS_PASS', active: true, status_label: '按需注入', value: '••••••••（可用 ${FNDECK_REDIS_PASS} 引用）', description: '【方式二：Redis 拆散】Redis 代理认证密码（复用 FNDECK_DATA_TOKEN）' },
+      { key: 'FNDECK_REDIS_DB', active: true, status_label: '按需注入', value: '0', description: '【方式二：Redis 拆散】默认逻辑库编号（0~15）' },
+    );
+  }
+  rows.push(
     { key: 'FNDECK_APP_ID', active: true, status_label: '始终注入', value: appId, description: '当前应用唯一数字 ID' },
     { key: 'FNDECK_WORKSPACE_ID', active: true, status_label: '始终注入', value: '—', description: '当前应用所属工作空间 ID' },
     { key: 'FNDECK_RELEASE_ID', active: true, status_label: '始终注入', value: '发版时生成', description: '当前运行版本 ID' },
     { key: 'FNDECK_NODE_UID', active: true, status_label: '运行期注入', value: '容器启动时注入', description: '当前副本所在算力节点唯一标识' },
     { key: 'FNDECK_INSTANCE_ID', active: true, status_label: '运行期注入', value: '容器启动时注入', description: '当前副本实例标识（Docker 为 r0/r1，K3s 为 Pod 名）' },
-  ];
+  );
+  return rows;
 });
 
-// 弹窗快捷插入系统占位符清单
-const quickPlaceholders = [
+// 弹窗快捷插入系统占位符清单（仅展示当前应用实际已生效的占位符，避免未开通 PG/Redis 时误选）
+const placeholderPriority = [
   'FNDECK_PG_HOST',
   'FNDECK_PG_PORT',
   'FNDECK_PG_USER',
@@ -90,6 +101,11 @@ const quickPlaceholders = [
   'FNDECK_DATA_URL',
   'FNDECK_DATA_TOKEN',
 ];
+
+const quickPlaceholders = computed(() => {
+  const activeSet = new Set(systemEnvRows.value.filter((item) => item.active).map((item) => item.key));
+  return placeholderPriority.filter((k) => activeSet.has(k));
+});
 
 const toast = useToast();
 const modalOpen = ref(false);
