@@ -24,6 +24,35 @@ func (c *ControllerV1) GetAutoUpdateConfig(ctx context.Context, _ *v1.GetAutoUpd
 	cfg := sysconfig.New().GetAutoUpdateConfig(ctx)
 	agentRunning, gwRunning := autoupdate.SnapshotRolloutRunning()
 	consensus := autoupdate.SnapshotHubCluster(ctx)
+	hubInstances := make([]v1.HubInstanceItem, 0, len(consensus.Instances))
+	for _, inst := range consensus.Instances {
+		status := "online"
+		if !inst.Online {
+			status = "offline"
+		} else if inst.Draining {
+			status = "draining"
+		}
+		role := inst.Role
+		if role == "" {
+			role = "all"
+		}
+		hubInstances = append(hubInstances, v1.HubInstanceItem{
+			Id:                inst.ID,
+			Hostname:          inst.Hostname,
+			PeerUrl:           inst.PeerURL,
+			Role:              role,
+			Version:           inst.Version,
+			Commit:            inst.Commit,
+			Status:            status,
+			Online:            inst.Online,
+			Draining:          inst.Draining,
+			IsCurrent:         inst.IsCurrent,
+			ConnectedAgents:   inst.ConnectedAgents,
+			ConnectedGateways: inst.ConnectedGateways,
+			StartedAt:         inst.StartedAt,
+			UpdatedAt:         inst.UpdatedAt,
+		})
+	}
 	return &v1.GetAutoUpdateConfigRes{
 		HubVersion:        consts.CurrentVersion(),
 		HubBuildCommit:    consts.CurrentBuildCommit(),
@@ -32,6 +61,7 @@ func (c *ControllerV1) GetAutoUpdateConfig(ctx context.Context, _ *v1.GetAutoUpd
 		HubOnlineCount:    consensus.OnlineCount,
 		HubExpectedCount:  consensus.Expected,
 		HubClusterMessage: consensus.Message,
+		HubInstances:      hubInstances,
 		Config: v1.AutoUpdateConfigView{
 			AutoUpdateAgent:            cfg.AutoUpdateAgent,
 			AutoUpdateGateway:          cfg.AutoUpdateGateway,

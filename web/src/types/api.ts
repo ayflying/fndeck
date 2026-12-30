@@ -385,6 +385,23 @@ export interface AutoUpdateConfigView {
   gateway_image_override: string;
 }
 
+export interface HubInstanceItem {
+  id: string;
+  hostname?: string;
+  peer_url?: string;
+  role?: string;
+  version: string;
+  commit: string;
+  status: 'online' | 'draining' | 'offline' | string;
+  online: boolean;
+  draining: boolean;
+  is_current?: boolean;
+  connected_agents: number;
+  connected_gateways: number;
+  started_at?: string;
+  updated_at: string;
+}
+
 export interface AutoUpdateConfigRes {
   hub_version: string;
   hub_build_commit: string;
@@ -393,6 +410,7 @@ export interface AutoUpdateConfigRes {
   hub_online_count?: number;
   hub_expected_count?: number;
   hub_cluster_message?: string;
+  hub_instances?: HubInstanceItem[];
   config: AutoUpdateConfigView;
   agent_rollout_running: boolean;
   gateway_rollout_running: boolean;

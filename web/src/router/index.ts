@@ -105,7 +105,7 @@ const router = createRouter({
           meta: { superAdmin: true },
         },
         {
-          path: 'nodes/:tab(compute|gateway|pg|redis)?',
+          path: 'nodes/:tab(hub|compute|gateway|pg|redis)?',
           name: 'nodes',
           component: NodesView,
           meta: { superAdmin: true },

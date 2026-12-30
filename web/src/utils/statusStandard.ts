@@ -178,6 +178,8 @@ export const STATUS_REGISTRY: Record<string, StatusDefinition> = {
   redis: { tone: 'success', label: 'Redis' },
   s3: { tone: 'success', label: 'S3' },
   cluster: { tone: 'success', label: '集群' },
+  standalone: { tone: 'neutral', label: '单机' },
+  control: { tone: 'info', label: '纯总控' },
 };
 
 /**

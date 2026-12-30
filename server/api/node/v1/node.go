@@ -239,6 +239,24 @@ type GetAutoUpdateConfigReq struct {
 	g.Meta `path:"/admin/auto-update/config" method:"get" tags:"节点管理" summary:"查询节点与网关自动更新配置"`
 }
 
+// HubInstanceItem 集群内单个 Hub 副本的运行态与在线观测摘要。
+type HubInstanceItem struct {
+	Id                string `json:"id"                 dc:"Hub 实例唯一标识（集群模式为 FNDECK_HUB_PEER_URL）"`
+	Hostname          string `json:"hostname"           dc:"容器或宿主机主机名"`
+	PeerUrl           string `json:"peer_url"           dc:"Hub 副本间通讯地址（FNDECK_HUB_PEER_URL）"`
+	Role              string `json:"role"               dc:"Hub 运行角色（all / control）"`
+	Version           string `json:"version"            dc:"运行版本号"`
+	Commit            string `json:"commit"             dc:"构建短提交号"`
+	Status            string `json:"status"             dc:"标准运行状态（online / draining / offline）"`
+	Online            bool   `json:"online"             dc:"是否在线"`
+	Draining          bool   `json:"draining"           dc:"是否处于排空停机态"`
+	IsCurrent         bool   `json:"is_current"         dc:"是否为当前响应本次请求的 Hub 副本"`
+	ConnectedAgents   int    `json:"connected_agents"   dc:"本副本当前直连的在线算力节点 Agent 数"`
+	ConnectedGateways int    `json:"connected_gateways" dc:"本副本当前直连的在线边缘网关数"`
+	StartedAt         string `json:"started_at"         dc:"进程启动时间（RFC3339）"`
+	UpdatedAt         string `json:"updated_at"         dc:"最近一次集群心跳上报时间（RFC3339）"`
+}
+
 // GetAutoUpdateConfigRes 查询自动更新策略响应。
 type GetAutoUpdateConfigRes struct {
 	HubVersion            string               `json:"hub_version"             dc:"当前 Hub 版本号"`
@@ -248,6 +266,7 @@ type GetAutoUpdateConfigRes struct {
 	HubOnlineCount        int                  `json:"hub_online_count"        dc:"当前在线 Hub 副本数"`
 	HubExpectedCount      int                  `json:"hub_expected_count"      dc:"集群预期 Hub 副本数"`
 	HubClusterMessage     string               `json:"hub_cluster_message"     dc:"Hub 版本共识状态说明"`
+	HubInstances          []HubInstanceItem    `json:"hub_instances"           dc:"集群内全部已登记 Hub 实例（含在线、排空与近期离线节点）"`
 	Config                AutoUpdateConfigView `json:"config"                  dc:"当前生效的自动更新策略"`
 	AgentRolloutRunning   bool                 `json:"agent_rollout_running"   dc:"当前是否有 Agent 批量滚动更新任务运行中"`
 	GatewayRolloutRunning bool                 `json:"gateway_rollout_running" dc:"当前是否有边缘网关批量滚动更新任务运行中"`

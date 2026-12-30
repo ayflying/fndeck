@@ -15,6 +15,7 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Server,
   Settings,
   Terminal,
   Trash2,
@@ -24,6 +25,7 @@ import type {
   DataNodeItem,
   DataPoolItem,
   EdgeGatewayItem,
+  HubInstanceItem,
   NodeItem,
   NodePoolItem,
 } from '@/types/api';
@@ -57,6 +59,7 @@ import CopyBlock from '@/components/ui/CopyBlock.vue';
 import HelpTip from '@/components/ui/HelpTip.vue';
 import DataPoolSection from '@/components/nodes/DataPoolSection.vue';
 import EdgeGatewaySection from '@/components/nodes/EdgeGatewaySection.vue';
+import HubClusterSection from '@/components/nodes/HubClusterSection.vue';
 import ComputeNodeDrainModal from '@/components/nodes/ComputeNodeDrainModal.vue';
 
 const route = useRoute();
@@ -64,11 +67,11 @@ const router = useRouter();
 const { currentWorkspace, isSuperAdmin } = useSession();
 const toast = useToast();
 
-type NodesTabKey = 'compute' | 'gateway' | 'pg' | 'redis';
+type NodesTabKey = 'hub' | 'compute' | 'gateway' | 'pg' | 'redis';
 
 function resolveTabFromRoute(): NodesTabKey {
   const raw = String(route.params.tab || route.query.tab || '').toLowerCase();
-  if (raw === 'gateway' || raw === 'pg' || raw === 'redis') return raw;
+  if (raw === 'hub' || raw === 'gateway' || raw === 'pg' || raw === 'redis') return raw;
   return 'compute';
 }
 
@@ -105,7 +108,10 @@ const autoUpdateCfg = ref<AutoUpdateConfigView>({
 });
 const hubClusterMode = ref(false);
 const hubClusterReady = ref(true);
+const hubOnlineCount = ref(0);
+const hubExpectedCount = ref(1);
 const hubClusterMessage = ref('');
+const hubInstances = ref<HubInstanceItem[]>([]);
 const agentRolloutRunning = ref(false);
 const gatewayRolloutRunning = ref(false);
 const autoUpdateSaving = ref(false);
@@ -307,7 +313,10 @@ async function loadData(silent = false) {
       };
       hubClusterMode.value = !!cfgRes.hub_cluster_mode;
       hubClusterReady.value = cfgRes.hub_cluster_ready ?? true;
+      hubOnlineCount.value = cfgRes.hub_online_count ?? (cfgRes.hub_instances?.filter((h) => h.online).length || 1);
+      hubExpectedCount.value = cfgRes.hub_expected_count ?? Math.max(cfgRes.hub_instances?.length || 1, 1);
       hubClusterMessage.value = cfgRes.hub_cluster_message || '';
+      hubInstances.value = cfgRes.hub_instances || [];
       agentRolloutRunning.value = !!cfgRes.agent_rollout_running;
       gatewayRolloutRunning.value = !!cfgRes.gateway_rollout_running;
     }
@@ -588,7 +597,7 @@ onBeforeUnmount(() => stopUpdatePolling());
   <div class="w-full flex flex-col gap-4">
     <PageHeader
       title="节点与资源池"
-      :subtitle="`算力 ${nodes.length} 台 · 边缘网关 ${gateways.length} 台 · PG 数据节点 ${pgNodes.length} 台 · Redis 数据节点 ${redisNodes.length} 台`"
+      :subtitle="`${isSuperAdmin ? `Hub ${hubOnlineCount}/${Math.max(hubExpectedCount, hubInstances.length, 1)} 台 · ` : ''}算力 ${nodes.length} 台 · 边缘网关 ${gateways.length} 台 · PG 数据节点 ${pgNodes.length} 台 · Redis 数据节点 ${redisNodes.length} 台`"
     >
       <template #actions>
         <button type="button" class="deck-btn" :disabled="loading" @click="loadData()">
@@ -610,6 +619,25 @@ onBeforeUnmount(() => stopUpdatePolling());
 
     <!-- 顶部资源分类导航 -->
     <nav aria-label="节点资源分类" class="deck-panel p-2 flex flex-wrap gap-1">
+      <button
+        v-if="isSuperAdmin"
+        type="button"
+        class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
+        :aria-pressed="activeTab === 'hub'"
+        :style="
+          activeTab === 'hub'
+            ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+            : { color: 'var(--text-secondary)' }
+        "
+        @click="switchTab('hub')"
+      >
+        <Server class="w-4 h-4" />
+        <span>Hub 节点</span>
+        <span class="font-mono-num opacity-75">
+          ({{ hubOnlineCount }}/{{ Math.max(hubExpectedCount, hubInstances.length, 1) }})
+        </span>
+      </button>
+
       <button
         type="button"
         class="flex items-center gap-2 px-3 py-2.5 rounded-md text-xs font-medium cursor-pointer"
@@ -676,8 +704,23 @@ onBeforeUnmount(() => stopUpdatePolling());
       </button>
     </nav>
 
+    <!-- Hub 节点视图 -->
+    <HubClusterSection
+      v-if="activeTab === 'hub'"
+      :instances="hubInstances"
+      :loading="loading"
+      :cluster-mode="hubClusterMode"
+      :cluster-ready="hubClusterReady"
+      :online-count="hubOnlineCount"
+      :expected-count="hubExpectedCount"
+      :cluster-message="hubClusterMessage"
+      :hub-version="hubVersion"
+      :hub-build-commit="hubBuildCommit"
+      @open-auto-update-settings="openAutoUpdateModal"
+    />
+
     <!-- 算力节点视图 -->
-    <template v-if="activeTab === 'compute'">
+    <template v-else-if="activeTab === 'compute'">
       <!-- 计算池卡片行（全屏网格） -->
       <section class="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
         <div v-for="p in pools" :key="p.id" class="deck-panel p-4 flex flex-col gap-2">

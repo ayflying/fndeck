@@ -28,14 +28,21 @@ const (
 	defaultHubStableDur   = 20 * time.Second
 )
 
-// HubInstanceInfo 描述集群内单个 Hub 副本的在线与版本快照。
+// HubInstanceInfo 描述集群内单个 Hub 副本的在线、版本与直连隧道快照。
 type HubInstanceInfo struct {
-	ID        string `json:"id"`
-	Version   string `json:"version"`
-	Commit    string `json:"commit"`
-	Draining  bool   `json:"draining"`
-	Online    bool   `json:"online"`
-	UpdatedAt string `json:"updated_at"`
+	ID                string `json:"id"`
+	Hostname          string `json:"hostname,omitempty"`
+	PeerURL           string `json:"peer_url,omitempty"`
+	Role              string `json:"role,omitempty"`
+	Version           string `json:"version"`
+	Commit            string `json:"commit"`
+	Draining          bool   `json:"draining"`
+	Online            bool   `json:"online"`
+	IsCurrent         bool   `json:"is_current,omitempty"`
+	ConnectedAgents   int    `json:"connected_agents"`
+	ConnectedGateways int    `json:"connected_gateways"`
+	StartedAt         string `json:"started_at,omitempty"`
+	UpdatedAt         string `json:"updated_at"`
 }
 
 // HubConsensusSummary 描述当前多 Hub 集群版本齐平状态，供自动更新门禁与控制台展示。
@@ -50,7 +57,8 @@ type HubConsensusSummary struct {
 }
 
 var (
-	hubDrainingFlag atomic.Bool
+	hubProcessStartedAt = time.Now()
+	hubDrainingFlag     atomic.Bool
 
 	hubConsensusMu       sync.Mutex
 	hubConsensusSince    time.Time
@@ -102,14 +110,29 @@ func expectedHubReplicas() int {
 	return n
 }
 
+func currentHubRole() string {
+	role := strings.ToLower(strings.TrimSpace(os.Getenv("FNDECK_ROLE")))
+	if role == "control" {
+		return "control"
+	}
+	return "all"
+}
+
 func selfHubInstanceInfo(now time.Time) HubInstanceInfo {
+	host, _ := os.Hostname()
 	return HubInstanceInfo{
-		ID:        currentHubInstanceID(),
-		Version:   consts.CurrentVersion(),
-		Commit:    consts.CurrentBuildCommit(),
-		Draining:  IsHubDraining(),
-		Online:    true,
-		UpdatedAt: now.Format(time.RFC3339),
+		ID:                currentHubInstanceID(),
+		Hostname:          strings.TrimSpace(host),
+		PeerURL:           tunnel.DefaultHub().PeerURL(),
+		Role:              currentHubRole(),
+		Version:           consts.CurrentVersion(),
+		Commit:            consts.CurrentBuildCommit(),
+		Draining:          IsHubDraining(),
+		Online:            true,
+		ConnectedAgents:   len(tunnel.DefaultHub().OnlineLocalNodeUIDs()),
+		ConnectedGateways: len(tunnel.DefaultGatewayHub().OnlineGatewayUIDs()),
+		StartedAt:         hubProcessStartedAt.Format(time.RFC3339),
+		UpdatedAt:         now.Format(time.RFC3339),
 	}
 }
 
@@ -161,6 +184,8 @@ func CheckHubClusterConsensus(ctx context.Context) (bool, string, HubConsensusSu
 	clusterMode := tunnel.DefaultHub().ClusterMode() || expected > 1
 
 	if self.Draining {
+		selfCopy := self
+		selfCopy.IsCurrent = true
 		summary := HubConsensusSummary{
 			ClusterMode: clusterMode,
 			Ready:       false,
@@ -168,12 +193,14 @@ func CheckHubClusterConsensus(ctx context.Context) (bool, string, HubConsensusSu
 			OnlineCount: 1,
 			Aligned:     false,
 			Message:     "当前 Hub 正在排空停机，暂缓下游滚动升级",
-			Instances:   []HubInstanceInfo{self},
+			Instances:   []HubInstanceInfo{selfCopy},
 		}
 		return false, summary.Message, summary
 	}
 
 	if !clusterMode {
+		selfCopy := self
+		selfCopy.IsCurrent = true
 		summary := HubConsensusSummary{
 			ClusterMode: false,
 			Ready:       true,
@@ -181,7 +208,7 @@ func CheckHubClusterConsensus(ctx context.Context) (bool, string, HubConsensusSu
 			OnlineCount: 1,
 			Aligned:     true,
 			Message:     fmt.Sprintf("单副本 Hub 已就绪（v%s）", strings.TrimPrefix(self.Version, "v")),
-			Instances:   []HubInstanceInfo{self},
+			Instances:   []HubInstanceInfo{selfCopy},
 		}
 		return true, summary.Message, summary
 	}
@@ -277,6 +304,7 @@ func evaluateHubConsensus(
 	var mismatchMsg string
 
 	for _, inst := range allMap {
+		inst.IsCurrent = inst.ID == self.ID
 		instances = append(instances, inst)
 		if !inst.Online {
 			offlineIDs = append(offlineIDs, inst.ID)
