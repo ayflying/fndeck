@@ -321,6 +321,20 @@ function openDeleteNodeModal(n: DataNodeItem) {
   deleteKeepContainer.value = false;
 }
 
+// 汇总数据池下已纳管节点的部署来源，用于池卡片清晰区分「Agent 自动部署 / 手动部署 / 混合部署」
+function poolDeployMode(poolSlug: string): '' | 'agent_managed' | 'manual_deploy' | 'mixed_deploy' {
+  const list = props.nodes.filter((n) => n.pool_slug === poolSlug);
+  if (list.length === 0) return '';
+  let autoCnt = 0;
+  let manualCnt = 0;
+  for (const item of list) {
+    if (item.managed) autoCnt++;
+    else manualCnt++;
+  }
+  if (autoCnt > 0 && manualCnt > 0) return 'mixed_deploy';
+  return autoCnt > 0 ? 'agent_managed' : 'manual_deploy';
+}
+
 function regenerateCompose(newPassword = false) {
   if (newPassword || !composeForm.password) {
     composeForm.password = generateSafePassword(22);
@@ -581,9 +595,10 @@ async function confirmDeleteNode() {
       <div v-for="p in pools" :key="p.id" class="deck-panel p-4 flex flex-col gap-2">
         <div class="flex items-start justify-between gap-2">
           <div class="min-w-0">
-            <div class="flex items-center gap-1.5">
+            <div class="flex items-center gap-1.5 flex-wrap">
               <span class="font-semibold text-sm truncate">{{ p.name }}</span>
               <StatusBadge v-if="p.is_default" value="enabled" label="默认池" />
+              <StatusBadge v-if="poolDeployMode(p.slug)" :value="poolDeployMode(p.slug)" />
             </div>
             <div class="text-xs font-mono-num" style="color: var(--text-muted)">{{ p.slug }}</div>
           </div>

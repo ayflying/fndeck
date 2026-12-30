@@ -5,7 +5,6 @@ import {
   ArrowLeftRight,
   ChevronDown,
   ChevronRight,
-  Cpu,
   ExternalLink,
   GitBranchPlus,
   Loader2,
@@ -351,23 +350,14 @@ function handleRoleSwitched() {
                   >
                     {{ n.name }}
                   </RouterLink>
-                  <span
-                    v-if="n.managed"
-                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style="background: var(--accent-soft); color: var(--accent)"
-                    title="由算力节点自动部署托管，支持在线修改运行参数与切换单机/集群模式"
-                  >
-                    <Cpu class="w-3 h-3" />
-                    算力托管
-                  </span>
-                  <span
-                    v-else
-                    class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px]"
-                    style="background: var(--bg-surface); color: var(--text-muted); border: 1px solid var(--border-line)"
-                    title="手动 Compose 编排或外部连接串接入，参数需在宿主机/外部控制台修改"
-                  >
-                    手动/外部
-                  </span>
+                  <StatusBadge
+                    :value="n.managed ? 'agent_managed' : 'manual_deploy'"
+                    :title="
+                      n.managed
+                        ? '由算力节点 Agent 自动部署托管（容器前缀 fndeck-auto-*），支持在线改参数、切模式与故障自愈'
+                        : '手动 Compose 编排或外部连接串接入，参数需在宿主机或外部控制台修改'
+                    "
+                  />
                   <span class="text-[11px] font-mono-num" style="color: var(--text-muted)">
                     ({{ membersForNode(n).length }} 实例)
                   </span>
@@ -520,14 +510,13 @@ function handleRoleSwitched() {
                     >
                       {{ m.addr }}
                     </RouterLink>
-                    <span
+                    <StatusBadge
                       v-if="m.managed"
-                      class="px-1.5 py-0.5 rounded text-[10px]"
-                      style="background: var(--accent-soft); color: var(--accent)"
-                      :title="m.container_name ? `托管容器：${m.container_name}` : '算力托管实例'"
-                    >
-                      {{ m.agent_node_name ? `算力·${m.agent_node_name}` : '托管' }}
-                    </span>
+                      value="agent_managed"
+                      :label="m.agent_node_name ? `Agent·${m.agent_node_name}` : 'Agent 自动'"
+                      :title="m.container_name ? `Agent 自动部署容器：${m.container_name}` : 'Agent 自动部署实例'"
+                    />
+                    <StatusBadge v-else value="manual_deploy" label="手动部署" />
                     <span v-if="m.latency_ms > 0" class="text-[11px]" style="color: var(--text-muted)">
                       {{ m.latency_ms }}ms
                     </span>

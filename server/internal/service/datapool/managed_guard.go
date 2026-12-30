@@ -14,8 +14,8 @@ import (
 	"github.com/ayflying/fndeck/server/internal/model/entity"
 )
 
-// buildManagedContainerName 基于节点/成员显示名构造合法的 fndeck- 前缀容器名；
-// 仅当显示名过滤后为空（例如纯中文名）时才回落到 fallback，避免不同集群共享同一 dbName 导致同名撞车。
+// buildManagedContainerName 基于节点/成员显示名构造带 fndeck-auto- 专属标识前缀的托管容器名；
+// 与手动 Compose 编排的 fndeck-* 容器天然区分且永不撞名；仅当显示名过滤后为空（例如纯中文名）时回落 fallback。
 func buildManagedContainerName(preferred, fallback string) string {
 	clean := func(raw string) string {
 		s := strings.ToLower(strings.TrimSpace(raw))
@@ -30,9 +30,13 @@ func buildManagedContainerName(preferred, fallback string) string {
 	if slug == "" {
 		slug = "data-node"
 	}
-	if !strings.HasPrefix(slug, "fndeck-") {
-		slug = "fndeck-" + slug
+	slug = strings.TrimPrefix(slug, "fndeck-auto-")
+	slug = strings.TrimPrefix(slug, "fndeck-")
+	slug = strings.Trim(slug, "-_")
+	if slug == "" {
+		slug = "data-node"
 	}
+	slug = "fndeck-auto-" + slug
 	if len(slug) > 96 {
 		slug = strings.TrimRight(slug[:96], "-_")
 	}

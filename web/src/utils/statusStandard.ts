@@ -180,6 +180,9 @@ export const STATUS_REGISTRY: Record<string, StatusDefinition> = {
   cluster: { tone: 'success', label: '集群' },
   standalone: { tone: 'neutral', label: '单机' },
   control: { tone: 'info', label: '纯总控' },
+  agent_managed: { tone: 'info', label: 'Agent 自动部署' },
+  manual_deploy: { tone: 'neutral', label: '手动部署' },
+  mixed_deploy: { tone: 'warning', label: '混合部署' },
 };
 
 /**

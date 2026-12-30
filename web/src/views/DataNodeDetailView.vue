@@ -313,21 +313,10 @@ onBeforeUnmount(() => {
         >
           {{ detail.node.version }}
         </span>
-        <span
-          v-if="detail?.node.managed"
-          class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium"
-          style="background: var(--accent-soft); color: var(--accent)"
-        >
-          <Cpu class="w-3.5 h-3.5" />
-          算力托管
-        </span>
-        <span
-          v-else-if="detail"
-          class="inline-flex items-center px-2 py-0.5 rounded text-xs"
-          style="background: var(--bg-subtle); color: var(--text-muted); border: 1px solid var(--border-line)"
-        >
-          手动/外部接入
-        </span>
+        <StatusBadge
+          v-if="detail"
+          :value="detail.node.managed ? 'agent_managed' : 'manual_deploy'"
+        />
       </template>
       <template #actions>
         <button

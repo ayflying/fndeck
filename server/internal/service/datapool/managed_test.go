@@ -204,11 +204,11 @@ func TestApplyManagedMemberEndpointUpdate(t *testing.T) {
 }
 
 func TestManagedContainerUniquenessAndSharedRefGuard(t *testing.T) {
-	// 1. 不同节点名即使同库名也必须生成独立容器名，不得撞车覆盖老主库
-	if got := buildManagedContainerName("fndeck-fndeck_apps2", "pg-fndeck_apps-5435"); got != "fndeck-fndeck_apps2" {
-		t.Fatalf("期望保留节点名 fndeck-fndeck_apps2，实际=%q", got)
+	// 1. Agent 自动部署容器统一带 fndeck-auto- 专属前缀，天然与手动编排 fndeck-* 区分且不同节点名独立不撞车
+	if got := buildManagedContainerName("fndeck-fndeck_apps2", "pg-fndeck_apps-5435"); got != "fndeck-auto-fndeck_apps2" {
+		t.Fatalf("期望生成自动托管容器名 fndeck-auto-fndeck_apps2，实际=%q", got)
 	}
-	if got := buildManagedContainerName("中文测试库", "pg-fndeck_apps-5435"); got != "fndeck-pg-fndeck_apps-5435" {
+	if got := buildManagedContainerName("中文测试库", "pg-fndeck_apps-5435"); got != "fndeck-auto-pg-fndeck_apps-5435" {
 		t.Fatalf("纯中文名回落 fallback 异常，实际=%q", got)
 	}
 
@@ -218,7 +218,7 @@ func TestManagedContainerUniquenessAndSharedRefGuard(t *testing.T) {
 			Name:       "fndeck-fndeck_apps",
 			EngineType: consts.DataEnginePG,
 			Mode:       consts.DataModePrimaryReplica,
-			ExtraJson:  `{"managed_members":[{"addr":"10.7.107.102:15435","agent_node_uid":"node-140","container_name":"fndeck-fndeck_apps","volume_name":"fndeck_fndeck_apps_data","host":"10.7.107.102","port":15435,"role":"writer"}]}`,
+			ExtraJson:  `{"managed_members":[{"addr":"10.7.107.102:15435","agent_node_uid":"node-140","container_name":"fndeck-auto-fndeck_apps","volume_name":"fndeck_auto_fndeck_apps_data","host":"10.7.107.102","port":15435,"role":"writer"}]}`,
 		},
 	}
 
@@ -232,12 +232,12 @@ func TestManagedContainerUniquenessAndSharedRefGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("合法不同端口不应报错: %v", err)
 	}
-	if cName == "fndeck-fndeck_apps" || vName == "fndeck_fndeck_apps_data" {
+	if cName == "fndeck-auto-fndeck_apps" || vName == "fndeck_auto_fndeck_apps_data" {
 		t.Fatalf("同名容器/卷必须自动避让，实际 container=%q volume=%q", cName, vName)
 	}
 
 	// 4. 跨节点共享容器/卷引用保护：删除撞车测试节点时绝不误删生产节点数据卷
-	cShared, vShared := findSharedManagedRefs(existing, 2, "node-140", "fndeck-fndeck_apps", "fndeck_fndeck_apps_data")
+	cShared, vShared := findSharedManagedRefs(existing, 2, "node-140", "fndeck-auto-fndeck_apps", "fndeck_auto_fndeck_apps_data")
 	if cShared != "fndeck-fndeck_apps" || vShared != "fndeck-fndeck_apps" {
 		t.Fatalf("应识别到被 fndeck-fndeck_apps 共享引用，实际 cShared=%q vShared=%q", cShared, vShared)
 	}
