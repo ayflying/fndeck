@@ -42,6 +42,9 @@ const (
 func ResolveArtifactDownloadURL(hubWSURL, artifactURL string) string {
 	rawArtifact := strings.TrimSpace(artifactURL)
 	rawWS := strings.TrimSpace(hubWSURL)
+	if idx := strings.IndexByte(rawWS, ','); idx >= 0 {
+		rawWS = strings.TrimSpace(rawWS[:idx])
+	}
 	if rawArtifact == "" || rawWS == "" {
 		return rawArtifact
 	}

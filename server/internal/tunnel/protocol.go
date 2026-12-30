@@ -93,6 +93,13 @@ type DataUsageDelta struct {
 	WU    int64 `json:"wu,omitempty"`
 }
 
+// HeartbeatReply 为 Hub 回复给 Agent 与边缘网关的心跳确认载荷。
+// 携带集群内当前在线且非排空的 Hub 地址列表，供客户端在断线时自动故障转移接力；
+// 旧版客户端会安全忽略该 Payload，保持完全向后兼容。
+type HeartbeatReply struct {
+	HubPeers []string `json:"hub_peers,omitempty"`
+}
+
 // DataProxyHeartbeatInfo 汇总 Agent 本地 HTTP/PG/Redis 三协议数据代理监听信息与本周期用量增量。
 type DataProxyHeartbeatInfo struct {
 	HTTPPort      int

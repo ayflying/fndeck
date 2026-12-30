@@ -557,7 +557,10 @@ func (gh *GatewayHub) handleGatewayStream(gs *gatewaySession, st *yamux.Stream) 
 			hb.Metrics["_self_update_method"] = strings.TrimSpace(hb.SelfUpdateMethod)
 			hb.Metrics["_self_update_hint"] = strings.TrimSpace(hb.SelfUpdateHint)
 		}
-		// 先回执释放流再异步持久化，避免主库抖动拖慢网关心跳
+		// 先回执释放流（集群模式下附带在线 Hub 列表供边缘网关自动故障转移）再异步持久化，避免主库抖动拖慢网关心跳
+		if gh.agentHub != nil {
+			resp.Payload = gh.agentHub.BuildHeartbeatReplyPayload(context.Background())
+		}
 		_ = WriteControlResponseEnvelope(st, resp, gs.supportsGzip)
 		_ = st.Close()
 		gh.registerGatewayPeer(context.Background(), gs)

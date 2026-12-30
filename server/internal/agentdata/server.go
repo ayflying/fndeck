@@ -102,17 +102,20 @@ func New(cfg Config) *Server {
 	return s
 }
 
-// DeriveHubHTTPBaseURL 从 Agent 的 WebSocket 隧道地址（wss://host/agent/connect）推导出 Hub HTTP 基地址（https://host）。
+// DeriveHubHTTPBaseURL 从 Agent 的 WebSocket 隧道地址（支持逗号分隔多地址）推导出首个有效 Hub HTTP 基地址（https://host）。
 func DeriveHubHTTPBaseURL(hubWSURL string) string {
-	u, err := url.Parse(strings.TrimSpace(hubWSURL))
-	if err != nil || u.Host == "" {
-		return ""
+	for _, item := range strings.Split(hubWSURL, ",") {
+		u, err := url.Parse(strings.TrimSpace(item))
+		if err != nil || u.Host == "" {
+			continue
+		}
+		scheme := "http"
+		if strings.EqualFold(u.Scheme, "wss") || strings.EqualFold(u.Scheme, "https") {
+			scheme = "https"
+		}
+		return scheme + "://" + u.Host
 	}
-	scheme := "http"
-	if strings.EqualFold(u.Scheme, "wss") || strings.EqualFold(u.Scheme, "https") {
-		scheme = "https"
-	}
-	return scheme + "://" + u.Host
+	return ""
 }
 
 // Start 启动 Agent 本地 HTTP、PG 与 Redis 三协议数据代理监听（受 ctx 生命周期控制）。

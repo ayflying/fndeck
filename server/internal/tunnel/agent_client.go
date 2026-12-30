@@ -53,19 +53,30 @@ type DataProxyHandler interface {
 	RestoreDataUsageDeltas(deltas []DataUsageDelta)
 }
 
-// AgentClient 负责在节点侧主动维护与 Hub 的加密长连接、断线指数退避重连、心跳上报，
+// AgentClient 负责在节点侧主动维护与 Hub 的加密长连接、断线多 Hub 自动故障转移与指数退避重连、心跳上报，
 // 并根据 Hub 下发的 SyncGateways 指令自动管理多条并行边缘网关数据隧道。
 type AgentClient struct {
-	HubWSURL   string
-	NodeUID    string
-	AgentToken string
-	Handler    ControlHandler
+	HubWSURL       string
+	NodeUID        string
+	AgentToken     string
+	Handler        ControlHandler
+	OnHubConnected func(activeWSURL string)
 
+	hubPool  *HubEndpointPool
 	edgePool *edgeGatewayPool
 }
 
-// RunForever 持续运行并在断线时按指数退避（1s → 最大 30s）自动重连，直至 ctx 取消。
+func (c *AgentClient) ensureHubPool() *HubEndpointPool {
+	if c.hubPool == nil {
+		c.hubPool = NewHubEndpointPool(c.HubWSURL, "/agent/connect")
+	}
+	return c.hubPool
+}
+
+// RunForever 持续运行并在断线时优先快速故障转移至集群其他在线 Hub（300ms），
+// 仅当一整轮全部候选 Hub 均不可达时按指数退避（1s → 最大 30s）自动重连，直至 ctx 取消。
 func (c *AgentClient) RunForever(ctx context.Context) error {
+	pool := c.ensureHubPool()
 	c.edgePool = newEdgeGatewayPool(ctx, c)
 	defer c.edgePool.CloseAll()
 
@@ -74,8 +85,12 @@ func (c *AgentClient) RunForever(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		targetURL := pool.NextTarget()
+		if targetURL == "" {
+			targetURL = c.HubWSURL
+		}
 		start := time.Now()
-		err := c.connectAndServe(ctx)
+		err := c.connectAndServe(ctx, targetURL)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -83,15 +98,20 @@ func (c *AgentClient) RunForever(ctx context.Context) error {
 		if time.Since(start) > 30*time.Second {
 			backoff = time.Second
 		}
+		fastRetry, nextTarget, total := pool.MarkFailure()
+		waitDur := backoff
+		if fastRetry {
+			waitDur = 300 * time.Millisecond
+		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[%s] Hub 隧道连接异常/断开：%v（%s 后自动重连）\n",
-				time.Now().Format("2006-01-02 15:04:05"), err, backoff)
+			fmt.Fprintf(os.Stderr, "[%s] Hub(%s) 隧道连接异常/断开：%v（%s）\n",
+				time.Now().Format("2006-01-02 15:04:05"), targetURL, err, FormatFailoverWait(fastRetry, nextTarget, total, backoff))
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(backoff):
-			if backoff < 30*time.Second {
+		case <-time.After(waitDur):
+			if !fastRetry && backoff < 30*time.Second {
 				backoff *= 2
 				if backoff > 30*time.Second {
 					backoff = 30 * time.Second
@@ -102,7 +122,7 @@ func (c *AgentClient) RunForever(ctx context.Context) error {
 }
 
 // connectAndServe 建立单次 WebSocket + yamux 会话并阻塞处理全部控制与流量流。
-func (c *AgentClient) connectAndServe(ctx context.Context) error {
+func (c *AgentClient) connectAndServe(ctx context.Context, targetURL string) error {
 	header := http.Header{}
 	header.Set("X-Agent-ID", c.NodeUID)
 	header.Set("X-Agent-Token", c.AgentToken)
@@ -111,7 +131,7 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
 	}
-	ws, resp, err := dialer.DialContext(ctx, c.HubWSURL, header)
+	ws, resp, err := dialer.DialContext(ctx, targetURL, header)
 	if err != nil {
 		if resp != nil {
 			bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
@@ -128,11 +148,15 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 		return gerror.Wrap(err, "初始化 Agent yamux 会话失败")
 	}
 	defer session.Close()
+	c.ensureHubPool().MarkConnected(targetURL)
+	if c.OnHubConnected != nil {
+		c.OnHubConnected(targetURL)
+	}
 	if c.edgePool != nil {
 		c.edgePool.ResetVersion()
 	}
 	fmt.Printf("[%s] 已成功建立 Hub 隧道连接：node=%s, hub=%s, gzip=%v\n",
-		time.Now().Format("2006-01-02 15:04:05"), c.NodeUID, c.HubWSURL, supportsGzip)
+		time.Now().Format("2006-01-02 15:04:05"), c.NodeUID, targetURL, supportsGzip)
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -268,8 +292,21 @@ func (c *AgentClient) sendHeartbeat(ctx context.Context, session *yamux.Session,
 		}
 		return
 	}
-	if _, err = ReadControlResponseEnvelope(st); err != nil && hasDataProxy && len(takenDeltas) > 0 {
-		dpHandler.RestoreDataUsageDeltas(takenDeltas)
+	replyEnv, readErr := ReadControlResponseEnvelope(st)
+	if readErr != nil {
+		if hasDataProxy && len(takenDeltas) > 0 {
+			dpHandler.RestoreDataUsageDeltas(takenDeltas)
+		}
+		return
+	}
+	if len(replyEnv.Payload) > 0 {
+		var reply HeartbeatReply
+		if json.Unmarshal(replyEnv.Payload, &reply) == nil && len(reply.HubPeers) > 0 {
+			if changed, total := c.ensureHubPool().UpdateDiscovered(reply.HubPeers); changed {
+				fmt.Printf("[%s] Agent(%s) 已同步集群 Hub 候选列表（共 %d 个入口），断线将自动故障转移\n",
+					time.Now().Format("2006-01-02 15:04:05"), c.NodeUID, total)
+			}
+		}
 	}
 }
 

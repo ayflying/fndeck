@@ -151,6 +151,11 @@ func main() {
 		HubWSURL:   hubWSURL,
 		NodeUID:    nodeUID,
 		AgentToken: agentToken,
+		OnHubConnected: func(activeWSURL string) {
+			if setter, ok := drv.(interface{ SetActiveHubWSURL(string) }); ok {
+				setter.SetActiveHubWSURL(activeWSURL)
+			}
+		},
 		Handler: &monitoredDriver{
 			ControlHandler: drv,
 			sampler:        hostmetrics.New(),

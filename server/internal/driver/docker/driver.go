@@ -286,6 +286,23 @@ func (d *Driver) Stop(_ context.Context) error {
 	return nil
 }
 
+// SetActiveHubWSURL 在 Agent 建连或故障转移至新 Hub 后刷新当前直连下载基准地址。
+func (d *Driver) SetActiveHubWSURL(wsURL string) {
+	wsURL = strings.TrimSpace(wsURL)
+	if wsURL == "" {
+		return
+	}
+	d.mu.Lock()
+	d.hubWSURL = wsURL
+	d.mu.Unlock()
+}
+
+func (d *Driver) activeHubWSURL() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.hubWSURL
+}
+
 // HandleApplyRelease 下载代码包、处理依赖哈希缓存、按安全参数重建容器并根据 min_scale 决定是否立即常驻启动。
 func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec) (*tunnel.ApplyReleaseResult, error) {
 	var (
@@ -314,7 +331,7 @@ func (d *Driver) HandleApplyRelease(ctx context.Context, spec tunnel.ReleaseSpec
 		codeDir = filepath.Join(d.workDir, "apps", fmt.Sprintf("app-%d-v%d", spec.AppID, spec.VersionNo))
 		// 优先基于 Agent 自身已连通的 HubWSURL 推导直连 HTTP 下载地址（如 P2P 内网 IP 或本机回环），
 		// 走独立 HTTP 连接流式拉取与校验，既绕开慢速 FRP 公网转发，也不占用 WS 控制隧道带宽。
-		downloadURL := driver.ResolveArtifactDownloadURL(d.hubWSURL, spec.ArtifactURL)
+		downloadURL := driver.ResolveArtifactDownloadURL(d.activeHubWSURL(), spec.ArtifactURL)
 		if err := driver.DownloadAndExtractBundle(ctx, downloadURL, spec.ArtifactSHA256, codeDir); err != nil {
 			return nil, err
 		}

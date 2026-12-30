@@ -72,14 +72,16 @@ type NodesTabKey = 'hub' | 'compute' | 'gateway' | 'pg' | 'redis';
 
 function resolveTabFromRoute(): NodesTabKey {
   const raw = String(route.params.tab || route.query.tab || '').toLowerCase();
-  if (raw === 'hub' || raw === 'gateway' || raw === 'pg' || raw === 'redis') return raw;
-  return 'compute';
+  if (raw === 'hub') return isSuperAdmin.value ? 'hub' : 'compute';
+  if (raw === 'compute' || raw === 'gateway' || raw === 'pg' || raw === 'redis') return raw;
+  return isSuperAdmin.value ? 'hub' : 'compute';
 }
 
 const activeTab = computed<NodesTabKey>(() => resolveTabFromRoute());
 
 function switchTab(tab: NodesTabKey) {
-  const targetPath = tab === 'compute' ? '/nodes' : `/nodes/${tab}`;
+  const defaultTab: NodesTabKey = isSuperAdmin.value ? 'hub' : 'compute';
+  const targetPath = tab === defaultTab ? '/nodes' : `/nodes/${tab}`;
   if (route.path !== targetPath || Object.keys(route.query).length > 0) {
     void router.push(targetPath);
   }

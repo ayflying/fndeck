@@ -11,8 +11,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gerror"
@@ -27,12 +29,105 @@ const (
 	// 适配 20s 默认心跳间隔，预留 >3 倍容错宽限，防止网络抖动导致多副本归属键误过期。
 	peerOwnerTTL    = 75 * time.Second
 	peerReplicasTTL = 90 * time.Second
+	// 与 autoupdate/hub_consensus.go 保持一致的集群实时存活键前缀，避免循环依赖。
+	hubLiveRegistryPrefix = "fnd:hub:live:"
+	livePeersCacheTTL     = 5 * time.Second
 
 	// HeaderPeerHop 用于限制跨 Hub 转发最多 1 跳，彻底杜绝路由环路。
 	HeaderPeerHop = "X-Fndeck-Peer-Hop"
 	HeaderPeerTs  = "X-Fndeck-Peer-Ts"
 	HeaderPeerSig = "X-Fndeck-Peer-Sig"
 )
+
+type liveHubRecord struct {
+	ID       string `json:"id"`
+	PeerURL  string `json:"peer_url"`
+	Draining bool   `json:"draining"`
+	Online   bool   `json:"online"`
+}
+
+var (
+	livePeersCacheMu sync.RWMutex
+	livePeersCache   []string
+	livePeersCacheAt time.Time
+)
+
+// ListLiveHubPeerURLs 返回集群中当前在线且未进入排空态的 Hub 通讯地址列表（带 5 秒内存缓存），
+// 供心跳回执自动下发给 Agent 与边缘网关实现无感故障转移接力。
+func (h *Hub) ListLiveHubPeerURLs(ctx context.Context) []string {
+	if !h.ClusterMode() {
+		return nil
+	}
+	now := time.Now()
+	livePeersCacheMu.RLock()
+	if !livePeersCacheAt.IsZero() && now.Sub(livePeersCacheAt) < livePeersCacheTTL {
+		out := append([]string(nil), livePeersCache...)
+		livePeersCacheMu.RUnlock()
+		return out
+	}
+	livePeersCacheMu.RUnlock()
+
+	rc := redisclient.Default()
+	if rc == nil {
+		return nil
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	keys, err := redisclient.ScanAllKeys(rCtx, rc, hubLiveRegistryPrefix+"*")
+	seen := make(map[string]struct{}, len(keys)+1)
+	out := make([]string, 0, len(keys)+1)
+	if err == nil {
+		for _, k := range keys {
+			raw, gErr := rc.Get(rCtx, k).Bytes()
+			if gErr != nil || len(raw) == 0 {
+				continue
+			}
+			var rec liveHubRecord
+			if json.Unmarshal(raw, &rec) != nil || rec.Draining {
+				continue
+			}
+			peer := strings.TrimRight(strings.TrimSpace(rec.PeerURL), "/")
+			if peer == "" {
+				peer = strings.TrimRight(strings.TrimSpace(rec.ID), "/")
+			}
+			if peer == "" || (!strings.HasPrefix(peer, "http://") && !strings.HasPrefix(peer, "https://")) {
+				continue
+			}
+			if _, ok := seen[peer]; ok {
+				continue
+			}
+			seen[peer] = struct{}{}
+			out = append(out, peer)
+		}
+	}
+	// 若本机刚启动尚未被扫描到，仍补入自身 PeerURL（仅在列表为空或自身未记录时）
+	if selfPeer := h.PeerURL(); selfPeer != "" && len(out) == 0 {
+		out = append(out, selfPeer)
+	}
+	sort.Strings(out)
+
+	livePeersCacheMu.Lock()
+	livePeersCache = append([]string(nil), out...)
+	livePeersCacheAt = now
+	livePeersCacheMu.Unlock()
+	return out
+}
+
+// BuildHeartbeatReplyPayload 构造下发给 Agent / 边缘网关的心跳确认载荷（仅在集群模式下携带 Hub 列表）。
+func (h *Hub) BuildHeartbeatReplyPayload(ctx context.Context) json.RawMessage {
+	if h == nil {
+		return nil
+	}
+	peers := h.ListLiveHubPeerURLs(ctx)
+	if len(peers) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(HeartbeatReply{HubPeers: peers})
+	if err != nil {
+		return nil
+	}
+	return raw
+}
 
 // releaseOwnerScript 仅在当前键仍指向本实例 PeerURL 时才删除，防止滚动发布期间误删新副本的归属记录。
 var releaseOwnerScript = redis.NewScript(`

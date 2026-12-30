@@ -641,11 +641,12 @@ func (h *Hub) acceptAgentStreams(as *agentSession, hbCb HeartbeatCallback) {
 				as.mu.Unlock()
 				h.syncPeerAgentRuntime(context.Background(), as.nodeUID, curMeta, totalConns, byApp)
 
-				// 先回复心跳确认并释放 yamux 流，再执行主库状态落盘，
+				// 先回复心跳确认（集群模式下附带在线 Hub 列表供 Agent 自动故障转移）并释放 yamux 流，再执行主库状态落盘，
 				// 避免磁盘短暂抖动导致 Agent 心跳 5s 超时或流堆积。
 				_ = WriteControlResponseEnvelope(st, ControlEnvelope{
 					ReqID:   env.ReqID,
 					Command: CmdHeartbeat,
+					Payload: h.BuildHeartbeatReplyPayload(context.Background()),
 				}, as.supportsGzip)
 				_ = st.Close()
 				if hbCb != nil {

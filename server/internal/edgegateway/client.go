@@ -44,6 +44,7 @@ type HubClient struct {
 	Updater         *selfupdate.Manager
 
 	sampler  *hostmetrics.Sampler
+	hubPool  *tunnel.HubEndpointPool
 	capMu    sync.Mutex
 	capCache selfupdate.Capability
 	capAt    time.Time
@@ -55,41 +56,61 @@ type HubClient struct {
 
 // NewHubClient 创建边缘网关到 Hub 的控制面长连接客户端。
 func NewHubClient(hubWSURL, gatewayUID, gatewayToken string, store *Store, agentHub *tunnel.Hub) *HubClient {
+	trimmed := strings.TrimSpace(hubWSURL)
 	return &HubClient{
-		HubWSURL:     strings.TrimSpace(hubWSURL),
+		HubWSURL:     trimmed,
 		GatewayUID:   strings.TrimSpace(gatewayUID),
 		GatewayToken: strings.TrimSpace(gatewayToken),
 		Store:        store,
 		AgentHub:     agentHub,
 		sampler:      hostmetrics.New(),
+		hubPool:      tunnel.NewHubEndpointPool(trimmed, "/gateway/connect"),
 	}
 }
 
-// RunForever 持续维持与 Hub 的控制通道，断线后按指数退避（1s → 最大 30s）自动重连，
+func (c *HubClient) ensureHubPool() *tunnel.HubEndpointPool {
+	if c.hubPool == nil {
+		c.hubPool = tunnel.NewHubEndpointPool(c.HubWSURL, "/gateway/connect")
+	}
+	return c.hubPool
+}
+
+// RunForever 持续维持与 Hub 的控制通道，断线时优先 300ms 快速故障转移至集群其他在线 Hub，
+// 仅当一整轮全部候选 Hub 均不可达时按指数退避（1s → 最大 30s）自动重连，
 // 重连期间边缘网关仍依靠本地内存快照与已连 Agent 隧道持续对外提供线上业务服务。
 func (c *HubClient) RunForever(ctx context.Context) {
+	pool := c.ensureHubPool()
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		targetURL := pool.NextTarget()
+		if targetURL == "" {
+			targetURL = c.HubWSURL
+		}
 		start := time.Now()
-		err := c.connectAndServe(ctx)
+		err := c.connectAndServe(ctx, targetURL)
 		if ctx.Err() != nil {
 			return
 		}
 		if time.Since(start) > 30*time.Second {
 			backoff = time.Second
 		}
+		fastRetry, nextTarget, total := pool.MarkFailure()
+		waitDur := backoff
+		if fastRetry {
+			waitDur = 300 * time.Millisecond
+		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[%s] 边缘网关(%s) 与 Hub 控制通道断开：%v（%s 后自动重连，本地业务继续服务）\n",
-				time.Now().Format("2006-01-02 15:04:05"), c.GatewayUID, err, backoff)
+			fmt.Fprintf(os.Stderr, "[%s] 边缘网关(%s) 与 Hub(%s) 控制通道断开：%v（%s，本地业务继续服务）\n",
+				time.Now().Format("2006-01-02 15:04:05"), c.GatewayUID, targetURL, err, tunnel.FormatFailoverWait(fastRetry, nextTarget, total, backoff))
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backoff):
-			if backoff < 30*time.Second {
+		case <-time.After(waitDur):
+			if !fastRetry && backoff < 30*time.Second {
 				backoff *= 2
 				if backoff > 30*time.Second {
 					backoff = 30 * time.Second
@@ -99,7 +120,7 @@ func (c *HubClient) RunForever(ctx context.Context) {
 	}
 }
 
-func (c *HubClient) connectAndServe(ctx context.Context) error {
+func (c *HubClient) connectAndServe(ctx context.Context, targetURL string) error {
 	header := http.Header{}
 	header.Set("X-Gateway-ID", c.GatewayUID)
 	header.Set("X-Gateway-Token", c.GatewayToken)
@@ -107,7 +128,7 @@ func (c *HubClient) connectAndServe(ctx context.Context) error {
 	tunnel.ApplyTunnelCapabilityHeader(header)
 
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
-	ws, resp, err := dialer.DialContext(ctx, c.HubWSURL, header)
+	ws, resp, err := dialer.DialContext(ctx, targetURL, header)
 	if err != nil {
 		if resp != nil {
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
@@ -137,9 +158,10 @@ func (c *HubClient) connectAndServe(ctx context.Context) error {
 	c.session = session
 	c.supportsGzip = supportsGzip
 	c.mu.Unlock()
+	c.ensureHubPool().MarkConnected(targetURL)
 
 	fmt.Printf("[%s] 纯边缘网关已接入 Hub 中枢：gateway=%s, hub=%s, gzip=%v\n",
-		time.Now().Format("2006-01-02 15:04:05"), c.GatewayUID, c.HubWSURL, supportsGzip)
+		time.Now().Format("2006-01-02 15:04:05"), c.GatewayUID, targetURL, supportsGzip)
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -292,7 +314,13 @@ func (c *HubClient) sendHeartbeat(ctx context.Context, state *gwHeartbeatDeltaSt
 	}
 	hbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_ = c.callHub(hbCtx, tunnel.GwCmdHeartbeat, hb, nil)
+	var reply tunnel.HeartbeatReply
+	if err := c.callHub(hbCtx, tunnel.GwCmdHeartbeat, hb, &reply); err == nil && len(reply.HubPeers) > 0 {
+		if changed, total := c.ensureHubPool().UpdateDiscovered(reply.HubPeers); changed {
+			fmt.Printf("[%s] 边缘网关(%s) 已同步集群 Hub 候选列表（共 %d 个入口），断线将自动故障转移\n",
+				time.Now().Format("2006-01-02 15:04:05"), c.GatewayUID, total)
+		}
+	}
 }
 
 func (c *HubClient) handleHubStream(st *yamux.Stream, supportsGzip bool) {
