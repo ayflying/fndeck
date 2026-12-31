@@ -116,6 +116,22 @@ func (s *Service) DeployFiles(ctx context.Context, appID, userID int64, files ma
 	return s.commitStaticVersion(ctx, appID, userID, rawMap, spaFallback, note)
 }
 
+// DeployBytes 直接将字节内容映射发布为新静态版本（供归档解压、分片 file_uploads 与内联 files 合并发布复用）。
+func (s *Service) DeployBytes(ctx context.Context, appID, userID int64, files map[string][]byte, spaFallback bool, note string) (*SiteVersionView, error) {
+	if len(files) == 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "静态站点文件映射不能为空")
+	}
+	rawMap := make(map[string][]byte, len(files))
+	for rawPath, data := range files {
+		cleanPath, err := appstorage.NormalizeFilePath(rawPath)
+		if err != nil {
+			return nil, gerror.Wrapf(err, "静态文件路径 %q 不合法", rawPath)
+		}
+		rawMap[cleanPath] = data
+	}
+	return s.commitStaticVersion(ctx, appID, userID, rawMap, spaFallback, note)
+}
+
 // DeployZip 解压前端构建产物 zip 压缩包并发布为新静态版本（自动剥离单层顶层目录如 dist/）。
 func (s *Service) DeployZip(ctx context.Context, appID, userID int64, zipBytes []byte, spaFallback bool, note string) (*SiteVersionView, error) {
 	if len(zipBytes) == 0 {

@@ -1,6 +1,6 @@
 # fndeck REST API、内置数据接口与 MCP 契约
 
-> 文档状态：已同步当前生产实现（迁移 `000022`；含纯边缘单入口网关自上报、纯 Docker 跨机多实例与粘性路由、运行期 `/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与 Token 内存缓存、PG/Redis 纯代理收敛与托管数据节点 Agent 就近数据代理、单条 SQL 1-RTT 直跑与内存缓存优化、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏与完整 13 个 MCP 工具集）  
+> 文档状态：已同步当前生产实现（迁移 `000024`；含纯边缘单入口网关自上报、纯 Docker 跨机多实例与粘性路由、运行期 `/data/v1/endpoints` 自发现、O(1) Lua 原子 KV 与 Token 内存缓存、PG/Redis 纯代理收敛与托管数据节点 Agent 就近数据代理、单条 SQL 1-RTT 直跑与内存缓存优化、应用级协作者与用户搜索、PAT 作用空间动态调整、SQL 代理安全护栏、云存储与 MCP 全链路分片上传与完整 13 个 MCP 工具集）  
 > 目标：统一定义面向开发者/CLI 的 REST API、面向 AI 的 MCP 工具集，以及面向项目代码的内置数据与服务发现 API 契约。  
 > 实现约定：全部 REST 接口按 GoFrame v2 规范在 `server/api/*/v1/*.go` 定义请求/响应结构体（含 `g.Meta` 路由、HTTP 方法与 `v:` 校验规则），通过 `gf gen ctrl` 生成接口与控制器骨架，并使用 GoFrame 标准响应中间件统一包装返回。
 
@@ -111,8 +111,8 @@
 | `GET` | `/apps/{app}/migrations` | 查询应用当前进行中的迁移任务实时进度/阶段日志以及历史迁移审计记录 | `viewer+` |
 | `GET/POST/DELETE` | `/apps/{app}/members[/{userId}]` | 查询、添加/更新或移除单个应用的直接协作者（`developer` / `viewer`），仅授予当前应用访问权限且不暴露同空间其他应用 | `viewer+` / `workspace_owner` |
 | `DELETE` | `/apps/{app}` | 彻底销毁应用并自动回收容器、代码包、KV、独立 PG Schema/角色、云存储、静态托管、环境变量、域名证书、定时任务与残留锁/缓存 | `workspace_owner` |
-| `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单触发热加载发版（支持 `files` 内联映射或通过短效直传通道获得的 `upload_id`） | `developer+` |
-| `PUT/POST` | `/internal/deploy-uploads/{uploadId}` | 短效一次性部署归档直传入口（HMAC 签名校验、支持 `.tar.gz` / `.zip`、单包最大 64MB、无需长期 PAT、发布后即焚；支持整包直传或按分片上传：`?part=1..N` 单片上限 8MB、推荐 512KB，支持乱序与重试幂等覆盖，完成后调用 `?complete=1&total_parts=N[&sha256=...]` 服务端校验合并并自动清理分片） | 签名直链 |
+| `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单触发热加载发版（支持 `files` 内联映射、`file_uploads` 单文件分片映射或通过短效直传通道获得的 `upload_id`） | `developer+` |
+| `PUT/POST` | `/internal/deploy-uploads/{uploadId}` | 短效一次性上传直传入口（HMAC 签名校验、支持 `code`/`static` 压缩包与 `file` 任意单文件、单次最大 64MB、无需长期 PAT、消费后即焚；支持整包直传或按分片上传：`?part=1..N` 单片上限 8MB、推荐 512KB，支持乱序与重试幂等覆盖，完成后调用 `?complete=1&total_parts=N[&sha256=...]` 服务端校验合并并自动清理分片） | 签名直链 |
 | `POST` | `/apps/{app}/releases/image` | 提交自定义镜像地址与启动参数发版（需开启对应权限） | `developer+` |
 | `GET` | `/apps/{app}/releases/{release}/files` | 按发布版本 ID（非版本号）读取该应用代码归档，返回 `release` 摘要和按路径排序的 `files` 列表。每项含 `path`、原始字节数 `size`、`binary` 和 `content`（文本为 UTF-8，二进制为无前缀 Base64） | `viewer+` |
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |
@@ -227,15 +227,15 @@ Hub 直接暴露标准 MCP 端点（支持 **Streamable HTTP / SSE**，通过 PA
 | `list_nodes` | 无 | `workspace` | 有权使用的节点池列表、驱动类型、在线节点数、剩余配额 |
 | `list_apps` | 无 | `workspace` | 应用摘要列表（`name`, `url`, `status`, `replicas`, `pool`, `postgres_enabled`, `active_plan`）；全局 PAT 省略 `workspace` 或传 `"*"` 时跨全部有权访问的工作空间（含单应用协作）聚合列出 |
 | `create_app` | `slug` | `workspace`, `pool_slug`(留空自动选首个在线节点池), `mode`(`code`/`image`, 默认 `code`), `runtime`(`node`/`bun`/`python`, `code` 轨道默认 `node`), `auth_mode`(`public`/`token`, 默认 `public`), `enable_postgres`(默认 `false`) | 新建应用摘要（含公网 `url`、绑定免费套餐 `active_plan`）与可选 `access_token`。**强制绑定平台免费套餐且关闭超额按量（零扣费）**，受用户组免费应用数与节点池权限约束；单应用协作者不能在他人空间新建应用 |
-| `prepare_deploy_upload` | `app`, `target`(`code`/`static`) | `workspace` | `upload_id`, `upload_url`, `expires_at`, `max_bytes`, `chunked_upload`, `upload_examples`（签发 10 分钟有效、用完即焚的直传链接，支持大体积代码目录与前端构建产物 `.tar.gz`/`.zip` 整包直传或分片上传） |
-| `deploy_code` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（数据访问可按需二选一：免驱动 `FNDECK_DATA_URL` HTTP 代理，或标准驱动直连 Agent 线协议代理 `DATABASE_URL`/`FNDECK_PG_*` 与 `REDIS_URL`/`FNDECK_REDIS_*`；源码兼容标准 Fetch/WebSocket 与 FastAPI/Flask） |
+| `prepare_deploy_upload` | `app`, `target`(`code`/`static`/`file`) | `workspace`, `action`(`prepare`/`upload_part`/`complete`, 默认 `prepare`), `upload_id`, `part`(1..256), `data_base64` / `data_text`, `total_parts`, `sha256` | 统一分片上传入口：① `action=prepare`（默认）签发 `upload_id`、HTTP 分片直传 URL 与 512KB 分片上传脚本；② 无终端时可直接在同工具传 `action=upload_part` 逐片上传并传 `action=complete` 合并校验，与 HTTP 分片通道完全互通 |
+| `deploy_code` | `app`（`files`、`file_uploads` 与 `upload_id` 至少传一项，支持组合） | `files`, `file_uploads`(`相对路径 -> target=file 的 upload_id`), `upload_id`, `dependencies`(依赖清单), `entry`, `note` | `release_id`, `status`, `url`, `deps_cache_hit`, `build_logs`（数据访问可按需二选一：免驱动 `FNDECK_DATA_URL` HTTP 代理含 `/data/v1/files/multipart` 云存储分片上传，或标准驱动直连 Agent 线协议代理 `DATABASE_URL`/`FNDECK_PG_*` 与 `REDIS_URL`/`FNDECK_REDIS_*`；源码兼容标准 Fetch/WebSocket 与 FastAPI/Flask） |
 | `deploy_image` | `app`, `image` | `port`(主端口，默认 `8080`), `port_routes`(可选多端口路径映射数组 `[{"path":"/api","port":8081}]`，仅纯 Docker 节点生效), `command`, `note` | `release_id`, `status`, `url`（自动注入 HTTP 代理与原生 PG/Redis 线协议代理环境变量，第三方开源镜像无需改造即可接入平台内置 PG/Redis） |
 | `set_env` | `app`, `vars`(键值对；值为 `null` 表示删除；值中支持 `${FNDECK_PG_HOST}`、`${FNDECK_PG_PASS}`、`${DATABASE_URL}`、`${REDIS_URL}` 等占位符起别名或自定义拼接格式) | `apply`(默认 `true`，保存后自动对已发布应用触发零停机滚动生效，传 `false` 仅写库) | 已生效的键名列表及 `applied`/`apply_message` |
 | `query_kv` | `app`, `action`(`list`/`get`/`set`/`delete`) | `key`, `prefix`, `value` | 对应 KV 结果（自动适配 Redis/PG 后端，方便 AI 联调验证） |
 | `query_app_sql` | `app`, `sql` | `params`(参数数组), `statements`(多语句事务批处理), `enable_postgres`(未开启时可自动补开) | `columns`, `rows`, `rows_affected`, `truncated`（方便 AI 直接在应用独立 Schema 建表、跑迁移与查库验收） |
 | `get_logs` | `app` | `lines`(默认 `100`), `type`(`runtime`/`build`) | 按时间排序的日志文本（已自动脱敏环境变量值） |
 | `manage_cron` | `app`, `action`(`list`/`create`/`update`/`delete`/`run`) | `cron_id`, `name`, `schedule`, `timezone`, `http_method`, `target_path`, `payload_json`, `enabled` | 定时任务配置或立即手动触发的状态码、耗时与响应体预览 |
-| `deploy_static` | `app`（`files` 与 `upload_id` 二选一） | `files`, `upload_id`, `spa_fallback`(默认 `true`), `note` | 前端静态网页托管版本号、文件总数与总字节数（零容器直出，混合部署时 `/api/*` 与 WebSocket `Upgrade` 握手自动透传后端） |
+| `deploy_static` | `app`（`files`、`file_uploads` 与 `upload_id` 至少传一项，支持组合） | `files`, `file_uploads`(`相对路径 -> target=file 的 upload_id`), `upload_id`, `patch`(默认 `false`，`true` 时基于现网增量更新), `spa_fallback`(默认 `true`), `note` | 前端静态网页托管版本号、文件总数与总字节数（零容器直出，混合部署时 `/api/*` 与 WebSocket `Upgrade` 握手自动透传后端） |
 
 > 权限与防误操作护栏：
 > - **单应用协作者完整可用**：被邀请为单应用 `developer` / `viewer` 协作者的成员，可使用全局 PAT 或限定于该协作空间的 PAT 接入 MCP；调用应用级工具省略 `workspace` 时会自动在全部有权访问的空间（含协作空间）按 `app` 唯一定位（跨空间同名时提示显式指定 `workspace`），且永远无法越权操作同空间其他应用。

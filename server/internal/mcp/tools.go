@@ -67,28 +67,36 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "prepare_deploy_upload",
-			"description": "为大体积代码目录、压缩构建产物（>20KB）或含二进制资源的前端 dist 签发一次性短效直传 URL（支持 .tar.gz / .zip，最大 64MB，同时支持整包直传与分片上传合并以穿透反代大小限制与弱网续传，有效期 10 分钟、用完即焚、不暴露长期 PAT）。上传完成后将 upload_id 传给 deploy_code 或 deploy_static 即可发布。",
+			"description": "统一分片上传入口，覆盖大体积代码目录（target=code）、前端静态构建产物（target=static）与任意单个大文件/二进制资源（target=file），最大 64MB、有效期 10 分钟、用完即焚、不暴露长期 PAT。通过 action 控制三步流程（默认 prepare，兼容旧调用）：① action=prepare（默认）签发 upload_id 与 HTTP 分片直传 URL（默认推荐 512KB/片，单片最大 8MB、最多 256 片）；② 有终端可直接 HTTP PUT ?part=1..N + POST ?complete=1&total_parts=N，无终端可直接在本工具传 action=upload_part（带 upload_id、part 与 data_base64/data_text）逐片上传（支持乱序与幂等重传）；③ 无终端模式下传 action=complete（带 upload_id、total_parts、可选 sha256）完成服务端校验合并。完成后将 upload_id 传给 deploy_code（upload_id 或 file_uploads）或 deploy_static（upload_id 或 file_uploads）。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app", "target"},
 				"properties": map[string]any{
-					"workspace": map[string]any{"type": "string", "description": "可选工作空间 slug"},
-					"app":       map[string]any{"type": "string", "description": "目标应用 slug"},
-					"target":    map[string]any{"type": "string", "enum": []string{"code", "static"}, "description": "上传用途：code 用于 deploy_code（后端云函数代码），static 用于 deploy_static（前端静态站点产物）"},
+					"workspace":   map[string]any{"type": "string", "description": "可选工作空间 slug"},
+					"app":         map[string]any{"type": "string", "description": "目标应用 slug"},
+					"target":      map[string]any{"type": "string", "enum": []string{"code", "static", "file"}, "description": "上传用途：code（后端代码 .tar.gz/.zip 压缩包）、static（前端静态站点 .tar.gz/.zip 压缩包）或 file（任意单个大文件/二进制资源，供 file_uploads 使用）"},
+					"action":      map[string]any{"type": "string", "enum": []string{"prepare", "upload_part", "complete"}, "description": "操作步骤：prepare（默认，签发 upload_id 与分片直传 URL）、upload_part（通过 MCP 直接上传单个分片）、complete（触发服务端分片校验合并并清理临时碎片）"},
+					"upload_id":   map[string]any{"type": "string", "description": "action=upload_part / complete 时必填，由 action=prepare 返回的短效上传凭证 ID"},
+					"part":        map[string]any{"type": "integer", "description": "action=upload_part 时必填，分片序号（从 1 开始，最大 256）"},
+					"data_base64": map[string]any{"type": "string", "description": "action=upload_part 时与 data_text 二选一：该分片原始字节的标准 Base64 编码（推荐原始分片 ≤ 512KB）"},
+					"data_text":   map[string]any{"type": "string", "description": "action=upload_part 时与 data_base64 二选一：该分片的 UTF-8 文本内容"},
+					"total_parts": map[string]any{"type": "integer", "description": "action=complete 时必填，总分片数量（1..256）"},
+					"sha256":      map[string]any{"type": "string", "description": "action=complete 时可选，合并后整包/整文件的 SHA-256 十六进制摘要校验值"},
 				},
 			},
 		},
 		{
 			"name":        "deploy_code",
-			"description": "发布热加载后端代码并秒级上线。支持两种提交方式（二选一）：① 小体量源码（<20KB）直接传 files；② 大体量目录/打包产物请先调 prepare_deploy_upload(target=\"code\") 直传 .tar.gz/.zip 后传 upload_id（归档内含 package.json/requirements.txt 时自动识别依赖）。前后端混合项目建议前端构建产物走 deploy_static（零容器直出，/api/* 与 WebSocket Upgrade 自动穿透后端）、后端逻辑走 deploy_code。运行期数据与云存储能力：① 免驱动 HTTP 代理（FNDECK_DATA_URL + Bearer FNDECK_DATA_TOKEN）：/data/v1/sql（PG Schema）、/data/v1/kv（KV）、以及应用专属云存储 /data/v1/files（PUT ?path=&public=true|false 上传原始流、GET 列表、GET /download?path= 读取、POST /sign 签发私有直链、DELETE ?path= 删除；容器本地磁盘无状态，图片/附件请存云存储）；② 原生 PG/Redis 协议代理（自动注入 DATABASE_URL / FNDECK_PG_* 与 REDIS_URL / FNDECK_REDIS_*）。源码兼容 Bun/Node 标准 export default { fetch(req, envOrServer, ctx), websocket?: { open, message, close } }（支持 ctx.upgrade(req, { data }) 或 server.upgrade(req, { data })）、Vercel (req,res)、AWS Lambda / SCF 与 Python FastAPI / Flask。",
+			"description": "发布热加载后端代码并秒级上线。支持三种提交方式（可组合）：① 小体量源码（<20KB）直接传 files；② 大体量目录/打包产物请先调 prepare_deploy_upload(target=\"code\") 通过 HTTP 分片直传或同工具 action=upload_part/complete 分片上传 .tar.gz/.zip 后传 upload_id（归档内含 package.json/requirements.txt 时自动识别依赖）；③ 单个大文件/二进制资源可先调 prepare_deploy_upload(target=\"file\") 分片上传后通过 file_uploads 映射合入。前后端混合项目建议前端构建产物走 deploy_static（零容器直出，/api/* 与 WebSocket Upgrade 自动穿透后端）、后端逻辑走 deploy_code。运行期数据与云存储能力：① 免驱动 HTTP 代理（FNDECK_DATA_URL + Bearer FNDECK_DATA_TOKEN）：/data/v1/sql（PG Schema）、/data/v1/kv（KV）、以及应用专属云存储 /data/v1/files（小文件 PUT ?path=&public=true|false，大文件分片走 POST /multipart → PUT /multipart?upload_id=&part= → POST /multipart/complete，GET 列表、GET /download?path= 读取、POST /sign 签发私有直链、DELETE ?path= 删除；容器本地磁盘无状态，图片/附件请存云存储）；② 原生 PG/Redis 协议代理（自动注入 DATABASE_URL / FNDECK_PG_* 与 REDIS_URL / FNDECK_REDIS_*）。源码兼容 Bun/Node 标准 export default { fetch(req, envOrServer, ctx), websocket?: { open, message, close } }（支持 ctx.upgrade(req, { data }) 或 server.upgrade(req, { data })）、Vercel (req,res)、AWS Lambda / SCF 与 Python FastAPI / Flask。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app"},
 				"properties": map[string]any{
 					"workspace":    map[string]any{"type": "string"},
 					"app":          map[string]any{"type": "string"},
-					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "小体量源码相对路径到内容映射（与 upload_id 二选一；文本代码直接传原文，二进制资源可传 base64: 前缀并禁止传空 base64:）"},
-					"upload_id":    map[string]any{"type": "string", "description": "通过 prepare_deploy_upload(target=\"code\") 上传归档后获得的短效上传 ID（大体积推荐，与 files 二选一）"},
+					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "小体量源码相对路径到内容映射（文本代码直接传原文，二进制资源可传 base64: 前缀并禁止传空 base64:）"},
+					"file_uploads": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "可选：通过 prepare_deploy_upload(target=\"file\") 分片上传并合并完成的单文件映射（相对路径 -> upload_id），可单独使用或与 files/upload_id 合并"},
+					"upload_id":    map[string]any{"type": "string", "description": "通过 prepare_deploy_upload(target=\"code\") 分片或直传归档后获得的短效上传 ID（大体积推荐）"},
 					"dependencies": map[string]any{"type": "string"},
 					"entry":        map[string]any{"type": "string"},
 					"note":         map[string]any{"type": "string"},
@@ -196,15 +204,17 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "deploy_static",
-			"description": "部署前端静态网页站点（任意 code/image 应用均可零容器托管前端；与后端云函数同域混合部署时，/api/* 与 WebSocket Upgrade 握手自动透传后端，其余路径优先直出静态文件并支持 SPA 回退）。支持两种方式（二选一）：① 少量文本静态页直接传 files；② 前端构建产物目录（如 dist/、含压缩 JS/CSS 或图片/WASM 二进制）请先调 prepare_deploy_upload(target=\"static\") 直传 .tar.gz/.zip 后传 upload_id。",
+			"description": "部署前端静态网页站点（任意 code/image 应用均可零容器托管前端；与后端云函数同域混合部署时，/api/* 与 WebSocket Upgrade 握手自动透传后端，其余路径优先直出静态文件并支持 SPA 回退）。支持三种方式（可组合）：① 少量文本静态页直接传 files；② 前端构建产物目录（如 dist/、含压缩 JS/CSS 或图片/WASM 二进制）请先调 prepare_deploy_upload(target=\"static\") 通过 HTTP 分片直传或同工具 action=upload_part/complete 分片上传 .tar.gz/.zip 后传 upload_id；③ 单个大静态文件可先调 prepare_deploy_upload(target=\"file\") 分片上传后通过 file_uploads 提交（配合 patch=true 可增量替换单个大文件，保留其余已有文件）。",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"app"},
 				"properties": map[string]any{
 					"workspace":    map[string]any{"type": "string"},
 					"app":          map[string]any{"type": "string"},
-					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "相对路径到文本或 base64: 前缀二进制映射（与 upload_id 二选一）"},
-					"upload_id":    map[string]any{"type": "string", "description": "通过 prepare_deploy_upload(target=\"static\") 上传归档后获得的短效上传 ID（构建产物推荐，与 files 二选一）"},
+					"files":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "相对路径到文本或 base64: 前缀二进制映射"},
+					"file_uploads": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "可选：通过 prepare_deploy_upload(target=\"file\") 分片上传并合并完成的单文件映射（相对路径 -> upload_id），可与 files/upload_id 合并或配合 patch=true 增量更新"},
+					"upload_id":    map[string]any{"type": "string", "description": "通过 prepare_deploy_upload(target=\"static\") 分片或直传归档后获得的短效上传 ID（构建产物推荐）"},
+					"patch":        map[string]any{"type": "boolean", "description": "是否基于当前已生效静态站点增量更新（默认 false 全量发布；true 时仅新增/覆盖 files 与 file_uploads 指定路径，保留其余文件）"},
 					"spa_fallback": map[string]any{"type": "boolean", "description": "未命中路径是否回退至 index.html（默认 true）"},
 					"note":         map[string]any{"type": "string"},
 				},
@@ -278,6 +288,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			Workspace    string            `json:"workspace"`
 			App          string            `json:"app"`
 			Files        map[string]string `json:"files"`
+			FileUploads  map[string]string `json:"file_uploads"`
 			UploadId     string            `json:"upload_id"`
 			Dependencies string            `json:"dependencies"`
 			Entry        string            `json:"entry"`
@@ -294,6 +305,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			Ws:           ws,
 			App:          args.App,
 			Files:        args.Files,
+			FileUploads:  args.FileUploads,
 			UploadId:     args.UploadId,
 			Dependencies: args.Dependencies,
 			Entry:        args.Entry,

@@ -62,7 +62,7 @@
 | **内置云开发数据层** | Redis/PG 双后端原子 KV、PG JSONB 轻量集合、独立 PG Schema（HTTP SQL 事务代理 + 付费套餐可计费 `DATABASE_URL` 直连）、应用云存储 `/data/v1/files`、独立 PG/Redis 数据资源池纳管与一键全量跨池迁移 |
 | **安全边界与多层防线** | 泛域名隔离（`<app>-<ws>.fn.<domain>`）、入口 WAF/CC 清洗全网秒级联防广播、响应头清洗防跨子域 Cookie 投毒、Docker 双链 `iptables` 宿主与出站隔离（`FNDECK-APP-EGRESS`/`INPUT`，最小权限 `cap_add: [NET_ADMIN]`）、K3s `NetworkPolicy`、AES-256-GCM 密文环境变量与日志自动脱敏 |
 | **多租户、协作与计费** | 多用户 + 工作空间级 / 单应用级双层协作者 RBAC（支持按昵称/用户名/邮箱搜索选人）、多空间动态作用域 PAT、OIDC 单点登录、自定义域名原生 SNI HTTPS 热加载、分布式防重 Cron、应用级包月套餐 + 超额转按量计费、独立两级防刷保护、OTLP 费用去向分析与 Webhook 主动告警 |
-| **多端统一入口** | **MCP 服务端（13 个核心工具）**、标准 REST API（OpenAPI）、**`fndeckctl` CLI**、**Vue 3 全屏管理控制台** |
+| **多端统一入口** | **MCP 服务端（13 个核心工具，全量上传支持分片）**、标准 REST API（OpenAPI）、**`fndeckctl` CLI**、**Vue 3 全屏管理控制台** |
 
 ---
 
@@ -118,7 +118,7 @@ cp docker-compose.example.yaml docker-compose.yaml
 Hub 直接暴露标准 MCP 端点（支持 Streamable HTTP / SSE，凭个人访问令牌 `PAT` 鉴权；`fndeckctl mcp stdio` 支持本地 Stdio 桥接），内置 **13 个核心工具**：
 
 - **发现与创建**：`list_workspaces`、`list_nodes`、`list_apps`、`create_app`（强制免费版且关闭超额按量，零误扣费风险）
-- **构建与发布**：`prepare_deploy_upload`（支持大包直传与分片上传）、`deploy_code`、`deploy_image`、`deploy_static`
+- **构建与发布（全量支持分片上传）**：`prepare_deploy_upload`（支持 `code`/`static`/`file` 三类目标，兼具 HTTP 分片直传与同工具 `action=upload_part/complete` 分片合并）、`deploy_code`、`deploy_image`、`deploy_static`
 - **配置、数据与排障**：`set_env`、`query_kv`、`query_app_sql`、`get_logs`（自动密钥脱敏）、`manage_cron`
 
 **典型 4 步闭环**：

@@ -45,32 +45,61 @@ func (s *Service) DeployCode(ctx context.Context, req *v1.DeployCodeReq) (*v1.De
 
 	nextVer := s.nextVersionNo(ctx, appRec.Id)
 	var (
-		bundle        *artifact.BundleResult
-		uploadRelPath string
+		bundle          *artifact.BundleResult
+		cleanupRelPaths []string
 	)
-	if uid := strings.TrimSpace(req.UploadId); uid != "" {
-		rawArchive, relPath, loadErr := s.artifactSvc.LoadUploadedArchive(ctx, appRec.Id, artifact.UploadTargetCode, uid)
-		if loadErr != nil {
-			return nil, loadErr
-		}
-		uploadRelPath = relPath
-		extracted, extErr := artifact.ExtractArchiveFiles(rawArchive, true, req.Entry)
-		if extErr != nil {
-			return nil, extErr
-		}
-		bundle, err = s.artifactSvc.SaveCodeBundleBytes(appRec.Id, nextVer, appRec.Runtime, extracted, req.Dependencies, req.Entry)
-	} else {
+	uid := strings.TrimSpace(req.UploadId)
+	if uid == "" && len(req.FileUploads) == 0 {
 		if len(req.Files) == 0 {
-			return nil, gerror.NewCode(gcode.CodeValidationFailed, "请提供 files 代码文件映射，或先调用 prepare_deploy_upload 上传归档后传入 upload_id")
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "请提供 files 代码文件映射、file_uploads 分片文件映射，或先调用 prepare_deploy_upload(target=\"code\") 上传归档后传入 upload_id")
 		}
 		bundle, err = s.artifactSvc.SaveCodeBundle(appRec.Id, nextVer, appRec.Runtime, req.Files, req.Dependencies, req.Entry)
+	} else {
+		merged := make(map[string][]byte, len(req.Files)+len(req.FileUploads))
+		if uid != "" {
+			rawArchive, relPath, loadErr := s.artifactSvc.LoadUploadedArchive(ctx, appRec.Id, artifact.UploadTargetCode, uid)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			cleanupRelPaths = append(cleanupRelPaths, relPath)
+			extracted, extErr := artifact.ExtractArchiveFiles(rawArchive, true, req.Entry)
+			if extErr != nil {
+				return nil, extErr
+			}
+			for rel, data := range extracted {
+				merged[rel] = data
+			}
+		}
+		for k, v := range req.Files {
+			decoded, decErr := artifact.DecodeInlineFileContent(k, v)
+			if decErr != nil {
+				return nil, decErr
+			}
+			merged[k] = decoded
+		}
+		for rawPath, fileUploadID := range req.FileUploads {
+			fuid := strings.TrimSpace(fileUploadID)
+			if fuid == "" {
+				return nil, gerror.NewCodef(gcode.CodeValidationFailed, "file_uploads[%q] 对应的 upload_id 不能为空", rawPath)
+			}
+			rawFile, relPath, loadErr := s.artifactSvc.LoadUploadedArchive(ctx, appRec.Id, artifact.UploadTargetFile, fuid)
+			if loadErr != nil {
+				return nil, gerror.Wrapf(loadErr, "读取分片上传文件 %q 失败", rawPath)
+			}
+			cleanupRelPaths = append(cleanupRelPaths, relPath)
+			merged[rawPath] = rawFile
+		}
+		if len(merged) == 0 {
+			return nil, gerror.NewCode(gcode.CodeValidationFailed, "代码文件映射不能为空")
+		}
+		bundle, err = s.artifactSvc.SaveCodeBundleBytes(appRec.Id, nextVer, appRec.Runtime, merged, req.Dependencies, req.Entry)
 	}
 	if err != nil {
 		return nil, err
 	}
-	// 归档已安全提取并生成正式版本包，立即焚毁临时上传对象不留垃圾
-	if uploadRelPath != "" {
-		s.artifactSvc.DeleteUploadedArchive(ctx, uploadRelPath)
+	// 归档与分片文件已安全提取并生成正式版本包，立即焚毁临时上传对象不留垃圾
+	for _, rel := range cleanupRelPaths {
+		s.artifactSvc.DeleteUploadedArchive(ctx, rel)
 	}
 
 	releaseID, err := dao.AppReleases.Ctx(ctx).Data(do.AppReleases{

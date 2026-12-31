@@ -14,6 +14,7 @@ import (
 
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
 	"github.com/ayflying/fndeck/server/internal/service/appstorage"
+	"github.com/ayflying/fndeck/server/internal/service/artifact"
 	"github.com/ayflying/fndeck/server/internal/service/billing"
 	svcMiddleware "github.com/ayflying/fndeck/server/internal/service/middleware"
 	"github.com/ayflying/fndeck/server/internal/service/telemetry"
@@ -22,6 +23,7 @@ import (
 // registerFileRoutes 注册应用云存储的公开/签名直链入口以及面向运行期代码的 /data/v1/files 接口。
 func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 	storageSvc := appstorage.New()
+	artifactSvc := artifact.New()
 
 	// 1. 公开与短期签名直链下载入口：GET /files/{app_id}/{path...}
 	s.BindHandler("GET:/files/:app_id/*file_path", func(r *ghttp.Request) {
@@ -270,6 +272,160 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 			}
 			r.Response.WriteJson(g.Map{"code": 0, "message": "", "data": g.Map{"deleted": true}})
 		})
+
+		// 大文件分片上传 Step 1：签发短效 upload_id（POST /data/v1/files/multipart）
+		group.POST("/multipart", handleDataFileMultipartInit)
+
+		// 大文件分片上传 Step 2：逐片上传二进制流（PUT /data/v1/files/multipart?upload_id=<id>&part=<1..N>）
+		// 仅从 URL Query 读取元数据，避免 GoFrame ParseForm 触碰原始二进制请求体。
+		group.PUT("/multipart", func(r *ghttp.Request) {
+			handleDataFileMultipartPart(r, artifactSvc)
+		})
+
+		// 大文件分片上传 Step 3：服务端校验合并并落盘至应用云存储（POST /data/v1/files/multipart/complete）
+		group.POST("/multipart/complete", func(r *ghttp.Request) {
+			handleDataFileMultipartComplete(r, storageSvc, artifactSvc)
+		})
+	})
+}
+
+func handleDataFileMultipartInit(r *ghttp.Request) {
+	appID, err := appdata.MustDataAppID(r.Context())
+	if err != nil {
+		r.Response.WriteHeader(http.StatusUnauthorized)
+		r.Response.WriteJson(g.Map{"code": 401, "message": err.Error()})
+		return
+	}
+	ticket, err := artifact.IssueUploadTicket(appID, artifact.UploadTargetFile, artifact.DefaultUploadTTL)
+	if err != nil {
+		r.Response.WriteHeader(http.StatusInternalServerError)
+		r.Response.WriteJson(g.Map{"code": 500, "message": err.Error()})
+		return
+	}
+	r.Response.WriteJson(g.Map{
+		"code":    0,
+		"message": "",
+		"data": g.Map{
+			"upload_id":               ticket.UploadID,
+			"recommended_chunk_bytes": artifact.RecommendedUploadChunkBytes,
+			"max_part_bytes":          artifact.MaxUploadPartBytes,
+			"max_parts":               artifact.MaxUploadParts,
+			"max_total_bytes":         appstorage.MaxSingleFileBytes,
+			"expires_at":              ticket.ExpiresAt.Format(time.RFC3339),
+		},
+	})
+}
+
+func handleDataFileMultipartPart(r *ghttp.Request, artifactSvc *artifact.Service) {
+	appID, err := appdata.MustDataAppID(r.Context())
+	if err != nil {
+		r.Response.WriteHeader(http.StatusUnauthorized)
+		r.Response.WriteJson(g.Map{"code": 401, "message": err.Error()})
+		return
+	}
+	q := r.Request.URL.Query()
+	uploadID := strings.TrimSpace(q.Get("upload_id"))
+	partNum, convErr := strconv.Atoi(strings.TrimSpace(q.Get("part")))
+	if uploadID == "" || convErr != nil || partNum < 1 {
+		r.Response.WriteHeader(http.StatusBadRequest)
+		r.Response.WriteJson(g.Map{"code": 400, "message": "请提供有效的 upload_id 与正整数分片序号 part"})
+		return
+	}
+	raw, statusCode, readErr := readUploadedArchiveBody(r.Request, int64(artifact.MaxUploadPartBytes))
+	if readErr != nil {
+		r.Response.WriteHeader(statusCode)
+		r.Response.WriteJson(g.Map{"code": statusCode, "message": readErr.Error()})
+		return
+	}
+	receipt, err := artifactSvc.SaveUploadPart(r.Context(), appID, artifact.UploadTargetFile, uploadID, partNum, raw)
+	if err != nil {
+		writeUploadErr(r, err)
+		return
+	}
+	r.Response.WriteJson(g.Map{"code": 0, "message": "", "data": receipt})
+}
+
+func handleDataFileMultipartComplete(r *ghttp.Request, storageSvc *appstorage.Service, artifactSvc *artifact.Service) {
+	appID, err := appdata.MustDataAppID(r.Context())
+	if err != nil {
+		r.Response.WriteHeader(http.StatusUnauthorized)
+		r.Response.WriteJson(g.Map{"code": 401, "message": err.Error()})
+		return
+	}
+	var body struct {
+		UploadId    string `json:"upload_id"`
+		Path        string `json:"path"`
+		TotalParts  int    `json:"total_parts"`
+		Public      bool   `json:"public"`
+		ContentType string `json:"content_type"`
+		SHA256      string `json:"sha256"`
+	}
+	if err = r.Parse(&body); err != nil {
+		r.Response.WriteHeader(http.StatusBadRequest)
+		r.Response.WriteJson(g.Map{"code": 400, "message": "请求体 JSON 格式无效"})
+		return
+	}
+	if strings.TrimSpace(body.UploadId) == "" || strings.TrimSpace(body.Path) == "" {
+		r.Response.WriteHeader(http.StatusBadRequest)
+		r.Response.WriteJson(g.Map{"code": 400, "message": "upload_id 与 path 不能为空"})
+		return
+	}
+	startedAt := time.Now()
+	receipt, err := artifactSvc.CompleteChunkedUpload(r.Context(), appID, artifact.UploadTargetFile, body.UploadId, body.TotalParts, body.SHA256)
+	if err != nil {
+		writeUploadErr(r, err)
+		return
+	}
+	raw, relPath, err := artifactSvc.LoadUploadedArchive(r.Context(), appID, artifact.UploadTargetFile, body.UploadId)
+	if err != nil {
+		writeUploadErr(r, err)
+		return
+	}
+	defer artifactSvc.DeleteUploadedArchive(r.Context(), relPath)
+
+	meter := billing.DefaultMeter()
+	ownerMeta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID)
+	if ownerMeta != nil {
+		if reason := meter.CheckCapacityIncoming(r.Context(), ownerMeta.OwnerUserID, appID, billing.CheckKindStorageUpload, int64(len(raw))); reason != nil {
+			r.Response.WriteHeader(reason.HTTPStatus)
+			r.Response.WriteJson(g.Map{"code": reason.HTTPStatus, "message": reason.Message})
+			return
+		}
+	}
+	ct := strings.TrimSpace(body.ContentType)
+	if strings.HasPrefix(strings.ToLower(ct), "application/octet-stream") {
+		ct = ""
+	}
+	item, err := storageSvc.PutFile(r.Context(), appID, body.Path, raw, ct, body.Public)
+	if err != nil {
+		r.Response.WriteHeader(http.StatusBadRequest)
+		r.Response.WriteJson(g.Map{"code": 400, "message": err.Error()})
+		return
+	}
+	meter.RecordStorageUpload(r.Context(), appID, 1)
+	if ownerMeta != nil {
+		telemetry.Default().RecordUsageEvent(telemetry.UsageEventRecord{
+			UserID:      ownerMeta.OwnerUserID,
+			WorkspaceID: ownerMeta.WorkspaceID,
+			AppID:       appID,
+			Workspace:   ownerMeta.WorkspaceSlug,
+			App:         ownerMeta.AppSlug,
+			Category:    telemetry.CategoryStorage,
+			Operation:   "storage_upload",
+			Target:      item.FilePath,
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			Status:      http.StatusOK,
+			LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
+		})
+	}
+	r.Response.WriteJson(g.Map{
+		"code":    0,
+		"message": "",
+		"data": g.Map{
+			"file":        item,
+			"total_parts": receipt.TotalParts,
+		},
 	})
 }
 
