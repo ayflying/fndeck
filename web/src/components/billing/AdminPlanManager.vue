@@ -83,7 +83,7 @@ function openCreate() {
     quota_monthly_storage_download_ops: 100000,
     quota_monthly_storage_upload_ops: 50000,
     quota_monthly_storage_egress_mb: 2048,
-    quota_static_storage_mb: 8192,
+    quota_static_storage_mb: 512,
     quota_monthly_static_egress_mb: 2048,
     allow_pg_direct: true,
   });
@@ -179,7 +179,7 @@ defineExpose({ reload: loadPlans, plans });
             <th>售价</th>
             <th>状态</th>
             <th>云函数（月）</th>
-            <th>云数据库</th>
+            <th>云数据库（PG / KV）</th>
             <th>内置云存储（月）</th>
             <th>前端托管（月）</th>
             <th class="text-right">操作</th>
@@ -256,9 +256,9 @@ defineExpose({ reload: loadPlans, plans });
           <FormField label="云函数调用（次/月）"><input v-model.number="form.quota_monthly_invocations" type="number" min="0" class="deck-input font-mono-num" /></FormField>
           <FormField label="云函数出网（MB/月）"><input v-model.number="form.quota_monthly_fn_egress_mb" type="number" min="0" class="deck-input font-mono-num" /></FormField>
 
-          <FormField label="数据库容量（MB）"><input v-model.number="form.quota_db_storage_mb" type="number" min="0" class="deck-input font-mono-num" /></FormField>
-          <FormField label="数据库读操作（RU/天）"><input v-model.number="form.quota_daily_ru" type="number" min="0" class="deck-input font-mono-num" /></FormField>
-          <FormField label="数据库写操作（WU/天）"><input v-model.number="form.quota_daily_wu" type="number" min="0" class="deck-input font-mono-num" /></FormField>
+          <FormField label="数据库容量（MB）" help="涵盖应用的 PostgreSQL 独立 Schema、Collections 与 KV 缓存合计占用容量。"><input v-model.number="form.quota_db_storage_mb" type="number" min="0" class="deck-input font-mono-num" /></FormField>
+          <FormField label="数据库读操作（RU/天）" help="PG SQL 查询与 KV 读取合计每日读操作配额。"><input v-model.number="form.quota_daily_ru" type="number" min="0" class="deck-input font-mono-num" /></FormField>
+          <FormField label="数据库写操作（WU/天）" help="PG SQL 写入与 KV 写入/删除合计每日写操作配额。"><input v-model.number="form.quota_daily_wu" type="number" min="0" class="deck-input font-mono-num" /></FormField>
           <FormField label="集合/数据表数（个）"><input v-model.number="form.quota_db_collections" type="number" min="0" class="deck-input font-mono-num" /></FormField>
           <FormField label="索引数量（个）"><input v-model.number="form.quota_db_indexes" type="number" min="0" class="deck-input font-mono-num" /></FormField>
 

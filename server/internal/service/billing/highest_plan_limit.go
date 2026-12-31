@@ -42,7 +42,7 @@ func DefaultHighestPlanQuota() PlanQuota {
 		QuotaMonthlyStorageDownloadOps: 600000000,
 		QuotaMonthlyStorageUploadOps:   250000000,
 		QuotaMonthlyStorageEgressMB:    10240000,
-		QuotaStaticStorageMB:           4096000,
+		QuotaStaticStorageMB:           512000,
 		QuotaMonthlyStaticEgressMB:     10240000,
 	}
 }

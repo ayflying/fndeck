@@ -37,7 +37,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 2000,
     quota_monthly_storage_upload_ops: 1000,
     quota_monthly_storage_egress_mb: 1024,
-    quota_static_storage_mb: 5120,
+    quota_static_storage_mb: 200,
     quota_monthly_static_egress_mb: 1024,
     updated_at: '',
   },
@@ -63,7 +63,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 100000,
     quota_monthly_storage_upload_ops: 50000,
     quota_monthly_storage_egress_mb: 2048,
-    quota_static_storage_mb: 8192,
+    quota_static_storage_mb: 512,
     quota_monthly_static_egress_mb: 2048,
     updated_at: '',
   },
@@ -89,7 +89,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 2000000,
     quota_monthly_storage_upload_ops: 1000000,
     quota_monthly_storage_egress_mb: 10240,
-    quota_static_storage_mb: 10240,
+    quota_static_storage_mb: 1024,
     quota_monthly_static_egress_mb: 10240,
     updated_at: '',
   },
@@ -115,7 +115,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 7500000,
     quota_monthly_storage_upload_ops: 3000000,
     quota_monthly_storage_egress_mb: 51200,
-    quota_static_storage_mb: 51200,
+    quota_static_storage_mb: 5120,
     quota_monthly_static_egress_mb: 51200,
     updated_at: '',
   },
@@ -141,7 +141,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 15000000,
     quota_monthly_storage_upload_ops: 6000000,
     quota_monthly_storage_egress_mb: 153600,
-    quota_static_storage_mb: 102400,
+    quota_static_storage_mb: 10240,
     quota_monthly_static_egress_mb: 153600,
     updated_at: '',
   },
@@ -167,7 +167,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 37500000,
     quota_monthly_storage_upload_ops: 15000000,
     quota_monthly_storage_egress_mb: 512000,
-    quota_static_storage_mb: 512000,
+    quota_static_storage_mb: 51200,
     quota_monthly_static_egress_mb: 512000,
     updated_at: '',
   },
@@ -193,7 +193,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 100000000,
     quota_monthly_storage_upload_ops: 40000000,
     quota_monthly_storage_egress_mb: 4096000,
-    quota_static_storage_mb: 1024000,
+    quota_static_storage_mb: 102400,
     quota_monthly_static_egress_mb: 4096000,
     updated_at: '',
   },
@@ -219,7 +219,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 200000000,
     quota_monthly_storage_upload_ops: 80000000,
     quota_monthly_storage_egress_mb: 5120000,
-    quota_static_storage_mb: 1536000,
+    quota_static_storage_mb: 153600,
     quota_monthly_static_egress_mb: 5120000,
     updated_at: '',
   },
@@ -245,7 +245,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 400000000,
     quota_monthly_storage_upload_ops: 160000000,
     quota_monthly_storage_egress_mb: 8192000,
-    quota_static_storage_mb: 2560000,
+    quota_static_storage_mb: 256000,
     quota_monthly_static_egress_mb: 8192000,
     updated_at: '',
   },
@@ -271,7 +271,7 @@ const FALLBACK_PLANS: BillingPlanItem[] = [
     quota_monthly_storage_download_ops: 600000000,
     quota_monthly_storage_upload_ops: 250000000,
     quota_monthly_storage_egress_mb: 10240000,
-    quota_static_storage_mb: 4096000,
+    quota_static_storage_mb: 512000,
     quota_monthly_static_egress_mb: 10240000,
     updated_at: '',
   },
@@ -346,11 +346,11 @@ const formatMB = (mb: number) => formatQuotaMB(mb);
               <dd>{{ formatMB(plan.quota_monthly_fn_egress_mb) }} / 月</dd>
             </div>
             <div class="spec-row">
-              <dt>云数据库容量</dt>
+              <dt>云数据库容量（PG / KV）</dt>
               <dd>{{ formatMB(plan.quota_db_storage_mb) }}</dd>
             </div>
             <div class="spec-row">
-              <dt>数据库每日读写</dt>
+              <dt>数据库每日读写（PG / KV）</dt>
               <dd>{{ formatCount(plan.quota_daily_ru) }} RU / {{ formatCount(plan.quota_daily_wu) }} WU</dd>
             </div>
             <div class="spec-row">
