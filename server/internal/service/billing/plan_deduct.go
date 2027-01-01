@@ -320,6 +320,123 @@ func CheckSubscriptionOverageRule(planName string, overagePayg bool, quota PlanQ
 	return nil
 }
 
+// AppCloudStorageQuota 描述单个应用当前生效套餐的云存储容量约束、实时已用空间与剩余可上传空间。
+type AppCloudStorageQuota struct {
+	Limited        bool   `json:"limited"`         // 是否受套餐云存储容量硬上限约束（计费启用、关闭超额转按量且套餐配额 > 0）
+	PlanName       string `json:"plan_name"`       // 当前生效套餐名称
+	QuotaBytes     int64  `json:"quota_bytes"`     // 套餐云存储容量上限（字节；0 表示不限）
+	UsedBytes      int64  `json:"used_bytes"`      // 当前应用云存储实时已用字节数
+	RemainingBytes int64  `json:"remaining_bytes"` // 当前剩余可上传字节数（Limited=true 时 >= 0；不受限时为 -1）
+}
+
+// LiveAppCloudStorageBytes 实时汇总指定应用的 app_files 占用字节并同步刷新容量缓存；
+// 在无数据库单测环境中自动安全降级回退至内存容量缓存。
+func (m *Meter) LiveAppCloudStorageBytes(ctx context.Context, appID int64) int64 {
+	if appID <= 0 {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		used   int64
+		queried bool
+	)
+	func() {
+		defer func() { _ = recover() }()
+		sumFloat, err := dao.AppFiles.Ctx(ctx).
+			Where(do.AppFiles{AppId: appID}).
+			Sum(dao.AppFiles.Columns().SizeBytes)
+		if err != nil {
+			return
+		}
+		if sumFloat < 0 {
+			sumFloat = 0
+		}
+		used = int64(sumFloat)
+		queried = true
+	}()
+	if !queried {
+		return m.GetAppCapacity(appID).StorageBytes
+	}
+	// 同步刷新进程内分域存储缓存，避免其他统计或拦截路径读到长达 10 分钟前的旧采样值
+	m.cacheMu.Lock()
+	cur := m.capacityCache[appID]
+	if cur.StorageBytes != used {
+		cur.StorageBytes = used
+		m.capacityCache[appID] = cur
+		m.storageCache[appID] = cur.TotalBytes()
+	}
+	m.cacheMu.Unlock()
+	return used
+}
+
+// GetAppCloudStorageQuota 返回应用当前的云存储套餐容量上限、实时已用空间与可上传剩余空间。
+// 当套餐对云存储容量存在硬限制（计费开启、关闭超额转按量且 QuotaCloudStorageMB > 0）时，
+// RemainingBytes 精确等于 max(0, QuotaBytes - UsedBytes)，用于动态收紧单文件上传上限并阻断超传。
+func (m *Meter) GetAppCloudStorageQuota(ctx context.Context, appID int64) AppCloudStorageQuota {
+	if appID <= 0 {
+		return AppCloudStorageQuota{RemainingBytes: -1}
+	}
+	used := m.LiveAppCloudStorageBytes(ctx, appID)
+	cfg := CurrentConfig()
+	if !cfg.Enabled {
+		return AppCloudStorageQuota{
+			Limited:        false,
+			UsedBytes:      used,
+			RemainingBytes: -1,
+		}
+	}
+	sub, quota := m.getCachedActiveAppSub(ctx, appID)
+	if sub == nil {
+		return AppCloudStorageQuota{
+			Limited:        false,
+			UsedBytes:      used,
+			RemainingBytes: -1,
+		}
+	}
+	const mb = int64(1024 * 1024)
+	quotaBytes := quota.QuotaCloudStorageMB * mb
+	if sub.OveragePayg || quotaBytes <= 0 {
+		return AppCloudStorageQuota{
+			Limited:        false,
+			PlanName:       sub.PlanName,
+			QuotaBytes:     quotaBytes,
+			UsedBytes:      used,
+			RemainingBytes: -1,
+		}
+	}
+	rem := quotaBytes - used
+	if rem < 0 {
+		rem = 0
+	}
+	return AppCloudStorageQuota{
+		Limited:        true,
+		PlanName:       sub.PlanName,
+		QuotaBytes:     quotaBytes,
+		UsedBytes:      used,
+		RemainingBytes: rem,
+	}
+}
+
+// ClampUploadLimitByQuota 按套餐剩余云存储空间动态收紧单次上传硬上限：
+// 若套餐存在容量硬限制，则有效上限为 min(baseMaxBytes, quota.RemainingBytes)（剩余为 0 时返回 0）。
+func ClampUploadLimitByQuota(baseMaxBytes int64, quota AppCloudStorageQuota) int64 {
+	if baseMaxBytes < 0 {
+		baseMaxBytes = 0
+	}
+	if !quota.Limited {
+		return baseMaxBytes
+	}
+	if quota.RemainingBytes <= 0 {
+		return 0
+	}
+	if baseMaxBytes == 0 || quota.RemainingBytes < baseMaxBytes {
+		return quota.RemainingBytes
+	}
+	return baseMaxBytes
+}
+
 func (m *Meter) checkActiveSubscriptionOverage(ctx context.Context, ownerUserID, appID int64, kind string, incomingBytes int64) *BlockReason {
 	if appID <= 0 {
 		return nil
@@ -330,5 +447,8 @@ func (m *Meter) checkActiveSubscriptionOverage(ctx context.Context, ownerUserID,
 	}
 	today := m.GetTodayUsage(ctx, ownerUserID, appID)
 	period := m.GetPeriodUsageForApp(ctx, appID, sub.PeriodStart.Time, sub.PeriodEnd.Time)
+	if kind == CheckKindStorageUpload {
+		period.StorageBytes = m.LiveAppCloudStorageBytes(ctx, appID)
+	}
 	return CheckSubscriptionOverageRule(sub.PlanName, sub.OveragePayg, quota, today, period, kind, incomingBytes)
 }

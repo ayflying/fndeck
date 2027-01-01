@@ -57,6 +57,20 @@ type StreamAssembleStore interface {
 	AssemblePartsTo(ctx context.Context, partRelPaths []string, destRelPath string, maxBytes int64) (sizeBytes int64, sha256Hex string, err error)
 }
 
+// StatStore 表示底层存储支持零流量查询对象的真实字节大小（如 S3 HeadObject / 本地 os.Stat）。
+type StatStore interface {
+	Stat(ctx context.Context, relPath string) (sizeBytes int64, err error)
+}
+
+// StatObjectSize 查询底层存储中指定对象的真实字节大小（零文件体流量，不支持 StatStore 时返回 -1, nil）。
+func StatObjectSize(ctx context.Context, relPath string) (int64, error) {
+	st, ok := DefaultStore().(StatStore)
+	if !ok {
+		return -1, nil
+	}
+	return st.Stat(ctx, relPath)
+}
+
 // Store 抽象代码包、应用云存储与静态站点对象的统一存储后端，解耦本地目录与对象存储。
 type Store interface {
 	Backend() string
@@ -95,6 +109,15 @@ func (l *localStore) Get(_ context.Context, relPath string) ([]byte, error) {
 		return nil, gerror.Wrap(err, "读取代码包文件失败")
 	}
 	return data, nil
+}
+
+func (l *localStore) Stat(_ context.Context, relPath string) (int64, error) {
+	fullPath := filepath.Join(l.baseDir, filepath.FromSlash(relPath))
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		return 0, gerror.Wrap(err, "查询本地存储对象大小失败")
+	}
+	return info.Size(), nil
 }
 
 func (l *localStore) Delete(_ context.Context, relPath string) error {

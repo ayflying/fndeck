@@ -36,8 +36,8 @@ const (
 	MaxSingleFileBytes = 100 * 1024 * 1024
 	// MaxS3FallbackChunkedFileBytes S3 小分片（<5MiB）无法走 S3 原生零拷贝时，内存并发直写的安全上限 256MB。
 	MaxS3FallbackChunkedFileBytes = 256 * 1024 * 1024
-	// MaxMultipartFileBytes S3 原生零拷贝 Multipart 与本地流式分片支持的单文件上限 5GB（实际受应用套餐云存储容量配额约束）。
-	MaxMultipartFileBytes int64 = 5 * 1024 * 1024 * 1024
+	// MaxMultipartFileBytes S3 原生零拷贝 Multipart 与本地流式分片支持的单文件硬上限 2GB（实际同时受应用套餐云存储剩余空间约束取较小值）。
+	MaxMultipartFileBytes int64 = 2 * 1024 * 1024 * 1024
 	// DefaultSignTTLSec 临时签名下载链接默认有效期 1 小时。
 	DefaultSignTTLSec = 3600
 	// MaxSignTTLSec 临时签名下载链接最大有效期 7 天。

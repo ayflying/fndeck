@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,13 +29,15 @@ import (
 const presignedFileUploadPrefix = "fup_"
 
 type presignedFileUploadToken struct {
-	AppID       int64  `json:"a"`
-	FilePath    string `json:"f"`
-	ContentType string `json:"c,omitempty"`
-	IsPublic    bool   `json:"p,omitempty"`
-	UploadID    string `json:"u"`
-	Mode        string `json:"m"`
-	ExpiresUnix int64  `json:"e"`
+	AppID             int64  `json:"a"`
+	FilePath          string `json:"f"`
+	ContentType       string `json:"c,omitempty"`
+	IsPublic          bool   `json:"p,omitempty"`
+	UploadID          string `json:"u"`
+	Mode              string `json:"m"`
+	MaxTotalBytes     int64  `json:"x,omitempty"`
+	MaxDirectPutBytes int64  `json:"d,omitempty"`
+	ExpiresUnix       int64  `json:"e"`
 }
 
 // registerFileUploadRoutes 注册仿 S3 的云存储分片上传接口（支持 S3 原生零拷贝 Multipart、
@@ -81,15 +84,27 @@ func handleDataFileMultipartInit(r *ghttp.Request) {
 		ContentType string `json:"content_type"`
 		Public      bool   `json:"public"`
 		PartSize    int64  `json:"part_size"`
+		SizeBytes   int64  `json:"size_bytes"`
 	}
 	if len(r.GetBody()) > 0 {
 		_ = json.Unmarshal(r.GetBody(), &body)
 	}
 
-	uploadID, mode, recChunk, expiresAt, err := initFileMultipartSession(r.Context(), appID, body.Path, body.ContentType, body.Public, body.PartSize, artifact.DefaultUploadTTL)
+	targetMode := predictMultipartMode(body.Path, body.PartSize)
+	eq := resolveEffectiveFileUploadQuota(r.Context(), appID, targetMode)
+	if statusCode, quotaErr := validateRequestedUploadSize(body.SizeBytes, eq); quotaErr != nil {
+		r.Response.WriteHeader(statusCode)
+		r.Response.WriteJson(g.Map{"code": statusCode, "message": quotaErr.Error()})
+		return
+	}
+
+	uploadID, mode, recChunk, expiresAt, err := initFileMultipartSession(r.Context(), appID, body.Path, body.ContentType, body.Public, body.PartSize, eq.MaxTotalBytes, artifact.DefaultUploadTTL)
 	if err != nil {
 		writeUploadErr(r, err)
 		return
+	}
+	if mode != targetMode {
+		eq = resolveEffectiveFileUploadQuota(r.Context(), appID, mode)
 	}
 	r.Response.WriteJson(g.Map{
 		"code":    0,
@@ -97,19 +112,30 @@ func handleDataFileMultipartInit(r *ghttp.Request) {
 		"data": g.Map{
 			"upload_id":                uploadID,
 			"mode":                     mode,
-			"recommended_chunk_bytes":  recChunk,
+			"recommended_chunk_bytes":  clampRecommendedChunk(recChunk, eq.MaxTotalBytes),
 			"min_s3_native_part_bytes": artifact.S3MinMultipartPartBytes,
-			"max_part_bytes":           artifact.MaxUploadPartBytes,
+			"max_part_bytes":           eq.MaxPartBytes,
 			"max_parts":                artifact.MaxUploadParts,
-			"max_total_bytes":          effectiveMultipartMaxBytes(mode),
-			"max_direct_put_bytes":     appstorage.MaxSingleFileBytes,
+			"max_total_bytes":          eq.MaxTotalBytes,
+			"max_direct_put_bytes":     eq.MaxDirectPutBytes,
+			"storage_quota_bytes":      eq.StorageQuota.QuotaBytes,
+			"storage_used_bytes":       eq.StorageQuota.UsedBytes,
+			"storage_remaining_bytes":  eq.StorageQuota.RemainingBytes,
 			"expires_at":               expiresAt.Format(time.RFC3339),
 		},
 	})
 }
 
-// effectiveMultipartMaxBytes 按上传模式返回单文件上限：
-// - S3 原生零拷贝 Multipart 或本地流式拼接均不缓冲整文件入内存，放宽至 5GB（实际受应用套餐云存储配额约束）；
+type effectiveFileUploadQuota struct {
+	BaseMaxTotalBytes int64
+	MaxTotalBytes     int64
+	MaxDirectPutBytes int64
+	MaxPartBytes      int64
+	StorageQuota      billing.AppCloudStorageQuota
+}
+
+// effectiveMultipartMaxBytes 按上传模式返回平台单文件硬上限：
+// - S3 原生零拷贝 Multipart 或本地流式拼接均不缓冲整文件入内存，硬上限 2GB；
 // - S3 小分片（<5MiB）降级内存合并保留 256MB 安全上限。
 func effectiveMultipartMaxBytes(mode string) int64 {
 	if mode == "s3_native" {
@@ -121,6 +147,72 @@ func effectiveMultipartMaxBytes(mode string) int64 {
 	return appstorage.MaxS3FallbackChunkedFileBytes
 }
 
+func predictMultipartMode(rawPath string, partSize int64) string {
+	if artifact.SupportsS3NativeMultipart() && strings.TrimSpace(rawPath) != "" && partSize >= artifact.S3MinMultipartPartBytes {
+		return "s3_native"
+	}
+	return "chunked"
+}
+
+// resolveEffectiveFileUploadQuota 结合平台单文件硬上限（2GB / 256MB / 100MB）与应用套餐实时云存储剩余空间，
+// 计算本次上传允许的最大文件体积、单次直传上限与单片上限，确保套餐空间受限时直接收敛为剩余空间。
+func resolveEffectiveFileUploadQuota(ctx context.Context, appID int64, mode string) effectiveFileUploadQuota {
+	baseMax := effectiveMultipartMaxBytes(mode)
+	sq := billing.DefaultMeter().GetAppCloudStorageQuota(ctx, appID)
+	maxTotal := billing.ClampUploadLimitByQuota(baseMax, sq)
+	maxDirect := billing.ClampUploadLimitByQuota(int64(appstorage.MaxSingleFileBytes), sq)
+	maxPart := int64(artifact.MaxUploadPartBytes)
+	if sq.Limited && maxTotal <= 0 {
+		maxPart = 0
+	} else if maxTotal > 0 && maxPart > maxTotal {
+		maxPart = maxTotal
+	}
+	return effectiveFileUploadQuota{
+		BaseMaxTotalBytes: baseMax,
+		MaxTotalBytes:     maxTotal,
+		MaxDirectPutBytes: maxDirect,
+		MaxPartBytes:      maxPart,
+		StorageQuota:      sq,
+	}
+}
+
+func clampRecommendedChunk(recChunk int, maxTotal int64) int {
+	if maxTotal > 0 && int64(recChunk) > maxTotal {
+		return int(maxTotal)
+	}
+	return recChunk
+}
+
+func validateRequestedUploadSize(declaredBytes int64, eq effectiveFileUploadQuota) (int, error) {
+	sq := eq.StorageQuota
+	if sq.Limited && sq.RemainingBytes <= 0 {
+		return http.StatusTooManyRequests, fmt.Errorf(
+			"当前应用套餐「%s」云存储空间已用尽（上限 %s，已用 %s），请清理旧文件、开启「超额转按量」或升级套餐",
+			sq.PlanName,
+			artifact.FormatUploadBytes(sq.QuotaBytes),
+			artifact.FormatUploadBytes(sq.UsedBytes),
+		)
+	}
+	if declaredBytes > 0 {
+		if sq.Limited && declaredBytes > sq.RemainingBytes {
+			return http.StatusTooManyRequests, fmt.Errorf(
+				"待上传文件大小（%s）超出当前套餐「%s」云存储剩余空间（%s），请清理旧文件、开启「超额转按量」或升级套餐",
+				artifact.FormatUploadBytes(declaredBytes),
+				sq.PlanName,
+				artifact.FormatUploadBytes(sq.RemainingBytes),
+			)
+		}
+		if eq.BaseMaxTotalBytes > 0 && declaredBytes > eq.BaseMaxTotalBytes {
+			return http.StatusRequestEntityTooLarge, fmt.Errorf(
+				"单文件大小（%s）超出平台上限（最大 %s）",
+				artifact.FormatUploadBytes(declaredBytes),
+				artifact.FormatUploadBytes(eq.BaseMaxTotalBytes),
+			)
+		}
+	}
+	return http.StatusOK, nil
+}
+
 // initFileMultipartSession 智能选择传输模式：
 // - 当底层为 S3 兼容存储、已指定目标 path 且 part_size >= 5MiB 时，直接开启 S3 原生零拷贝 Multipart（s3m_）；
 // - 其余场景（例如需穿透 1MB 反代的小分片或本地卷）签发通用分片票据（upl_），合并时走流式/并发直写目标键。
@@ -130,6 +222,7 @@ func initFileMultipartSession(
 	rawPath, contentType string,
 	isPublic bool,
 	partSize int64,
+	maxTotalBytes int64,
 	ttl time.Duration,
 ) (uploadID, mode string, recChunk int, expiresAt time.Time, err error) {
 	if ttl <= 0 {
@@ -145,7 +238,7 @@ func initFileMultipartSession(
 			return "", "", 0, time.Time{}, normErr
 		}
 		storageKey := appstorage.BuildStorageKey(appID, cleanPath)
-		ticket, s3Err := artifact.InitS3NativeMultipart(ctx, appID, cleanPath, storageKey, contentType, isPublic, ttl)
+		ticket, s3Err := artifact.InitS3NativeMultipartWithLimit(ctx, appID, cleanPath, storageKey, contentType, isPublic, maxTotalBytes, ttl)
 		if s3Err != nil {
 			return "", "", 0, time.Time{}, s3Err
 		}
@@ -181,10 +274,36 @@ func handleDataFileMultipartPart(r *ghttp.Request, artifactSvc *artifact.Service
 		r.Response.WriteJson(g.Map{"code": 400, "message": "请提供有效的 upload_id 与正整数分片序号 part（或 partNumber）"})
 		return
 	}
-	raw, statusCode, readErr := readUploadedArchiveBody(r.Request, int64(artifact.MaxUploadPartBytes))
+
+	mode := "chunked"
+	var tokenMax int64
+	if artifact.IsS3NativeUploadID(uploadID) {
+		mode = "s3_native"
+		tokenMax, err = artifact.InspectS3NativeMultipartMaxBytes(appID, uploadID)
+		if err != nil {
+			writeUploadErr(r, err)
+			return
+		}
+	}
+	effectiveMax, partLimit, eq, statusCode, limitErr := resolveLivePartBudget(r.Context(), appID, mode, tokenMax)
+	if limitErr != nil {
+		r.Response.WriteHeader(statusCode)
+		r.Response.WriteJson(g.Map{"code": statusCode, "message": limitErr.Error()})
+		return
+	}
+	raw, statusCode, readErr := readFileUploadBody(r.Request, partLimit, eq.StorageQuota.Limited && partLimit == eq.StorageQuota.RemainingBytes)
 	if readErr != nil {
 		r.Response.WriteHeader(statusCode)
 		r.Response.WriteJson(g.Map{"code": statusCode, "message": readErr.Error()})
+		return
+	}
+	if projected, budgetErr := artifact.CheckUploadPartBudget(r.Context(), uploadID, partNum, int64(len(raw)), effectiveMax); budgetErr != nil {
+		st := http.StatusRequestEntityTooLarge
+		if eq.StorageQuota.Limited && projected > eq.StorageQuota.RemainingBytes {
+			st = http.StatusTooManyRequests
+		}
+		r.Response.WriteHeader(st)
+		r.Response.WriteJson(g.Map{"code": st, "message": budgetErr.Error()})
 		return
 	}
 
@@ -198,10 +317,27 @@ func handleDataFileMultipartPart(r *ghttp.Request, artifactSvc *artifact.Service
 		writeUploadErr(r, err)
 		return
 	}
+	artifact.RecordUploadPartSize(r.Context(), uploadID, partNum, int64(len(raw)))
 	if receipt.ETag != "" {
 		r.Response.Header().Set("ETag", receipt.ETag)
 	}
 	r.Response.WriteJson(g.Map{"code": 0, "message": "", "data": receipt})
+}
+
+func resolveLivePartBudget(ctx context.Context, appID int64, mode string, tokenMaxBytes int64) (effectiveMax, partLimit int64, eq effectiveFileUploadQuota, statusCode int, err error) {
+	eq = resolveEffectiveFileUploadQuota(ctx, appID, mode)
+	if statusCode, err = validateRequestedUploadSize(0, eq); err != nil {
+		return 0, 0, eq, statusCode, err
+	}
+	effectiveMax = eq.MaxTotalBytes
+	if tokenMaxBytes > 0 && (effectiveMax <= 0 || tokenMaxBytes < effectiveMax) {
+		effectiveMax = tokenMaxBytes
+	}
+	partLimit = int64(artifact.MaxUploadPartBytes)
+	if effectiveMax > 0 && partLimit > effectiveMax {
+		partLimit = effectiveMax
+	}
+	return effectiveMax, partLimit, eq, http.StatusOK, nil
 }
 
 type completeFileMultipartReq struct {
@@ -263,6 +399,7 @@ func completeFileMultipartAndCommit(
 	// 保护关键合并落盘不受上游短空闲超时中途掐断
 	mergeCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), 120*time.Second)
 	defer cancel()
+	defer artifact.ClearUploadPartTracker(mergeCtx, uploadID)
 
 	startedAt := time.Now()
 	meter := billing.DefaultMeter()
@@ -301,6 +438,10 @@ func completeFileMultipartAndCommit(
 		if !body.Public && pPub {
 			isPublic = pPub
 		}
+		eq := resolveEffectiveFileUploadQuota(mergeCtx, appID, "s3_native")
+		if statusCode, quotaErr := validateRequestedUploadSize(body.SizeBytes, eq); quotaErr != nil {
+			return nil, 0, statusCode, quotaErr
+		}
 		if ownerMeta != nil {
 			if reason := meter.CheckCapacityIncoming(mergeCtx, ownerMeta.OwnerUserID, appID, billing.CheckKindStorageUpload, body.SizeBytes); reason != nil {
 				return nil, 0, reason.HTTPStatus, fmt.Errorf("%s", reason.Message)
@@ -315,6 +456,24 @@ func completeFileMultipartAndCommit(
 			storageKey = pKey
 		}
 		sizeBytes = body.SizeBytes
+		// 通过对象存储 HeadObject 零流量核验合并后的真实字节数，防止客户端虚报或省略 size_bytes 绕过配额/2GB 上限
+		if realSize, statErr := artifact.StatObjectSize(mergeCtx, storageKey); statErr == nil && realSize >= 0 {
+			sizeBytes = realSize
+		}
+		if sizeBytes > appstorage.MaxMultipartFileBytes {
+			_ = artifact.DefaultStore().Delete(mergeCtx, storageKey)
+			return nil, 0, http.StatusRequestEntityTooLarge, fmt.Errorf("单文件大小（%s）超出平台上限（最大 %s）", artifact.FormatUploadBytes(sizeBytes), artifact.FormatUploadBytes(appstorage.MaxMultipartFileBytes))
+		}
+		if statusCode, quotaErr := validateRequestedUploadSize(sizeBytes, resolveEffectiveFileUploadQuota(mergeCtx, appID, "s3_native")); quotaErr != nil {
+			_ = artifact.DefaultStore().Delete(mergeCtx, storageKey)
+			return nil, 0, statusCode, quotaErr
+		}
+		if ownerMeta != nil {
+			if reason := meter.CheckCapacityIncoming(mergeCtx, ownerMeta.OwnerUserID, appID, billing.CheckKindStorageUpload, sizeBytes); reason != nil {
+				_ = artifact.DefaultStore().Delete(mergeCtx, storageKey)
+				return nil, 0, reason.HTTPStatus, fmt.Errorf("%s", reason.Message)
+			}
+		}
 		shaHex = strings.TrimSpace(body.SHA256)
 		totalParts = len(body.Parts)
 	} else {
@@ -330,6 +489,10 @@ func completeFileMultipartAndCommit(
 			totalParts = len(body.Parts)
 		}
 		storageKey = appstorage.BuildStorageKey(appID, cleanPath)
+		eq := resolveEffectiveFileUploadQuota(mergeCtx, appID, "chunked")
+		if statusCode, quotaErr := validateRequestedUploadSize(body.SizeBytes, eq); quotaErr != nil {
+			return nil, 0, statusCode, quotaErr
+		}
 		if ownerMeta != nil && body.SizeBytes > 0 {
 			if reason := meter.CheckCapacityIncoming(mergeCtx, ownerMeta.OwnerUserID, appID, billing.CheckKindStorageUpload, body.SizeBytes); reason != nil {
 				return nil, 0, reason.HTTPStatus, fmt.Errorf("%s", reason.Message)
@@ -342,7 +505,7 @@ func completeFileMultipartAndCommit(
 			totalParts,
 			body.SHA256,
 			storageKey,
-			effectiveMultipartMaxBytes("chunked"),
+			eq.MaxTotalBytes,
 		)
 		if asmErr != nil {
 			return nil, 0, http.StatusBadRequest, asmErr
@@ -424,6 +587,7 @@ func handleDataFilePresign(r *ghttp.Request) {
 		ContentType string `json:"content_type"`
 		TTLSeconds  int    `json:"ttl_seconds"`
 		PartSize    int64  `json:"part_size"`
+		SizeBytes   int64  `json:"size_bytes"`
 	}
 	if err = r.Parse(&body); err != nil {
 		r.Response.WriteHeader(http.StatusBadRequest)
@@ -436,23 +600,35 @@ func handleDataFilePresign(r *ghttp.Request) {
 		r.Response.WriteJson(g.Map{"code": 400, "message": err.Error()})
 		return
 	}
+	targetMode := predictMultipartMode(cleanPath, body.PartSize)
+	eq := resolveEffectiveFileUploadQuota(r.Context(), appID, targetMode)
+	if statusCode, quotaErr := validateRequestedUploadSize(body.SizeBytes, eq); quotaErr != nil {
+		r.Response.WriteHeader(statusCode)
+		r.Response.WriteJson(g.Map{"code": statusCode, "message": quotaErr.Error()})
+		return
+	}
 	ttl := artifact.DefaultUploadTTL
 	if body.TTLSeconds > 0 {
 		ttl = time.Duration(body.TTLSeconds) * time.Second
 	}
-	uploadID, mode, recChunk, expiresAt, err := initFileMultipartSession(r.Context(), appID, cleanPath, body.ContentType, body.Public, body.PartSize, ttl)
+	uploadID, mode, recChunk, expiresAt, err := initFileMultipartSession(r.Context(), appID, cleanPath, body.ContentType, body.Public, body.PartSize, eq.MaxTotalBytes, ttl)
 	if err != nil {
 		writeUploadErr(r, err)
 		return
 	}
+	if mode != targetMode {
+		eq = resolveEffectiveFileUploadQuota(r.Context(), appID, mode)
+	}
 	token, err := sealPresignedFileUploadToken(presignedFileUploadToken{
-		AppID:       appID,
-		FilePath:    cleanPath,
-		ContentType: strings.TrimSpace(body.ContentType),
-		IsPublic:    body.Public,
-		UploadID:    uploadID,
-		Mode:        mode,
-		ExpiresUnix: expiresAt.Unix(),
+		AppID:             appID,
+		FilePath:          cleanPath,
+		ContentType:       strings.TrimSpace(body.ContentType),
+		IsPublic:          body.Public,
+		UploadID:          uploadID,
+		Mode:              mode,
+		MaxTotalBytes:     eq.MaxTotalBytes,
+		MaxDirectPutBytes: eq.MaxDirectPutBytes,
+		ExpiresUnix:       expiresAt.Unix(),
 	})
 	if err != nil {
 		r.Response.WriteHeader(http.StatusInternalServerError)
@@ -469,12 +645,15 @@ func handleDataFilePresign(r *ghttp.Request) {
 		"part_url_template":        uploadURL + "?part={1..N}",
 		"complete_url":             uploadURL + "?complete=1",
 		"abort_url":                uploadURL,
-		"recommended_chunk_bytes":  recChunk,
+		"recommended_chunk_bytes":  clampRecommendedChunk(recChunk, eq.MaxTotalBytes),
 		"min_s3_native_part_bytes": artifact.S3MinMultipartPartBytes,
-		"max_part_bytes":           artifact.MaxUploadPartBytes,
+		"max_part_bytes":           eq.MaxPartBytes,
 		"max_parts":                artifact.MaxUploadParts,
-		"max_total_bytes":          effectiveMultipartMaxBytes(mode),
-		"max_direct_put_bytes":     appstorage.MaxSingleFileBytes,
+		"max_total_bytes":          eq.MaxTotalBytes,
+		"max_direct_put_bytes":     eq.MaxDirectPutBytes,
+		"storage_quota_bytes":      eq.StorageQuota.QuotaBytes,
+		"storage_used_bytes":       eq.StorageQuota.UsedBytes,
+		"storage_remaining_bytes":  eq.StorageQuota.RemainingBytes,
 		"expires_at":               expiresAt.Format(time.RFC3339),
 	}
 	if body.Public {
@@ -565,10 +744,33 @@ func handlePresignedFileUpload(r *ghttp.Request, storageSvc *appstorage.Service,
 			r.Response.WriteJson(g.Map{"code": 400, "message": "分片序号 part 必须为正整数"})
 			return
 		}
-		raw, statusCode, readErr := readUploadedArchiveBody(r.Request, int64(artifact.MaxUploadPartBytes))
+		mode := p.Mode
+		if mode == "" {
+			if artifact.IsS3NativeUploadID(p.UploadID) {
+				mode = "s3_native"
+			} else {
+				mode = "chunked"
+			}
+		}
+		effectiveMax, partLimit, eq, statusCode, limitErr := resolveLivePartBudget(r.Context(), p.AppID, mode, p.MaxTotalBytes)
+		if limitErr != nil {
+			r.Response.WriteHeader(statusCode)
+			r.Response.WriteJson(g.Map{"code": statusCode, "message": limitErr.Error()})
+			return
+		}
+		raw, statusCode, readErr := readFileUploadBody(r.Request, partLimit, eq.StorageQuota.Limited && partLimit == eq.StorageQuota.RemainingBytes)
 		if readErr != nil {
 			r.Response.WriteHeader(statusCode)
 			r.Response.WriteJson(g.Map{"code": statusCode, "message": readErr.Error()})
+			return
+		}
+		if projected, budgetErr := artifact.CheckUploadPartBudget(r.Context(), p.UploadID, partNum, int64(len(raw)), effectiveMax); budgetErr != nil {
+			st := http.StatusRequestEntityTooLarge
+			if eq.StorageQuota.Limited && projected > eq.StorageQuota.RemainingBytes {
+				st = http.StatusTooManyRequests
+			}
+			r.Response.WriteHeader(st)
+			r.Response.WriteJson(g.Map{"code": st, "message": budgetErr.Error()})
 			return
 		}
 		var receipt *artifact.UploadPartReceipt
@@ -581,6 +783,7 @@ func handlePresignedFileUpload(r *ghttp.Request, storageSvc *appstorage.Service,
 			writeUploadErr(r, err)
 			return
 		}
+		artifact.RecordUploadPartSize(r.Context(), p.UploadID, partNum, int64(len(raw)))
 		if receipt.ETag != "" {
 			r.Response.Header().Set("ETag", receipt.ETag)
 		}
@@ -589,7 +792,17 @@ func handlePresignedFileUpload(r *ghttp.Request, storageSvc *appstorage.Service,
 	}
 
 	// 分支 4：单文件一次性直传（不带 part/complete）
-	raw, statusCode, readErr := readUploadedArchiveBody(r.Request, int64(appstorage.MaxSingleFileBytes))
+	eq := resolveEffectiveFileUploadQuota(r.Context(), p.AppID, "chunked")
+	if statusCode, quotaErr := validateRequestedUploadSize(0, eq); quotaErr != nil {
+		r.Response.WriteHeader(statusCode)
+		r.Response.WriteJson(g.Map{"code": statusCode, "message": quotaErr.Error()})
+		return
+	}
+	directLimit := eq.MaxDirectPutBytes
+	if p.MaxDirectPutBytes > 0 && (directLimit <= 0 || p.MaxDirectPutBytes < directLimit) {
+		directLimit = p.MaxDirectPutBytes
+	}
+	raw, statusCode, readErr := readFileUploadBody(r.Request, directLimit, eq.StorageQuota.Limited && directLimit == eq.StorageQuota.RemainingBytes)
 	if readErr != nil {
 		r.Response.WriteHeader(statusCode)
 		r.Response.WriteJson(g.Map{"code": statusCode, "message": readErr.Error()})
@@ -784,4 +997,66 @@ func encodeFileURLPath(cleanPath string) string {
 		parts[i] = url.PathEscape(seg)
 	}
 	return strings.Join(parts, "/")
+}
+
+// readFileUploadBody 读取云存储直传或分片请求体（兼容原始二进制流与 multipart/form-data），
+// 按动态上限（平台单文件上限或套餐剩余空间）硬截断读流，防止恶意或误操作大包打满内存或超传。
+func readFileUploadBody(req *http.Request, limit int64, quotaBounded bool) ([]byte, int, error) {
+	if limit <= 0 {
+		limit = int64(appstorage.MaxSingleFileBytes)
+	}
+	tooLargeErr := func() (int, error) {
+		if quotaBounded {
+			return http.StatusTooManyRequests, fmt.Errorf("上传内容超出当前套餐云存储剩余空间上限（当前可上传上限 %s），请清理旧文件或升级套餐", artifact.FormatUploadBytes(limit))
+		}
+		return http.StatusRequestEntityTooLarge, fmt.Errorf("上传内容超过允许上限（最大 %s）", artifact.FormatUploadBytes(limit))
+	}
+
+	ct := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := req.ParseMultipartForm(16 << 20); err != nil {
+			return nil, http.StatusBadRequest, fmt.Errorf("解析 multipart 上传请求失败: %w", err)
+		}
+		defer func() {
+			if req.MultipartForm != nil {
+				_ = req.MultipartForm.RemoveAll()
+			}
+		}()
+		var fileHeaderKey string
+		if req.MultipartForm != nil {
+			for k, files := range req.MultipartForm.File {
+				if len(files) > 0 {
+					fileHeaderKey = k
+					break
+				}
+			}
+		}
+		if fileHeaderKey == "" {
+			return nil, http.StatusBadRequest, fmt.Errorf("multipart 表单中未找到上传文件字段")
+		}
+		f, _, err := req.FormFile(fileHeaderKey)
+		if err != nil {
+			return nil, http.StatusBadRequest, fmt.Errorf("读取上传文件字段失败: %w", err)
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			return nil, http.StatusBadRequest, fmt.Errorf("读取上传文件内容失败: %w", err)
+		}
+		if int64(len(raw)) > limit {
+			st, lErr := tooLargeErr()
+			return nil, st, lErr
+		}
+		return raw, http.StatusOK, nil
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(req.Body, limit+1))
+	if err != nil {
+		return nil, http.StatusBadRequest, fmt.Errorf("读取请求体失败: %w", err)
+	}
+	if int64(len(raw)) > limit {
+		st, lErr := tooLargeErr()
+		return nil, st, lErr
+	}
+	return raw, http.StatusOK, nil
 }

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -114,6 +115,14 @@ func TestS3NativeMultipartUploadAndDirectAssemble(t *testing.T) {
 			body, _ := io.ReadAll(r.Body)
 			finalObjs[r.URL.Path] = body
 			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			data, ok := finalObjs[r.URL.Path]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodGet:
 			data, ok := finalObjs[r.URL.Path]
 			if !ok {
@@ -169,6 +178,9 @@ func TestS3NativeMultipartUploadAndDirectAssemble(t *testing.T) {
 	if err != nil || string(got) != "hello-s3-native" {
 		t.Fatalf("校验 S3 合并结果异常: got=%q err=%v", string(got), err)
 	}
+	if statSz, statErr := StatObjectSize(ctx, destKey); statErr != nil || statSz != int64(len("hello-s3-native")) {
+		t.Fatalf("S3 HeadObject Stat 校验异常: sz=%d err=%v", statSz, statErr)
+	}
 
 	// 2. Abort 清理验证
 	if err := AbortS3NativeMultipart(ctx, 18, tk.UploadID); err != nil || abortedID != "s3-uid-999" {
@@ -209,5 +221,29 @@ func TestS3NativeMultipartUploadAndDirectAssemble(t *testing.T) {
 	chunk, _ := io.ReadAll(stream.Body)
 	if stream.StatusCode != http.StatusPartialContent || string(chunk) != "456789" || stream.ContentRange != "bytes 4-9/16" {
 		t.Fatalf("本地流式 Range 响应异常: status=%d range=%q body=%q", stream.StatusCode, stream.ContentRange, string(chunk))
+	}
+	if lsz, lerr := localSt.(StatStore).Stat(ctx, "files/app_1/video.bin"); lerr != nil || lsz != 16 {
+		t.Fatalf("本地 Stat 校验异常: sz=%d err=%v", lsz, lerr)
+	}
+
+	// 5. 分片累计预算追踪与幂等重传防超传校验
+	uid := "upl_budget_test_001"
+	ClearUploadPartTracker(ctx, uid)
+	if _, err := CheckUploadPartBudget(ctx, uid, 1, 60, 100); err != nil {
+		t.Fatalf("分片 1（60/100）应放行，实际报错: %v", err)
+	}
+	RecordUploadPartSize(ctx, uid, 1, 60)
+	// 同分片号重传 70 字节（替换而非累加）仍 <= 100，应放行
+	if _, err := CheckUploadPartBudget(ctx, uid, 1, 70, 100); err != nil {
+		t.Fatalf("分片 1 幂等重传（70/100）应放行，实际报错: %v", err)
+	}
+	RecordUploadPartSize(ctx, uid, 1, 70)
+	// 分片 2 传 40 字节将达到 110 > 100，必须立即拦截
+	if _, err := CheckUploadPartBudget(ctx, uid, 2, 40, 100); err == nil {
+		t.Fatal("分片累计体积 110 > 100 必须拦截")
+	}
+	ClearUploadPartTracker(ctx, uid)
+	if _, err := CheckUploadPartBudget(ctx, uid, 2, 40, 100); err != nil {
+		t.Fatalf("清理追踪后分片 2 应放行，实际报错: %v", err)
 	}
 }

@@ -16,7 +16,9 @@ import (
 	"github.com/gogf/gf/v2/net/ghttp"
 
 	"github.com/ayflying/fndeck/server/internal/service/appdata"
+	"github.com/ayflying/fndeck/server/internal/service/appstorage"
 	"github.com/ayflying/fndeck/server/internal/service/artifact"
+	"github.com/ayflying/fndeck/server/internal/service/billing"
 )
 
 func TestApplySafeFileDownloadHeaders(t *testing.T) {
@@ -208,5 +210,65 @@ func TestResolveHubPublicURLPrefersPublicDomainOverPrivateIP(t *testing.T) {
 	t.Setenv("FNDECK_BASE_DOMAIN", "fn.local.test")
 	if got := resolveHubPublicURL(req); got != "http://10.7.122.184:18000" {
 		t.Fatalf("纯内网环境应兜底返回内网地址，实际=%q", got)
+	}
+}
+
+func TestFileUploadMaxLimit2GBAndQuotaClamp(t *testing.T) {
+	const twoGB int64 = 2 * 1024 * 1024 * 1024
+	if appstorage.MaxMultipartFileBytes != twoGB {
+		t.Fatalf("期望单文件分片硬上限为 2GB (%d)，实际=%d", twoGB, appstorage.MaxMultipartFileBytes)
+	}
+
+	// 1. 不受套餐限制时保留 2GB 上限
+	unlim := billing.AppCloudStorageQuota{Limited: false, RemainingBytes: -1}
+	if got := billing.ClampUploadLimitByQuota(twoGB, unlim); got != twoGB {
+		t.Fatalf("不限套餐应返回 2GB，实际=%d", got)
+	}
+
+	// 2. 套餐剩余空间大于 2GB 时仍受单文件 2GB 约束
+	largeRem := billing.AppCloudStorageQuota{Limited: true, PlanName: "专业版", QuotaBytes: 10 << 30, UsedBytes: 1 << 30, RemainingBytes: 9 << 30}
+	if got := billing.ClampUploadLimitByQuota(twoGB, largeRem); got != twoGB {
+		t.Fatalf("剩余空间 > 2GB 应封顶 2GB，实际=%d", got)
+	}
+
+	// 3. 套餐剩余空间小于 2GB 时直接收敛为剩余空间
+	smallRem := billing.AppCloudStorageQuota{Limited: true, PlanName: "免费版", QuotaBytes: 500 << 20, UsedBytes: 420 << 20, RemainingBytes: 80 << 20}
+	if got := billing.ClampUploadLimitByQuota(twoGB, smallRem); got != 80<<20 {
+		t.Fatalf("剩余空间 80MB 应收敛为 80MB，实际=%d", got)
+	}
+	if got := billing.ClampUploadLimitByQuota(int64(appstorage.MaxSingleFileBytes), smallRem); got != 80<<20 {
+		t.Fatalf("单次直传上限也应收敛为剩余空间 80MB，实际=%d", got)
+	}
+
+	// 4. 申报文件大小超过剩余空间返回 429，超过 2GB 平台上限返回 413
+	eqSmall := effectiveFileUploadQuota{
+		BaseMaxTotalBytes: twoGB,
+		MaxTotalBytes:     80 << 20,
+		MaxDirectPutBytes: 80 << 20,
+		MaxPartBytes:      int64(artifact.MaxUploadPartBytes),
+		StorageQuota:      smallRem,
+	}
+	if code, err := validateRequestedUploadSize(90<<20, eqSmall); err == nil || code != http.StatusTooManyRequests {
+		t.Fatalf("超过套餐剩余空间应返回 429，实际 code=%d err=%v", code, err)
+	}
+	eqUnlim := effectiveFileUploadQuota{
+		BaseMaxTotalBytes: twoGB,
+		MaxTotalBytes:     twoGB,
+		MaxDirectPutBytes: int64(appstorage.MaxSingleFileBytes),
+		MaxPartBytes:      int64(artifact.MaxUploadPartBytes),
+		StorageQuota:      unlim,
+	}
+	if code, err := validateRequestedUploadSize(twoGB+1, eqUnlim); err == nil || code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("超过 2GB 平台硬上限应返回 413，实际 code=%d err=%v", code, err)
+	}
+
+	// 5. 剩余空间为 0 时直接拒绝初始化上传（429）
+	exhausted := effectiveFileUploadQuota{
+		BaseMaxTotalBytes: twoGB,
+		MaxTotalBytes:     0,
+		StorageQuota:      billing.AppCloudStorageQuota{Limited: true, PlanName: "免费版", QuotaBytes: 100 << 20, UsedBytes: 100 << 20, RemainingBytes: 0},
+	}
+	if code, err := validateRequestedUploadSize(0, exhausted); err == nil || code != http.StatusTooManyRequests {
+		t.Fatalf("剩余空间为 0 时应直接返回 429，实际 code=%d err=%v", code, err)
 	}
 }

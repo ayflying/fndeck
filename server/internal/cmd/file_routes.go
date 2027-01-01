@@ -156,14 +156,27 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 				r.Response.WriteJson(g.Map{"code": 401, "message": err.Error()})
 				return
 			}
-			filePath := strings.TrimSpace(r.Get("path").String())
-			isPublic := r.Get("public").Bool()
+			q := r.Request.URL.Query()
+			filePath := strings.TrimSpace(q.Get("path"))
+			pubRaw := strings.ToLower(strings.TrimSpace(q.Get("public")))
+			isPublic := pubRaw == "1" || pubRaw == "true" || pubRaw == "yes" || pubRaw == "on"
 			ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 			if strings.HasPrefix(strings.ToLower(ct), "application/octet-stream") {
 				ct = ""
 			}
 			startedAt := time.Now()
-			body := r.GetBody()
+			eq := resolveEffectiveFileUploadQuota(r.Context(), appID, "chunked")
+			if statusCode, quotaErr := validateRequestedUploadSize(0, eq); quotaErr != nil {
+				r.Response.WriteHeader(statusCode)
+				r.Response.WriteJson(g.Map{"code": statusCode, "message": quotaErr.Error()})
+				return
+			}
+			body, statusCode, readErr := readFileUploadBody(r.Request, eq.MaxDirectPutBytes, eq.StorageQuota.Limited && eq.MaxDirectPutBytes == eq.StorageQuota.RemainingBytes)
+			if readErr != nil {
+				r.Response.WriteHeader(statusCode)
+				r.Response.WriteJson(g.Map{"code": statusCode, "message": readErr.Error()})
+				return
+			}
 			meter := billing.DefaultMeter()
 			ownerMeta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID)
 			if ownerMeta != nil {

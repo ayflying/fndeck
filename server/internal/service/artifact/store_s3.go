@@ -197,6 +197,27 @@ func (s *s3Store) Get(ctx context.Context, relPath string) ([]byte, error) {
 	return body, nil
 }
 
+// Stat 调用 S3 HeadObject 零流量获取目标对象的真实字节大小，供分片合并后强校验配额与落库真实体积。
+func (s *s3Store) Stat(ctx context.Context, relPath string) (int64, error) {
+	key := s.objectKey(relPath)
+	status, body, headers, err := s.doSignedRequestWithQuery(ctx, http.MethodHead, key, nil, nil, "")
+	if err != nil {
+		return 0, err
+	}
+	if status < 200 || status >= 300 {
+		return 0, gerror.Newf("查询 S3 对象元数据失败（HTTP %d）: %s", status, truncateStr(string(body), 300))
+	}
+	clStr := strings.TrimSpace(headers.Get("Content-Length"))
+	if clStr == "" {
+		return 0, gerror.New("S3 HeadObject 响应缺少 Content-Length 头")
+	}
+	sizeBytes, parseErr := strconv.ParseInt(clStr, 10, 64)
+	if parseErr != nil || sizeBytes < 0 {
+		return 0, gerror.Newf("S3 HeadObject 返回无效的 Content-Length: %q", clStr)
+	}
+	return sizeBytes, nil
+}
+
 // OpenStream 直接向 S3 发起带可选 Range 头的流式 GET 请求，零内存缓冲透传大对象至客户端（支持 HTTP 206）。
 func (s *s3Store) OpenStream(ctx context.Context, relPath, rangeHeader string) (*ObjectStream, error) {
 	key := s.objectKey(relPath)

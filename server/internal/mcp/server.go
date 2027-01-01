@@ -67,8 +67,8 @@ type rpcResponse struct {
 }
 
 const mcpServerInstructions = `fndeck 无服务器迷你应用平台运行期能力说明：
-1. 无状态容器与内置云存储（重要）：应用容器缩容/重建后本地文件系统会重置，请勿把用户上传的图片、附件、音频或持久化文件保存在容器本地目录；统一使用内置云存储接口（容器内自动注入 FNDECK_DATA_URL 与 Authorization: Bearer $FNDECK_DATA_TOKEN，仿 S3 传输协议：单次直传最高 100MB，S3 原生分片/流式分片最高 5GB 且受套餐云存储容量配额约束，下载原生流式支持 HTTP Range 断点续传）：
-   - 浏览器/客户端大文件直传（最推荐，彻底绕开应用容器代理与超时）：应用后端调 POST $FNDECK_DATA_URL/data/v1/files/presign（JSON: {"path":"...","public":true,"content_type":"...","part_size":5242880}），把返回的 upload_url / part_url_template / complete_url 给前端直传 Hub（自带 CORS 与 ETag 响应头，支持单 PUT 或分片 ?part=1..N + ?complete=1，无需暴露 FNDECK_DATA_TOKEN）
+1. 无状态容器与内置云存储（重要）：应用容器缩容/重建后本地文件系统会重置，请勿把用户上传的图片、附件、音频或持久化文件保存在容器本地目录；统一使用内置云存储接口（容器内自动注入 FNDECK_DATA_URL 与 Authorization: Bearer $FNDECK_DATA_TOKEN，仿 S3 传输协议：单次直传最高 100MB，S3 原生分片/流式分片单文件硬上限 2GB；若应用套餐对云存储空间有限制，接口返回的 max_total_bytes / max_direct_put_bytes 会自动收敛为实时剩余空间并在分片与合并阶段硬性拦截超传，下载原生流式支持 HTTP Range 断点续传）：
+   - 浏览器/客户端大文件直传（最推荐，彻底绕开应用容器代理与超时）：应用后端调 POST $FNDECK_DATA_URL/data/v1/files/presign（JSON: {"path":"...","public":true,"content_type":"...","part_size":5242880,"size_bytes":...}），把返回的 upload_url / part_url_template / complete_url 与动态 max_total_bytes / storage_remaining_bytes 给前端直传 Hub（自带 CORS 与 ETag 响应头，支持单 PUT 或分片 ?part=1..N + ?complete=1，无需暴露 FNDECK_DATA_TOKEN）
    - 后端小文件直传：PUT $FNDECK_DATA_URL/data/v1/files?path=<相对路径>&public=true|false（Body 传原始字节流，Content-Type 填真实 MIME；public=true 时响应返回公开直链 public_url，路径为 /files/{app_id}/{path}）
    - 后端仿 S3 分片上传：① POST $FNDECK_DATA_URL/data/v1/files/multipart（可选传 {"path":"...","part_size":5242880}；S3 后端且 part_size>=5MB 自动开启 S3 原生零拷贝合并 mode="s3_native"，否则走 8 并发直写目标键 mode="chunked"）；② 逐片 PUT $FNDECK_DATA_URL/data/v1/files/multipart?upload_id=<id>&part=1..N（兼容 partNumber，返回 ETag 头与 json.etag）；③ POST $FNDECK_DATA_URL/data/v1/files/multipart/complete（JSON: {"upload_id":"...","path":"...","total_parts":N,"parts":[{"part":1,"etag":"..."}],"public":false,"size_bytes":...}）；④ 取消可调 DELETE $FNDECK_DATA_URL/data/v1/files/multipart?upload_id=<id>
    - 列举文件：GET $FNDECK_DATA_URL/data/v1/files?prefix=&limit=200

@@ -21,13 +21,14 @@ const (
 )
 
 type s3NativeMultipartPayload struct {
-	AppID       int64  `json:"a"`
-	StorageKey  string `json:"k"`
-	S3UploadID  string `json:"u"`
-	ContentType string `json:"c,omitempty"`
-	IsPublic    bool   `json:"p,omitempty"`
-	FilePath    string `json:"f,omitempty"`
-	ExpiresUnix int64  `json:"e"`
+	AppID         int64  `json:"a"`
+	StorageKey    string `json:"k"`
+	S3UploadID    string `json:"u"`
+	ContentType   string `json:"c,omitempty"`
+	IsPublic      bool   `json:"p,omitempty"`
+	FilePath      string `json:"f,omitempty"`
+	MaxTotalBytes int64  `json:"x,omitempty"`
+	ExpiresUnix   int64  `json:"e"`
 }
 
 // IsS3NativeUploadID 判断上传凭证是否采用底层 S3 原生零拷贝 Multipart 模式。
@@ -51,6 +52,12 @@ type S3NativeUploadTicket struct {
 // InitS3NativeMultipart 直接在 S3 兼容存储中对最终 storageKey 开启原生 Multipart 会话，
 // 后续每个分片直通写入 S3，完成时由 S3 服务端零拷贝合并，0 字节回传 Hub。
 func InitS3NativeMultipart(ctx context.Context, appID int64, filePath, storageKey, contentType string, isPublic bool, ttl time.Duration) (*S3NativeUploadTicket, error) {
+	return InitS3NativeMultipartWithLimit(ctx, appID, filePath, storageKey, contentType, isPublic, 0, ttl)
+}
+
+// InitS3NativeMultipartWithLimit 初始化 S3 原生 Multipart 会话，并将本次允许上传的最大字节数签入票据，
+// 配合分片累计预算追踪与合并后 HeadObject 实测拦截超传。
+func InitS3NativeMultipartWithLimit(ctx context.Context, appID int64, filePath, storageKey, contentType string, isPublic bool, maxTotalBytes int64, ttl time.Duration) (*S3NativeUploadTicket, error) {
 	if appID <= 0 || strings.TrimSpace(storageKey) == "" {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "初始化 S3 原生分片上传参数无效")
 	}
@@ -67,13 +74,14 @@ func InitS3NativeMultipart(ctx context.Context, appID int64, filePath, storageKe
 	}
 	exp := time.Now().Add(ttl).UTC().Truncate(time.Second)
 	rawJSON, err := json.Marshal(s3NativeMultipartPayload{
-		AppID:       appID,
-		StorageKey:  storageKey,
-		S3UploadID:  s3UID,
-		ContentType: strings.TrimSpace(contentType),
-		IsPublic:    isPublic,
-		FilePath:    strings.TrimSpace(filePath),
-		ExpiresUnix: exp.Unix(),
+		AppID:         appID,
+		StorageKey:    storageKey,
+		S3UploadID:    s3UID,
+		ContentType:   strings.TrimSpace(contentType),
+		IsPublic:      isPublic,
+		FilePath:      strings.TrimSpace(filePath),
+		MaxTotalBytes: maxTotalBytes,
+		ExpiresUnix:   exp.Unix(),
 	})
 	if err != nil {
 		return nil, gerror.Wrap(err, "编码 S3 分片票据失败")
@@ -127,6 +135,15 @@ func InspectS3NativeMultipart(appID int64, uploadID string) (filePath, storageKe
 		return "", "", "", false, 0, decErr
 	}
 	return p.FilePath, p.StorageKey, p.ContentType, p.IsPublic, p.AppID, nil
+}
+
+// InspectS3NativeMultipartMaxBytes 读取 S3 原生分片票据签发时记录的单文件上限（0 表示未在票据中绑定）。
+func InspectS3NativeMultipartMaxBytes(appID int64, uploadID string) (int64, error) {
+	p, decErr := decodeS3NativeMultipartToken(appID, uploadID)
+	if decErr != nil {
+		return 0, decErr
+	}
+	return p.MaxTotalBytes, nil
 }
 
 // UploadS3NativePart 将单个分片直接透传到 S3 原生 UploadPart，返回存储端真实 ETag。
@@ -183,6 +200,7 @@ func CompleteS3NativeMultipart(ctx context.Context, appID int64, uploadID string
 
 // AbortS3NativeMultipart 主动取消未完成的 S3 原生分片会话并释放对象存储碎片。
 func AbortS3NativeMultipart(ctx context.Context, appID int64, uploadID string) error {
+	ClearUploadPartTracker(ctx, uploadID)
 	p, err := decodeS3NativeMultipartToken(appID, uploadID)
 	if err != nil {
 		return err

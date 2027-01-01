@@ -40,7 +40,7 @@ const (
 	MaxUploadPartBytes = 16 << 20
 	// RecommendedUploadChunkBytes 推荐默认小分片大小（512KB），天然穿透默认 1MB 反代请求体限制。
 	RecommendedUploadChunkBytes = 512 << 10
-	// MaxUploadParts 单次分片上传允许的最大分片数（1000 片 × 5MB = 5GB，兼容大视频/安装包分片直传）。
+	// MaxUploadParts 单次分片上传允许的最大分片数（1000 片，覆盖最大 2GB 单文件分片直传）。
 	MaxUploadParts = 1000
 	// chunkFetchConcurrency 合并普通分片时并发拉取与异步清理的协程数上限，避免 40+ 分片串行 RTT 拖慢合并。
 	chunkFetchConcurrency = 8
@@ -447,6 +447,7 @@ func (s *Service) AssembleFileUploadDirect(
 
 // AbortChunkedUpload 主动取消未完成的分片上传并异步回收已上传碎片（同时兼容 S3 原生与普通分片）。
 func (s *Service) AbortChunkedUpload(ctx context.Context, appID int64, target, uploadID string, maxPartHint int) error {
+	ClearUploadPartTracker(ctx, uploadID)
 	if IsS3NativeUploadID(uploadID) {
 		return AbortS3NativeMultipart(ctx, appID, uploadID)
 	}
