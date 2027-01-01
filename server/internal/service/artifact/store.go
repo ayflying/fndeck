@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -34,6 +36,20 @@ type MultipartStore interface {
 	UploadPart(ctx context.Context, relPath, s3UploadID string, partNumber int, data []byte) (etag string, err error)
 	CompleteMultipartUpload(ctx context.Context, relPath, s3UploadID string, parts []S3CompletedPart) error
 	AbortMultipartUpload(ctx context.Context, relPath, s3UploadID string) error
+}
+
+// ObjectStream 表示零整文件内存缓冲的对象流式读取句柄（支持 HTTP Range 断点续传与音视频拖动）。
+type ObjectStream struct {
+	Body          io.ReadCloser
+	ContentLength int64
+	ContentRange  string
+	AcceptRanges  string
+	StatusCode    int
+}
+
+// StreamReadStore 表示底层存储支持流式按 Range 读取大对象，避免将数百 MB/GB 文件一次性读入 Hub 内存。
+type StreamReadStore interface {
+	OpenStream(ctx context.Context, relPath, rangeHeader string) (*ObjectStream, error)
 }
 
 // StreamAssembleStore 表示底层存储支持不经过大块内存缓冲的本地流式分片拼接与原子落盘。
@@ -151,6 +167,91 @@ func (l *localStore) AssemblePartsTo(ctx context.Context, partRelPaths []string,
 	}
 	cleanupTmp = false
 	return total, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// OpenStream 以零内存缓冲方式打开本地对象流，原生支持单个 HTTP Range 字节范围请求（206 Partial Content）。
+func (l *localStore) OpenStream(_ context.Context, relPath, rangeHeader string) (*ObjectStream, error) {
+	fullPath := filepath.Join(l.baseDir, filepath.FromSlash(relPath))
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return nil, gerror.Wrap(err, "打开本地存储文件失败")
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, gerror.Wrap(err, "读取本地存储文件信息失败")
+	}
+	total := info.Size()
+	if start, end, ok := parseSingleByteRange(rangeHeader, total); ok {
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			_ = f.Close()
+			return nil, gerror.Wrap(err, "定位文件 Range 偏移失败")
+		}
+		length := end - start + 1
+		return &ObjectStream{
+			Body:          &limitedReadCloser{r: io.LimitReader(f, length), c: f},
+			ContentLength: length,
+			ContentRange:  "bytes " + strconv.FormatInt(start, 10) + "-" + strconv.FormatInt(end, 10) + "/" + strconv.FormatInt(total, 10),
+			AcceptRanges:  "bytes",
+			StatusCode:    http.StatusPartialContent,
+		}, nil
+	}
+	return &ObjectStream{
+		Body:          f,
+		ContentLength: total,
+		AcceptRanges:  "bytes",
+		StatusCode:    http.StatusOK,
+	}, nil
+}
+
+type limitedReadCloser struct {
+	r io.Reader
+	c io.Closer
+}
+
+func (l *limitedReadCloser) Read(p []byte) (int, error) { return l.r.Read(p) }
+func (l *limitedReadCloser) Close() error               { return l.c.Close() }
+
+// parseSingleByteRange 解析标准单个 HTTP Range 头（bytes=start-end / bytes=start- / bytes=-suffix）。
+func parseSingleByteRange(raw string, total int64) (start, end int64, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if total <= 0 || !strings.HasPrefix(strings.ToLower(raw), "bytes=") {
+		return 0, 0, false
+	}
+	spec := strings.TrimSpace(raw[len("bytes="):])
+	if spec == "" || strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	sStr, eStr := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	if sStr == "" {
+		suffix, err := strconv.ParseInt(eStr, 10, 64)
+		if err != nil || suffix <= 0 {
+			return 0, 0, false
+		}
+		if suffix > total {
+			suffix = total
+		}
+		return total - suffix, total - 1, true
+	}
+	s, err := strconv.ParseInt(sStr, 10, 64)
+	if err != nil || s < 0 || s >= total {
+		return 0, 0, false
+	}
+	if eStr == "" {
+		return s, total - 1, true
+	}
+	e, err := strconv.ParseInt(eStr, 10, 64)
+	if err != nil || e < s {
+		return 0, 0, false
+	}
+	if e >= total {
+		e = total - 1
+	}
+	return s, e, true
 }
 
 var (

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -100,10 +101,24 @@ func handleDataFileMultipartInit(r *ghttp.Request) {
 			"min_s3_native_part_bytes": artifact.S3MinMultipartPartBytes,
 			"max_part_bytes":           artifact.MaxUploadPartBytes,
 			"max_parts":                artifact.MaxUploadParts,
-			"max_total_bytes":          appstorage.MaxSingleFileBytes,
+			"max_total_bytes":          effectiveMultipartMaxBytes(mode),
+			"max_direct_put_bytes":     appstorage.MaxSingleFileBytes,
 			"expires_at":               expiresAt.Format(time.RFC3339),
 		},
 	})
+}
+
+// effectiveMultipartMaxBytes 按上传模式返回单文件上限：
+// - S3 原生零拷贝 Multipart 或本地流式拼接均不缓冲整文件入内存，放宽至 5GB（实际受应用套餐云存储配额约束）；
+// - S3 小分片（<5MiB）降级内存合并保留 256MB 安全上限。
+func effectiveMultipartMaxBytes(mode string) int64 {
+	if mode == "s3_native" {
+		return appstorage.MaxMultipartFileBytes
+	}
+	if _, ok := artifact.DefaultStore().(artifact.StreamAssembleStore); ok {
+		return appstorage.MaxMultipartFileBytes
+	}
+	return appstorage.MaxS3FallbackChunkedFileBytes
 }
 
 // initFileMultipartSession 智能选择传输模式：
@@ -327,7 +342,7 @@ func completeFileMultipartAndCommit(
 			totalParts,
 			body.SHA256,
 			storageKey,
-			appstorage.MaxSingleFileBytes,
+			effectiveMultipartMaxBytes("chunked"),
 		)
 		if asmErr != nil {
 			return nil, 0, http.StatusBadRequest, asmErr
@@ -458,11 +473,12 @@ func handleDataFilePresign(r *ghttp.Request) {
 		"min_s3_native_part_bytes": artifact.S3MinMultipartPartBytes,
 		"max_part_bytes":           artifact.MaxUploadPartBytes,
 		"max_parts":                artifact.MaxUploadParts,
-		"max_total_bytes":          appstorage.MaxSingleFileBytes,
+		"max_total_bytes":          effectiveMultipartMaxBytes(mode),
+		"max_direct_put_bytes":     appstorage.MaxSingleFileBytes,
 		"expires_at":               expiresAt.Format(time.RFC3339),
 	}
 	if body.Public {
-		respData["public_url"] = fmt.Sprintf("%s/files/%d/%s", baseURL, appID, cleanPath)
+		respData["public_url"] = fmt.Sprintf("%s/files/%d/%s", baseURL, appID, encodeFileURLPath(cleanPath))
 	}
 	r.Response.WriteJson(g.Map{"code": 0, "message": "", "data": respData})
 }
@@ -660,27 +676,112 @@ func openPresignedFileUploadToken(token string) (*presignedFileUploadToken, erro
 	return &p, nil
 }
 
+// resolveHubPublicURL 解析面向外部浏览器/客户端的 Hub 公网基地址（供 presign 生成直传与公开直链）。
+// 优先级设计：避免容器内网调用 FNDECK_DATA_URL（如 http://10.7.122.184:18000）或编排中的内网占位地址污染浏览器公网直链：
+//   1. 显式公网环境变量（FNDECK_PUBLIC_URL / FNDECK_HUB_PUBLIC_URL）且 Host 非私网/回环 IP；
+//   2. 系统管理后台热配置的公网默认域名（sysconfig.DefaultDomain()，非 fn.local.test 且非私网/回环 IP）；
+//   3. 当前请求头（X-Forwarded-Host / Host）且非私网/回环 IP；
+//   4. 纯内网兜底：显式环境变量 > 当前请求 Host > sysconfig.PublicScheme() + "://" + sysconfig.DefaultDomain()。
 func resolveHubPublicURL(req *http.Request) string {
-	for _, key := range []string{"FNDECK_HUB_PUBLIC_URL", "FNDECK_PUBLIC_URL"} {
+	var fallbackEnv string
+	for _, key := range []string{"FNDECK_PUBLIC_URL", "FNDECK_HUB_PUBLIC_URL"} {
 		if v := strings.TrimRight(strings.TrimSpace(os.Getenv(key)), "/"); v != "" {
-			return v
-		}
-	}
-	if req != nil && strings.TrimSpace(req.Host) != "" {
-		scheme := strings.TrimSpace(req.Header.Get("X-Forwarded-Proto"))
-		if idx := strings.IndexByte(scheme, ','); idx > 0 {
-			scheme = strings.TrimSpace(scheme[:idx])
-		}
-		if scheme == "" {
-			if req.TLS != nil {
-				scheme = "https"
-			} else if strings.HasPrefix(strings.ToLower(req.Host), "127.0.0.1") || strings.HasPrefix(strings.ToLower(req.Host), "localhost") {
-				scheme = "http"
-			} else {
-				scheme = sysconfig.PublicScheme()
+			if fallbackEnv == "" {
+				fallbackEnv = v
+			}
+			if !isPrivateOrLocalURL(v) {
+				return v
 			}
 		}
-		return strings.TrimRight(scheme+"://"+strings.TrimSpace(req.Host), "/")
 	}
-	return sysconfig.PublicScheme() + "://" + sysconfig.DefaultDomain()
+
+	if dom := strings.TrimSpace(sysconfig.DefaultDomain()); dom != "" &&
+		!strings.EqualFold(dom, "fn.local.test") &&
+		!isPrivateOrLocalHost(dom) {
+		return strings.TrimRight(sysconfig.PublicScheme()+"://"+dom, "/")
+	}
+
+	if reqURL := requestOriginURL(req); reqURL != "" && !isPrivateOrLocalURL(reqURL) {
+		return reqURL
+	}
+	if fallbackEnv != "" {
+		return fallbackEnv
+	}
+	if reqURL := requestOriginURL(req); reqURL != "" {
+		return reqURL
+	}
+	return strings.TrimRight(sysconfig.PublicScheme()+"://"+sysconfig.DefaultDomain(), "/")
+}
+
+func requestOriginURL(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	host := strings.TrimSpace(req.Header.Get("X-Forwarded-Host"))
+	if idx := strings.IndexByte(host, ','); idx > 0 {
+		host = strings.TrimSpace(host[:idx])
+	}
+	if host == "" {
+		host = strings.TrimSpace(req.Host)
+	}
+	if host == "" {
+		return ""
+	}
+	scheme := strings.TrimSpace(req.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(scheme, ','); idx > 0 {
+		scheme = strings.TrimSpace(scheme[:idx])
+	}
+	if scheme == "" {
+		if req.TLS != nil {
+			scheme = "https"
+		} else if isPrivateOrLocalHost(host) {
+			scheme = "http"
+		} else {
+			scheme = sysconfig.PublicScheme()
+		}
+	}
+	return strings.TrimRight(scheme+"://"+host, "/")
+}
+
+func isPrivateOrLocalURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return true
+	}
+	return isPrivateOrLocalHost(u.Host)
+}
+
+func isPrivateOrLocalHost(hostPort string) bool {
+	h := strings.TrimSpace(hostPort)
+	if h == "" {
+		return true
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(h, "[]")
+	low := strings.ToLower(h)
+	if low == "localhost" || strings.HasSuffix(low, ".local") || strings.HasSuffix(low, ".internal") || low == "fn.local.test" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	// RFC 6598 运营商级 NAT / 虚拟组网（100.64.0.0/10）同样不可直接给公网浏览器访问
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return true
+	}
+	return false
+}
+
+func encodeFileURLPath(cleanPath string) string {
+	parts := strings.Split(cleanPath, "/")
+	for i, seg := range parts {
+		parts[i] = url.PathEscape(seg)
+	}
+	return strings.Join(parts, "/")
 }

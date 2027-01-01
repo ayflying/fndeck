@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -67,26 +68,45 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 		}
 
 		startedAt := time.Now()
-		_, data, err := storageSvc.GetFile(ctx, appID, meta.FilePath)
+		_, stream, err := storageSvc.OpenFileStream(ctx, appID, meta.FilePath, r.Header.Get("Range"))
 		if err != nil {
 			r.Response.WriteHeader(http.StatusNotFound)
 			r.Response.WriteJson(g.Map{"code": 404, "message": "读取文件内容失败"})
 			return
 		}
-		applySafeFileDownloadHeaders(r.Response.Header(), meta.FilePath, meta.ContentType)
-		if meta.Sha256 != "" {
-			r.Response.Header().Set("ETag", `"`+meta.Sha256[:16]+`"`)
+		defer stream.Body.Close()
+
+		rawW := r.Response.RawWriter()
+		hdr := rawW.Header()
+		applySafeFileDownloadHeaders(hdr, meta.FilePath, meta.ContentType)
+		if len(meta.Sha256) >= 16 {
+			hdr.Set("ETag", `"`+meta.Sha256[:16]+`"`)
 		}
 		if meta.IsPublic {
-			r.Response.Header().Set("Cache-Control", "private, max-age=300")
+			hdr.Set("Cache-Control", "private, max-age=300")
 		} else {
-			r.Response.Header().Set("Cache-Control", "private, no-store")
+			hdr.Set("Cache-Control", "private, no-store")
 		}
-		r.Response.WriteHeader(http.StatusOK)
-		r.Response.Write(data)
+		if stream.AcceptRanges != "" {
+			hdr.Set("Accept-Ranges", stream.AcceptRanges)
+		} else {
+			hdr.Set("Accept-Ranges", "bytes")
+		}
+		if stream.ContentRange != "" {
+			hdr.Set("Content-Range", stream.ContentRange)
+		}
+		if stream.ContentLength >= 0 {
+			hdr.Set("Content-Length", strconv.FormatInt(stream.ContentLength, 10))
+		}
+		statusCode := stream.StatusCode
+		if statusCode <= 0 {
+			statusCode = http.StatusOK
+		}
+		rawW.WriteHeader(statusCode)
+		written, _ := io.Copy(rawW, stream.Body)
 
 		if ownerMeta != nil {
-			meter.RecordStorageDownload(ctx, appID, 1, int64(len(data)))
+			meter.RecordStorageDownload(ctx, appID, 1, written)
 			telemetry.Default().RecordUsageEvent(telemetry.UsageEventRecord{
 				UserID:      ownerMeta.OwnerUserID,
 				WorkspaceID: ownerMeta.WorkspaceID,
@@ -98,9 +118,9 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 				Target:      meta.FilePath,
 				Method:      r.Method,
 				Path:        r.URL.Path,
-				Status:      http.StatusOK,
+				Status:      statusCode,
 				LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
-				EgressBytes: int64(len(data)),
+				EgressBytes: written,
 			})
 		}
 	})
@@ -197,17 +217,36 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 					return
 				}
 			}
-			meta, data, err := storageSvc.GetFile(r.Context(), appID, r.Get("path").String())
+			meta, stream, err := storageSvc.OpenFileStream(r.Context(), appID, r.Get("path").String(), r.Header.Get("Range"))
 			if err != nil {
 				r.Response.WriteHeader(http.StatusNotFound)
 				r.Response.WriteJson(g.Map{"code": 404, "message": err.Error()})
 				return
 			}
-			r.Response.Header().Set("Content-Type", meta.ContentType)
-			r.Response.Header().Set("X-Content-Type-Options", "nosniff")
-			r.Response.WriteHeader(http.StatusOK)
-			r.Response.Write(data)
-			meter.RecordStorageDownload(r.Context(), appID, 1, int64(len(data)))
+			defer stream.Body.Close()
+
+			rawW := r.Response.RawWriter()
+			hdr := rawW.Header()
+			hdr.Set("Content-Type", meta.ContentType)
+			hdr.Set("X-Content-Type-Options", "nosniff")
+			if stream.AcceptRanges != "" {
+				hdr.Set("Accept-Ranges", stream.AcceptRanges)
+			} else {
+				hdr.Set("Accept-Ranges", "bytes")
+			}
+			if stream.ContentRange != "" {
+				hdr.Set("Content-Range", stream.ContentRange)
+			}
+			if stream.ContentLength >= 0 {
+				hdr.Set("Content-Length", strconv.FormatInt(stream.ContentLength, 10))
+			}
+			statusCode := stream.StatusCode
+			if statusCode <= 0 {
+				statusCode = http.StatusOK
+			}
+			rawW.WriteHeader(statusCode)
+			written, _ := io.Copy(rawW, stream.Body)
+			meter.RecordStorageDownload(r.Context(), appID, 1, written)
 			if ownerMeta != nil {
 				telemetry.Default().RecordUsageEvent(telemetry.UsageEventRecord{
 					UserID:      ownerMeta.OwnerUserID,
@@ -220,9 +259,9 @@ func registerFileRoutes(s *ghttp.Server, middlewareSvc *svcMiddleware.Service) {
 					Target:      meta.FilePath,
 					Method:      r.Method,
 					Path:        r.URL.Path,
-					Status:      http.StatusOK,
+					Status:      statusCode,
 					LatencyMs:   float64(time.Since(startedAt).Microseconds()) / 1000.0,
-					EgressBytes: int64(len(data)),
+					EgressBytes: written,
 				})
 			}
 		})

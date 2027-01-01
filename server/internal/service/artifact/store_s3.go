@@ -23,14 +23,15 @@ import (
 // s3Store 基于纯 Go 标准库实现 AWS Signature V4 S3 兼容客户端（零外部 SDK 依赖），
 // 支持 MinIO、RustFS、Cloudflare R2、七牛 Kodo S3 与阿里云 OSS 等。
 type s3Store struct {
-	endpoint  string
-	bucket    string
-	region    string
-	accessKey string
-	secretKey string
-	prefix    string
-	pathStyle bool
-	client    *http.Client
+	endpoint     string
+	bucket       string
+	region       string
+	accessKey    string
+	secretKey    string
+	prefix       string
+	pathStyle    bool
+	client       *http.Client
+	streamClient *http.Client
 }
 
 // S3Config 描述系统管理中可动态热更新的 S3 兼容对象存储配置。
@@ -77,6 +78,12 @@ func NewS3StoreFromConfig(cfg S3Config) (Store, error) {
 		prefix:    prefix,
 		pathStyle: cfg.PathStyle,
 		client:    &http.Client{Timeout: 120 * time.Second},
+		// 流式下载不限制总耗时（兼容 GB 级大文件慢速下载），仅设置响应头超时防止建连假死
+		streamClient: &http.Client{
+			Transport: &http.Transport{
+				ResponseHeaderTimeout: 30 * time.Second,
+			},
+		},
 	}, nil
 }
 
@@ -188,6 +195,44 @@ func (s *s3Store) Get(ctx context.Context, relPath string) ([]byte, error) {
 		return nil, gerror.Newf("从 S3 读取对象失败（HTTP %d）: %s", status, truncateStr(string(body), 300))
 	}
 	return body, nil
+}
+
+// OpenStream 直接向 S3 发起带可选 Range 头的流式 GET 请求，零内存缓冲透传大对象至客户端（支持 HTTP 206）。
+func (s *s3Store) OpenStream(ctx context.Context, relPath, rangeHeader string) (*ObjectStream, error) {
+	key := s.objectKey(relPath)
+	targetURL, canonicalURI, err := s.objectURL(key)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if rh := strings.TrimSpace(rangeHeader); rh != "" {
+		req.Header.Set("Range", rh)
+	}
+	s.signV4(req, canonicalURI, "", nil, time.Now().UTC())
+
+	cli := s.streamClient
+	if cli == nil {
+		cli = &http.Client{}
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, gerror.Wrap(err, "流式请求 S3 对象失败")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, gerror.Newf("从 S3 流式读取对象失败（HTTP %d）: %s", resp.StatusCode, truncateStr(string(errBody), 300))
+	}
+	return &ObjectStream{
+		Body:          resp.Body,
+		ContentLength: resp.ContentLength,
+		ContentRange:  resp.Header.Get("Content-Range"),
+		AcceptRanges:  resp.Header.Get("Accept-Ranges"),
+		StatusCode:    resp.StatusCode,
+	}, nil
 }
 
 func (s *s3Store) Delete(ctx context.Context, relPath string) error {

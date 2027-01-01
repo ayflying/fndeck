@@ -183,3 +183,30 @@ func TestDataFilesMultipartUploadFlow(t *testing.T) {
 	}
 	_ = delResp.Body.Close()
 }
+
+func TestResolveHubPublicURLPrefersPublicDomainOverPrivateIP(t *testing.T) {
+	t.Setenv("FNDECK_PUBLIC_URL", "")
+	t.Setenv("FNDECK_HUB_PUBLIC_URL", "http://10.7.122.184:18000")
+	t.Setenv("FNDECK_BASE_DOMAIN", "fn.yunloli.cn")
+	t.Setenv("FNDECK_PUBLIC_SCHEME", "https")
+
+	// 1. 系统配置了公网域名 fn.yunloli.cn 时，即使编排环境变量和请求 Host 为内网 IP，也必须返回 https://fn.yunloli.cn
+	req, _ := http.NewRequest(http.MethodPost, "http://10.7.122.184:18000/data/v1/files/presign", nil)
+	req.Host = "10.7.122.184:18000"
+	if got := resolveHubPublicURL(req); got != "https://fn.yunloli.cn" {
+		t.Fatalf("期望优先返回公网域名 https://fn.yunloli.cn，实际=%q", got)
+	}
+
+	// 2. 显式配置了公网 FNDECK_PUBLIC_URL 时优先采用
+	t.Setenv("FNDECK_PUBLIC_URL", "https://hub.example.com/")
+	if got := resolveHubPublicURL(req); got != "https://hub.example.com" {
+		t.Fatalf("期望返回显式公网 FNDECK_PUBLIC_URL，实际=%q", got)
+	}
+
+	// 3. 纯内网部署（无公网域名）时兜底回退私网环境变量
+	t.Setenv("FNDECK_PUBLIC_URL", "")
+	t.Setenv("FNDECK_BASE_DOMAIN", "fn.local.test")
+	if got := resolveHubPublicURL(req); got != "http://10.7.122.184:18000" {
+		t.Fatalf("纯内网环境应兜底返回内网地址，实际=%q", got)
+	}
+}

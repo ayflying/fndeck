@@ -3,11 +3,13 @@
 package appstorage
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -30,8 +32,12 @@ import (
 )
 
 const (
-	// MaxSingleFileBytes 单文件上传默认硬上限 100MB（支持音视频与大附件分片直传）。
+	// MaxSingleFileBytes 单次不分片直传硬上限 100MB（防整文件读入内存 OOM；更大文件请走分片上传）。
 	MaxSingleFileBytes = 100 * 1024 * 1024
+	// MaxS3FallbackChunkedFileBytes S3 小分片（<5MiB）无法走 S3 原生零拷贝时，内存并发直写的安全上限 256MB。
+	MaxS3FallbackChunkedFileBytes = 256 * 1024 * 1024
+	// MaxMultipartFileBytes S3 原生零拷贝 Multipart 与本地流式分片支持的单文件上限 5GB（实际受应用套餐云存储容量配额约束）。
+	MaxMultipartFileBytes int64 = 5 * 1024 * 1024 * 1024
 	// DefaultSignTTLSec 临时签名下载链接默认有效期 1 小时。
 	DefaultSignTTLSec = 3600
 	// MaxSignTTLSec 临时签名下载链接最大有效期 7 天。
@@ -143,8 +149,8 @@ func (s *Service) CommitStoredFile(
 	if appID <= 0 {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "无效的应用 ID")
 	}
-	if sizeBytes > MaxSingleFileBytes {
-		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "单文件大小超出上限（最大 %d MB）", MaxSingleFileBytes/(1024*1024))
+	if sizeBytes > MaxMultipartFileBytes {
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "单文件大小超出上限（最大 %d GB）", MaxMultipartFileBytes/(1024*1024*1024))
 	}
 	cleanPath, err := NormalizeFilePath(rawPath)
 	if err != nil {
@@ -235,6 +241,31 @@ func (s *Service) GetFile(ctx context.Context, appID int64, rawPath string) (*en
 		return nil, nil, gerror.Wrap(err, "读取云存储文件内容失败")
 	}
 	return rec, data, nil
+}
+
+// OpenFileStream 打开应用云存储文件的流式读取句柄（支持 HTTP Range，零整文件内存缓冲）。
+func (s *Service) OpenFileStream(ctx context.Context, appID int64, rawPath, rangeHeader string) (*entity.AppFiles, *artifact.ObjectStream, error) {
+	rec, err := s.GetFileMeta(ctx, appID, rawPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	st := artifact.DefaultStore()
+	if streamSt, ok := st.(artifact.StreamReadStore); ok {
+		stream, sErr := streamSt.OpenStream(ctx, rec.StorageKey, rangeHeader)
+		if sErr != nil {
+			return nil, nil, gerror.Wrap(sErr, "流式读取云存储文件内容失败")
+		}
+		return rec, stream, nil
+	}
+	data, err := st.Get(ctx, rec.StorageKey)
+	if err != nil {
+		return nil, nil, gerror.Wrap(err, "读取云存储文件内容失败")
+	}
+	return rec, &artifact.ObjectStream{
+		Body:          io.NopCloser(bytes.NewReader(data)),
+		ContentLength: int64(len(data)),
+		StatusCode:    http.StatusOK,
+	}, nil
 }
 
 // ReadTextFile 读取 UTF-8 文本文件内容及元数据；二进制内容不会被错误转换为字符串。

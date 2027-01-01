@@ -40,8 +40,8 @@ const (
 	MaxUploadPartBytes = 16 << 20
 	// RecommendedUploadChunkBytes 推荐默认小分片大小（512KB），天然穿透默认 1MB 反代请求体限制。
 	RecommendedUploadChunkBytes = 512 << 10
-	// MaxUploadParts 单次分片上传允许的最大分片数（防恶意制造海量碎片对象）。
-	MaxUploadParts = 256
+	// MaxUploadParts 单次分片上传允许的最大分片数（1000 片 × 5MB = 5GB，兼容大视频/安装包分片直传）。
+	MaxUploadParts = 1000
 	// chunkFetchConcurrency 合并普通分片时并发拉取与异步清理的协程数上限，避免 40+ 分片串行 RTT 拖慢合并。
 	chunkFetchConcurrency = 8
 	// MaxExtractFileCount 压缩包解压后允许的最大文件数（防压缩炸弹）。

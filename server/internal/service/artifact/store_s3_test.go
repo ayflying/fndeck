@@ -195,4 +195,19 @@ func TestS3NativeMultipartUploadAndDirectAssemble(t *testing.T) {
 	if err != nil || string(gotDirect) != "chunk-a-chunk-b" {
 		t.Fatalf("并发直写回读内容不符: got=%q err=%v", string(gotDirect), err)
 	}
+
+	// 4. 本地流式 Range 读取校验（206 Partial Content）
+	localSt := newLocalStore(t.TempDir())
+	if err := localSt.Put(ctx, "files/app_1/video.bin", []byte("0123456789abcdef")); err != nil {
+		t.Fatalf("写入本地测试对象失败: %v", err)
+	}
+	stream, err := localSt.(StreamReadStore).OpenStream(ctx, "files/app_1/video.bin", "bytes=4-9")
+	if err != nil {
+		t.Fatalf("本地流式 Range 读取失败: %v", err)
+	}
+	defer stream.Body.Close()
+	chunk, _ := io.ReadAll(stream.Body)
+	if stream.StatusCode != http.StatusPartialContent || string(chunk) != "456789" || stream.ContentRange != "bytes 4-9/16" {
+		t.Fatalf("本地流式 Range 响应异常: status=%d range=%q body=%q", stream.StatusCode, stream.ContentRange, string(chunk))
+	}
 }
