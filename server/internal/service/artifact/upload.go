@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gogf/gf/v2/errors/gcode"
@@ -35,12 +36,14 @@ const (
 	DefaultUploadTTL = 10 * time.Minute
 	// MaxUploadArchiveBytes 单次直传或分片合并后的压缩包体积上限（64MB，与节点侧拉包上限对齐）。
 	MaxUploadArchiveBytes = 64 << 20
-	// MaxUploadPartBytes 单个分片体积上限（8MB），客户端可按反代限制切为 512KB~4MB。
-	MaxUploadPartBytes = 8 << 20
-	// RecommendedUploadChunkBytes 推荐默认分片大小（512KB），天然穿透默认 1MB 反代请求体限制。
+	// MaxUploadPartBytes 单个分片体积上限（16MB，既支持 512KB~4MB 穿透反代，也原生兼容 S3 5MB~10MB 标准分片）。
+	MaxUploadPartBytes = 16 << 20
+	// RecommendedUploadChunkBytes 推荐默认小分片大小（512KB），天然穿透默认 1MB 反代请求体限制。
 	RecommendedUploadChunkBytes = 512 << 10
 	// MaxUploadParts 单次分片上传允许的最大分片数（防恶意制造海量碎片对象）。
 	MaxUploadParts = 256
+	// chunkFetchConcurrency 合并普通分片时并发拉取与异步清理的协程数上限，避免 40+ 分片串行 RTT 拖慢合并。
+	chunkFetchConcurrency = 8
 	// MaxExtractFileCount 压缩包解压后允许的最大文件数（防压缩炸弹）。
 	MaxExtractFileCount = 2000
 	// MaxExtractTotalBytes 压缩包解压后允许的最大总字节数（100MB）。
@@ -66,11 +69,12 @@ type UploadReceipt struct {
 	TotalParts int    `json:"total_parts,omitempty"`
 }
 
-// UploadPartReceipt 描述单个分片上传成功后的回执。
+// UploadPartReceipt 描述单个分片上传成功后的回执（附带 S3 风格 ETag）。
 type UploadPartReceipt struct {
 	UploadID  string `json:"upload_id"`
 	Target    string `json:"target"`
 	Part      int    `json:"part"`
+	ETag      string `json:"etag,omitempty"`
 	SizeBytes int64  `json:"size_bytes"`
 	SHA256    string `json:"sha256"`
 }
@@ -216,18 +220,96 @@ func (s *Service) SaveUploadPart(ctx context.Context, appID int64, target, uploa
 		return nil, gerror.Wrapf(err, "写入第 %d 个上传分片失败", part)
 	}
 	sum := sha256.Sum256(raw)
+	sumHex := hex.EncodeToString(sum[:])
 	normTarget, _ := NormalizeUploadTarget(target)
 	return &UploadPartReceipt{
 		UploadID:  strings.TrimSpace(uploadID),
 		Target:    normTarget,
 		Part:      part,
+		ETag:      `"` + sumHex[:32] + `"`,
 		SizeBytes: int64(len(raw)),
-		SHA256:    hex.EncodeToString(sum[:]),
+		SHA256:    sumHex,
 	}, nil
 }
 
-// CompleteChunkedUpload 按 1..totalParts 顺序校验并合并全部分片为最终压缩包对象，
-// 支持可选整包 SHA-256 核验；合并落盘成功后自动清理所有分片碎片对象，不留残留。
+// fetchPartsConcurrently 以有界并发（最多 8 协程）拉取全部分片字节，大幅压低 S3/远程存储多片合并耗时。
+func fetchPartsConcurrently(ctx context.Context, store Store, partPaths []string, maxTotalBytes int64) ([][]byte, int64, error) {
+	chunks := make([][]byte, len(partPaths))
+	sem := make(chan struct{}, chunkFetchConcurrency)
+	var (
+		wg       sync.WaitGroup
+		firstErr error
+		errOnce  sync.Once
+	)
+	for i, pPath := range partPaths {
+		i, pPath := i, pPath
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if ctx != nil && ctx.Err() != nil {
+				errOnce.Do(func() { firstErr = ctx.Err() })
+				return
+			}
+			data, err := store.Get(ctx, pPath)
+			if err != nil {
+				errOnce.Do(func() {
+					firstErr = gerror.NewCodef(gcode.CodeValidationFailed, "缺少第 %d/%d 个上传分片，请补传该分片后重试合并", i+1, len(partPaths))
+				})
+				return
+			}
+			chunks[i] = data
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, 0, firstErr
+	}
+	var total int64
+	for _, c := range chunks {
+		total += int64(len(c))
+		if maxTotalBytes > 0 && total > maxTotalBytes {
+			return nil, 0, gerror.NewCodef(gcode.CodeValidationFailed, "分片合并后总体积超过上限（最大 %d MB）", maxTotalBytes/(1024*1024))
+		}
+	}
+	return chunks, total, nil
+}
+
+// cleanupPartsAsync 在合并落盘成功后清理所有临时分片对象：
+// - 本地磁盘后端删除耗时仅毫秒级，直接同步完成清理避免测试或目录竞争；
+// - S3 等远程对象存储后台 8 并发异步回收，避免 40+ 次远端 DELETE 拖慢合并响应。
+func cleanupPartsAsync(store Store, partPaths []string) {
+	if store == nil || len(partPaths) == 0 {
+		return
+	}
+	paths := append([]string(nil), partPaths...)
+	runCleanup := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		sem := make(chan struct{}, chunkFetchConcurrency)
+		var wg sync.WaitGroup
+		for _, p := range paths {
+			p := p
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				_ = store.Delete(ctx, p)
+			}()
+		}
+		wg.Wait()
+	}
+	if store.Backend() == BackendLocal {
+		runCleanup()
+		return
+	}
+	go runCleanup()
+}
+
+// CompleteChunkedUpload 按 1..totalParts 并发拉取校验并合并全部分片为最终临时对象，
+// 支持可选整包 SHA-256 核验；合并落盘成功后后台异步并发清理所有分片碎片对象，不阻塞响应。
 func (s *Service) CompleteChunkedUpload(ctx context.Context, appID int64, target, uploadID string, totalParts int, expectedSHA256 string) (*UploadReceipt, error) {
 	relPath, err := VerifyUploadID(appID, target, uploadID)
 	if err != nil {
@@ -238,27 +320,24 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, appID int64, target
 	}
 
 	store := DefaultStore()
-	var (
-		merged    bytes.Buffer
-		partPaths = make([]string, 0, totalParts)
-	)
+	partPaths := make([]string, totalParts)
 	for i := 1; i <= totalParts; i++ {
-		pPath := buildUploadPartRelPath(relPath, i)
-		chunk, getErr := store.Get(ctx, pPath)
-		if getErr != nil {
-			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "缺少第 %d/%d 个上传分片，请补传该分片后重试合并", i, totalParts)
-		}
-		if int64(merged.Len()+len(chunk)) > MaxUploadArchiveBytes {
-			return nil, gerror.NewCodef(gcode.CodeValidationFailed, "分片合并后总体积超过上限（最大 %d MB）", MaxUploadArchiveBytes/(1024*1024))
-		}
-		_, _ = merged.Write(chunk)
-		partPaths = append(partPaths, pPath)
+		partPaths[i-1] = buildUploadPartRelPath(relPath, i)
 	}
 
-	fullRaw := merged.Bytes()
-	if len(fullRaw) == 0 {
+	chunks, totalBytes, err := fetchPartsConcurrently(ctx, store, partPaths, MaxUploadArchiveBytes)
+	if err != nil {
+		return nil, err
+	}
+	if totalBytes == 0 {
 		return nil, gerror.NewCode(gcode.CodeValidationFailed, "合并后的文件为空")
 	}
+	var merged bytes.Buffer
+	merged.Grow(int(totalBytes))
+	for _, c := range chunks {
+		_, _ = merged.Write(c)
+	}
+	fullRaw := merged.Bytes()
 	normTarget, _ := NormalizeUploadTarget(target)
 	format := "raw"
 	if normTarget != UploadTargetFile {
@@ -277,10 +356,8 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, appID int64, target
 	if err = store.Put(ctx, relPath, fullRaw); err != nil {
 		return nil, gerror.Wrap(err, "写入合并后的文件失败")
 	}
-	// 合并落盘成功后立即清理分片碎片，避免占用存储空间
-	for _, pPath := range partPaths {
-		_ = store.Delete(ctx, pPath)
-	}
+	// 合并落盘成功后后台异步并发清理分片碎片，避免 40+ 次串行 DELETE 拖慢接口响应
+	cleanupPartsAsync(store, partPaths)
 
 	return &UploadReceipt{
 		UploadID:   strings.TrimSpace(uploadID),
@@ -290,6 +367,105 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, appID int64, target
 		SHA256:     actualSHA,
 		TotalParts: totalParts,
 	}, nil
+}
+
+// AssembleFileUploadDirect 直接把 target=file 的分片合并落盘到最终业务存储路径 destStorageKey（如 files/app_<id>/<path>），
+// 彻底省去“写入 tmp-uploads → 再次读回 → 再次写入 files/”的多余整包搬运；
+// 本地磁盘后端采用零大内存流式拷贝，S3 后端采用 8 并发拉片 + 一次直写 + 后台异步清理分片。
+func (s *Service) AssembleFileUploadDirect(
+	ctx context.Context,
+	appID int64,
+	uploadID string,
+	totalParts int,
+	expectedSHA256 string,
+	destStorageKey string,
+	maxBytes int64,
+) (sizeBytes int64, actualSHA string, err error) {
+	relPath, err := VerifyUploadID(appID, UploadTargetFile, uploadID)
+	if err != nil {
+		return 0, "", err
+	}
+	if totalParts < 1 || totalParts > MaxUploadParts {
+		return 0, "", gerror.NewCodef(gcode.CodeValidationFailed, "总分片数 total_parts 必须在 1 到 %d 之间", MaxUploadParts)
+	}
+	if strings.TrimSpace(destStorageKey) == "" {
+		return 0, "", gerror.NewCode(gcode.CodeValidationFailed, "目标存储路径不能为空")
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxUploadArchiveBytes
+	}
+
+	store := DefaultStore()
+	partPaths := make([]string, totalParts)
+	for i := 1; i <= totalParts; i++ {
+		partPaths[i-1] = buildUploadPartRelPath(relPath, i)
+	}
+
+	// 快速路径 1：本地磁盘后端流式拼接 + 原子 rename，不把大文件读进内存
+	if streamStore, ok := store.(StreamAssembleStore); ok {
+		sz, shaHex, asmErr := streamStore.AssemblePartsTo(ctx, partPaths, destStorageKey, maxBytes)
+		if asmErr != nil {
+			return 0, "", asmErr
+		}
+		if sz == 0 {
+			_ = store.Delete(ctx, destStorageKey)
+			return 0, "", gerror.NewCode(gcode.CodeValidationFailed, "合并后的文件为空")
+		}
+		if want := strings.ToLower(strings.TrimSpace(expectedSHA256)); want != "" && shaHex != want {
+			_ = store.Delete(ctx, destStorageKey)
+			return 0, "", gerror.NewCodef(gcode.CodeValidationFailed, "合并后 SHA-256 校验不匹配（期望 %s，实际 %s），请检查分片顺序或重传", want, shaHex)
+		}
+		cleanupPartsAsync(store, partPaths)
+		return sz, shaHex, nil
+	}
+
+	// 快速路径 2：S3 等远程对象存储，8 并发拉片并一次性直写最终 destStorageKey（彻底消除 tmp 中转读写）
+	chunks, totalBytes, err := fetchPartsConcurrently(ctx, store, partPaths, maxBytes)
+	if err != nil {
+		return 0, "", err
+	}
+	if totalBytes == 0 {
+		return 0, "", gerror.NewCode(gcode.CodeValidationFailed, "合并后的文件为空")
+	}
+	var merged bytes.Buffer
+	merged.Grow(int(totalBytes))
+	for _, c := range chunks {
+		_, _ = merged.Write(c)
+	}
+	fullRaw := merged.Bytes()
+	sum := sha256.Sum256(fullRaw)
+	shaHex := hex.EncodeToString(sum[:])
+	if want := strings.ToLower(strings.TrimSpace(expectedSHA256)); want != "" && shaHex != want {
+		return 0, "", gerror.NewCodef(gcode.CodeValidationFailed, "合并后 SHA-256 校验不匹配（期望 %s，实际 %s），请检查分片顺序或重传", want, shaHex)
+	}
+	if err = store.Put(ctx, destStorageKey, fullRaw); err != nil {
+		return 0, "", gerror.Wrap(err, "直写最终云存储对象失败")
+	}
+	cleanupPartsAsync(store, partPaths)
+	return int64(len(fullRaw)), shaHex, nil
+}
+
+// AbortChunkedUpload 主动取消未完成的分片上传并异步回收已上传碎片（同时兼容 S3 原生与普通分片）。
+func (s *Service) AbortChunkedUpload(ctx context.Context, appID int64, target, uploadID string, maxPartHint int) error {
+	if IsS3NativeUploadID(uploadID) {
+		return AbortS3NativeMultipart(ctx, appID, uploadID)
+	}
+	relPath, err := VerifyUploadID(appID, target, uploadID)
+	if err != nil {
+		return err
+	}
+	limit := maxPartHint
+	if limit <= 0 || limit > MaxUploadParts {
+		limit = 64
+	}
+	store := DefaultStore()
+	paths := make([]string, 0, limit+1)
+	paths = append(paths, relPath)
+	for i := 1; i <= limit; i++ {
+		paths = append(paths, buildUploadPartRelPath(relPath, i))
+	}
+	cleanupPartsAsync(store, paths)
+	return nil
 }
 
 // LoadUploadedArchive 校验 upload_id 并读取先前已上传的压缩包原始字节，同时返回便于发布完成后焚毁的临时路径。

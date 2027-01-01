@@ -2,11 +2,15 @@ package artifact
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/gogf/gf/v2/errors/gcode"
 	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/frame/g"
 )
@@ -17,6 +21,25 @@ const (
 	// BackendS3 表示代码包存储在 S3 兼容对象存储（MinIO / RustFS / R2 / OSS，支持多副本 Hub 共享）。
 	BackendS3 = "s3"
 )
+
+// S3CompletedPart 描述 S3 原生分片上传中单个已完成分片的序号与 ETag。
+type S3CompletedPart struct {
+	PartNumber int    `json:"part"`
+	ETag       string `json:"etag"`
+}
+
+// MultipartStore 表示底层存储原生支持 S3 风格零拷贝分片上传与服务端合并。
+type MultipartStore interface {
+	InitiateMultipartUpload(ctx context.Context, relPath, contentType string) (s3UploadID string, err error)
+	UploadPart(ctx context.Context, relPath, s3UploadID string, partNumber int, data []byte) (etag string, err error)
+	CompleteMultipartUpload(ctx context.Context, relPath, s3UploadID string, parts []S3CompletedPart) error
+	AbortMultipartUpload(ctx context.Context, relPath, s3UploadID string) error
+}
+
+// StreamAssembleStore 表示底层存储支持不经过大块内存缓冲的本地流式分片拼接与原子落盘。
+type StreamAssembleStore interface {
+	AssemblePartsTo(ctx context.Context, partRelPaths []string, destRelPath string, maxBytes int64) (sizeBytes int64, sha256Hex string, err error)
+}
 
 // Store 抽象代码包、应用云存储与静态站点对象的统一存储后端，解耦本地目录与对象存储。
 type Store interface {
@@ -74,6 +97,60 @@ func (l *localStore) Delete(_ context.Context, relPath string) error {
 		}
 	}
 	return nil
+}
+
+// AssemblePartsTo 在本地磁盘上以流式拷贝直接拼接分片并原子重命名至最终目标路径，避免大文件占满内存或二次读写。
+func (l *localStore) AssemblePartsTo(ctx context.Context, partRelPaths []string, destRelPath string, maxBytes int64) (int64, string, error) {
+	destFull := filepath.Join(l.baseDir, filepath.FromSlash(destRelPath))
+	if err := os.MkdirAll(filepath.Dir(destFull), 0o755); err != nil {
+		return 0, "", gerror.Wrap(err, "创建目标存储目录失败")
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(destFull), ".assemble-*")
+	if err != nil {
+		return 0, "", gerror.Wrap(err, "创建流式合并临时文件失败")
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(tmpFile, hasher)
+	var total int64
+	for idx, rel := range partRelPaths {
+		if ctx != nil && ctx.Err() != nil {
+			return 0, "", ctx.Err()
+		}
+		pFull := filepath.Join(l.baseDir, filepath.FromSlash(rel))
+		pf, openErr := os.Open(pFull)
+		if openErr != nil {
+			return 0, "", gerror.NewCodef(gcode.CodeValidationFailed, "缺少第 %d/%d 个上传分片，请补传该分片后重试合并", idx+1, len(partRelPaths))
+		}
+		n, copyErr := io.Copy(mw, pf)
+		_ = pf.Close()
+		if copyErr != nil {
+			return 0, "", gerror.Wrapf(copyErr, "流式合并第 %d 个分片失败", idx+1)
+		}
+		total += n
+		if maxBytes > 0 && total > maxBytes {
+			return 0, "", gerror.NewCodef(gcode.CodeValidationFailed, "分片合并后总体积超过上限（最大 %d MB）", maxBytes/(1024*1024))
+		}
+	}
+	if err := tmpFile.Close(); err != nil {
+		return 0, "", gerror.Wrap(err, "落盘关闭合并文件失败")
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return 0, "", gerror.Wrap(err, "设置合并文件权限失败")
+	}
+	if err := os.Rename(tmpPath, destFull); err != nil {
+		return 0, "", gerror.Wrap(err, "原子切换最终文件失败")
+	}
+	cleanupTmp = false
+	return total, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 var (

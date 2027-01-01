@@ -594,9 +594,13 @@ export function createRuntimeServer(resolved) {
  */
 export function startRuntimeServer(resolved, port = PORT, hostname = '0.0.0.0') {
   if (IS_BUN && resolved.kind === 'fetch' && !resolved.upgrade) {
+    // Bun 默认 idleTimeout 仅 10s，容易掐断大文件上传合并、外部 LLM 调用或流式代理请求导致 502；默认放宽至 120s（Bun 最大支持 255s）
+    const rawIdle = Number(process.env.FNDECK_BUN_IDLE_TIMEOUT || 120);
+    const idleTimeout = Number.isFinite(rawIdle) ? Math.min(255, Math.max(10, Math.floor(rawIdle))) : 120;
     const serveOpts = {
       port,
       hostname,
+      idleTimeout,
       async fetch(req, bunServer) {
         const parsed = new URL(req.url);
         if (parsed.pathname === '/__health') {

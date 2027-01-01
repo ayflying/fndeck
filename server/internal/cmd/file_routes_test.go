@@ -56,7 +56,10 @@ func TestApplySafeFileDownloadHeaders(t *testing.T) {
 
 func TestDataFilesMultipartUploadFlow(t *testing.T) {
 	t.Setenv("FNDECK_JWT_SECRET", "file-routes-multipart-secret")
+	t.Setenv("FNDECK_MASTER_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 	t.Setenv("FNDECK_ARTIFACT_DIR", t.TempDir())
+	artifact.ResetDefaultStore()
+	defer artifact.ResetDefaultStore()
 
 	s := g.Server(fmt.Sprintf("test-file-multipart-%d", time.Now().UnixNano()))
 	s.SetAccessLogEnabled(false)
@@ -74,6 +77,19 @@ func TestDataFilesMultipartUploadFlow(t *testing.T) {
 		group.PUT("/multipart", func(r *ghttp.Request) {
 			handleDataFileMultipartPart(r, artifactSvc)
 		})
+		group.DELETE("/multipart", func(r *ghttp.Request) {
+			handleDataFileMultipartAbort(r, artifactSvc)
+		})
+		group.POST("/presign", handleDataFilePresign)
+	})
+	s.BindHandler("OPTIONS:/files/uploads/:token", func(r *ghttp.Request) {
+		handlePresignedFileUpload(r, nil, artifactSvc)
+	})
+	s.BindHandler("PUT:/files/uploads/:token", func(r *ghttp.Request) {
+		handlePresignedFileUpload(r, nil, artifactSvc)
+	})
+	s.BindHandler("DELETE:/files/uploads/:token", func(r *ghttp.Request) {
+		handlePresignedFileUpload(r, nil, artifactSvc)
 	})
 
 	if err := s.Start(); err != nil {
@@ -91,34 +107,79 @@ func TestDataFilesMultipartUploadFlow(t *testing.T) {
 		Code int `json:"code"`
 		Data struct {
 			UploadID string `json:"upload_id"`
+			Mode     string `json:"mode"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&initBody); err != nil || initBody.Data.UploadID == "" {
 		t.Fatalf("解析 multipart upload_id 响应失败: err=%v body=%+v", err, initBody)
 	}
 
-	// 包含 0x3b(';') 的原始二进制块，验证不触发 ParseForm 报错
+	// 包含 0x3b(';') 的原始二进制块，验证不触发 ParseForm 报错且兼容 S3 partNumber 别名与 ETag 响应头
 	part1 := []byte("bin;part1;\x00\xff")
 	part2 := []byte("bin;part2;\x01\xfe")
 	for idx, chunk := range [][]byte{part1, part2} {
-		req, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/multipart?upload_id=%s&part=%d", base, initBody.Data.UploadID, idx+1), bytes.NewReader(chunk))
+		param := "part"
+		if idx == 1 {
+			param = "partNumber"
+		}
+		req, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/multipart?upload_id=%s&%s=%d", base, initBody.Data.UploadID, param, idx+1), bytes.NewReader(chunk))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		pResp, pErr := http.DefaultClient.Do(req)
 		if pErr != nil || pResp.StatusCode != http.StatusOK {
 			t.Fatalf("上传分片 %d 失败: err=%v resp=%v", idx+1, pErr, pResp)
 		}
+		if pResp.Header.Get("ETag") == "" {
+			t.Fatalf("分片 %d 响应缺少 ETag 头", idx+1)
+		}
 		_ = pResp.Body.Close()
 	}
 
+	// 直接流式合并至最终业务路径（不经 tmp-uploads 二次搬运）
 	full := append(append([]byte{}, part1...), part2...)
 	sum := sha256.Sum256(full)
-	receipt, err := artifactSvc.CompleteChunkedUpload(context.Background(), 77, artifact.UploadTargetFile, initBody.Data.UploadID, 2, hex.EncodeToString(sum[:]))
-	if err != nil || receipt.SizeBytes != int64(len(full)) {
-		t.Fatalf("合并云存储分片失败: err=%v receipt=%+v", err, receipt)
+	sz, sumHex, err := artifactSvc.AssembleFileUploadDirect(context.Background(), 77, initBody.Data.UploadID, 2, hex.EncodeToString(sum[:]), "files/app_77/demo.bin", 10<<20)
+	if err != nil || sz != int64(len(full)) || sumHex != hex.EncodeToString(sum[:]) {
+		t.Fatalf("本地流式直写云存储分片失败: sz=%d sha=%q err=%v", sz, sumHex, err)
 	}
-	loaded, rel, err := artifactSvc.LoadUploadedArchive(context.Background(), 77, artifact.UploadTargetFile, initBody.Data.UploadID)
+	loaded, err := artifact.DefaultStore().Get(context.Background(), "files/app_77/demo.bin")
 	if err != nil || !bytes.Equal(loaded, full) {
-		t.Fatalf("回读合并后云存储文件不匹配: err=%v", err)
+		t.Fatalf("回读直写后的云存储文件不匹配: err=%v", err)
 	}
-	artifactSvc.DeleteUploadedArchive(context.Background(), rel)
+
+	// 预签名直传：签发链接 -> 校验 CORS OPTIONS -> 浏览器免令牌分片直传 -> DELETE 取消
+	pReqBody := bytes.NewBufferString(`{"path":"uploads/browser.bin","public":true}`)
+	presignResp, err := http.Post(base+"/presign", "application/json", pReqBody)
+	if err != nil {
+		t.Fatalf("签发 presign 链接失败: %v", err)
+	}
+	defer presignResp.Body.Close()
+	var presignBody struct {
+		Code int `json:"code"`
+		Data struct {
+			UploadURL string `json:"upload_url"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(presignResp.Body).Decode(&presignBody); err != nil || !strings.Contains(presignBody.Data.UploadURL, "/files/uploads/fup_") {
+		t.Fatalf("解析 presign 响应失败: err=%v body=%+v", err, presignBody)
+	}
+	optReq, _ := http.NewRequest(http.MethodOptions, presignBody.Data.UploadURL, nil)
+	optResp, err := http.DefaultClient.Do(optReq)
+	if err != nil || optResp.StatusCode != http.StatusNoContent || optResp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("预签名直传 CORS 预检失败: err=%v resp=%v", err, optResp)
+	}
+	_ = optResp.Body.Close()
+
+	putReq, _ := http.NewRequest(http.MethodPut, presignBody.Data.UploadURL+"?part=1", bytes.NewReader([]byte("direct-browser-chunk")))
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK || putResp.Header.Get("ETag") == "" {
+		t.Fatalf("预签名直传分片失败: err=%v resp=%v", err, putResp)
+	}
+	_ = putResp.Body.Close()
+
+	delReq, _ := http.NewRequest(http.MethodDelete, presignBody.Data.UploadURL, nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("预签名取消上传失败: err=%v resp=%v", err, delResp)
+	}
+	_ = delResp.Body.Close()
 }

@@ -30,8 +30,8 @@ import (
 )
 
 const (
-	// MaxSingleFileBytes 单文件上传默认硬上限 50MB，防止大文件撑爆网关内存。
-	MaxSingleFileBytes = 50 * 1024 * 1024
+	// MaxSingleFileBytes 单文件上传默认硬上限 100MB（支持音视频与大附件分片直传）。
+	MaxSingleFileBytes = 100 * 1024 * 1024
 	// DefaultSignTTLSec 临时签名下载链接默认有效期 1 小时。
 	DefaultSignTTLSec = 3600
 	// MaxSignTTLSec 临时签名下载链接最大有效期 7 天。
@@ -125,19 +125,65 @@ func (s *Service) PutFile(ctx context.Context, appID int64, rawPath string, data
 		return nil, gerror.Wrap(err, "写入云存储文件失败")
 	}
 
+	return s.upsertFileMeta(ctx, appID, cleanPath, storageKey, ct, int64(len(data)), sumHex, isPublic)
+}
+
+// CommitStoredFile 在对象字节已通过 S3 原生分片合并或流式直写落盘至 storageKey 后，
+// 直接写入或更新 app_files 元数据，彻底避免再次读取或重写整份大文件字节。
+func (s *Service) CommitStoredFile(
+	ctx context.Context,
+	appID int64,
+	rawPath string,
+	storageKey string,
+	sizeBytes int64,
+	sha256Hex string,
+	contentType string,
+	isPublic bool,
+) (*FileItemView, error) {
+	if appID <= 0 {
+		return nil, gerror.NewCode(gcode.CodeValidationFailed, "无效的应用 ID")
+	}
+	if sizeBytes > MaxSingleFileBytes {
+		return nil, gerror.NewCodef(gcode.CodeValidationFailed, "单文件大小超出上限（最大 %d MB）", MaxSingleFileBytes/(1024*1024))
+	}
+	cleanPath, err := NormalizeFilePath(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(storageKey) == "" {
+		storageKey = BuildStorageKey(appID, cleanPath)
+	}
+	ct := strings.TrimSpace(contentType)
+	if ct == "" {
+		ct = DetectContentType(cleanPath, nil)
+	}
+	return s.upsertFileMeta(ctx, appID, cleanPath, storageKey, ct, sizeBytes, strings.TrimSpace(sha256Hex), isPublic)
+}
+
+func (s *Service) upsertFileMeta(
+	ctx context.Context,
+	appID int64,
+	cleanPath string,
+	storageKey string,
+	ct string,
+	sizeBytes int64,
+	sumHex string,
+	isPublic bool,
+) (*FileItemView, error) {
 	var existing *entity.AppFiles
 	_ = dao.AppFiles.Ctx(ctx).Where(do.AppFiles{
 		AppId:    appID,
 		FilePath: cleanPath,
 	}).Scan(&existing)
 
+	var err error
 	if existing == nil {
 		_, err = dao.AppFiles.Ctx(ctx).Data(do.AppFiles{
 			AppId:       appID,
 			FilePath:    cleanPath,
 			StorageKey:  storageKey,
 			ContentType: ct,
-			SizeBytes:   int64(len(data)),
+			SizeBytes:   sizeBytes,
 			Sha256:      sumHex,
 			IsPublic:    isPublic,
 		}).Insert()
@@ -145,7 +191,7 @@ func (s *Service) PutFile(ctx context.Context, appID int64, rawPath string, data
 		_, err = dao.AppFiles.Ctx(ctx).Where(do.AppFiles{Id: existing.Id}).Data(do.AppFiles{
 			StorageKey:  storageKey,
 			ContentType: ct,
-			SizeBytes:   int64(len(data)),
+			SizeBytes:   sizeBytes,
 			Sha256:      sumHex,
 			IsPublic:    isPublic,
 		}).Update()

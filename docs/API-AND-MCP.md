@@ -112,7 +112,8 @@
 | `GET/POST/DELETE` | `/apps/{app}/members[/{userId}]` | 查询、添加/更新或移除单个应用的直接协作者（`developer` / `viewer`），仅授予当前应用访问权限且不暴露同空间其他应用 | `viewer+` / `workspace_owner` |
 | `DELETE` | `/apps/{app}` | 彻底销毁应用并自动回收容器、代码包、KV、独立 PG Schema/角色、云存储、静态托管、环境变量、域名证书、定时任务与残留锁/缓存 | `workspace_owner` |
 | `POST` | `/apps/{app}/releases/code` | 上传代码包与可选依赖清单触发热加载发版（支持 `files` 内联映射、`file_uploads` 单文件分片映射或通过短效直传通道获得的 `upload_id`） | `developer+` |
-| `PUT/POST` | `/internal/deploy-uploads/{uploadId}` | 短效一次性上传直传入口（HMAC 签名校验、支持 `code`/`static` 压缩包与 `file` 任意单文件、单次最大 64MB、无需长期 PAT、消费后即焚；支持整包直传或按分片上传：`?part=1..N` 单片上限 8MB、推荐 512KB，支持乱序与重试幂等覆盖，完成后调用 `?complete=1&total_parts=N[&sha256=...]` 服务端校验合并并自动清理分片） | 签名直链 |
+| `PUT/POST` | `/internal/deploy-uploads/{uploadId}` | 短效一次性上传直传入口（HMAC 签名校验、支持 `code`/`static` 压缩包与 `file` 任意单文件、单次最大 64MB、无需长期 PAT、消费后即焚；支持整包直传或按分片上传：`?part=1..N` 单片上限 16MB、推荐 512KB，支持乱序与重试幂等覆盖，完成后调用 `?complete=1&total_parts=N[&sha256=...]` 并发拉片合并并后台异步清理分片） | 签名直链 |
+| `POST/PUT/DELETE` | `/data/v1/files/multipart[|/complete]`、`POST /data/v1/files/presign`、`PUT/POST/DELETE /files/uploads/{token}` | 应用运行期仿 S3 云存储分片上传与浏览器预签名直传（单文件上限 100MB）：S3 后端且分片 `>=5MiB` 自动直通 S3 原生零拷贝 Multipart（返回 `ETag`、百毫秒级合并）；小分片走 8 并发拉片 + 一次直写目标对象（本地盘走流式 `io.Copy` 原子切换）+ 后台异步清理；`/data/v1/files/presign` 签发带 CORS 的预签名直传链接供浏览器直传 Hub 绕开业务容器代理 | 数据令牌 / 预签名直链 |
 | `POST` | `/apps/{app}/releases/image` | 提交自定义镜像地址与启动参数发版（需开启对应权限） | `developer+` |
 | `GET` | `/apps/{app}/releases/{release}/files` | 按发布版本 ID（非版本号）读取该应用代码归档，返回 `release` 摘要和按路径排序的 `files` 列表。每项含 `path`、原始字节数 `size`、`binary` 和 `content`（文本为 UTF-8，二进制为无前缀 Base64） | `viewer+` |
 | `POST` | `/apps/{app}/rollback` | 回滚到指定或上一个稳定版本 | `developer+` |
