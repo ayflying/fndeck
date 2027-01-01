@@ -37,7 +37,27 @@ func (s *Service) AppDataAuth(r *ghttp.Request) {
 		return
 	}
 
-	// 判定当前数据请求属于读操作（RU）还是写操作（WU）
+	// 云存储文件传输与分片过程路由（/data/v1/files 上传/下载/multipart/presign）归属云存储域计量：
+	// 1. 不在数据鉴权中间件里调用 r.GetBody() 缓冲大二进制体；
+	// 2. 过程分片（POST /multipart、PUT /multipart?part=i、DELETE /multipart、POST /presign）免计写次数，
+	//    仅在单次直传 PUT /data/v1/files、分片最终合并 POST /multipart/complete 与下载时由云存储路由计 1 次存储操作；
+	// 3. 不把云存储文件字节误计入云数据库 RU/WU。
+	meter := billing.DefaultMeter()
+	meta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID)
+	if isStorageFileTransferPath(r.Method, r.URL.Path) {
+		if meta != nil {
+			if storageKind, needCheck := storageTransferCheckKind(r.Method, r.URL.Path); needCheck {
+				if reason := meter.CheckAllowed(r.Context(), meta.OwnerUserID, appID, storageKind); reason != nil {
+					writeErrorJSON(r, reason.HTTPStatus, reason.HTTPStatus, reason.Message)
+					return
+				}
+			}
+		}
+		r.Middleware.Next()
+		return
+	}
+
+	// 判定当前数据层（SQL / KV / 集合 / 元数据）请求属于读操作（RU）还是写操作（WU）
 	rawBody := r.GetBody()
 	isRead := isDataReadRequest(r.Method, r.URL.Path, rawBody)
 	checkKind := billing.CheckKindDataWrite
@@ -45,8 +65,6 @@ func (s *Service) AppDataAuth(r *ghttp.Request) {
 		checkKind = billing.CheckKindDataRead
 	}
 
-	meter := billing.DefaultMeter()
-	meta, _ := meter.ResolveAppOwnerMeta(r.Context(), appID)
 	if meta != nil {
 		if reason := meter.CheckAllowed(r.Context(), meta.OwnerUserID, appID, checkKind); reason != nil {
 			writeErrorJSON(r, reason.HTTPStatus, reason.HTTPStatus, reason.Message)
@@ -72,8 +90,7 @@ func (s *Service) AppDataAuth(r *ghttp.Request) {
 	}
 
 	// 将数据层 SQL / KV / 集合读写消耗事件推往 OTLP（仅记操作类型、脱敏摘要与 RU/WU，绝不记录参数值与结果体）
-	// /data/v1/files 的上传与下载由云存储路由单独打点，避免同一请求在明细中重复统计。
-	if meta != nil && !isStorageFileTransferPath(r.Method, r.URL.Path) {
+	if meta != nil {
 		op, target := describeDataOperation(r.Method, r.URL.Path, rawBody, isRead)
 		telemetry.Default().RecordUsageEvent(telemetry.UsageEventRecord{
 			UserID:      meta.OwnerUserID,
@@ -94,10 +111,37 @@ func (s *Service) AppDataAuth(r *ghttp.Request) {
 	}
 }
 
+// isStorageFileTransferPath 判断请求是否属于应用云存储文件传输/分片/预签名路径（由云存储域按真实对象数单独计量，不计数据库 RU/WU）。
 func isStorageFileTransferPath(method, path string) bool {
 	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(path)), "/")
 	m := strings.ToUpper(strings.TrimSpace(method))
-	return (p == "/data/v1/files" && m == http.MethodPut) || (p == "/data/v1/files/download" && m == http.MethodGet)
+	switch p {
+	case "/data/v1/files":
+		return m == http.MethodPut
+	case "/data/v1/files/download":
+		return m == http.MethodGet
+	case "/data/v1/files/multipart":
+		return m == http.MethodPost || m == http.MethodPut || m == http.MethodDelete
+	case "/data/v1/files/multipart/complete":
+		return m == http.MethodPost
+	case "/data/v1/files/presign":
+		return m == http.MethodPost
+	default:
+		return false
+	}
+}
+
+func storageTransferCheckKind(method, path string) (string, bool) {
+	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(path)), "/")
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if p == "/data/v1/files/download" && m == http.MethodGet {
+		return billing.CheckKindStorageDownload, true
+	}
+	// DELETE /data/v1/files/multipart 属于释放临时碎片，不受上传配额阻断
+	if p == "/data/v1/files/multipart" && m == http.MethodDelete {
+		return "", false
+	}
+	return billing.CheckKindStorageUpload, true
 }
 
 // describeDataOperation 从数据层请求提取归因操作名与脱敏目标摘要（SQL 只保留语句文本，不带 params 参数值）。
@@ -170,7 +214,10 @@ func isDataReadRequest(method, path string, rawBody []byte) bool {
 	if m == http.MethodGet || m == http.MethodHead {
 		return true
 	}
-	p := strings.ToLower(strings.TrimSpace(path))
+	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(path)), "/")
+	if m == http.MethodPost && p == "/data/v1/files/sign" {
+		return true
+	}
 	if m == http.MethodPost && strings.HasSuffix(p, "/sql") && !strings.HasSuffix(p, "/sql/batch") {
 		return billing.IsReadOnlySQL(rawBody)
 	}

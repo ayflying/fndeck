@@ -29,8 +29,27 @@ func TestDescribeDataOperationSanitizesSQLParams(t *testing.T) {
 		t.Fatalf("集合读摘要异常: op=%q target=%q", op, target)
 	}
 
-	if !isStorageFileTransferPath(http.MethodPut, "/data/v1/files") || !isStorageFileTransferPath(http.MethodGet, "/data/v1/files/download") {
-		t.Fatalf("应识别 /data/v1/files 的上传与下载路径以防重复上报")
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPut, "/data/v1/files"},
+		{http.MethodGet, "/data/v1/files/download"},
+		{http.MethodPost, "/data/v1/files/multipart"},
+		{http.MethodPut, "/data/v1/files/multipart"},
+		{http.MethodDelete, "/data/v1/files/multipart"},
+		{http.MethodPost, "/data/v1/files/multipart/complete"},
+		{http.MethodPost, "/data/v1/files/presign"},
+	} {
+		if !isStorageFileTransferPath(tc.method, tc.path) {
+			t.Fatalf("应识别云存储传输/分片路径 %s %s 以免误计数据库写操作/WU", tc.method, tc.path)
+		}
+	}
+	if _, needCheck := storageTransferCheckKind(http.MethodDelete, "/data/v1/files/multipart"); needCheck {
+		t.Fatalf("取消分片清理不应受上传配额拦截")
+	}
+	if !isDataReadRequest(http.MethodPost, "/data/v1/files/sign", nil) {
+		t.Fatalf("/data/v1/files/sign 签发下载链接应归为只读操作")
 	}
 	if isStorageFileTransferPath(http.MethodGet, "/data/v1/files") {
 		t.Fatalf("文件列表接口不应跳过数据读写统计")
